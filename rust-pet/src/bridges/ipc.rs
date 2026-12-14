@@ -1,0 +1,488 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use subtle::ConstantTimeEq;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+const MAX_NDJSON_LINE_BYTES: usize = 1024 * 1024; // 1 MB
+const APPROVAL_TIMEOUT_SECS: u64 = 65;
+
+pub enum IpcEvent {
+    SnapshotPush(Value),
+    HookEvent(Value),
+    ApprovalRequest {
+        payload: Value,
+        reply_tx: mpsc::Sender<String>,
+    },
+    Command {
+        cmd: String,
+        args: Value,
+    },
+}
+
+pub struct LocalIpcHandle {
+    pub port: u16,
+    #[allow(dead_code)]
+    pub token: String,
+    rt_dir: PathBuf,
+    pid: u32,
+    stop_flag: Arc<AtomicBool>,
+    accept_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl LocalIpcHandle {
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+
+        // Wake the blocking accept() call if the listener is still waiting.
+        if self.port > 0 {
+            let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(120));
+        }
+
+        if let Some(handle) = self.accept_thread.lock().ok().and_then(|mut g| g.take()) {
+            let _ = handle.join();
+        }
+
+        cleanup_runtime_files_if_owned(&self.rt_dir, self.pid);
+    }
+}
+
+impl Drop for LocalIpcHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn generate_hex_token(num_bytes: usize) -> Result<String, String> {
+    let mut buf = vec![0u8; num_bytes];
+    getrandom::getrandom(&mut buf).map_err(|e| format!("getrandom failed: {e}"))?;
+    let mut out = String::with_capacity(num_bytes * 2);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    }
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("runtime");
+    let tmp = path.with_file_name(format!("{file_name}.{pid}.tmp"));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("write tmp failed: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename tmp failed: {e}")
+    })
+}
+
+fn cleanup_runtime_files_if_owned(rt_dir: &Path, pid: u32) {
+    let ipc_path = rt_dir.join("ipc.json");
+    let owns_ipc = std::fs::read_to_string(&ipc_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+        == Some(pid as u64);
+    if owns_ipc {
+        let _ = std::fs::remove_file(&ipc_path);
+    }
+
+    let pid_path = rt_dir.join("desktop-pet.pid");
+    let owns_pid = std::fs::read_to_string(&pid_path)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        == Some(pid);
+    if owns_pid {
+        let _ = std::fs::remove_file(&pid_path);
+    }
+}
+
+fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+fn read_bounded_ndjson_line<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+    let mut buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(buf));
+            }
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    return Ok(Some(buf));
+                }
+                if buf.len() >= max_bytes {
+                    return Err("NDJSON line exceeds 1 MB limit".to_string());
+                }
+                buf.push(byte[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read error: {e}")),
+        }
+    }
+}
+
+fn parse_authenticated_ndjson(raw_line: &[u8], expected_token: &str) -> Result<Value, String> {
+    let text = std::str::from_utf8(raw_line)
+        .map_err(|_| "invalid UTF-8".to_string())?
+        .trim();
+    if text.is_empty() {
+        return Err("empty line".to_string());
+    }
+    let val: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    let provided = val
+        .get("token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing token".to_string())?;
+    if !constant_time_token_eq(provided, expected_token) {
+        return Err("unauthorized token".to_string());
+    }
+    Ok(val)
+}
+
+fn send_ndjson_line(stream: &mut TcpStream, payload: &Value) {
+    if let Ok(mut s) = serde_json::to_string(payload) {
+        s.push('\n');
+        let _ = stream.write_all(s.as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+fn wake_window(hwnd_raw: isize, wake_msg: u32) {
+    if hwnd_raw != 0 {
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, wake_msg, 0, 0);
+        }
+    }
+}
+
+fn handle_approval_request(
+    stream: &mut TcpStream,
+    msg: &Value,
+    event_tx: &mpsc::Sender<IpcEvent>,
+    hwnd_raw: isize,
+    wake_msg: u32,
+) {
+    let payload = msg.get("req").cloned().unwrap_or_else(|| msg.clone());
+    let req_id = payload
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if req_id.is_empty() {
+        send_ndjson_line(
+            stream,
+            &json!({
+                "ok": false,
+                "decision": "ask",
+                "reason": "Malformed approval request."
+            }),
+        );
+        return;
+    }
+
+    let (reply_tx, reply_rx) = mpsc::channel::<String>();
+    if event_tx
+        .send(IpcEvent::ApprovalRequest { payload, reply_tx })
+        .is_err()
+    {
+        send_ndjson_line(
+            stream,
+            &json!({
+                "ok": false,
+                "id": req_id,
+                "decision": "ask",
+                "reason": "IPC receiver closed."
+            }),
+        );
+        return;
+    }
+    wake_window(hwnd_raw, wake_msg);
+
+    match reply_rx.recv_timeout(Duration::from_secs(APPROVAL_TIMEOUT_SECS)) {
+        Ok(decision) => {
+            send_ndjson_line(
+                stream,
+                &json!({
+                    "ok": true,
+                    "id": req_id,
+                    "decision": decision
+                }),
+            );
+        }
+        Err(_) => {
+            send_ndjson_line(
+                stream,
+                &json!({
+                    "ok": false,
+                    "id": req_id,
+                    "decision": "ask",
+                    "reason": "Approval timed out."
+                }),
+            );
+        }
+    }
+}
+
+fn dispatch_ipc_message(
+    stream: &mut TcpStream,
+    msg: &Value,
+    pid: u32,
+    event_tx: &mpsc::Sender<IpcEvent>,
+    hwnd_raw: isize,
+    wake_msg: u32,
+) {
+    let mtype = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match mtype {
+        "ping" => {
+            send_ndjson_line(stream, &json!({ "ok": true, "pid": pid }));
+        }
+        "snapshot_push" => {
+            let snap = msg.get("snapshot").cloned().unwrap_or_else(|| msg.clone());
+            let _ = event_tx.send(IpcEvent::SnapshotPush(snap));
+            wake_window(hwnd_raw, wake_msg);
+            send_ndjson_line(stream, &json!({ "ok": true }));
+        }
+        "hook_event" => {
+            let hook = msg.get("hook").cloned().unwrap_or_else(|| msg.clone());
+            let _ = event_tx.send(IpcEvent::HookEvent(hook));
+            wake_window(hwnd_raw, wake_msg);
+            send_ndjson_line(stream, &json!({ "ok": true }));
+        }
+        "command" => {
+            let cmd = msg
+                .get("cmd")
+                .or_else(|| msg.get("action"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let args = msg.get("args").cloned().unwrap_or(Value::Null);
+            if !cmd.is_empty() {
+                let _ = event_tx.send(IpcEvent::Command {
+                    cmd: cmd.clone(),
+                    args,
+                });
+                wake_window(hwnd_raw, wake_msg);
+            }
+            send_ndjson_line(stream, &json!({ "ok": true, "cmd": cmd }));
+        }
+        "approval_request" => {
+            handle_approval_request(stream, msg, event_tx, hwnd_raw, wake_msg);
+        }
+        _ => {
+            send_ndjson_line(stream, &json!({ "ok": false, "error": "unknown_type" }));
+        }
+    }
+}
+
+fn handle_client(
+    mut stream: TcpStream,
+    expected_token: String,
+    pid: u32,
+    event_tx: mpsc::Sender<IpcEvent>,
+    hwnd_raw: isize,
+    wake_msg: u32,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut reader_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+
+    while let Ok(Some(line)) = read_bounded_ndjson_line(&mut reader_stream, MAX_NDJSON_LINE_BYTES) {
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let msg = match parse_authenticated_ndjson(&line, &expected_token) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        dispatch_ipc_message(&mut stream, &msg, pid, &event_tx, hwnd_raw, wake_msg);
+        break;
+    }
+}
+
+pub fn start_ipc_server(
+    rt_dir: PathBuf,
+    notify_hwnd: HWND,
+    wake_msg: u32,
+) -> Result<(LocalIpcHandle, mpsc::Receiver<IpcEvent>), String> {
+    let listener =
+        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind 127.0.0.1:0 failed: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?
+        .port();
+    let token = generate_hex_token(16)?;
+    let pid = std::process::id();
+    let started_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let info_json = serde_json::to_vec(&json!({
+        "host": "127.0.0.1",
+        "port": port,
+        "token": token,
+        "pid": pid,
+        "startedAt": started_at,
+    }))
+    .map_err(|e| format!("serialize ipc.json failed: {e}"))?;
+
+    write_file_atomic(&rt_dir.join("ipc.json"), &info_json)?;
+    write_file_atomic(&rt_dir.join("desktop-pet.pid"), pid.to_string().as_bytes())?;
+
+    let (event_tx, event_rx) = mpsc::channel::<IpcEvent>();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_flag);
+    let token_clone = token.clone();
+    let hwnd_raw = notify_hwnd as isize;
+
+    let accept_thread = std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if stop_clone.load(Ordering::SeqCst) {
+                break;
+            }
+            match incoming {
+                Ok(stream) => {
+                    let tok = token_clone.clone();
+                    let tx = event_tx.clone();
+                    std::thread::spawn(move || {
+                        handle_client(stream, tok, pid, tx, hwnd_raw, wake_msg);
+                    });
+                }
+                Err(_) if stop_clone.load(Ordering::SeqCst) => break,
+                Err(_) => {}
+            }
+        }
+    });
+
+    Ok((
+        LocalIpcHandle {
+            port,
+            token,
+            rt_dir,
+            pid,
+            stop_flag,
+            accept_thread: Mutex::new(Some(accept_thread)),
+        },
+        event_rx,
+    ))
+}
+
+pub fn try_send_existing_instance(rt_dir: &Path, cmd: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(rt_dir.join("ipc.json")) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let port = info.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    let token = info.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    if port == 0 || token.is_empty() {
+        return false;
+    }
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = Duration::from_millis(500);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let payload = json!({
+        "token": token,
+        "type": "command",
+        "cmd": cmd,
+    });
+    let Ok(mut line) = serde_json::to_string(&payload) else {
+        return false;
+    };
+    line.push('\n');
+    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut resp = String::new();
+    if reader.read_line(&mut resp).is_err() {
+        return false;
+    }
+    serde_json::from_str::<Value>(resp.trim())
+        .ok()
+        .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_constant_time_token_eq() {
+        assert!(constant_time_token_eq("0123456789abcdef", "0123456789abcdef"));
+        assert!(!constant_time_token_eq("0123456789abcdef", "0123456789abcdee"));
+        assert!(!constant_time_token_eq("short", "0123456789abcdef"));
+        assert!(!constant_time_token_eq("", "a"));
+    }
+
+    #[test]
+    fn test_read_bounded_ndjson_line_respects_limit() {
+        let mut ok_cur = Cursor::new(b"{\"type\":\"ping\"}\nrest".to_vec());
+        let line = read_bounded_ndjson_line(&mut ok_cur, 1024).unwrap().unwrap();
+        assert_eq!(line, b"{\"type\":\"ping\"}");
+
+        let oversized = vec![b'a'; 64];
+        let mut bad_cur = Cursor::new(oversized);
+        let err = read_bounded_ndjson_line(&mut bad_cur, 32).unwrap_err();
+        assert!(err.contains("exceeds 1 MB limit"));
+    }
+
+    #[test]
+    fn test_parse_authenticated_ndjson() {
+        let tok = "deadbeefcafebabe";
+        let ok_line = br#"{"token":"deadbeefcafebabe","type":"ping"}"#;
+        let parsed = parse_authenticated_ndjson(ok_line, tok).unwrap();
+        assert_eq!(parsed["type"], "ping");
+
+        let wrong_tok = br#"{"token":"deadbeefcafebabf","type":"ping"}"#;
+        assert!(parse_authenticated_ndjson(wrong_tok, tok).is_err());
+
+        let missing_tok = br#"{"type":"ping"}"#;
+        assert!(parse_authenticated_ndjson(missing_tok, tok).is_err());
+
+        let bad_json = br#"{"token":"deadbeefcafebabe""#;
+        assert!(parse_authenticated_ndjson(bad_json, tok).is_err());
+    }
+
+    #[test]
+    fn test_try_send_existing_instance_missing_dir() {
+        let tmp = std::env::temp_dir().join("rust_pet_ipc_missing_test_dir");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(!try_send_existing_instance(&tmp, "show"));
+    }
+}

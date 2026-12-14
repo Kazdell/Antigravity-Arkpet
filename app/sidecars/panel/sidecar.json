@@ -1,0 +1,14 @@
+{
+  "command": "node",
+  "args": [
+    "--disable-warning=ExperimentalWarning",
+    "main.mjs"
+  ],
+  "restart_policy": "always",
+  "display_name": "Pet & Usage",
+  "description": "193+ animated companions with live Model Quota, Context (CTX), Speed/TTFT, and Usage Monitor analytics.",
+  "has_web_ui": false,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  }
+}

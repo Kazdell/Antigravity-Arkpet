@@ -1,0 +1,363 @@
+{
+  "ui": {
+    "desktop": "桌宠",
+    "speedTitle": "速度与响应",
+    "speed": "输出速度",
+    "lastTurn": "上轮输出",
+    "contextTitle": "上下文窗口",
+    "chatSession": "当前对话",
+    "quotasTitle": "模型配额",
+    "usageTitle": "用量与费用",
+    "tabSession": "本会话",
+    "tabToday": "今日",
+    "tabWeek": "近7天",
+    "totalTokens": "总 Token",
+    "estCost": "预估费用",
+    "turns": "轮次",
+    "pickerTitle": "选择角色 ({total})",
+    "pickerSearchPlaceholder": "搜索 芙莉莲、陈、波奇酱、Gemini酱...",
+    "collection": "收藏夹",
+    "collectionEmpty": "收藏夹还是空的，点击角色上的书签图标即可收藏！",
+    "featured": "精选",
+    "allPets": "全部",
+    "settingsTitle": "设置",
+    "langLabel": "语言",
+    "currencyLabel": "费用货币",
+    "showBubbleLabel": "显示对话气泡",
+    "staticIdleLabel": "待机静止（降低 CPU 占用）",
+    "autoStartDesktopLabel": "随 Antigravity 启动自动显示桌宠",
+    "windowsStartupLabel": "随 Windows 开机自启（系统托盘伴侣）",
+    "wakeAppOnChatLabel": "快捷对话时自动唤醒 Antigravity",
+    "alwaysOnTopLabel": "桌宠始终置顶显示",
+    "livingIdleLabel": "空闲自然互动（喝咖啡、听歌、打盹）",
+    "desktopQuotaLabel": "桌宠显示配额环",
+    "desktopCtxLabel": "桌宠显示分级上下文环 (200k/512k/1M)",
+    "desktopCacheLabel": "桌宠显示缓存命中环",
+    "desktopHudLabel": "桌宠底部显示迷你状态条",
+    "petApprovalLabel": "桌宠命令审批模式",
+    "petApprovalAuto": "自动跟随 Antigravity 模式 (Turbo/Review)",
+    "petApprovalRisky": "仅高风险命令",
+    "petApprovalAll": "所有终端与 MCP 命令",
+    "petApprovalOff": "关闭（仅提醒切回应用）",
+    "petWaitingAlertLabel": "等待确认时提醒并一键切回 Antigravity",
+    "checkingQuota": "正在通过 agy CLI 查询配额...",
+    "noModels": "当前时间范围内暂无 Token 记录。",
+    "disabled": "已停用",
+    "remaining": "剩余",
+    "favAdd": "加入收藏夹",
+    "favRemove": "移出收藏夹",
+    "tierGreen": "绿档",
+    "tierYellow": "黄档",
+    "tierRed": "红档 · 建议压缩!",
+    "cacheHot": "高命中",
+    "cacheMid": "中命中",
+    "cacheCold": "低命中",
+    "justNow": "刚刚",
+    "secondsAgo": "{sec}秒前",
+    "modeAuto": "自动",
+    "modePin": "固定",
+    "tabArknights": "明日方舟",
+    "tabBosses": "领袖 Boss",
+    "tabClassic": "动漫与其他",
+    "allRarity": "全部 ★",
+    "loadMore": "+ 加载更多（剩余 {count}）...",
+    "globalHotkeyLabel": "全局快捷对话热键",
+    "hotkeyOff": "关闭",
+    "autoHideFsLabel": "全屏（视频/游戏）时自动隐藏桌宠",
+    "ghostModeLabel": "幽灵模式（鼠标穿透 · 按住 Alt 拖动）",
+    "snapTaskbarLabel": "吸附任务栏上边缘",
+    "freeRoamLabel": "自由漫步模式（仿 ArkPets 屏幕漫游）",
+    "windowPhysicsLabel": "重力、抛掷物理与站在窗口顶部",
+    "multiMonitorLabel": "跨多显示器自由漫步",
+    "autoDimLabel": "工作时自动轻微变淡 (Auto-Dim)",
+    "showShadowLabel": "脚下动态柔和投影",
+    "showStatusGlowLabel": "按 Agent 状态显示轮廓微光",
+    "swarmCompanionsLabel": "为运行中的 Swarm 助手自动召唤副桌宠",
+    "importSpine": "+ 导入 Spine",
+    "hideMetricsOfflineLabel": "未打开 Antigravity 时隐藏数据环与指标",
+    "soundAlertLabel": "审批、长任务完成及计时结束时轻音提示",
+    "showHoverDockLabel": "悬停桌宠时显示快捷助手栏",
+    "swarmRadarLabel": "在桌宠旁显示 Swarm 多智能体雷达"
+  },
+  "series": {
+    "all": "全部分类",
+    "arknights": "明日方舟",
+    "hsr": "星穹铁道",
+    "genshin": "原神",
+    "anime": "动漫",
+    "animal": "萌宠",
+    "meme": "热梗",
+    "original": "原创"
+  },
+  "action": {
+    "idle": "待机中",
+    "ready": "准备就绪",
+    "thinking": "思考中",
+    "reading": "阅读代码",
+    "searching": "检索中",
+    "editing": "编写代码",
+    "running": "执行命令",
+    "done": "已完成",
+    "error": "出错了",
+    "headpat": "摸摸头 ♡",
+    "coffee": "喝杯咖啡",
+    "music": "听歌放松",
+    "sleeping": "打盹中",
+    "holoDesk": "全息工作台",
+    "proud": "得意洋洋"
+  },
+  "bubble": {
+    "greetSelect": "你好呀！我是 {name} ✦",
+    "favSaved": "已收藏 {name}",
+    "favRemoved": "已将 {name} 移出收藏",
+    "thinking": [
+      "正在梳理最佳方案...",
+      "认真分析问题中 ✦",
+      "稍等一下，马上理清思路...",
+      "正在权衡最简洁的实现方式 ✦",
+      "先理顺全局结构再动手~"
+    ],
+    "reading": [
+      "正在通读代码上下文...",
+      "仔细核对每一处实现 ✦",
+      "先看懂代码再动手！",
+      "正在追踪数据流向，不放过细节 ✦"
+    ],
+    "readingTarget": [
+      "正在阅读 {target}...",
+      "查看 {target} 的细节 ✦",
+      "仔细核对 {target} 中的逻辑..."
+    ],
+    "searching": [
+      "正在检索相关线索...",
+      "快速定位关键代码 ✦",
+      "翻找资料中，马上就好！",
+      "正在顺藤摸瓜排查调用链~"
+    ],
+    "editing": [
+      "正在专注敲代码中！",
+      "精雕细琢每一行改动 ✦",
+      "代码修改火速推进中！",
+      "精准落笔，保持代码清爽整洁 ✦"
+    ],
+    "editingTarget": [
+      "正在修改 {target} ✦",
+      "马上更新 {target}！",
+      "正在打磨 {target}..."
+    ],
+    "running": [
+      "正在运行验证命令...",
+      "等待终端返回结果 ✦",
+      "编译测试进行中！",
+      "实测验证中，期待全绿通过 ✦"
+    ],
+    "runningTarget": [
+      "正在执行 {target}...",
+      "运行 {target} 中 ✦"
+    ],
+    "toolDone": [
+      "{tool} 执行完毕，继续下一步！",
+      "拿到 {tool} 结果啦，正在汇总 ✦"
+    ],
+    "done": [
+      "全部搞定！太棒啦！✦",
+      "任务完成！快来验收吧 ✦",
+      "丝滑收工，随时准备下一项！",
+      "大功告成，一切运行顺畅 ✦"
+    ],
+    "doneLong": [
+      "长任务完成（耗时 {sec}s）！快回来看看吧 ✦",
+      "{sec}s 搞定啦！✦"
+    ],
+    "error": [
+      "哎呀遇到一点小状况，马上排查！",
+      "{tool} 报错了，正在定位原因！"
+    ],
+    "ready": [
+      "你好呀！随时待命 ✦",
+      "欢迎回来，一起愉快写代码吧！"
+    ],
+    "lowQuota": [
+      "模型配额低于 25%，注意节省用量哦"
+    ],
+    "compactWarn": [
+      "上下文快满啦（{pct}%），试试 /compact 压缩吧！"
+    ],
+    "clickIdle": [
+      "嘿嘿，摸摸头好舒服~ ♡",
+      "能量充满啦，继续加油写代码！✦",
+      "不想切窗口的话，直接点我开快捷对话哦！",
+      "帮你盯着配额和上下文呢~",
+      "写代码别忘了活动一下肩膀喝口水呀~",
+      "试着把我拎起来放到窗口顶部坐着吧！"
+    ],
+    "clickThinking": [
+      "嘘，正在高速运转大脑思考呢！✦",
+      "马上就想出最优雅的方案啦~",
+      "收到加油鼓励，灵感来了！"
+    ],
+    "clickEditing": [
+      "正在专心改 {target}，别戳歪啦~",
+      "有你打气，这波一定零 Bug！✦",
+      "正在认真写代码，很快就好！"
+    ],
+    "clickRunning": [
+      "正在等命令跑完，期待绿灯！",
+      "保佑顺利通过，exit code 0 ✦",
+      "紧盯终端输出中！"
+    ],
+    "clickSearching": [
+      "正在帮你翻找最准确的线索！",
+      "快定位到目标位置啦 ✦"
+    ],
+    "clickError": [
+      "别慌，稳住心态很快就能修好！",
+      "小问题而已，马上抓出元凶！"
+    ],
+    "clickCombo": [
+      "等等，戳太多次要晕啦~！",
+      "摸头连击 x{combo}！好感度拉满啦！✦",
+      "好啦好啦害羞了，快回去写代码吧~ ♡"
+    ],
+    "grabbed": [
+      "哇啊！要把我拎到哪里去呀？！",
+      "好高好高，悬在半空啦~",
+      "把我放到窗口顶上坐会儿吧！",
+      "别甩太快啦，要头晕咯~",
+      "被稳稳抓住了，投降投降~ ♡"
+    ],
+    "falling": [
+      "哇啊啊自由落体啦！！",
+      "起飞咯——准备降落！！",
+      "抓稳了，要着陆啦~"
+    ],
+    "landedHard": [
+      "哎呦！着陆 9.5 分，稍微有点震~",
+      "安全落地！下次轻点放呀 ✦",
+      "呼，稳稳接住了自己！"
+    ],
+    "ambientIdle": [
+      "在桌面上溜达一圈活动一下~",
+      "今天的桌面氛围真惬意 ✦",
+      "盯屏幕久了记得眺望远方休息 20 秒哦！",
+      "按 Alt+Space 随时可以召唤我快捷对话 ✦"
+    ],
+    "livingCoffee": [
+      "闲着喝口咖啡提提神 ☕",
+      "休息片刻，记得多喝水呀~"
+    ],
+    "livingMusic": [
+      "放点轻音乐边听边等任务 ♪",
+      "Lo-fi 旋律伴你轻松开发~"
+    ],
+    "livingSleep": [
+      "Zzz... 有需要随时叫醒我哦...",
+      "小憩一下，一有指令立刻精神满满！"
+    ],
+    "companionMax": "桌面最多同时召唤 3 只副桌宠哦！"
+  },
+  "menu": {
+    "quickChat": "与 Antigravity 快捷对话...",
+    "favAdd": "加入收藏夹",
+    "favRemove": "移出收藏夹",
+    "collection": "收藏夹 ({count})",
+    "collectionEmpty": "暂无收藏角色",
+    "featured": "精选角色",
+    "allPets": "全部 {count} 个角色 (A–Z)",
+    "actions": "动作状态",
+    "autoAgent": "跟随 Agent 自动切换",
+    "displayHud": "显示与 HUD",
+    "ringQuota": "模型配额环",
+    "ringCtx": "分级上下文环 (200k/512k/1M)",
+    "ringCache": "缓存命中率环",
+    "miniHud": "底部迷你状态条",
+    "showBubble": "对话气泡",
+    "staticIdle": "待机静止 (Static Idle)",
+    "alwaysOnTop": "始终置顶显示",
+    "autoStart": "随 Antigravity 自动启动",
+    "windowsStartup": "随 Windows 开机自启",
+    "wakeAppOnChat": "快捷对话自动唤醒应用",
+    "openApp": "打开 / 唤醒 Antigravity",
+    "showPet": "显示桌宠",
+    "hideToTray": "隐藏到系统托盘",
+    "livingIdle": "空闲自然互动",
+    "petApproval": "桌宠命令审批模式",
+    "petApprovalAuto": "自动跟随 Antigravity 模式",
+    "petApprovalRisky": "仅高风险命令",
+    "petApprovalAll": "所有终端与 MCP 命令",
+    "petApprovalOff": "关闭（仅提醒切回）",
+    "petWaitingAlert": "等待确认提醒（一键切回）",
+    "language": "语言",
+    "size": "桌宠尺寸",
+    "sizeSm": "小 (128px)",
+    "sizeMd": "中 (152px)",
+    "sizeLg": "大 (184px)",
+    "closePet": "关闭桌宠",
+    "freeRoam": "自由漫步 (Free Roam)",
+    "windowPhysics": "重力与窗口顶部漫步",
+    "multiMonitor": "跨多显示器漫步",
+    "autoDim": "工作时自动变淡",
+    "showShadow": "脚下动态投影",
+    "showStatusGlow": "Agent 状态轮廓光效",
+    "swarmCompanions": "Swarm 助手副桌宠",
+    "companions": "多桌宠同屏 (Multi-Pet)",
+    "addCompanion": "召唤副桌宠",
+    "clearCompanions": "收回全部副桌宠",
+    "hideMetricsOffline": "关闭 Antigravity 时隐藏指标",
+    "soundAlert": "智能提示音",
+    "showHoverDock": "悬停快捷助手栏",
+    "askClipboard": "询问剪贴板内容",
+    "timer25": "专注计时器 (25 分钟)",
+    "timerCancel": "取消计时器 ({left})"
+  },
+  "chat": {
+    "title": "快捷对话 · Antigravity",
+    "newChat": "+ 新建对话",
+    "autoChat": "自动 · {title}",
+    "placeholder": "输入消息，或输入 / 调用技能...",
+    "send": "发送",
+    "stop": "停止",
+    "sending": "Agent 正在处理...",
+    "readyHint": "Enter 发送 · Shift+Enter 换行 · / 技能",
+    "doneStatus": "已完成",
+    "errStatus": "发送出错：{err}",
+    "cancelled": "已停止本轮执行",
+    "noSkills": "未找到匹配的技能",
+    "copied": "已复制回复！",
+    "attachFile": "附加文件...",
+    "useClipboard": "读取剪贴板",
+    "openIde": "在 Antigravity 中打开",
+    "dropHint": "拖放文件或文本到桌宠即可直接提问 ✦",
+    "timerDone": "专注计时结束（{label}）！起身喝口水休息一下 ✦",
+    "timerSet": "已设定 {mins} 分钟计时（{label}）"
+  },
+  "approval": {
+    "titleCommand": "确认执行命令",
+    "titleRisky": "需要确认 · 高风险命令",
+    "titleMcp": "确认 MCP 工具调用",
+    "titleTool": "确认工具操作",
+    "allow": "允许",
+    "deny": "拒绝",
+    "deferApp": "在应用中询问",
+    "waitingTitle": "Antigravity 正在等待确认",
+    "waitingQuestion": "Agent 正在等你回答问题",
+    "waitingUpload": "请在 Antigravity 中确认上传或文件访问",
+    "waitingBrowser": "请在 Antigravity 中确认浏览器权限",
+    "waitingGeneric": "正在等待你的确认：{target}",
+    "focusBtn": "打开 Antigravity",
+    "dismiss": "隐藏",
+    "queueBadge": "{idx}/{total}",
+    "bubbleAsk": "有一条命令等你审批哦！",
+    "bubbleWait": "Antigravity 正在等你确认！",
+    "bubbleAllowed": "已放行 — 立即执行 ✦",
+    "bubbleDenied": "已按你的要求拦截！",
+    "riskDelete": "删除风险",
+    "riskGit": "GIT 操作",
+    "riskDeploy": "发布部署",
+    "riskDb": "数据库",
+    "riskSystem": "系统命令",
+    "riskDeny": "拦截规则",
+    "riskMcp": "MCP 工具",
+    "riskCmd": "终端命令"
+  }
+}

@@ -1,0 +1,536 @@
+//! Tunnel Managers: Tailscale Funnel & Cloudflare Quick Tunnel.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use serde_json::{json, Value};
+
+use crate::core::assistant::AssistantStore;
+
+use super::{extract_hostname, is_valid_cf_host, lock_mutex};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn new_silent_command(exe: &str) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn find_in_path_or_candidates(names: &[&str], candidates: &[&str]) -> Option<String> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in names {
+                let p = dir.join(name);
+                if p.is_file() { return Some(p.to_string_lossy().into_owned()); }
+            }
+        }
+    }
+    candidates.iter().find(|c| PathBuf::from(c).is_file()).map(|c| (*c).to_string())
+}
+
+pub fn find_tailscale_exe() -> Option<String> {
+    find_in_path_or_candidates(
+        &["tailscale.exe", "tailscale"],
+        &[r"C:\Program Files\Tailscale\tailscale.exe", r"C:\Program Files (x86)\Tailscale\tailscale.exe"],
+    )
+}
+
+pub fn find_cloudflared_exe() -> Option<String> {
+    find_in_path_or_candidates(
+        &["cloudflared.exe", "cloudflared"],
+        &[r"C:\Program Files (x86)\cloudflared\cloudflared.exe", r"C:\Program Files\cloudflared\cloudflared.exe"],
+    )
+}
+
+fn mcp_url_for_origin(origin: &str) -> String {
+    if origin.is_empty() { String::new() } else { format!("{}/mcp", origin) }
+}
+
+fn with_ok_true(mut st: Value) -> Value {
+    if let Some(obj) = st.as_object_mut() { obj.insert("ok".into(), Value::Bool(true)); }
+    st
+}
+
+struct TailscaleState {
+    cache_ts: Option<Instant>,
+    cache_port: u16,
+    cached: Option<Value>,
+    last_error: String,
+    enable_url: String,
+}
+
+struct TailscaleFunnelManager {
+    inner: Mutex<TailscaleState>,
+}
+
+impl TailscaleFunnelManager {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(TailscaleState {
+                cache_ts: None, cache_port: 0, cached: None,
+                last_error: String::new(), enable_url: String::new(),
+            }),
+        }
+    }
+
+    fn run_ts(exe: &str, args: &[&str]) -> (i32, String, String) {
+        match new_silent_command(exe).args(args).output() {
+            Ok(out) => (
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ),
+            Err(e) => (-1, String::new(), e.to_string()),
+        }
+    }
+
+    fn invalidate_cache(&self) { lock_mutex(&self.inner).cache_ts = None; }
+
+    fn cache_status(&self, local_port: u16, res: Value) -> Value {
+        let mut g = lock_mutex(&self.inner);
+        g.cached = Some(res.clone());
+        g.cache_port = local_port;
+        g.cache_ts = Some(Instant::now());
+        res
+    }
+
+    fn query_tailscale_backend(exe: &str) -> (bool, String, String) {
+        let (rc, out, _) = Self::run_ts(exe, &["status", "--json"]);
+        if rc != 0 || out.trim().is_empty() { return (false, String::new(), String::new()); }
+        let Ok(st) = serde_json::from_str::<Value>(&out) else { return (false, String::new(), String::new()); };
+        let backend_state = st.get("BackendState").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let dns_name = st.get("Self").and_then(|s| s.get("DNSName")).and_then(|v| v.as_str())
+            .unwrap_or("").trim().trim_end_matches('.').to_string();
+        (backend_state == "Running", backend_state, dns_name)
+    }
+
+    fn find_funnel_proxy_in_cfg(cfg: &Value, port_needle: &str) -> Option<String> {
+        let handlers = cfg.get("Handlers").and_then(|v| v.as_object())?;
+        for hcfg in handlers.values() {
+            let proxy = hcfg.get("Proxy").and_then(|v| v.as_str()).unwrap_or("");
+            if proxy.contains(port_needle) {
+                return Some(proxy.to_string());
+            }
+        }
+        None
+    }
+
+    fn update_dns_from_host_key(dns_name: &mut String, host_key: &str) {
+        if !dns_name.is_empty() { return; }
+        if let Some((hk, _)) = host_key.rsplit_once(':') {
+            *dns_name = hk.trim().trim_end_matches('.').to_string();
+        }
+    }
+
+    fn query_funnel_active(exe: &str, local_port: u16, dns_name: &mut String) -> (bool, String) {
+        let (rc, out, _) = Self::run_ts(exe, &["funnel", "status", "--json"]);
+        if rc != 0 || out.trim().is_empty() { return (false, String::new()); }
+        let Ok(fst) = serde_json::from_str::<Value>(&out) else { return (false, String::new()); };
+        let has_allow = fst.get("AllowFunnel").and_then(|v| v.as_object())
+            .is_some_and(|m| m.values().any(|v| v.as_bool().unwrap_or(false)));
+        if !has_allow { return (false, String::new()); }
+        let port_needle = format!(":{}", local_port);
+        let Some(web_map) = fst.get("Web").and_then(|v| v.as_object()) else { return (false, String::new()); };
+        for (host_key, cfg) in web_map {
+            if let Some(proxy) = Self::find_funnel_proxy_in_cfg(cfg, &port_needle) {
+                Self::update_dns_from_host_key(dns_name, host_key);
+                return (true, proxy);
+            }
+        }
+        (false, String::new())
+    }
+
+    fn cached_status(&self, local_port: u16) -> Option<Value> {
+        let g = lock_mutex(&self.inner);
+        if g.cache_port != local_port { return None; }
+        let (Some(ts), Some(cached)) = (g.cache_ts, g.cached.as_ref()) else { return None; };
+        (ts.elapsed() < Duration::from_secs(15)).then(|| cached.clone())
+    }
+
+    fn resolve_status_fields(
+        logged_in: bool,
+        backend_state: &str,
+        dns_name: &str,
+        funnel_active: bool,
+        last_err: String,
+        enable_url: &mut String,
+    ) -> (String, &'static str, String) {
+        if funnel_active && !dns_name.is_empty() {
+            enable_url.clear();
+            return (format!("https://{}", dns_name), "running", String::new());
+        }
+        if !logged_in {
+            let msg = if !last_err.is_empty() {
+                last_err
+            } else {
+                let bs = if backend_state.is_empty() { "Stopped" } else { backend_state };
+                format!("Tailscale not connected ({}). Open Tailscale and Sign in.", bs)
+            };
+            return (String::new(), "needs_login", msg);
+        }
+        (String::new(), "stopped", last_err)
+    }
+
+    fn status(&self, local_port: u16, force: bool) -> Value {
+        if !force {
+            if let Some(cached) = self.cached_status(local_port) {
+                return cached;
+            }
+        }
+        let Some(exe) = find_tailscale_exe() else {
+            return self.cache_status(local_port, json!({
+                "provider": "tailscale", "permanent": true, "installed": false, "loggedIn": false,
+                "exePath": "", "dnsName": "", "state": "stopped", "publicOrigin": "",
+                "mcpUrl": "", "error": "", "enableFunnelUrl": "",
+            }));
+        };
+        let (logged_in, backend_state, mut dns_name) = Self::query_tailscale_backend(&exe);
+        let (funnel_active, funnel_target) = if logged_in {
+            Self::query_funnel_active(&exe, local_port, &mut dns_name)
+        } else {
+            (false, String::new())
+        };
+        let (last_err, mut enable_url) = {
+            let g = lock_mutex(&self.inner);
+            (g.last_error.clone(), g.enable_url.clone())
+        };
+        let (origin, state, err_msg) = Self::resolve_status_fields(
+            logged_in, &backend_state, &dns_name, funnel_active, last_err, &mut enable_url,
+        );
+        self.cache_status(local_port, json!({
+            "provider": "tailscale", "permanent": true, "installed": true, "loggedIn": logged_in,
+            "exePath": exe, "dnsName": dns_name, "state": state, "publicOrigin": origin,
+            "mcpUrl": mcp_url_for_origin(&origin), "proxyTarget": funnel_target,
+            "error": err_msg, "enableFunnelUrl": enable_url,
+        }))
+    }
+
+    fn start(&self, local_port: u16) -> Value {
+        let Some(exe) = find_tailscale_exe() else {
+            return json!({ "ok": false, "error": "Tailscale is not installed." });
+        };
+        let st_pre = self.status(local_port, true);
+        if !st_pre.get("loggedIn").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let err = st_pre.get("error").and_then(|v| v.as_str()).unwrap_or("Tailscale not logged in");
+            return json!({ "ok": false, "error": err });
+        }
+        {
+            let mut g = lock_mutex(&self.inner);
+            g.last_error.clear();
+            g.enable_url.clear();
+        }
+        let (rc, out, err) = Self::run_ts(&exe, &["funnel", "--bg", &local_port.to_string()]);
+        let combined = format!("{}\n{}", out, err);
+        if let Some(pos) = combined.find("https://login.tailscale.com/") {
+            let url: String = combined[pos..].chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>')).collect();
+            let err_msg = "Tailscale Funnel is not enabled on this tailnet. Open the enable link and try again.";
+            {
+                let mut g = lock_mutex(&self.inner);
+                g.enable_url = url.clone();
+                g.last_error = err_msg.to_string();
+            }
+            let mut after = self.status(local_port, true);
+            if let Some(obj) = after.as_object_mut() {
+                obj.insert("ok".into(), Value::Bool(false));
+                obj.insert("error".into(), Value::String(err_msg.into()));
+                obj.insert("enableFunnelUrl".into(), Value::String(url));
+            }
+            return after;
+        }
+        if rc != 0 {
+            let msg: String = combined.lines().rev().find(|l| !l.trim().is_empty())
+                .unwrap_or("tailscale funnel failed").chars().take(240).collect();
+            lock_mutex(&self.inner).last_error = msg.clone();
+            let mut after = self.status(local_port, true);
+            if let Some(obj) = after.as_object_mut() {
+                obj.insert("ok".into(), Value::Bool(false));
+                obj.insert("error".into(), Value::String(msg));
+            }
+            return after;
+        }
+        let mut after = self.status(local_port, true);
+        let is_running = after.get("state").and_then(|v| v.as_str()) == Some("running");
+        if let Some(obj) = after.as_object_mut() { obj.insert("ok".into(), Value::Bool(is_running)); }
+        after
+    }
+
+    fn stop(&self, local_port: u16) -> Value {
+        {
+            let mut g = lock_mutex(&self.inner);
+            g.last_error.clear();
+            g.enable_url.clear();
+        }
+        if let Some(exe) = find_tailscale_exe() {
+            let (rc, _, _) = Self::run_ts(&exe, &["funnel", "--https=443", "off"]);
+            self.invalidate_cache();
+            if rc != 0 {
+                let _ = Self::run_ts(&exe, &["funnel", "reset"]);
+                self.invalidate_cache();
+            }
+        }
+        with_ok_true(self.status(local_port, true))
+    }
+}
+
+struct CloudflaredInner {
+    child: Option<Child>,
+    public_origin: String,
+    state: String,
+    error: String,
+}
+
+struct CloudflaredTunnelManager {
+    inner: Arc<Mutex<CloudflaredInner>>,
+}
+
+impl CloudflaredTunnelManager {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(CloudflaredInner {
+                child: None, public_origin: String::new(),
+                state: "stopped".to_string(), error: String::new(),
+            })),
+        }
+    }
+
+    fn is_child_alive(child: &mut Option<Child>) -> bool {
+        child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    }
+
+    fn status(&self) -> Value {
+        let exe = find_cloudflared_exe();
+        let mut g = lock_mutex(&self.inner);
+        let alive = Self::is_child_alive(&mut g.child);
+        if !alive && (g.state == "starting" || g.state == "running") {
+            g.state = "stopped".to_string();
+            g.public_origin.clear();
+        }
+        let origin = if alive { g.public_origin.clone() } else { String::new() };
+        json!({
+            "provider": "cloudflared", "permanent": false, "installed": exe.is_some(),
+            "exePath": exe.unwrap_or_default(), "state": g.state,
+            "publicOrigin": origin, "mcpUrl": mcp_url_for_origin(&origin), "error": g.error,
+        })
+    }
+
+    fn read_pipe_for_origin<R: std::io::Read>(
+        pipe: R,
+        inner: &Arc<Mutex<CloudflaredInner>>,
+        mut recent: Option<&mut VecDeque<String>>,
+    ) {
+        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            if let Some(buf) = recent.as_deref_mut() {
+                let trimmed = line.trim().to_string();
+                if !trimmed.is_empty() {
+                    if buf.len() == 8 { buf.pop_front(); }
+                    buf.push_back(trimmed);
+                }
+            }
+            if let Some(origin) = extract_trycloudflare_url(&line) {
+                let mut g = lock_mutex(inner);
+                g.public_origin = origin;
+                g.state = "running".to_string();
+                g.error.clear();
+            }
+        }
+    }
+
+    fn spawn_watcher(inner: Arc<Mutex<CloudflaredInner>>, mut child: Child) -> Child {
+        let (stderr, stdout) = (child.stderr.take(), child.stdout.take());
+        thread::Builder::new().name("CloudflaredWatch".into()).spawn(move || {
+            let mut recent: VecDeque<String> = VecDeque::with_capacity(8);
+            if let Some(p) = stderr { Self::read_pipe_for_origin(p, &inner, Some(&mut recent)); }
+            if let Some(p) = stdout { Self::read_pipe_for_origin(p, &inner, None); }
+            let mut g = lock_mutex(&inner);
+            if g.state == "starting" {
+                g.state = "error".to_string();
+                g.error = recent.back()
+                    .map(|s| format!("Tunnel exited early: {}", &s[..s.len().min(180)]))
+                    .unwrap_or_else(|| "Tunnel exited before URL was assigned".to_string());
+            } else if g.state == "running" {
+                g.state = "stopped".to_string();
+            }
+            g.public_origin.clear();
+        }).ok();
+        child
+    }
+
+    fn start(&self, local_port: u16) -> Value {
+        let Some(exe) = find_cloudflared_exe() else {
+            return json!({ "ok": false, "error": "cloudflared.exe not installed" });
+        };
+        {
+            let mut g = lock_mutex(&self.inner);
+            if Self::is_child_alive(&mut g.child) {
+                drop(g);
+                return with_ok_true(self.status());
+            }
+            g.public_origin.clear();
+            g.error.clear();
+            g.state = "starting".to_string();
+
+            let url_arg = format!("http://127.0.0.1:{}", local_port);
+            match new_silent_command(&exe)
+                .args(["tunnel", "--url", &url_arg, "--no-autoupdate"])
+                .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+            {
+                Ok(child) => g.child = Some(Self::spawn_watcher(Arc::clone(&self.inner), child)),
+                Err(e) => {
+                    g.state = "error".to_string();
+                    g.error = e.to_string();
+                    g.child = None;
+                    return json!({ "ok": false, "error": g.error });
+                }
+            }
+        }
+        with_ok_true(self.status())
+    }
+
+    fn stop(&self) -> Value {
+        let child = {
+            let mut g = lock_mutex(&self.inner);
+            g.public_origin.clear();
+            g.state = "stopped".to_string();
+            g.error.clear();
+            g.child.take()
+        };
+        if let Some(mut c) = child { let _ = c.kill(); let _ = c.wait(); }
+        with_ok_true(self.status())
+    }
+}
+
+fn extract_trycloudflare_url(line: &str) -> Option<String> {
+    let mut rest = line;
+    while let Some(pos) = rest.find("https://") {
+        let cand: String = rest[pos..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-'))
+            .collect();
+        let clean = cand.trim_end_matches('/');
+        if let Some(host) = clean.strip_prefix("https://") {
+            let hostname = extract_hostname(host);
+            if is_valid_cf_host(&hostname) {
+                return Some(format!("https://{}", hostname));
+            }
+        }
+        rest = &rest[pos + 8..];
+    }
+    None
+}
+
+pub(super) struct PublicTunnelManager {
+    store: Arc<AssistantStore>,
+    tailscale: TailscaleFunnelManager,
+    cloudflared: CloudflaredTunnelManager,
+}
+
+impl PublicTunnelManager {
+    pub(super) fn new(store: Arc<AssistantStore>) -> Self {
+        Self { store, tailscale: TailscaleFunnelManager::new(), cloudflared: CloudflaredTunnelManager::new() }
+    }
+
+    fn active_provider(&self) -> String {
+        let prov = self.store.get_mcp_config().get("tunnelProvider")
+            .and_then(|v| v.as_str()).unwrap_or("tailscale").to_ascii_lowercase();
+        if prov == "cloudflared" { "cloudflared".into() } else { "tailscale".into() }
+    }
+
+    pub(super) fn status(&self, local_port: u16) -> Value {
+        let pref = self.active_provider();
+        let (ts, cf) = (self.tailscale.status(local_port, false), self.cloudflared.status());
+        let active = |v: &Value| matches!(v.get("state").and_then(|s| s.as_str()), Some("running" | "starting"));
+        let mut chosen = if pref == "tailscale" {
+            if !active(&ts) && active(&cf) { cf.clone() } else { ts.clone() }
+        } else if !active(&cf) && active(&ts) {
+            ts.clone()
+        } else {
+            cf.clone()
+        };
+        if let Some(obj) = chosen.as_object_mut() {
+            obj.insert("preferredProvider".into(), Value::String(pref));
+            obj.insert("providers".into(), json!({ "tailscale": ts, "cloudflared": cf }));
+        }
+        chosen
+    }
+
+    pub(super) fn allowed_public_hosts(&self, local_port: u16) -> Vec<String> {
+        let mut hosts = Vec::new();
+        if let Some(dns) = self.tailscale.status(local_port, false)
+            .get("dnsName").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+        {
+            hosts.push(dns.to_string());
+        }
+        if let Some(host) = self.cloudflared.status()
+            .get("publicOrigin").and_then(|v| v.as_str())
+            .and_then(|o| o.strip_prefix("https://")).filter(|h| !h.is_empty())
+        {
+            hosts.push(extract_hostname(host));
+        }
+        hosts
+    }
+
+    pub(super) fn is_any_tunnel_allowed(&self, local_port: u16) -> bool {
+        let st = self.status(local_port);
+        matches!(st.get("state").and_then(|v| v.as_str()), Some("starting" | "running"))
+    }
+
+    pub(super) fn start(&self, local_port: u16, provider: Option<&str>) -> Value {
+        let prov = provider.map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| p == "tailscale" || p == "cloudflared")
+            .unwrap_or_else(|| self.active_provider());
+        self.store.update_mcp_config(&json!({ "tunnelProvider": prov }));
+        if prov == "tailscale" {
+            let cf_state = self.cloudflared.status();
+            if matches!(cf_state.get("state").and_then(|v| v.as_str()), Some("starting" | "running")) {
+                self.cloudflared.stop();
+            }
+            self.tailscale.start(local_port)
+        } else {
+            self.cloudflared.start(local_port)
+        }
+    }
+
+    pub(super) fn stop(&self, local_port: u16, provider: Option<&str>, on_app_exit: bool) -> Value {
+        if on_app_exit { return self.cloudflared.stop(); }
+        let prov = provider.map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty())
+            .unwrap_or_else(|| {
+                self.status(local_port).get("provider").and_then(|v| v.as_str()).unwrap_or("tailscale").to_string()
+            });
+        if prov == "tailscale" { self.tailscale.stop(local_port) } else { self.cloudflared.stop() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_trycloudflare_url_handles_slash_and_table_pipes() {
+        assert_eq!(
+            extract_trycloudflare_url("2026-12-14 INF |  https://demo-pet-123.trycloudflare.com  |"),
+            Some("https://demo-pet-123.trycloudflare.com".to_string())
+        );
+        assert_eq!(
+            extract_trycloudflare_url("Forwarding https://abc-99.trycloudflare.com/ -> localhost"),
+            Some("https://abc-99.trycloudflare.com".to_string())
+        );
+        assert_eq!(
+            extract_trycloudflare_url("See https://example.com and https://ok-1.trycloudflare.com"),
+            Some("https://ok-1.trycloudflare.com".to_string())
+        );
+        assert_eq!(extract_trycloudflare_url("https://bad.sub.trycloudflare.com"), None);
+    }
+}

@@ -1,0 +1,552 @@
+#![windows_subsystem = "windows"]
+
+mod app;
+mod bridges;
+mod core;
+mod engine;
+mod platform;
+mod ui;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc};
+use std::time::Instant;
+
+use serde_json::json;
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD, NIM_DELETE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow,
+    TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDI_APPLICATION, MSG, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use app::tray_bridge::{add_tray_icon, create_hicon_from_rgba};
+use app::{list_all_cached_models, AppState, HOTKEY_ID_QUICK_CHAT, WM_AGY_EVENT};
+use bridges::agy_stream::AgyStreamEvent;
+use bridges::ipc::{start_ipc_server, try_send_existing_instance};
+use bridges::mcp_server::McpServerHandle;
+use core::assistant::AssistantStore;
+use core::i18n::{find_app_root, I18nStore};
+use core::settings::{is_antigravity_running, load_settings, runtime_dir, PetSettings, SnapshotMetrics};
+use engine::catalog::{load_catalog, CatalogVariant};
+use engine::physics::{enumerate_window_barriers, query_screen_metrics, PetPhysics, ScreenMetrics};
+use engine::poses::CustomPoseStore;
+use engine::spine::SpinePlayer;
+use engine::PetPlayer;
+use platform::gfx::{wide_null, DibSurface};
+use platform::sys::{enable_per_monitor_dpi, register_global_hotkey, unregister_global_hotkey};
+use ui::approval::ApprovalCardWindow;
+use ui::companions::CompanionManager;
+use ui::hud::HudRenderer;
+use ui::quick_chat::QuickChatWindow;
+use ui::studio::StudioWindow;
+use ui::tray_menu::{render_tray_icon_rgba, TrayMenuWindow};
+
+const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_IPC_EVENT: u32 = WM_APP + 3;
+const WM_MCP_CMD: u32 = WM_APP + 4;
+const WM_TRAY_ACTION: u32 = WM_APP + 6;
+const WM_STUDIO_UI_ACT: u32 = WM_APP + 7;
+const TIMER_FRAME: usize = 1;
+const TIMER_SYNC: usize = 2;
+
+fn find_rig_data_root() -> PathBuf {
+    let default_d = PathBuf::from(r"D:\DesktopPet\rig-data");
+    if default_d.is_dir() {
+        return default_d;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(5) {
+            let cand = anc.join("rig-data");
+            if cand.is_dir() {
+                return cand;
+            }
+        }
+    }
+    default_d
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, TIMER_FRAME);
+            KillTimer(hwnd, TIMER_SYNC);
+            PostQuitMessage(0);
+            return 0;
+        }
+        WM_SETICON => return DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {}
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app = &mut *ptr;
+    match msg {
+        WM_TIMER => {
+            if wparam == TIMER_FRAME {
+                app.render_and_present();
+                app.poll_approval_and_chat();
+            } else if wparam == TIMER_SYNC {
+                app.poll_antigravity_sync();
+            }
+            0
+        }
+        WM_IPC_EVENT => {
+            app.drain_ipc_events();
+            0
+        }
+        WM_MCP_CMD => {
+            app.drain_mcp_commands();
+            0
+        }
+        WM_AGY_EVENT => {
+            app.drain_quick_chat_and_agy();
+            0
+        }
+        WM_TRAY_ACTION => {
+            app.drain_tray_actions();
+            0
+        }
+        WM_STUDIO_UI_ACT => {
+            app.drain_studio_ui_actions();
+            0
+        }
+        WM_HOTKEY if wparam as i32 == HOTKEY_ID_QUICK_CHAT => {
+            app.open_quick_chat(None);
+            0
+        }
+        WM_MBUTTONUP => {
+            app.open_quick_chat(None);
+            0
+        }
+        WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => {
+            handle_mouse_drag(hwnd, ptr, msg);
+            0
+        }
+        WM_CAPTURECHANGED => {
+            app.dragging = false;
+            app.drag_moved = false;
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            let cx = app.phys.x.round() as i32 + app.win_w / 2;
+            let cy = app.phys.y.round() as i32 + app.win_h / 2;
+            app.scr = query_screen_metrics(cx, cy, app.settings.multi_monitor);
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            app.open_native_studio();
+            0
+        }
+        WM_RBUTTONUP => {
+            app.show_context_menu();
+            0
+        }
+        WM_TRAYICON => {
+            let ev = lparam as u32;
+            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                app.show_context_menu();
+            } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                app.bring_to_front();
+            }
+            0
+        }
+        other if app.msg_taskbar_created != 0 && other == app.msg_taskbar_created => {
+            Shell_NotifyIconW(NIM_ADD, &app.tray_nid);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn handle_mouse_drag(hwnd: HWND, app_ptr: *mut AppState, msg: u32) {
+    match msg {
+        WM_LBUTTONDOWN => {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            {
+                let app = &mut *app_ptr;
+                app.dragging = true;
+                app.drag_moved = false;
+                app.press_cursor = pt;
+                app.last_cursor = pt;
+                app.last_cursor_t = Instant::now();
+                app.drag_off_x = pt.x - app.phys.x.round() as i32;
+                app.drag_off_y = pt.y - app.phys.y.round() as i32;
+            }
+            SetCapture(hwnd);
+        }
+        WM_MOUSEMOVE if (*app_ptr).dragging => {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let app = &mut *app_ptr;
+            if (pt.x - app.press_cursor.x).abs() > 4 || (pt.y - app.press_cursor.y).abs() > 4 {
+                app.drag_moved = true;
+            }
+            let now = Instant::now();
+            let dt = (now - app.last_cursor_t).as_secs_f32().max(0.005);
+            let vx = ((pt.x - app.last_cursor.x) as f32 / dt).clamp(-900.0, 900.0);
+            let vy = ((pt.y - app.last_cursor.y) as f32 / dt).clamp(-900.0, 900.0);
+            app.phys.vx = app.phys.vx * 0.5 + vx * 0.5;
+            app.phys.vy = app.phys.vy * 0.5 + vy * 0.5;
+            app.last_cursor = pt;
+            app.last_cursor_t = now;
+            app.phys.x = (pt.x - app.drag_off_x) as f32;
+            app.phys.y = (pt.y - app.drag_off_y) as f32;
+        }
+        WM_LBUTTONUP if (*app_ptr).dragging => {
+            let was_drag = {
+                let app = &mut *app_ptr;
+                let moved = app.drag_moved;
+                app.dragging = false;
+                app.drag_moved = false;
+                moved
+            };
+            ReleaseCapture();
+            let app = &mut *app_ptr;
+            if was_drag {
+                let cx = app.phys.x.round() as i32 + app.win_w / 2;
+                let cy = app.phys.y.round() as i32 + app.win_h / 2;
+                app.scr = query_screen_metrics(cx, cy, app.settings.multi_monitor);
+                app.phys.airborne = true;
+                app.phys.standing_hwnd = 0;
+                app.phys.standing_bar = None;
+                return;
+            }
+            app.settings.pet_count += 1;
+            app.pet_count_dirty = true;
+            app.phys.oneshot_clip = Some(if app.phys.next_rand_f32() < 0.7 {
+                "interact"
+            } else {
+                "special"
+            });
+            app.phys.oneshot_timer = 1.8;
+            let hx = (app.win_w as f32) * 0.5 + (app.phys.next_rand_f32() - 0.5) * 32.0;
+            app.hearts.push((hx, 76.0, 1.0));
+            let q = app.i18n.pick_quote(&app.settings.language, "bubble.pat", None);
+            if !q.is_empty() {
+                app.local_bubble = Some((q, Instant::now() + std::time::Duration::from_secs_f32(2.6)));
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn create_pet_window(
+    hinst: HINSTANCE,
+    settings: &PetSettings,
+    init_x: i32,
+    init_y: i32,
+    win_w: i32,
+    win_h: i32,
+) -> HWND {
+    let cls_name = wide_null("RustDesktopPetSpine38");
+    let wc = WNDCLASSW {
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: LoadIconW(std::ptr::null_mut(), IDI_APPLICATION),
+        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: cls_name.as_ptr(),
+    };
+    RegisterClassW(&wc);
+    let title = wide_null("Antigravity Rust Pet");
+    let ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        | if settings.always_on_top { WS_EX_TOPMOST } else { 0 };
+    CreateWindowExW(
+        ex_style,
+        cls_name.as_ptr(),
+        title.as_ptr(),
+        WS_POPUP,
+        init_x,
+        init_y,
+        win_w,
+        win_h,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null(),
+    )
+}
+
+fn relay_channel<T: Send + 'static>(hwnd_raw: isize, msg_id: u32) -> (mpsc::Sender<T>, mpsc::Receiver<T>) {
+    let (out_tx, out_rx) = mpsc::channel::<T>();
+    let (in_tx, in_rx) = mpsc::channel::<T>();
+    std::thread::spawn(move || {
+        for item in in_rx {
+            let _ = out_tx.send(item);
+            unsafe { PostMessageW(hwnd_raw as HWND, msg_id, 0, 0) };
+        }
+    });
+    (in_tx, out_rx)
+}
+
+fn load_initial_player(
+    cache_root: &Path,
+    all_models: &[String],
+    settings: &PetSettings,
+    args: &[String],
+    poses: &CustomPoseStore,
+) -> PetPlayer {
+    let mut initial_key = settings
+        .pet_id
+        .strip_prefix("ark:")
+        .unwrap_or("2013_cerber")
+        .to_string();
+    for pair in args.windows(2) {
+        if pair[0] == "--model" {
+            initial_key = pair[1].clone();
+        }
+    }
+    SpinePlayer::load(cache_root, &initial_key, poses)
+        .or_else(|_| SpinePlayer::load(cache_root, "2013_cerber", poses))
+        .or_else(|_| {
+            all_models
+                .first()
+                .ok_or_else(|| "No cached Spine models found".to_string())
+                .and_then(|k| SpinePlayer::load(cache_root, k, poses))
+        })
+        .map(|sp| PetPlayer::Spine(Box::new(sp)))
+        .unwrap_or(PetPlayer::None)
+}
+
+fn handle_cli_early_exit(args: &[String], rt_dir: &Path) -> bool {
+    if args.iter().any(|a| a == "--quit") {
+        let _ = try_send_existing_instance(rt_dir, "quit");
+        return true;
+    }
+    let init_cmd = if args.iter().any(|a| a == "--quick-chat") {
+        "quick_chat"
+    } else {
+        "show"
+    };
+    !args.iter().any(|a| a == "--allow-multi") && try_send_existing_instance(rt_dir, init_cmd)
+}
+
+fn compute_initial_window_pos(
+    settings: &PetSettings,
+    pet_h: i32,
+    win_w: i32,
+    win_h: i32,
+    scr: &ScreenMetrics,
+) -> (f32, f32) {
+    let init_foot_off = if settings.desktop_hud_style == "rings" { 56 + pet_h } else { 98 + pet_h };
+    let init_margin = if settings.desktop_hud_style == "rings" { 10 } else { win_h - init_foot_off };
+    let init_x = (scr.work_right - win_w - 40).max(scr.work_left) as f32;
+    let init_y = (scr.work_bottom - win_h + init_margin) as f32;
+    (init_x, init_y)
+}
+
+unsafe fn cleanup_app_state(hwnd: HWND, state: &mut AppState) {
+    unregister_global_hotkey(hwnd, HOTKEY_ID_QUICK_CHAT);
+    if let Some(c) = state.agy_cancel.take() {
+        c.store(true, Ordering::Relaxed);
+    }
+    state.companions.destroy_all();
+    state.mcp.stop();
+    if let Some(ipc) = state.ipc.take() {
+        ipc.stop();
+    }
+    Shell_NotifyIconW(NIM_DELETE, &state.tray_nid);
+    if !state.tray_hicon.is_null() {
+        DestroyIcon(state.tray_hicon);
+    }
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+}
+
+fn main() {
+    enable_per_monitor_dpi();
+    let rig_data = find_rig_data_root();
+    let app_root = find_app_root(&rig_data);
+    let rt_dir = runtime_dir(&rig_data);
+    let panic_log = rt_dir.join("rust-pet-panic.log");
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = std::fs::write(&panic_log, format!("{info}\n"));
+    }));
+    let cache_root = rig_data.join("ark-models").join("cache");
+    let poses_path = rig_data.join("spine").join("custom_poses.json");
+
+    let args: Vec<String> = std::env::args().collect();
+    if handle_cli_early_exit(&args, &rt_dir) {
+        return;
+    }
+
+    let settings = load_settings(&rt_dir);
+    let poses = CustomPoseStore::load(&poses_path);
+    let i18n = I18nStore::load(&app_root);
+    let hud = HudRenderer::new();
+    let assistant = Arc::new(AssistantStore::load(&rt_dir));
+    let catalog = load_catalog(&rig_data, &app_root, &settings.language);
+    let catalog_entries: Vec<CatalogVariant> = catalog.by_id.values().cloned().collect();
+    let profile_list = poses.profile_keys();
+    let all_models = list_all_cached_models(&cache_root);
+    let mut active_player = load_initial_player(&cache_root, &all_models, &settings, &args, &poses);
+
+    let (pet_size, pet_h, win_w, win_h) =
+        AppState::compute_layout(settings.desktop_size, &settings.desktop_hud_style);
+    let scr = query_screen_metrics(1200, 600, settings.multi_monitor);
+    let (init_x, init_y) = compute_initial_window_pos(&settings, pet_h, win_w, win_h, &scr);
+
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(std::ptr::null());
+        let hwnd = create_pet_window(hinst, &settings, init_x as i32, init_y as i32, win_w, win_h);
+        if hwnd.is_null() {
+            return;
+        }
+        let hwnd_raw = hwnd as isize;
+
+        let (mcp_wake_tx, mcp_rx) = relay_channel(hwnd_raw, WM_MCP_CMD);
+        let mcp = Arc::new(McpServerHandle::start(
+            Arc::clone(&assistant),
+            rt_dir.clone(),
+            mcp_wake_tx,
+            json!({ "petId": settings.pet_id }),
+        ));
+        if !assistant.get_mcp_config().get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            mcp.stop();
+        }
+        let (ipc, ipc_rx) = match start_ipc_server(rt_dir.clone(), hwnd, WM_IPC_EVENT) {
+            Ok((h, rx)) => (Some(h), rx),
+            Err(_) => (None, mpsc::channel().1),
+        };
+        let init_online = is_antigravity_running();
+        let (agy_tx, agy_rx) = mpsc::channel::<AgyStreamEvent>();
+        let (tray_wake_tx, tray_rx) = relay_channel(hwnd_raw, WM_TRAY_ACTION);
+        let (st_wake_tx, studio_ui_rx) = relay_channel(hwnd_raw, WM_STUDIO_UI_ACT);
+
+        let tb_msg = RegisterWindowMessageW(wide_null("TaskbarCreated").as_ptr());
+        let reg_hk = settings.global_hotkey.clone();
+        register_global_hotkey(hwnd, HOTKEY_ID_QUICK_CHAT, &reg_hk);
+
+        let mut init_av = Vec::new();
+        active_player.step_and_render_rgba("idle", 0.016, false, 64, 64, &mut init_av);
+        let init_icon_rgba = render_tray_icon_rgba(&init_av, 64, init_online);
+        let init_hicon = create_hicon_from_rgba(&init_icon_rgba, 32, 32);
+        if !init_hicon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, init_hicon as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, init_hicon as isize);
+        }
+        let nid = add_tray_icon(hwnd, init_hicon, "Antigravity Pet", WM_TRAYICON);
+
+        let now = Instant::now();
+        let mut state = Box::new(AppState {
+            hwnd,
+            rig_data: rig_data.clone(),
+            app_root: app_root.clone(),
+            rt_dir: rt_dir.clone(),
+            cache_root: cache_root.clone(),
+            poses,
+            i18n,
+            hud,
+            assistant: Arc::clone(&assistant),
+            mcp: Arc::clone(&mcp),
+            mcp_rx,
+            ipc,
+            ipc_rx,
+            quick_chat: QuickChatWindow::new(hinst, hwnd),
+            agy_tx,
+            agy_rx,
+            agy_cancel: None,
+            approval_card: ApprovalCardWindow::new(hinst, rt_dir),
+            companions: CompanionManager::new(hinst, hwnd, cache_root),
+            tray_menu: TrayMenuWindow::new(hinst, tray_wake_tx),
+            tray_rx,
+            studio_win: StudioWindow::new(hinst, rig_data, app_root, assistant, mcp, st_wake_tx),
+            studio_ui_rx,
+            tray_nid: nid,
+            tray_hicon: init_hicon,
+            msg_taskbar_created: tb_msg,
+            last_tray_icon_key: (settings.pet_id.clone(), init_online),
+            last_tray_tip: String::new(),
+            catalog_entries,
+            profile_list,
+            all_models,
+            settings,
+            metrics: SnapshotMetrics::default(),
+            last_snap_mtime: None,
+            antigravity_open: init_online,
+            user_visible: true,
+            hidden_by_fullscreen: false,
+            ghost_clickthrough: false,
+            player: active_player,
+            phys: PetPhysics::new(init_x, init_y),
+            scr,
+            barriers: enumerate_window_barriers(hwnd),
+            surface: DibSurface::new(win_w, win_h),
+            canvas_rgba: vec![0u8; (win_w as usize) * (win_h as usize) * 4],
+            sprite_rgba: Vec::new(),
+            sprite_w: 0,
+            sprite_h: 0,
+            pet_size,
+            pet_h,
+            win_w,
+            win_h,
+            local_bubble: None,
+            hearts: Vec::new(),
+            next_ambient_at: now + std::time::Duration::from_secs(24),
+            dragging: false,
+            drag_moved: false,
+            drag_off_x: 0,
+            drag_off_y: 0,
+            press_cursor: POINT { x: 0, y: 0 },
+            last_cursor: POINT { x: 0, y: 0 },
+            last_cursor_t: now,
+            last_frame_t: now,
+            grab_quote_shown: false,
+            last_sync_check: now - std::time::Duration::from_secs(5),
+            last_card_check: now,
+            focus_until: None,
+            focus_mins: 25,
+            registered_hotkey: reg_hk,
+            pet_count_dirty: false,
+            smooth_vis_bot: 0.0,
+            in_menu: false,
+            topmost_tick: 0,
+        });
+
+        state.poll_antigravity_sync();
+        state.refresh_tray_badge(true);
+        state.companions.sync_desired(
+            &state.settings,
+            &state.metrics,
+            &state.catalog_entries,
+            &state.settings.language,
+        );
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut AppState as isize);
+        state.render_and_present();
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        state.apply_topmost();
+        if let Some(idx) = args.iter().position(|a| a == "--studio-tab") {
+            let tab_name = args.get(idx + 1).map(|s| s.as_str()).unwrap_or("catalog");
+            state.open_native_studio();
+            state.studio_win.set_tab_by_name(tab_name);
+        }
+        SetTimer(hwnd, TIMER_FRAME, 16, None);
+        SetTimer(hwnd, TIMER_SYNC, 450, None);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        cleanup_app_state(hwnd, &mut state);
+    }
+}

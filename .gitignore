@@ -1,0 +1,29 @@
+# Python & Node artifacts
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+node_modules/
+
+# Rust build, binary & QA artifacts
+rust-pet/target/
+target/
+rust-pet/.qa/
+*.exe
+*.pdb
+
+# NTFS junction to rig-data/spine (avoid duplicate tracking & gemini_rig_packs leak)
+app/assets/spine/
+
+# Heavy Spine rig downloads, baked WebP clips & local runtime state (keep Git fast)
+rig-data/ark-models/cache/
+rig-data/ark-models/baked/
+rig-data/ark-models/thumbs/
+rig-data/ark-models/avatars/
+rig-data/gemini-chan/
+rig-data/runtime/
+rig-data/spine/gemini_rig_packs/
+rig-data/sync_progress.json
+rig-data/sync_all.log
+*.log
+*.tmp
