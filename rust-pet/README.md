@@ -4,7 +4,7 @@ Arknights **Spine 3.8** desktop pet and Antigravity IDE companion for Windows.
 
 ## Features
 - Live Spine 3.8 animation with `grab` / `fall` poses and window physics.
-- Antigravity IDE HUD (Quota / Context / Cache), Quick Chat, Approval Card, and MCP Server.
+- Antigravity IDE & AI Integration: Live Quota / Context / Cache HUD, Quick Chat, command approval card, and a built-in MCP Server *(Still in Development)*.
 
 ## Build & Run
 ```powershell
