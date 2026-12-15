@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -61,11 +61,65 @@ fn parse_rarity(tags: &[Value]) -> i32 {
         .map_or(4, |n| n.clamp(1, 6))
 }
 
-fn find_thumb(thumbs_dir: &Path, skey: &str) -> Option<PathBuf> {
-    ["png", "webp", "jpg"]
-        .into_iter()
-        .map(|ext| thumbs_dir.join(format!("{skey}.{ext}")))
-        .find(|p| p.is_file())
+fn thumb_ext_rank(path: &Path) -> Option<u8> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("png") {
+        Some(3)
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some(2)
+    } else if ext.eq_ignore_ascii_case("jpg") {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn scan_image_dir(dir: &Path) -> HashMap<String, PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return HashMap::new();
+    };
+    let mut best: HashMap<String, (u8, PathBuf)> = HashMap::new();
+    for ent in rd.flatten() {
+        if !ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let path = ent.path();
+        let Some(rank) = thumb_ext_rank(&path) else {
+            continue;
+        };
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        match best.get_mut(stem) {
+            Some((prev_rank, prev_path)) if rank > *prev_rank => {
+                *prev_rank = rank;
+                *prev_path = path;
+            }
+            None => {
+                best.insert(stem.to_string(), (rank, path));
+            }
+            _ => {}
+        }
+    }
+    best.into_iter().map(|(k, (_, p))| (k, p)).collect()
+}
+
+fn scan_cached_rigs(cache_dir: &Path) -> HashSet<String> {
+    let Ok(rd) = std::fs::read_dir(cache_dir) else {
+        return HashSet::new();
+    };
+    let mut ready = HashSet::new();
+    for ent in rd.flatten() {
+        if !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        if let Some(name) = ent.file_name().to_str() {
+            if find_rig_files(cache_dir, name).is_some() {
+                ready.insert(name.to_string());
+            }
+        }
+    }
+    ready
 }
 
 fn find_brand_skin_label(raw_name: &str, overrides: &Value, lc: &str) -> Option<String> {
@@ -119,9 +173,9 @@ fn resolve_skin_label(
 
 struct ArkCatalogCtx<'a> {
     lc: &'a str,
-    cache_dir: &'a Path,
-    thumbs_dir: &'a Path,
-    avatars_dir: &'a Path,
+    cached_rigs: &'a HashSet<String>,
+    thumbs_map: &'a HashMap<String, PathBuf>,
+    avatars_map: &'a HashMap<String, PathBuf>,
     ark_i18n: &'a Value,
     overrides: &'a Value,
 }
@@ -246,9 +300,9 @@ fn process_ark_entry(
     };
 
     let rarity = parse_rarity(tags);
-    let is_ready = find_rig_files(ctx.cache_dir, key).is_some();
-    let avatar_path = find_thumb(ctx.thumbs_dir, &skey);
-    let portrait_path = find_thumb(ctx.avatars_dir, &skey);
+    let is_ready = ctx.cached_rigs.contains(&skey);
+    let avatar_path = ctx.thumbs_map.get(&skey).cloned();
+    let portrait_path = ctx.avatars_map.get(&skey).cloned();
     let series = if is_op { "ark-op" } else { "ark-boss" };
     let search_text = format!("{name_en} {name_vi} {name_zh} {key} {skin_label}").to_ascii_lowercase();
 
@@ -296,9 +350,9 @@ fn collect_custom_models(custom_raw: &Value, ctx: &ArkCatalogCtx<'_>, acc: &mut 
         let skey = safe_ark_key(key);
         let pid = format!("ark:{key}");
         let cname = cm.get("name").and_then(|v| v.as_str()).unwrap_or(key).trim().to_string();
-        let is_ready = find_rig_files(ctx.cache_dir, key).is_some();
-        let avatar_path = find_thumb(ctx.thumbs_dir, &skey);
-        let portrait_path = find_thumb(ctx.avatars_dir, &skey);
+        let is_ready = ctx.cached_rigs.contains(&skey);
+        let avatar_path = ctx.thumbs_map.get(&skey).cloned();
+        let portrait_path = ctx.avatars_map.get(&skey).cloned();
         let variant = CatalogVariant {
             id: pid.clone(),
             ark_key: key.to_string(),
@@ -381,11 +435,15 @@ pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatal
     let custom_raw = read_json_value(&ark_dir.join("custom_models.json"));
     let overrides = read_json_value(&app_root.join("i18n").join("ark-overrides.json"));
 
+    let cached_rigs = scan_cached_rigs(&cache_dir);
+    let thumbs_map = scan_image_dir(&thumbs_dir);
+    let avatars_map = scan_image_dir(&avatars_dir);
+
     let ctx = ArkCatalogCtx {
         lc,
-        cache_dir: &cache_dir,
-        thumbs_dir: &thumbs_dir,
-        avatars_dir: &avatars_dir,
+        cached_rigs: &cached_rigs,
+        thumbs_map: &thumbs_map,
+        avatars_map: &avatars_map,
         ark_i18n: &ark_i18n,
         overrides: &overrides,
     };
@@ -539,6 +597,48 @@ mod tests {
         assert_eq!(cat.boss_groups[0].rarity, 6);
         assert_eq!(cat.baked_items.len(), 1);
         assert_eq!(cat.baked_items[0].id, "ark:char_002_amiya");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_thumb_extension_priority_and_cached_rig_detection() {
+        let base = std::env::temp_dir().join(format!(
+            "rust_pet_catalog_scan_{}",
+            crate::core::assistant::new_id("scan")
+        ));
+        let thumbs = base.join("thumbs");
+        let cache = base.join("cache");
+        let valid_rig = cache.join("char_1037_texas2_winter_1");
+        let invalid_rig = cache.join("char_000_incomplete");
+        std::fs::create_dir_all(&thumbs).unwrap();
+        std::fs::create_dir_all(&valid_rig).unwrap();
+        std::fs::create_dir_all(&invalid_rig).unwrap();
+
+        // Priority: png > webp > jpg
+        std::fs::write(thumbs.join("op_a.jpg"), b"jpg").unwrap();
+        std::fs::write(thumbs.join("op_a.webp"), b"webp").unwrap();
+        std::fs::write(thumbs.join("op_a.png"), b"png").unwrap();
+        std::fs::write(thumbs.join("op_b.jpg"), b"jpg").unwrap();
+        std::fs::write(thumbs.join("op_b.webp"), b"webp").unwrap();
+        std::fs::write(thumbs.join("op_c.jpg"), b"jpg").unwrap();
+        std::fs::write(thumbs.join("op_d.txt"), b"txt").unwrap();
+
+        let map = scan_image_dir(&thumbs);
+        assert_eq!(map.get("op_a").and_then(|p| p.extension()).and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(map.get("op_b").and_then(|p| p.extension()).and_then(|e| e.to_str()), Some("webp"));
+        assert_eq!(map.get("op_c").and_then(|p| p.extension()).and_then(|e| e.to_str()), Some("jpg"));
+        assert!(!map.contains_key("op_d"));
+
+        // Cached rig detection: valid_rig has .skel + .atlas + .png, invalid_rig is missing them
+        std::fs::write(valid_rig.join("model.skel"), b"x").unwrap();
+        std::fs::write(valid_rig.join("model.atlas"), b"x").unwrap();
+        std::fs::write(valid_rig.join("model.png"), b"x").unwrap();
+        std::fs::write(invalid_rig.join("model.png"), b"x").unwrap();
+
+        let rigs = scan_cached_rigs(&cache);
+        assert!(rigs.contains("char_1037_texas2_winter_1"));
+        assert!(!rigs.contains("char_000_incomplete"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

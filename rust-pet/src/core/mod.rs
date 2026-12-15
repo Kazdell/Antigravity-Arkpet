@@ -1,7 +1,9 @@
+pub mod approval_queue;
 pub mod assistant;
 pub mod i18n;
 pub mod settings;
 pub mod spine_import;
+pub mod thumb_io;
 
 use std::collections::VecDeque;
 use std::path::Path;

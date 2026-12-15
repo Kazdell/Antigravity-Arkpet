@@ -13,6 +13,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{HICON, WM_APP};
 
 pub(crate) const WM_AGY_EVENT: u32 = WM_APP + 5;
 pub(crate) const HOTKEY_ID_QUICK_CHAT: i32 = 1;
+pub(crate) const TIMER_FRAME: usize = 1;
+pub(crate) const TIMER_SYNC: usize = 2;
 
 pub(crate) fn list_all_cached_models(cache_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
@@ -37,7 +39,7 @@ use crate::bridges::pet_chat::PetChatEvent;
 use crate::core::assistant::AssistantStore;
 use crate::core::i18n::I18nStore;
 use crate::core::settings::{PetSettings, SnapshotMetrics};
-use crate::engine::catalog::CatalogVariant;
+use crate::engine::catalog::{CatalogVariant, PublicCatalog};
 use crate::engine::physics::{PetPhysics, ScreenMetrics, WindowBarrier};
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::PetPlayer;
@@ -55,7 +57,7 @@ pub(crate) struct AppState {
     pub(crate) app_root: PathBuf,
     pub(crate) rt_dir: PathBuf,
     pub(crate) cache_root: PathBuf,
-    pub(crate) poses: CustomPoseStore,
+    pub(crate) poses: Arc<CustomPoseStore>,
     pub(crate) i18n: I18nStore,
     pub(crate) hud: HudRenderer,
     pub(crate) assistant: Arc<AssistantStore>,
@@ -80,6 +82,7 @@ pub(crate) struct AppState {
     pub(crate) msg_taskbar_created: u32,
     pub(crate) last_tray_tip: String,
     pub(crate) last_mcp_status_fp: u64,
+    pub(crate) catalog: Arc<PublicCatalog>,
     pub(crate) catalog_entries: Vec<CatalogVariant>,
     pub(crate) profile_list: Vec<(String, String)>,
     pub(crate) all_models: Vec<String>,
@@ -124,6 +127,8 @@ pub(crate) struct AppState {
     pub(crate) smooth_vis_bot: f32,
     pub(crate) in_menu: bool,
     pub(crate) topmost_tick: u32,
+    pub(crate) frame_timer_ms: u32,
+    pub(crate) sync_timer_ms: u32,
 }
 
 impl AppState {

@@ -1,6 +1,6 @@
 [package]
 name = "rust-pet"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2021"
 description = "Antigravity ArkPet — Windows desktop pet and IDE companion powered by Spine 3.8 (inspired by isHarryh/Ark-Pets)"
 

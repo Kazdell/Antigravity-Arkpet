@@ -6,21 +6,19 @@ use serde_json::Value;
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongW, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GetWindowLongW, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
-use crate::app::AppState;
-use crate::core::settings::{
-    file_mtime, is_antigravity_running, is_fullscreen_app_active, parse_snapshot_merged,
-};
+use crate::app::{AppState, TIMER_FRAME, TIMER_SYNC};
+use crate::core::settings::{file_mtime, parse_snapshot_merged};
 use crate::engine::physics::{enumerate_window_barriers, query_screen_metrics, StepCtx};
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{
     blit_rgba_premul, compute_visible_vbounds, present_layered_surface, DibSurface,
 };
-use crate::platform::sys::play_subtle_chime;
+use crate::platform::sys::{is_antigravity_running, is_fullscreen_app_active, play_subtle_chime};
 use crate::ui::companions::CompanionStepCtx;
 use crate::ui::hud::HudRenderCtx;
 
@@ -78,12 +76,31 @@ impl AppState {
     }
 
     pub(crate) fn open_native_studio(&mut self) {
+        self.studio_win.set_catalog(Arc::clone(&self.catalog));
         self.studio_win.open(
             &self.settings,
             &self.metrics,
             self.antigravity_open,
             self.user_visible && !self.hidden_by_fullscreen,
         );
+    }
+
+    pub(crate) fn sync_timer_cadence(&mut self) {
+        let visible = self.user_visible && !self.hidden_by_fullscreen;
+        let want_frame: u32 = if visible { 16 } else { 250 };
+        let want_sync: u32 = if visible { 500 } else { 1500 };
+        if self.frame_timer_ms != want_frame {
+            self.frame_timer_ms = want_frame;
+            unsafe {
+                SetTimer(self.hwnd, TIMER_FRAME, want_frame, None);
+            }
+        }
+        if self.sync_timer_ms != want_sync {
+            self.sync_timer_ms = want_sync;
+            unsafe {
+                SetTimer(self.hwnd, TIMER_SYNC, want_sync, None);
+            }
+        }
     }
 
     pub(crate) fn apply_size(&mut self, new_size: i32, save: bool) {
@@ -216,28 +233,31 @@ impl AppState {
             self.phys.x = (self.scr.work_right - self.win_w - 40).max(self.scr.work_left) as f32;
             self.phys.y = self.compute_floor_win_y() as f32;
         }
+        self.sync_timer_cadence();
         self.sync_studio_shared();
     }
 
     pub(crate) fn poll_antigravity_sync(&mut self) {
         let now = Instant::now();
-        let cx = self.phys.x.round() as i32 + self.win_w / 2;
-        let cy = self.phys.y.round() as i32 + self.win_h / 2;
-        let is_grabbed = self.dragging && self.drag_moved;
-        if !is_grabbed && (self.topmost_tick.is_multiple_of(5) || !self.scr.contains_point(cx, cy)) {
-            self.scr = query_screen_metrics(cx, cy, self.settings.multi_monitor);
-            if self.settings.window_physics {
-                self.barriers = enumerate_window_barriers(self.hwnd);
-            } else {
+        if self.user_visible && !self.hidden_by_fullscreen {
+            let cx = self.phys.x.round() as i32 + self.win_w / 2;
+            let cy = self.phys.y.round() as i32 + self.win_h / 2;
+            let is_grabbed = self.dragging && self.drag_moved;
+            if !is_grabbed && (self.topmost_tick.is_multiple_of(5) || !self.scr.contains_point(cx, cy)) {
+                self.scr = query_screen_metrics(cx, cy, self.settings.multi_monitor);
+                if self.settings.window_physics {
+                    self.barriers = enumerate_window_barriers(self.hwnd);
+                } else {
+                    self.barriers.clear();
+                }
+            } else if is_grabbed && !self.scr.contains_point(cx, cy) {
+                self.scr = query_screen_metrics(cx, cy, self.settings.multi_monitor);
+            } else if !self.settings.window_physics && !self.barriers.is_empty() {
                 self.barriers.clear();
             }
-        } else if is_grabbed && !self.scr.contains_point(cx, cy) {
-            self.scr = query_screen_metrics(cx, cy, self.settings.multi_monitor);
-        } else if !self.settings.window_physics && !self.barriers.is_empty() {
-            self.barriers.clear();
+            self.topmost_tick = self.topmost_tick.wrapping_add(1);
+            self.maintain_topmost();
         }
-        self.topmost_tick = self.topmost_tick.wrapping_add(1);
-        self.maintain_topmost();
 
         if now.duration_since(self.last_sync_check).as_secs_f32() >= 1.2 {
             self.last_sync_check = now;
@@ -253,6 +273,7 @@ impl AppState {
             }
         }
         self.drain_quick_chat_and_agy();
+        self.sync_timer_cadence();
     }
 
     fn sync_fullscreen_visibility(&mut self) {
@@ -270,6 +291,7 @@ impl AppState {
         if !fs {
             self.apply_topmost();
         }
+        self.sync_timer_cadence();
     }
 
     fn maintain_topmost(&mut self) {

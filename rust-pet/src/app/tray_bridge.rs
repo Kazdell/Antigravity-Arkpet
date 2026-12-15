@@ -13,8 +13,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::AppState;
-use crate::core::settings::is_windows_startup_pointing_here;
 use crate::platform::gfx::wide_null;
+use crate::platform::sys::is_windows_startup_pointing_here;
 use crate::ui::tray_menu::{render_tray_icon_rgba, TrayMenuSnapshot, TrayPetItem};
 
 pub(crate) fn create_hicon_from_rgba(rgba: &[u8], w: i32, h: i32) -> HICON {
@@ -178,6 +178,7 @@ impl AppState {
     }
 
     pub(crate) fn sync_studio_shared(&mut self) {
+        self.studio_win.set_catalog(std::sync::Arc::clone(&self.catalog));
         self.studio_win.sync_live(
             &self.settings,
             &self.metrics,

@@ -4,7 +4,7 @@ use std::os::raw::{c_char, c_float, c_int, c_void};
 use std::path::{Path, PathBuf};
 
 use crate::core::safe_ark_key;
-use crate::engine::poses::{BoneModSpec, CustomClipSpec, CustomPoseStore};
+use crate::engine::poses::{BoneModSpec, CustomClipSpec, CustomPoseStore, TransformMixSpec};
 
 extern "C" {
     fn sp38_last_error() -> *const c_char;
@@ -92,6 +92,23 @@ pub fn find_rig_files(cache_root: &Path, ark_key: &str) -> Option<(PathBuf, Path
     }
 }
 
+pub fn list_cached_rig_keys(cache_root: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(cache_root) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = rd
+        .flatten()
+        .filter_map(|ent| {
+            let p = ent.path();
+            p.is_dir()
+                .then(|| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+                .flatten()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 fn pick_anim(names: &[String], patterns: &[&str], fallback_first: bool) -> String {
     for pat in patterns {
         if let Some(n) = names.iter().find(|n| n.eq_ignore_ascii_case(pat)) {
@@ -110,12 +127,74 @@ fn pick_anim(names: &[String], patterns: &[&str], fallback_first: bool) -> Strin
     }
 }
 
+#[derive(Clone)]
+struct CompiledCustomClip {
+    base_anim: Option<CString>,
+    base_time_start: Option<f32>,
+    base_time_speed: Option<f32>,
+    duration: Option<f32>,
+    ik_mix: Vec<(CString, f32)>,
+    transform_mix: Vec<(CString, TransformMixSpec)>,
+    bones: Vec<(CString, BoneModSpec)>,
+}
+
+fn compile_custom_clip(
+    spec: &CustomClipSpec,
+    anim_names: &[String],
+    idle_anim: &str,
+) -> CompiledCustomClip {
+    let resolved_base = spec
+        .base_anim
+        .as_deref()
+        .filter(|a| anim_names.iter().any(|n| n == a))
+        .unwrap_or(idle_anim);
+    let base_anim = (!resolved_base.is_empty())
+        .then(|| CString::new(resolved_base).ok())
+        .flatten();
+    let ik_mix = spec
+        .ik_mix
+        .as_ref()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| CString::new(k.as_str()).ok().map(|cs| (cs, *v)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let transform_mix = spec
+        .transform_mix
+        .as_ref()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| CString::new(k.as_str()).ok().map(|cs| (cs, v.clone())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let bones = spec
+        .bones
+        .as_ref()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| CString::new(k.as_str()).ok().map(|cs| (cs, v.clone())))
+                .collect()
+        })
+        .unwrap_or_default();
+    CompiledCustomClip {
+        base_anim,
+        base_time_start: spec.base_time_start,
+        base_time_speed: spec.base_time_speed,
+        duration: spec.duration,
+        ik_mix,
+        transform_mix,
+        bones,
+    }
+}
+
 pub struct SpinePlayer {
     handle: *mut c_void,
     pub ark_key: String,
-    anim_names: Vec<String>,
     clip_map: HashMap<String, String>,
-    custom_clips: HashMap<String, CustomClipSpec>,
+    clip_cstrings: HashMap<String, CString>,
+    custom_clips: HashMap<String, CompiledCustomClip>,
     base_vis_w: f32,
     base_vis_h: f32,
     vis_aspect: f32,
@@ -184,13 +263,26 @@ impl SpinePlayer {
             clip_map.insert("fall".into(), nf);
         }
 
-        let custom_clips = poses.clips_for(ark_key);
+        let mut clip_cstrings = HashMap::with_capacity(clip_map.len());
+        for anim in clip_map.values() {
+            if !anim.is_empty() && !clip_cstrings.contains_key(anim) {
+                if let Ok(cs) = CString::new(anim.as_str()) {
+                    clip_cstrings.insert(anim.clone(), cs);
+                }
+            }
+        }
+
+        let custom_clips = poses
+            .clips_for(ark_key)
+            .into_iter()
+            .map(|(k, spec)| (k, compile_custom_clip(&spec, &anim_names, &idle_anim)))
+            .collect();
 
         let mut player = Self {
             handle,
             ark_key: ark_key.to_string(),
-            anim_names,
             clip_map,
+            clip_cstrings,
             custom_clips,
             base_vis_w: 220.0,
             base_vis_h: 220.0,
@@ -213,7 +305,7 @@ impl SpinePlayer {
             player.clip_cams.insert(format!("{idle_anim}@10"), player.idle_cam);
         }
 
-        if let Ok(c_idle) = CString::new(idle_anim.as_str()) {
+        if let Some(c_idle) = player.clip_cstrings.get(&idle_anim) {
             unsafe {
                 sp38_clear_tracks(player.handle);
                 sp38_set_anim(player.handle, 0, c_idle.as_ptr(), 1);
@@ -347,48 +439,35 @@ impl SpinePlayer {
         }
     }
 
-    fn apply_ik_mixes(&self, spec: &CustomClipSpec) {
-        let Some(ik_mix) = &spec.ik_mix else { return; };
-        for (name, val) in ik_mix {
-            if let Ok(cn) = CString::new(name.as_str()) {
-                unsafe { sp38_set_ik_mix(self.handle, cn.as_ptr(), *val) };
+    fn apply_ik_mixes(&self, spec: &CompiledCustomClip) {
+        for (cn, val) in &spec.ik_mix {
+            unsafe { sp38_set_ik_mix(self.handle, cn.as_ptr(), *val) };
+        }
+    }
+
+    fn apply_transform_mixes(&self, spec: &CompiledCustomClip) {
+        for (cn, cfg) in &spec.transform_mix {
+            unsafe {
+                sp38_set_transform_mix(
+                    self.handle,
+                    cn.as_ptr(),
+                    cfg.rot.unwrap_or(0.0),
+                    cfg.tr.unwrap_or(0.0),
+                    c_int::from(cfg.rot.is_some()),
+                    c_int::from(cfg.tr.is_some()),
+                );
             }
         }
     }
 
-    fn apply_transform_mixes(&self, spec: &CustomClipSpec) {
-        let Some(tr_mix) = &spec.transform_mix else { return; };
-        for (name, cfg) in tr_mix {
-            if let Ok(cn) = CString::new(name.as_str()) {
-                unsafe {
-                    sp38_set_transform_mix(
-                        self.handle,
-                        cn.as_ptr(),
-                        cfg.rot.unwrap_or(0.0),
-                        cfg.tr.unwrap_or(0.0),
-                        c_int::from(cfg.rot.is_some()),
-                        c_int::from(cfg.tr.is_some()),
-                    );
-                }
-            }
+    fn apply_bone_overrides(&self, spec: &CompiledCustomClip, phase_tau: f32) {
+        for (cn, cfg) in &spec.bones {
+            apply_bone_override(self.handle, cn, cfg, phase_tau);
         }
     }
 
-    fn apply_bone_overrides(&self, spec: &CustomClipSpec, phase_tau: f32) {
-        let Some(bones) = &spec.bones else { return; };
-        for (name, cfg) in bones {
-            apply_bone_override(self.handle, name, cfg, phase_tau);
-        }
-    }
-
-    fn apply_custom_pose(&self, spec: &CustomClipSpec, u_norm: f32) {
-        let base_anim = spec
-            .base_anim
-            .as_deref()
-            .filter(|a| self.anim_names.iter().any(|n| n == a))
-            .or_else(|| self.clip_map.get("idle").map(|s| s.as_str()))
-            .unwrap_or("");
-        let Ok(c_base) = CString::new(base_anim) else { return };
+    fn apply_custom_pose(&self, spec: &CompiledCustomClip, u_norm: f32) {
+        let Some(c_base) = spec.base_anim.as_ref() else { return };
         let raw_dur = unsafe { sp38_anim_duration(self.handle, c_base.as_ptr()) };
         let base_dur = if raw_dur > 0.05 { raw_dur } else { 1.2 };
         let base_start = spec.base_time_start.unwrap_or(0.2);
@@ -404,7 +483,7 @@ impl SpinePlayer {
         unsafe { sp38_update_world(self.handle) };
     }
 
-    fn measure_custom_camera(&mut self, spec: &CustomClipSpec, avail_aspect: f32) -> (f32, f32, f32) {
+    fn measure_custom_camera(&mut self, spec: &CompiledCustomClip, avail_aspect: f32) -> (f32, f32, f32) {
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -455,7 +534,7 @@ impl SpinePlayer {
         cam
     }
 
-    fn step_custom_pose(&mut self, clip: &str, spec: &CustomClipSpec, dt: f32, avail_aspect: f32) -> (f32, f32, f32) {
+    fn step_custom_pose(&mut self, clip: &str, dt: f32, avail_aspect: f32) -> (f32, f32, f32) {
         let c = self.get_camera(clip, "", true, avail_aspect);
         if !self.in_custom_pose || self.custom_clip_key != clip {
             self.in_custom_pose = true;
@@ -464,9 +543,11 @@ impl SpinePlayer {
         } else {
             self.custom_elapsed += dt;
         }
-        let dur = spec.duration.unwrap_or(1.4).clamp(0.4, 4.0);
-        let u_norm = (self.custom_elapsed % dur) / dur;
-        self.apply_custom_pose(spec, u_norm);
+        if let Some(spec) = self.custom_clips.get(clip) {
+            let dur = spec.duration.unwrap_or(1.4).clamp(0.4, 4.0);
+            let u_norm = (self.custom_elapsed % dur) / dur;
+            self.apply_custom_pose(spec, u_norm);
+        }
         c
     }
 
@@ -487,7 +568,7 @@ impl SpinePlayer {
                 self.in_custom_pose = false;
                 self.custom_clip_key.clear();
             }
-            if let Ok(ca) = CString::new(anim.as_str()) {
+            if let Some(ca) = self.clip_cstrings.get(&anim) {
                 unsafe {
                     sp38_set_anim(self.handle, 0, ca.as_ptr(), 1);
                     sp38_update(self.handle, 0.008);
@@ -511,8 +592,8 @@ impl SpinePlayer {
         rgba_out: &mut Vec<u8>,
     ) {
         let avail_aspect = (width.max(1) as f32 / height.max(1) as f32).max(1.0);
-        let cam = if let Some(spec) = self.custom_clips.get(clip).cloned() {
-            self.step_custom_pose(clip, &spec, dt, avail_aspect)
+        let cam = if self.custom_clips.contains_key(clip) {
+            self.step_custom_pose(clip, dt, avail_aspect)
         } else if let Some(c) = self.step_standard_anim(clip, dt, avail_aspect) {
             c
         } else {
@@ -547,10 +628,7 @@ fn eval_osc(o: Option<&[f32]>, phase_tau: f32) -> f32 {
     v[0] * (phase_tau * v[1] + ph).sin()
 }
 
-fn apply_bone_override(handle: *mut c_void, name: &str, cfg: &BoneModSpec, phase_tau: f32) {
-    let Ok(cn) = CString::new(name) else {
-        return;
-    };
+fn apply_bone_override(handle: *mut c_void, cn: &CStr, cfg: &BoneModSpec, phase_tau: f32) {
     let is_set = i32::from(cfg.mode.as_deref() == Some("set"));
     let src = if is_set == 1 {
         [cfg.x, cfg.y, cfg.rot, cfg.sx, cfg.sy]

@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,29 +121,34 @@ fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
-fn read_bounded_ndjson_line<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+fn read_bounded_ndjson_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
     let mut buf = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
     loop {
-        match reader.read(&mut byte) {
-            Ok(0) => {
+        let avail = match reader.fill_buf() {
+            Ok([]) => {
                 if buf.is_empty() {
                     return Ok(None);
                 }
                 return Ok(Some(buf));
             }
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    return Ok(Some(buf));
-                }
-                if buf.len() >= max_bytes {
-                    return Err("NDJSON line exceeds 1 MB limit".to_string());
-                }
-                buf.push(byte[0]);
-            }
+            Ok(chunk) => chunk,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("read error: {e}")),
+        };
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(nl) > max_bytes {
+                return Err("NDJSON line exceeds 1 MB limit".to_string());
+            }
+            buf.extend_from_slice(&avail[..nl]);
+            reader.consume(nl + 1);
+            return Ok(Some(buf));
         }
+        if buf.len().saturating_add(avail.len()) > max_bytes {
+            return Err("NDJSON line exceeds 1 MB limit".to_string());
+        }
+        buf.extend_from_slice(avail);
+        let n = avail.len();
+        reader.consume(n);
     }
 }
 
@@ -361,12 +366,13 @@ fn handle_client(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let mut reader_stream = match stream.try_clone() {
+    let reader_stream = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     };
+    let mut reader = BufReader::with_capacity(16 * 1024, reader_stream);
 
-    while let Ok(Some(line)) = read_bounded_ndjson_line(&mut reader_stream, MAX_NDJSON_LINE_BYTES) {
+    while let Ok(Some(line)) = read_bounded_ndjson_line(&mut reader, MAX_NDJSON_LINE_BYTES) {
         if line.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
@@ -486,7 +492,8 @@ pub fn try_send_existing_instance(rt_dir: &Path, cmd: &str) -> bool {
         ok: Option<bool>,
     }
 
-    let Ok(Some(raw)) = read_bounded_ndjson_line(&mut stream, MAX_NDJSON_LINE_BYTES) else {
+    let mut reader = BufReader::new(stream);
+    let Ok(Some(raw)) = read_bounded_ndjson_line(&mut reader, MAX_NDJSON_LINE_BYTES) else {
         return false;
     };
     let Ok(text) = std::str::from_utf8(&raw) else {
@@ -521,6 +528,12 @@ mod tests {
         let mut bad_cur = Cursor::new(oversized);
         let err = read_bounded_ndjson_line(&mut bad_cur, 32).unwrap_err();
         assert!(err.contains("exceeds 1 MB limit"));
+
+        let mut large_payload = vec![b'x'; 24 * 1024];
+        large_payload.push(b'\n');
+        let mut large_cur = BufReader::with_capacity(16 * 1024, Cursor::new(large_payload));
+        let large_line = read_bounded_ndjson_line(&mut large_cur, 32 * 1024).unwrap().unwrap();
+        assert_eq!(large_line.len(), 24 * 1024);
     }
 
     #[test]
@@ -561,7 +574,7 @@ mod tests {
             ),
         ] {
             let (tx, rx) = mpsc::channel::<IpcEvent>();
-            let mut client = TcpStream::connect(addr).unwrap();
+            let client = TcpStream::connect(addr).unwrap();
             let (mut server_stream, _) = listener.accept().unwrap();
 
             let worker = std::thread::spawn(move || {
@@ -579,7 +592,8 @@ mod tests {
             drop(server_stream);
             worker.join().unwrap();
 
-            let line = read_bounded_ndjson_line(&mut client, 4096).unwrap().unwrap();
+            let mut client_reader = BufReader::new(client);
+            let line = read_bounded_ndjson_line(&mut client_reader, 4096).unwrap().unwrap();
             let resp: Value = serde_json::from_slice(&line).unwrap();
             assert_eq!(resp["ok"], expected_ok);
             assert_eq!(resp["cmd"], mtype);

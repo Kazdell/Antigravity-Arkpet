@@ -1,3 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, PixmapMut, Stroke, Transform};
 use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 
@@ -8,22 +11,31 @@ use crate::platform::gfx::{
 };
 use crate::ui::theme::{ACCENT_RING, BG_CARD, INK_MUTED, INK_PRIMARY, INK_SECONDARY, WARN_FG};
 
-#[derive(Clone, PartialEq, Eq)]
-struct HudCacheKey {
-    hud_style: String,
-    show_metrics: bool,
-    show_quota: bool,
-    show_ctx: bool,
-    show_cache: bool,
-    standing_on_bar: bool,
-    pet_size: i32,
-    win_w: u32,
-    win_h: u32,
-    foot_off: i32,
-    quota_str: String,
-    ctx_str: String,
-    cache_str: String,
-    bubble: Option<String>,
+fn compute_hud_cache_fp(ctx: &HudRenderCtx<'_>) -> u64 {
+    let mut h = DefaultHasher::new();
+    ctx.settings.desktop_hud_style.hash(&mut h);
+    ctx.show_metrics.hash(&mut h);
+    ctx.settings.show_desktop_quota_ring.hash(&mut h);
+    ctx.settings.show_desktop_ctx_ring.hash(&mut h);
+    ctx.settings.show_desktop_cache_ring.hash(&mut h);
+    ctx.standing_on_bar.hash(&mut h);
+    ctx.pet_size.hash(&mut h);
+    ctx.csize.hash(&mut h);
+    ctx.foot_off.hash(&mut h);
+    if ctx.show_metrics && ctx.settings.show_desktop_quota_ring {
+        ctx.metrics.quota_label.hash(&mut h);
+        ctx.metrics.quota_pct.map(|q| q.round() as i32).hash(&mut h);
+    }
+    if ctx.show_metrics && ctx.settings.show_desktop_ctx_ring {
+        ctx.metrics.ctx_cap_label.hash(&mut h);
+        ctx.metrics.ctx_pct.map(|c| c.round() as i32).hash(&mut h);
+        ctx.metrics.ctx_color.hash(&mut h);
+    }
+    if ctx.show_metrics && ctx.settings.show_desktop_cache_ring {
+        ctx.metrics.cache_pct.map(|c| c.round() as i32).hash(&mut h);
+    }
+    ctx.bubble.hash(&mut h);
+    h.finish()
 }
 
 pub struct HudRenderCtx<'a> {
@@ -46,7 +58,7 @@ pub struct HudRenderer {
     font_ring_val: HFONT,
     font_ring_lbl: HFONT,
     font_heart: HFONT,
-    cached_key: Option<HudCacheKey>,
+    cached_fp: Option<u64>,
     cached_w: u32,
     cached_h: u32,
     cached_rgba: Vec<u8>,
@@ -86,7 +98,7 @@ impl HudRenderer {
             font_ring_val: make_font(13, true),
             font_ring_lbl: make_font(9, true),
             font_heart: make_font(16, true),
-            cached_key: None,
+            cached_fp: None,
             cached_w: 0,
             cached_h: 0,
             cached_rgba: Vec::new(),
@@ -96,42 +108,9 @@ impl HudRenderer {
 
     pub fn draw_hud_cached(&mut self, canvas_rgba: &mut [u8], ctx: &HudRenderCtx<'_>) {
         let (cw, ch) = ctx.csize;
-        let key = HudCacheKey {
-            hud_style: ctx.settings.desktop_hud_style.clone(),
-            show_metrics: ctx.show_metrics,
-            show_quota: ctx.settings.show_desktop_quota_ring,
-            show_ctx: ctx.settings.show_desktop_ctx_ring,
-            show_cache: ctx.settings.show_desktop_cache_ring,
-            standing_on_bar: ctx.standing_on_bar,
-            pet_size: ctx.pet_size,
-            win_w: cw,
-            win_h: ch,
-            foot_off: ctx.foot_off,
-            quota_str: if ctx.show_metrics && ctx.settings.show_desktop_quota_ring {
-                ctx.metrics
-                    .quota_pct
-                    .map(|q| format!("{}:{:.0}", ctx.metrics.quota_label, q))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            },
-            ctx_str: if ctx.show_metrics && ctx.settings.show_desktop_ctx_ring {
-                ctx.metrics
-                    .ctx_pct
-                    .map(|c| format!("{}:{:.0}:{}", ctx.metrics.ctx_cap_label, c, ctx.metrics.ctx_color))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            },
-            cache_str: if ctx.show_metrics && ctx.settings.show_desktop_cache_ring {
-                ctx.metrics.cache_pct.map(|c| format!("{:.0}", c)).unwrap_or_default()
-            } else {
-                String::new()
-            },
-            bubble: ctx.bubble.map(str::to_string),
-        };
+        let fp = compute_hud_cache_fp(ctx);
 
-        if self.cached_key.as_ref() != Some(&key) || self.cached_w != cw || self.cached_h != ch {
+        if self.cached_fp != Some(fp) || self.cached_w != cw || self.cached_h != ch {
             let need_len = (cw as usize) * (ch as usize) * 4;
             let mut buf = std::mem::take(&mut self.cached_rgba);
             buf.resize(need_len, 0);
@@ -141,7 +120,7 @@ impl HudRenderer {
                 self.render_hud_to_buf(&mut buf, ctx);
             }
             self.cached_rgba = buf;
-            self.cached_key = Some(key);
+            self.cached_fp = Some(fp);
             self.cached_w = cw;
             self.cached_h = ch;
         }
@@ -208,7 +187,7 @@ impl HudRenderer {
         for (scale, alpha) in [(1.0f32, 0.14f32 * factor), (0.68f32, 0.22f32 * factor)] {
             if let Some(path) = ellipse(cx, foot_y, rx * scale, ry * scale) {
                 let mut paint = Paint::default();
-                paint.set_color(Color::from_rgba(0.0, 0.0, 0.0, alpha).unwrap());
+                paint.set_color(Color::from_rgba8(0, 0, 0, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8));
                 paint.anti_alias = true;
                 pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
             }
@@ -631,5 +610,43 @@ fn paint_ring_arcs(rgba: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, r: f32, it
             ..Default::default()
         };
         pm.stroke_path(&arc_p, &p, &st, Transform::identity(), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hud_cache_fp_detects_state_changes() {
+        let settings = PetSettings::default();
+        let metrics = SnapshotMetrics {
+            quota_label: "Gem".into(),
+            quota_pct: Some(80.0),
+            ..Default::default()
+        };
+
+        let ctx1 = HudRenderCtx {
+            csize: (220, 240),
+            cx: 110.0,
+            head_y: 80.0,
+            foot_off: 200,
+            pet_size: 152,
+            standing_on_bar: false,
+            show_metrics: true,
+            bubble: Some("hi"),
+            metrics: &metrics,
+            settings: &settings,
+        };
+        let fp1 = compute_hud_cache_fp(&ctx1);
+        assert_eq!(fp1, compute_hud_cache_fp(&ctx1));
+
+        let ctx_bub = HudRenderCtx { bubble: Some("bye"), ..ctx1 };
+        assert_ne!(fp1, compute_hud_cache_fp(&ctx_bub));
+
+        let mut metrics2 = metrics.clone();
+        metrics2.quota_pct = Some(79.0);
+        let ctx_q = HudRenderCtx { metrics: &metrics2, ..ctx1 };
+        assert_ne!(fp1, compute_hud_cache_fp(&ctx_q));
     }
 }

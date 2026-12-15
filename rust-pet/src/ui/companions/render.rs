@@ -126,7 +126,7 @@ pub fn draw_shadow_ellipse(
 
     if let Some(path) = ellipse(cx, foot_y, rx, ry) {
         let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba(0.0, 0.0, 0.0, alpha).unwrap());
+        paint.set_color(Color::from_rgba8(0, 0, 0, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8));
         paint.anti_alias = true;
         pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }

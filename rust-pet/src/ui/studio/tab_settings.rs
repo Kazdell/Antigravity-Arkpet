@@ -1,7 +1,7 @@
 use crate::bridges::pet_chat::{
     load_pet_chat_config, masked_gemini_key_label, resolve_gemini_api_key, PetChatProvider,
 };
-use crate::core::settings::is_windows_startup_pointing_here;
+use crate::platform::sys::is_windows_startup_pointing_here;
 use crate::platform::gfx::{fill_rr, stroke_top_rim, RectI};
 use crate::ui::theme::{ACCENT_SOFT_FG, BG_CARD, HAIRLINE, INK_MUTED, INK_SECONDARY, OK_FG};
 

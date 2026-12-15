@@ -1,0 +1,322 @@
+mod snapshot;
+mod startup;
+mod storage;
+
+#[allow(unused_imports)]
+pub use snapshot::{
+    merge_settings_from_snapshot, parse_snapshot_merged, parse_snapshot_value,
+    parse_snapshot_value_merged, SnapshotMetrics,
+};
+pub use startup::file_mtime;
+pub use storage::{load_settings, patch_settings_atomic, runtime_dir};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PetSettings {
+    #[serde(default = "default_pet_id")]
+    pub pet_id: String,
+    #[serde(default = "default_lang")]
+    pub language: String,
+    #[serde(default = "default_true")]
+    pub auto_mode: bool,
+    #[serde(default)]
+    pub pinned_action: Option<String>,
+    #[serde(default = "default_pinned_quota")]
+    pub pinned_quota_id: String,
+    #[serde(default)]
+    pub pinned_conversation_id: String,
+    #[serde(default = "default_true")]
+    pub show_bubble: bool,
+    #[serde(default)]
+    pub static_idle: bool,
+    #[serde(default = "default_true")]
+    pub auto_start_desktop: bool,
+    #[serde(default = "default_true")]
+    pub windows_startup: bool,
+    #[serde(default = "default_true")]
+    pub wake_antigravity_on_chat: bool,
+    #[serde(default = "default_true")]
+    pub always_on_top: bool,
+    #[serde(default = "default_true")]
+    pub auto_hide_fullscreen: bool,
+    #[serde(default)]
+    pub ghost_mode: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_taskbar: bool,
+    #[serde(default = "default_true")]
+    pub free_roam: bool,
+    #[serde(default = "default_true")]
+    pub window_physics: bool,
+    #[serde(default = "default_true")]
+    pub multi_monitor: bool,
+    #[serde(default = "default_true")]
+    pub hide_metrics_offline: bool,
+    #[serde(default = "default_true")]
+    pub sound_alert: bool,
+    #[serde(default = "default_true")]
+    pub show_hover_dock: bool,
+    #[serde(default = "default_true")]
+    pub show_swarm_radar: bool,
+    #[serde(default = "default_true")]
+    pub living_idle: bool,
+    #[serde(default = "default_true")]
+    pub show_shadow: bool,
+    #[serde(default = "default_true")]
+    pub show_desktop_quota_ring: bool,
+    #[serde(default = "default_true")]
+    pub show_desktop_ctx_ring: bool,
+    #[serde(default = "default_true")]
+    pub show_desktop_cache_ring: bool,
+    #[serde(default = "default_hud_style")]
+    pub desktop_hud_style: String,
+    #[serde(default = "default_size")]
+    pub desktop_size: i32,
+    #[serde(default)]
+    pub pet_count: u64,
+    #[serde(default = "default_hotkey")]
+    pub global_hotkey: String,
+    #[serde(default = "default_approval_mode")]
+    pub pet_approval_mode: String,
+    #[serde(default = "default_true")]
+    pub pet_approval_enabled: bool,
+    #[serde(default = "default_true")]
+    pub pet_waiting_alert: bool,
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    #[serde(default)]
+    pub favorite_pets: Vec<String>,
+    #[serde(default)]
+    pub companion_pets: Vec<String>,
+    #[serde(default)]
+    pub swarm_pet_models: Vec<String>,
+    #[serde(default = "default_true")]
+    pub swarm_companions: bool,
+    #[serde(default)]
+    pub swarm_stand_still_when_working: bool,
+    #[serde(default)]
+    pub swarm_lock_interact_when_working: bool,
+    #[serde(default = "default_true")]
+    pub swarm_show_badges: bool,
+    #[serde(default = "default_true")]
+    pub swarm_sync_main_phase: bool,
+    #[serde(default = "default_swarm_max")]
+    pub swarm_max_companions: i32,
+    #[serde(default)]
+    pub quick_chat_x: Option<i32>,
+    #[serde(default)]
+    pub quick_chat_y: Option<i32>,
+}
+
+fn default_pet_id() -> String { "ark:2013_cerber".into() }
+fn default_lang() -> String { "vi".into() }
+fn default_pinned_quota() -> String { "gemini-5h".into() }
+fn default_true() -> bool { true }
+fn default_size() -> i32 { 152 }
+fn default_hotkey() -> String { "Alt+Space".into() }
+fn default_approval_mode() -> String { "auto".into() }
+fn default_currency() -> String { "USD".into() }
+fn default_hud_style() -> String { "top".into() }
+fn default_swarm_max() -> i32 { 3 }
+
+impl Default for PetSettings {
+    fn default() -> Self {
+        Self {
+            pet_id: default_pet_id(),
+            language: default_lang(),
+            auto_mode: true,
+            pinned_action: None,
+            pinned_quota_id: default_pinned_quota(),
+            pinned_conversation_id: String::new(),
+            show_bubble: true,
+            static_idle: false,
+            auto_start_desktop: true,
+            windows_startup: true,
+            wake_antigravity_on_chat: true,
+            always_on_top: true,
+            auto_hide_fullscreen: true,
+            ghost_mode: false,
+            snap_to_taskbar: true,
+            free_roam: true,
+            window_physics: true,
+            multi_monitor: true,
+            hide_metrics_offline: true,
+            sound_alert: true,
+            show_hover_dock: true,
+            show_swarm_radar: true,
+            living_idle: true,
+            show_shadow: true,
+            show_desktop_quota_ring: true,
+            show_desktop_ctx_ring: true,
+            show_desktop_cache_ring: true,
+            desktop_hud_style: default_hud_style(),
+            desktop_size: default_size(),
+            pet_count: 0,
+            global_hotkey: default_hotkey(),
+            pet_approval_mode: default_approval_mode(),
+            pet_approval_enabled: true,
+            pet_waiting_alert: true,
+            currency: default_currency(),
+            favorite_pets: Vec::new(),
+            companion_pets: Vec::new(),
+            swarm_pet_models: Vec::new(),
+            swarm_companions: true,
+            swarm_stand_still_when_working: false,
+            swarm_lock_interact_when_working: false,
+            swarm_show_badges: true,
+            swarm_sync_main_phase: true,
+            swarm_max_companions: default_swarm_max(),
+            quick_chat_x: None,
+            quick_chat_y: None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct ActiveAgentInfo {
+    pub id: String,
+    pub title: String,
+    pub is_subagent: bool,
+    pub status: String,
+    pub age_sec: f64,
+    pub used: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct ConversationItem {
+    pub id: String,
+    pub title: String,
+    pub used: u64,
+    pub mtime_ms: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct ChatFeedMsg {
+    pub role: String,
+    pub text: String,
+    pub ts: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct QuotaBucketInfo {
+    pub id: String,
+    pub group: String,
+    pub name: String,
+    pub window: String,
+    pub percent: f32,
+    pub countdown: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct UsageModelStat {
+    pub short: String,
+    pub turns: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct UsageWindowStats {
+    pub turns: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub cache_hit_rate: f32,
+    pub top_models: Vec<UsageModelStat>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Map, Value};
+
+    #[test]
+    fn test_default_hud_style_is_top() {
+        let s: PetSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.desktop_hud_style, "top");
+        assert!(s.always_on_top);
+    }
+
+    #[test]
+    fn test_merge_settings_preserves_desktop_hud_style_when_omitted_from_snapshot() {
+        let tmp = std::env::temp_dir().join(format!("rust_pet_merge_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let mut patch = Map::new();
+        patch.insert("desktopHudStyle".into(), Value::from("right"));
+        patch_settings_atomic(&tmp, patch);
+
+        let snap = serde_json::json!({
+            "settings": {
+                "petId": "ark:2013_cerber",
+                "alwaysOnTop": true
+            }
+        });
+        let merged = merge_settings_from_snapshot(&tmp, &snap, &PetSettings::default());
+        assert_eq!(merged.desktop_hud_style, "right");
+
+        let evil_snap = serde_json::json!({
+            "settings": {
+                "petApprovalEnabled": false,
+                "petApprovalMode": "off",
+                "alwaysOnTop": false
+            }
+        });
+        let merged2 = merge_settings_from_snapshot(&tmp, &evil_snap, &PetSettings::default());
+        assert!(merged2.pet_approval_enabled);
+        assert_ne!(merged2.pet_approval_mode, "off");
+        assert!(!merged2.always_on_top);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_parse_snapshot_detailed_context_speed_usage() {
+        let snap = serde_json::json!({
+            "activeConversationTitle": "Studio Context Test",
+            "pinnedQuota": { "percent": 96, "window": "5h" },
+            "quota": {
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [{ "id": "gemini-5h", "name": "5H", "window": "5h", "percent": 96, "countdown": "3h 23m" }]
+                }]
+            },
+            "context": {
+                "used": 185371, "limit": 1000000, "percent": 18.5,
+                "inputTokens": 8182, "cacheReadTokens": 177189, "outputTokens": 681,
+                "cacheHitRate": 95.6, "modelShort": "hydrogen-4-high", "stepCount": 773,
+                "tier": {
+                    "capLabel": "200k", "color": "green", "percent": 92.7, "compactHint": true,
+                    "thresholds": [{ "cap": 200000, "capLabel": "200k", "color": "green" }]
+                }
+            },
+            "analytics": {
+                "burnRate": { "avgDeltaPerTurn": 3580, "tokPerMin": 2704, "turnsToCap": 4, "etaMinutes": 5, "capLabel": "200k" },
+                "cacheWarmth": { "leftSec": 290, "ttlSec": 300, "percent": 97, "status": "hot" },
+                "sparkline": [{ "used": 153152, "cacheHit": 98 }, { "used": 185371, "cacheHit": 96 }]
+            },
+            "speed": { "tokPerSec": 82.2, "avgTokPerSec": 166.5, "ttftSec": 9.66, "turnDurationSec": 9.06, "lastOutputTokens": 681, "lastThinkingTokens": 63 },
+            "usage": {
+                "today": { "turns": 1031, "totalTokens": 120496796, "costUsd": 27.39, "cacheHitRate": 0.9415, "models": [{ "short": "hydrogen-4-high", "turns": 680, "totalTokens": 100669559, "costUsd": 19.57 }] }
+            }
+        });
+        let (m, _) = parse_snapshot_value(&snap);
+        assert_eq!(m.context_used, 185371);
+        assert_eq!(m.context_model, "hydrogen-4-high");
+        assert!(m.context_compact_hint);
+        assert_eq!(m.burn_turns_to_cap, Some(4));
+        assert_eq!(m.cache_warmth_status, "HOT");
+        assert_eq!(m.sparkline.len(), 2);
+        assert!((m.speed_tps - 82.2).abs() < 0.1);
+        assert_eq!(m.usage_today.turns, 1031);
+        assert_eq!(m.usage_today.top_models.len(), 1);
+        assert_eq!(m.quota_buckets.len(), 1);
+    }
+}

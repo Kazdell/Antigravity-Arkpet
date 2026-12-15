@@ -1,0 +1,451 @@
+use std::collections::HashSet;
+use std::sync::mpsc;
+
+use windows_sys::Win32::Foundation::{HWND, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, PostMessageW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+};
+
+use crate::bridges::pet_chat::{
+    clear_gemini_api_key, load_pet_chat_config, refresh_available_models, resolve_gemini_api_key,
+    save_pet_chat_config, set_gemini_api_key, PetChatProvider,
+};
+use crate::core::assistant::now_epoch_f64;
+use crate::core::spine_import::import_custom_spine_folder;
+use crate::engine::catalog::CatalogGroup;
+use crate::engine::PetPlayer;
+use crate::platform::gfx::DibSurface;
+use crate::platform::sys::{
+    handoff_prompt_to_gemini, pick_folder_dialog, read_clipboard_text, write_clipboard_text,
+};
+
+use super::{StudioAction, StudioTab, StudioWindow, TIMER_PREVIEW, WM_APP_MODELS_READY};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatFilter {
+    Arknights,
+    Bosses,
+    Favorites,
+    Ready,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatalogViewMode {
+    Cards,
+    Gallery,
+    Showcase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatalogArtMode {
+    Model,
+    Portrait,
+}
+
+impl StudioWindow {
+    pub(super) fn invalidate_preview_only(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let l = self.layouts().catalog;
+        let insp = l.inspector;
+        let preview_box_h = ((insp.w - 24).min((insp.h as f32 * 0.43) as i32)).clamp(168, 400);
+        let rc = RECT {
+            left: insp.x + 12,
+            top: insp.y + 12,
+            right: insp.x + insp.w - 12,
+            bottom: insp.y + 12 + preview_box_h,
+        };
+        self.preview_dirty = true;
+        unsafe { InvalidateRect(self.hwnd, &rc, 0) };
+    }
+
+    pub(super) fn inspect_current_pet(&mut self) {
+        let cur_id = &self.settings.pet_id;
+        if let Some(idx) = self
+            .filtered_groups
+            .iter()
+            .position(|g| g.variants.iter().any(|v| &v.id == cur_id))
+        {
+            self.selected_group_idx = idx;
+            self.selected_variant_id = cur_id.clone();
+            self.ensure_preview_loaded();
+        } else if let Some(first) = self.filtered_groups.first() {
+            self.selected_group_idx = 0;
+            self.selected_variant_id = first.variants.first().map(|v| v.id.clone()).unwrap_or_default();
+            self.ensure_preview_loaded();
+        }
+    }
+
+    pub(super) fn rebuild_filtered_groups(&mut self) {
+        let Some(cat) = &self.catalog else {
+            self.filtered_groups.clear();
+            return;
+        };
+        let favs: HashSet<&str> = self.settings.favorite_pets.iter().map(|s| s.as_str()).collect();
+        let q = self.search_query.trim().to_ascii_lowercase();
+        let all_it = || cat.operator_groups.iter().chain(cat.boss_groups.iter());
+        let source: Vec<&CatalogGroup> = match self.cat_filter {
+            CatFilter::Arknights => cat.operator_groups.iter().collect(),
+            CatFilter::Bosses => cat.boss_groups.iter().collect(),
+            CatFilter::Favorites => all_it()
+                .filter(|g| g.variants.iter().any(|v| favs.contains(v.id.as_str())))
+                .collect(),
+            CatFilter::Ready => all_it().filter(|g| g.any_baked).collect(),
+        };
+        self.filtered_groups = filter_catalog_groups(&source, &q, self.rarity_filter);
+        if self.selected_group_idx >= self.filtered_groups.len() {
+            self.selected_group_idx = 0;
+        }
+        if let Some(g) = self.filtered_groups.get(self.selected_group_idx) {
+            if !g.variants.iter().any(|v| v.id == self.selected_variant_id) {
+                self.selected_variant_id = g.variants.first().map(|v| v.id.clone()).unwrap_or_default();
+            }
+        }
+        self.grid_scroll = 0;
+    }
+
+    pub(super) fn ensure_preview_loaded(&mut self) {
+        let Some(cat) = &self.catalog else { return };
+        let Some(v) = cat.by_id.get(&self.selected_variant_id).cloned() else {
+            self.preview_player = None;
+            self.preview_key.clear();
+            return;
+        };
+        if self.preview_key == v.id && self.preview_player.is_some() {
+            return;
+        }
+        self.preview_key = v.id.clone();
+        let p = PetPlayer::load_by_id(&v.id, &self.cache_root, &self.poses);
+        self.preview_player = (!matches!(p, PetPlayer::None)).then_some(p);
+    }
+
+    pub(super) fn handle_select_group(&mut self, idx: usize) {
+        let Some(g) = self.filtered_groups.get(idx) else { return };
+        self.selected_group_idx = idx;
+        self.skin_scroll = 0;
+        self.selected_variant_id = g.variants.first().map(|v| v.id.clone()).unwrap_or_default();
+        self.ensure_preview_loaded();
+        self.invalidate();
+    }
+
+    pub(super) fn handle_import_spine(&mut self) {
+        let title = self.tr(
+            "Chọn thư mục Spine 3.8 (.atlas + .skel/.json + .png)",
+            "Select Spine 3.8 folder (.atlas + .skel/.json + .png)",
+            "选择 Spine 3.8 文件夹 (.atlas + .skel/.json + .png)",
+        );
+        let Some(folder) = pick_folder_dialog(&self.rig_data.display().to_string(), title) else {
+            return;
+        };
+        let res = import_custom_spine_folder(&self.rig_data, &folder, "");
+        if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let pid = res.get("petId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let nm = res.get("name").and_then(|v| v.as_str()).unwrap_or("Custom").to_string();
+            let _ = self.action_tx.send(StudioAction::CatalogReloaded);
+            let _ = self.action_tx.send(StudioAction::SelectPet(pid, nm.clone()));
+            let msg = match self.lang_code() {
+                "en" => format!("Imported Spine: {nm}!"),
+                "zh" => format!("已导入 Spine：{nm}！"),
+                _ => format!("Đã import Spine: {nm}!"),
+            };
+            self.set_banner(msg, true);
+        } else {
+            let fallback = self.tr("Import thất bại", "Import failed", "导入失败");
+            self.set_banner(res.get("error").and_then(|v| v.as_str()).unwrap_or(fallback), false);
+        }
+    }
+
+    pub(super) fn handle_preview_timer(&mut self, wparam: WPARAM) {
+        if wparam != TIMER_PREVIEW || !self.visible {
+            return;
+        }
+        if self.tab == StudioTab::Catalog && self.preview_player.is_some() {
+            self.invalidate_preview_only();
+        } else if self.tab == StudioTab::Assistant || self.tab == StudioTab::Workspaces {
+            self.assist_tick = self.assist_tick.wrapping_add(1);
+            if self.assist_tick.is_multiple_of(16) {
+                let fp = self.compute_assist_ui_fp();
+                if fp != self.last_assist_fp {
+                    self.last_assist_fp = fp;
+                    self.invalidate();
+                }
+            }
+        }
+    }
+
+    pub(super) fn toggle_maximize(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            if !self.maximized {
+                GetWindowRect(self.hwnd, &mut self.restore_rc);
+                let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    let w = mi.rcWork;
+                    self.maximized = true;
+                    SetWindowPos(
+                        self.hwnd,
+                        std::ptr::null_mut(),
+                        w.left,
+                        w.top,
+                        (w.right - w.left).max(860),
+                        (w.bottom - w.top).max(580),
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
+            } else {
+                self.maximized = false;
+                let r = self.restore_rc;
+                SetWindowPos(
+                    self.hwnd,
+                    std::ptr::null_mut(),
+                    r.left,
+                    r.top,
+                    (r.right - r.left).max(860),
+                    (r.bottom - r.top).max(580),
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+        }
+    }
+
+    pub(super) fn ensure_surface_buffers(&mut self) {
+        let w = self.win_w.max(640);
+        let h = self.win_h.max(480);
+        self.win_w = w;
+        self.win_h = h;
+        let need_len = (w as usize) * (h as usize) * 4;
+        if !self.surf.is_valid() || self.surf.w != w || self.surf.h != h {
+            self.surf = DibSurface::new(w, h);
+        }
+        if self.canvas.len() != need_len {
+            self.canvas.resize(need_len, 0);
+        }
+    }
+
+    pub(super) fn resize_buffers(&mut self, w: i32, h: i32) {
+        let (nw, nh) = (w.max(640), h.max(480));
+        if nw == self.win_w && nh == self.win_h && self.surf.is_valid() {
+            return;
+        }
+        self.win_w = nw;
+        self.win_h = nh;
+        if self.visible {
+            self.ensure_surface_buffers();
+        }
+        self.sync_child_edits();
+        self.invalidate();
+    }
+
+    pub(super) fn trigger_check_pet_chat_models(&mut self) {
+        if self.checking_pet_chat_models {
+            return;
+        }
+        let rt_dir = self.assistant.rt_dir();
+        let cfg = load_pet_chat_config(&rt_dir);
+        if cfg.provider == PetChatProvider::GeminiApi && resolve_gemini_api_key(&cfg).is_none() {
+            self.set_banner(self.tr("Vui lòng dán Gemini API Key trước khi kiểm tra model.", "Please paste your Gemini API Key before checking models.", "请先粘贴 Gemini API 密钥再检测模型。"), false);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pet_chat_models_rx = Some(rx);
+        self.checking_pet_chat_models = true;
+        let hwnd_raw = self.hwnd as usize;
+        self.set_banner(self.tr("Đang kiểm tra danh sách model khả dụng...", "Checking available models...", "正在检测可用模型列表..."), true);
+        std::thread::spawn(move || {
+            let res = refresh_available_models(&rt_dir);
+            let _ = tx.send(res);
+            if hwnd_raw != 0 {
+                unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_MODELS_READY, 0, 0); }
+            }
+        });
+    }
+
+    pub(super) fn handle_models_ready(&mut self) {
+        self.checking_pet_chat_models = false;
+        let Some(rx) = self.pet_chat_models_rx.take() else {
+            self.invalidate();
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok((provider, models))) => {
+                let pname = match provider {
+                    PetChatProvider::GeminiApi => "Gemini API",
+                    PetChatProvider::Ollama => "Ollama Local",
+                };
+                let picked = models.first().map(String::as_str).unwrap_or("");
+                let msg = match self.lang_code() {
+                    "en" => format!("{pname}: found {} models (selected: {picked})", models.len()),
+                    "zh" => format!("{pname}: 找到 {} 个模型（当前: {picked}）", models.len()),
+                    _ => format!("{pname}: tìm thấy {} model (đang chọn: {picked})", models.len()),
+                };
+                self.set_banner(msg, true);
+            }
+            Ok(Err(err)) => self.set_banner(err, false),
+            Err(_) => self.invalidate(),
+        }
+    }
+
+    pub(super) fn handle_set_pet_chat_provider(&mut self, provider: PetChatProvider) {
+        let rt_dir = self.assistant.rt_dir();
+        let mut cfg = load_pet_chat_config(&rt_dir);
+        cfg.provider = provider;
+        if save_pet_chat_config(&rt_dir, &cfg) {
+            let label = match provider {
+                PetChatProvider::GeminiApi => "Gemini API",
+                PetChatProvider::Ollama => "Ollama Local",
+            };
+            self.set_banner(format!("Pet Chat Backend: {label}"), true);
+            let need_check = match provider {
+                PetChatProvider::GeminiApi => resolve_gemini_api_key(&cfg).is_some() && cfg.gemini_models.is_empty(),
+                PetChatProvider::Ollama => cfg.ollama_models.is_empty(),
+            };
+            if need_check {
+                self.trigger_check_pet_chat_models();
+            }
+        } else {
+            self.set_banner(self.tr("Không thể lưu cấu hình Pet Chat.", "Failed to save Pet Chat settings.", "无法保存 Pet Chat 配置。"), false);
+        }
+    }
+
+    pub(super) fn handle_cycle_pet_chat_model(&mut self) {
+        let rt_dir = self.assistant.rt_dir();
+        let mut cfg = load_pet_chat_config(&rt_dir);
+        let next_model = match cfg.provider {
+            PetChatProvider::GeminiApi => {
+                if cfg.gemini_models.is_empty() { self.trigger_check_pet_chat_models(); return; }
+                let idx = cfg.gemini_models.iter().position(|m| m == &cfg.gemini_model).map(|i| (i + 1) % cfg.gemini_models.len()).unwrap_or(0);
+                cfg.gemini_model = cfg.gemini_models[idx].clone();
+                cfg.gemini_model.clone()
+            }
+            PetChatProvider::Ollama => {
+                if cfg.ollama_models.is_empty() { self.trigger_check_pet_chat_models(); return; }
+                let idx = cfg.ollama_models.iter().position(|m| m == &cfg.ollama_model).map(|i| (i + 1) % cfg.ollama_models.len()).unwrap_or(0);
+                cfg.ollama_model = cfg.ollama_models[idx].clone();
+                cfg.ollama_model.clone()
+            }
+        };
+        if save_pet_chat_config(&rt_dir, &cfg) {
+            let msg = match self.lang_code() {
+                "en" => format!("Pet Chat Model: {next_model}"),
+                "zh" => format!("Pet Chat 模型: {next_model}"),
+                _ => format!("Model Pet Chat: {next_model}"),
+            };
+            self.set_banner(msg, true);
+        } else {
+            self.set_banner(self.tr("Không thể lưu cấu hình Pet Chat.", "Failed to save Pet Chat settings.", "无法保存 Pet Chat 配置。"), false);
+        }
+    }
+
+    pub(super) fn handle_paste_pet_chat_key(&mut self) {
+        let Some(txt) = read_clipboard_text() else {
+            self.set_banner(self.tr("Clipboard trống hoặc không có văn bản.", "Clipboard is empty or has no text.", "剪贴板为空或无文本。"), false);
+            return;
+        };
+        let rt_dir = self.assistant.rt_dir();
+        match set_gemini_api_key(&rt_dir, &txt) {
+            Ok(_) => {
+                self.set_banner(self.tr("Đã lưu API Key! Đang kiểm tra các model khả dụng...", "Saved API Key! Checking available models...", "已保存 API 密钥！正在检测可用模型..."), true);
+                self.trigger_check_pet_chat_models();
+            }
+            Err(err) => self.set_banner(err, false),
+        }
+    }
+
+    pub(super) fn handle_clear_pet_chat_key(&mut self) {
+        let rt_dir = self.assistant.rt_dir();
+        if clear_gemini_api_key(&rt_dir) {
+            self.set_banner(self.tr("Đã xóa Gemini API Key đã lưu.", "Cleared saved Gemini API Key.", "已清除保存的 Gemini API 密钥。"), true);
+        } else {
+            self.set_banner(self.tr("Không thể xóa Gemini API Key.", "Failed to clear Gemini API Key.", "无法清除 Gemini API 密钥。"), false);
+        }
+    }
+
+    pub(super) fn handle_toggle_pet_chat_notes(&mut self) {
+        let rt_dir = self.assistant.rt_dir();
+        let mut cfg = load_pet_chat_config(&rt_dir);
+        cfg.include_notes = !cfg.include_notes;
+        if save_pet_chat_config(&rt_dir, &cfg) {
+            self.invalidate();
+        } else {
+            self.set_banner(self.tr("Không thể lưu cấu hình Pet Chat.", "Failed to save Pet Chat settings.", "无法保存 Pet Chat 配置。"), false);
+        }
+    }
+
+    pub(super) fn handle_gemini_handoff(&mut self) {
+        let txt = self.read_edit(self.edit_gemini);
+        if txt.is_empty() {
+            return;
+        }
+        if handoff_prompt_to_gemini(&txt).0 {
+            self.clear_edit(self.edit_gemini);
+            self.set_banner(self.tr("Đã copy câu hỏi & mở Gemini App — nhấn Ctrl+V!", "Copied prompt & opened Gemini App — press Ctrl+V!", "已复制问题并打开 Gemini App — 请按 Ctrl+V！"), true);
+        } else {
+            self.set_banner(self.tr("Không tìm thấy Google Gemini App.", "Google Gemini App not found.", "未找到 Google Gemini App。"), false);
+        }
+    }
+
+    pub(super) fn handle_add_note(&mut self) {
+        let txt = self.read_edit(self.edit_note);
+        if !txt.is_empty() && self.assistant.add_note(&txt).is_ok() {
+            self.clear_edit(self.edit_note);
+            self.set_banner(self.tr("Đã lưu ghi chú!", "Saved note!", "已保存笔记！"), true);
+        }
+    }
+
+    pub(super) fn handle_add_reminder(&mut self) {
+        let txt = self.read_edit(self.edit_note);
+        if txt.is_empty() {
+            return;
+        }
+        if self.assistant.add_reminder_from_spec(&txt).is_ok() {
+            self.clear_edit(self.edit_note);
+            self.set_banner(self.tr("Đã đặt nhắc nhở!", "Reminder set!", "已设置提醒！"), true);
+        } else if self.assistant.add_reminder(&txt, now_epoch_f64() + 900.0).is_ok() {
+            self.clear_edit(self.edit_note);
+            self.set_banner(self.tr("Đã hẹn nhắc sau 15 phút!", "Reminder set for 15 minutes!", "已设置 15 分钟后提醒！"), true);
+        }
+    }
+
+    pub(super) fn handle_copy_bridge_task(&mut self, id: &str) {
+        let Some(task) = self.assistant.list_bridge_tasks(None, None, 50).into_iter().find(|t| t.id == id) else {
+            return;
+        };
+        let mut text = format!("[Bridge Task {}] ({} -> {})\nTitle: {}\n", task.id, task.from, task.to, task.title);
+        if !task.cwd.is_empty() {
+            text.push_str(&format!("CWD: {}\n", task.cwd));
+        }
+        if !task.conv_id.is_empty() {
+            text.push_str(&format!("ConvID: {}\n", task.conv_id));
+        }
+        text.push_str(&format!(
+            "\n{}\n\n---\nKhi trả lời xong, gọi MCP tool: bridge_reply_task(id=\"{}\", reply=\"...\")",
+            task.body, task.id
+        ));
+        if write_clipboard_text(&text) {
+            self.set_banner(self.tr("Đã copy Bridge Task cho Gemini Web!", "Copied Bridge Task for Gemini Web!", "已复制 Bridge 任务到剪贴板！"), true);
+        }
+    }
+}
+
+pub(super) fn filter_catalog_groups(
+    source: &[&CatalogGroup],
+    query_lc: &str,
+    rarity: i32,
+) -> Vec<CatalogGroup> {
+    source
+        .iter()
+        .filter(|g| {
+            (rarity <= 0 || ((rarity == 3 && g.rarity <= 3) || (rarity != 3 && g.rarity == rarity)))
+                && (query_lc.is_empty() || g.search_text.contains(query_lc))
+        })
+        .map(|g| (*g).clone())
+        .collect()
+}

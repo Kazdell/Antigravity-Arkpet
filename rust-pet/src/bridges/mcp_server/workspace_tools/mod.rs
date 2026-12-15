@@ -1,0 +1,328 @@
+//! Workspace & Shell MCP Tools with Project-Scoped Policy & Approval Gate.
+
+mod cmd_tools;
+mod read_tools;
+mod safety;
+mod write_tools;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{json, Map, Value};
+
+use crate::core::assistant::WorkspaceProject;
+
+use super::McpState;
+
+pub(super) const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", "build"];
+pub(super) const MAX_READ_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+pub(super) struct WsInflightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WsInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(super) fn try_acquire_ws_slot(
+    counter: &AtomicUsize,
+    limit: usize,
+) -> Option<WsInflightGuard<'_>> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < limit).then_some(cur + 1)
+        })
+        .ok()
+        .map(|_| WsInflightGuard(counter))
+}
+
+pub(super) fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
+    if let Some((idx, _)) = s.char_indices().nth(max_chars) {
+        (s[..idx].to_string(), true)
+    } else {
+        (s.to_string(), false)
+    }
+}
+
+pub(super) fn is_skipped_dir_name(name: &str) -> bool {
+    SKIP_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d))
+}
+
+pub(super) fn active_workspace_and_roots(
+    state: &McpState,
+) -> (Option<WorkspaceProject>, Vec<PathBuf>) {
+    let ws = state.store.active_workspace();
+    let roots = ws
+        .as_ref()
+        .map(|w| w.roots.iter().map(PathBuf::from).collect())
+        .unwrap_or_default();
+    (ws, roots)
+}
+
+pub(super) fn auth_err_verdict(err: &str) -> &'static str {
+    if err.starts_with("ACCESS_DENIED:") {
+        "denied"
+    } else {
+        "error"
+    }
+}
+
+pub(super) fn workspace_tools_schema() -> Value {
+    json!([
+        {
+            "name": "ws_project_info",
+            "description": "Get the active Desktop Pet Workspace Project info (name, id, roots, permissions, saved allow rules).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_list_dir",
+            "description": "List files and directories inside a workspace folder (skips .git, node_modules, target, dist, build).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Directory path (defaults to active workspace first root)." },
+                    "max_depth": { "type": "integer", "description": "Max recursion depth 1..=5 (default 2)." },
+                    "limit": { "type": "integer", "description": "Max entries to return 1..=500 (default 200)." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_read_file",
+            "description": "Read a UTF-8 text file with optional 1-based line range (capped at 400 lines / 24k chars).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File path to read." },
+                    "start_line": { "type": "integer", "description": "1-based start line (default 1)." },
+                    "end_line": { "type": "integer", "description": "1-based inclusive end line." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_search_text",
+            "description": "Search for a text substring across files in a directory (skips .git, node_modules, target, dist, build).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Text substring to search for." },
+                    "path": { "type": "string", "description": "Root directory or file to search (defaults to active workspace first root)." },
+                    "case_sensitive": { "type": "boolean", "description": "Case-sensitive match (default false)." },
+                    "limit": { "type": "integer", "description": "Max matching lines 1..=200 (default 50)." }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_write_file",
+            "description": "Create or overwrite a UTF-8 file (creates parent directories if needed).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Target file path." },
+                    "content": { "type": "string", "description": "Full UTF-8 content to write." }
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_edit_file",
+            "description": "Replace exact target text with replacement in a file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Target file path." },
+                    "target": { "type": "string", "description": "Exact existing text to replace." },
+                    "replacement": { "type": "string", "description": "Replacement text." },
+                    "replace_all": { "type": "boolean", "description": "Replace all occurrences instead of requiring a unique match (default false)." }
+                },
+                "required": ["path", "target", "replacement"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_run_command",
+            "description": "Execute a PowerShell command in a working directory (timeout <= 30s, output <= 16 KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "PowerShell command to execute." },
+                    "cwd": { "type": "string", "description": "Working directory (defaults to active workspace first root)." },
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds 1..=30 (default 15)." }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+pub(super) fn execute_workspace_tool(state: &McpState, name: &str, args: &Map<String, Value>) -> Value {
+    let (res, target, verdict) = match name {
+        "ws_project_info" => {
+            let r = read_tools::tool_ws_project_info(state);
+            let v = if r.get("ok") == Some(&Value::Bool(true)) { "auto" } else { "error" };
+            (r, String::new(), v)
+        }
+        "ws_list_dir" => read_tools::tool_ws_list_dir(state, args),
+        "ws_read_file" => read_tools::tool_ws_read_file(state, args),
+        "ws_search_text" => read_tools::tool_ws_search_text(state, args),
+        "ws_write_file" => write_tools::tool_ws_write_file(state, args),
+        "ws_edit_file" => write_tools::tool_ws_edit_file(state, args),
+        "ws_run_command" => cmd_tools::tool_ws_run_command(state, args),
+        _ => (
+            json!({ "ok": false, "error": format!("Unknown workspace tool: {}", name) }),
+            String::new(),
+            "error",
+        ),
+    };
+    state.record_tool_log(name, &target, verdict);
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmd_tools::{run_powershell_bounded, spawn_bounded_pipe_reader, MAX_CMD_PIPE_BYTES};
+    use super::read_tools::search_dir_bounded;
+    use super::*;
+    use crate::bridges::mcp_server::McpPetCommand;
+    use crate::core::assistant::{new_id, AssistantStore};
+    use std::fs;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    fn setup_ws_test() -> (PathBuf, PathBuf, Arc<AssistantStore>, McpState, mpsc::Receiver<McpPetCommand>) {
+        let base = std::env::temp_dir().join(format!("rust_pet_ws_test_{}", new_id("w")));
+        let data_dir = base.join("data");
+        let ws_dir = base.join("project");
+        let _ = fs::create_dir_all(&data_dir);
+        let _ = fs::create_dir_all(&ws_dir);
+        let store = Arc::new(AssistantStore::load(&data_dir));
+        let ws = store.create_workspace("TestProj", Some(&ws_dir.to_string_lossy())).unwrap();
+        let _ = store.update_workspace_flags(&ws.id, Some(true), Some(true));
+        let (tx, rx) = mpsc::channel();
+        let state = McpState::new_for_test(Arc::clone(&store), tx);
+        (base, ws_dir, store, state, rx)
+    }
+
+    #[test]
+    fn test_workspace_file_tools_and_hard_deny() {
+        let (base, ws_dir, _store, state, _rx) = setup_ws_test();
+
+        let info = execute_workspace_tool(&state, "ws_project_info", &Map::new());
+        assert_eq!(info["ok"], true);
+        assert_eq!(info["hasActiveWorkspace"], true);
+
+        let file_path = ws_dir.join("hello.txt");
+        let mut wargs = Map::new();
+        wargs.insert("path".into(), json!(file_path.to_string_lossy()));
+        wargs.insert("content".into(), json!("line1\nhello world\nline3\n"));
+        let wres = execute_workspace_tool(&state, "ws_write_file", &wargs);
+        assert_eq!(wres["ok"], true);
+
+        let mut eargs = Map::new();
+        eargs.insert("path".into(), json!(file_path.to_string_lossy()));
+        eargs.insert("target".into(), json!("hello world"));
+        eargs.insert("replacement".into(), json!("rust pet"));
+        let eres = execute_workspace_tool(&state, "ws_edit_file", &eargs);
+        assert_eq!(eres["ok"], true);
+
+        let mut rargs = Map::new();
+        rargs.insert("path".into(), json!(file_path.to_string_lossy()));
+        let rres = execute_workspace_tool(&state, "ws_read_file", &rargs);
+        assert_eq!(rres["ok"], true);
+        assert!(rres["content"].as_str().unwrap().contains("rust pet"));
+
+        let mut sargs = Map::new();
+        sargs.insert("query".into(), json!("rust pet"));
+        let sres = execute_workspace_tool(&state, "ws_search_text", &sargs);
+        assert_eq!(sres["ok"], true);
+        assert_eq!(sres["count"], 1);
+
+        let lres = execute_workspace_tool(&state, "ws_list_dir", &Map::new());
+        assert_eq!(lres["ok"], true);
+        assert!(lres["count"].as_u64().unwrap() >= 1);
+
+        let env_path = ws_dir.join(".env");
+        fs::write(&env_path, b"SECRET_TOKEN=top_secret_xyz").unwrap();
+
+        let lres_with_env = execute_workspace_tool(&state, "ws_list_dir", &Map::new());
+        assert_eq!(lres_with_env["ok"], true);
+        let listed_paths: Vec<&str> = lres_with_env["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("path").and_then(|v| v.as_str()))
+            .collect();
+        assert!(!listed_paths.contains(&".env"));
+
+        let mut env_search = Map::new();
+        env_search.insert("query".into(), json!("top_secret_xyz"));
+        let env_sres = execute_workspace_tool(&state, "ws_search_text", &env_search);
+        assert_eq!(env_sres["ok"], true);
+        assert_eq!(env_sres["count"], 0);
+
+        let mut deny_args = Map::new();
+        deny_args.insert("path".into(), json!(env_path.to_string_lossy()));
+        let deny_res = execute_workspace_tool(&state, "ws_read_file", &deny_args);
+        assert_eq!(deny_res["ok"], false);
+        assert!(deny_res["error"].as_str().unwrap().contains("ACCESS_DENIED"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_ws_search_dir_bounded_stops_at_max_files() {
+        let base = std::env::temp_dir().join(format!("rust_pet_ws_budget_{}", new_id("b")));
+        let _ = fs::create_dir_all(&base);
+        for i in 0..6 {
+            fs::write(base.join(format!("f{i}.txt")), "needle line\n").unwrap();
+        }
+        let (matches, scanned, exhausted) =
+            search_dir_bounded(&base, "needle", "needle", false, 50, 3, Duration::from_secs(10));
+        assert_eq!(scanned, 3);
+        assert!(exhausted);
+        assert_eq!(matches.len(), 3);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_spawn_bounded_pipe_reader_drains_past_cap_without_breaking_writer() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (jh, buf) = spawn_bounded_pipe_reader(reader);
+        let total = MAX_CMD_PIPE_BYTES + 16_384;
+        let writer_jh = std::thread::spawn(move || {
+            let payload = vec![b'A'; total];
+            writer.write_all(&payload).unwrap();
+        });
+        writer_jh.join().unwrap();
+        jh.join().unwrap();
+        let g = buf.lock().unwrap();
+        assert_eq!(g.len(), MAX_CMD_PIPE_BYTES);
+    }
+
+    #[test]
+    fn test_run_powershell_bounded_timeout_returns_error() {
+        let cwd = std::env::temp_dir();
+        let (res, verdict) = run_powershell_bounded(
+            "Start-Sleep -Seconds 5",
+            &cwd,
+            &cwd.to_string_lossy(),
+            1,
+            "auto",
+        );
+        assert_eq!(res["ok"], false);
+        assert_eq!(verdict, "error");
+        assert!(res["error"].as_str().unwrap_or("").contains("timed out"));
+    }
+}

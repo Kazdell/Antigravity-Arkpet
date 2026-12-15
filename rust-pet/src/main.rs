@@ -29,21 +29,25 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use app::tray_bridge::{add_tray_icon, load_app_icon};
-use app::{list_all_cached_models, AppState, HOTKEY_ID_QUICK_CHAT, WM_AGY_EVENT};
+use app::{
+    list_all_cached_models, AppState, HOTKEY_ID_QUICK_CHAT, TIMER_FRAME, TIMER_SYNC, WM_AGY_EVENT,
+};
 use bridges::agy_stream::AgyStreamEvent;
 use bridges::ipc::{start_ipc_server, try_send_existing_instance};
 use bridges::mcp_server::McpServerHandle;
 use bridges::pet_chat::PetChatEvent;
 use core::assistant::AssistantStore;
 use core::i18n::{find_app_root, I18nStore};
-use core::settings::{is_antigravity_running, load_settings, runtime_dir, PetSettings, SnapshotMetrics};
+use core::settings::{load_settings, runtime_dir, PetSettings, SnapshotMetrics};
 use engine::catalog::{load_catalog, CatalogVariant};
 use engine::physics::{enumerate_window_barriers, query_screen_metrics, PetPhysics, ScreenMetrics};
 use engine::poses::CustomPoseStore;
 use engine::spine::SpinePlayer;
 use engine::PetPlayer;
 use platform::gfx::{wide_null, DibSurface};
-use platform::sys::{enable_per_monitor_dpi, register_global_hotkey, unregister_global_hotkey};
+use platform::sys::{
+    enable_per_monitor_dpi, is_antigravity_running, register_global_hotkey, unregister_global_hotkey,
+};
 use ui::approval::ApprovalCardWindow;
 use ui::companions::CompanionManager;
 use ui::hud::HudRenderer;
@@ -56,8 +60,6 @@ const WM_IPC_EVENT: u32 = WM_APP + 3;
 const WM_MCP_CMD: u32 = WM_APP + 4;
 const WM_TRAY_ACTION: u32 = WM_APP + 6;
 const WM_STUDIO_UI_ACT: u32 = WM_APP + 7;
-const TIMER_FRAME: usize = 1;
-const TIMER_SYNC: usize = 2;
 
 fn find_rig_data_root() -> PathBuf {
     let default_d = PathBuf::from(r"D:\DesktopPet\rig-data");
@@ -390,11 +392,11 @@ fn main() {
     }
 
     let settings = load_settings(&rt_dir);
-    let poses = CustomPoseStore::load(&poses_path);
+    let poses = Arc::new(CustomPoseStore::load(&poses_path));
     let i18n = I18nStore::load(&app_root);
     let hud = HudRenderer::new();
     let assistant = Arc::new(AssistantStore::load(&rt_dir));
-    let catalog = load_catalog(&rig_data, &app_root, &settings.language);
+    let catalog = Arc::new(load_catalog(&rig_data, &app_root, &settings.language));
     let catalog_entries: Vec<CatalogVariant> = catalog.by_id.values().cloned().collect();
     let profile_list = poses.profile_keys();
     let all_models = list_all_cached_models(&cache_root);
@@ -414,15 +416,18 @@ fn main() {
         let hwnd_raw = hwnd as isize;
 
         let (mcp_wake_tx, mcp_rx) = relay_channel(hwnd_raw, WM_MCP_CMD);
-        let mcp = Arc::new(McpServerHandle::start(
+        let mcp_enabled = assistant
+            .get_mcp_config()
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mcp = Arc::new(McpServerHandle::start_with_enabled(
             Arc::clone(&assistant),
             rt_dir.clone(),
             mcp_wake_tx,
             json!({ "petId": settings.pet_id }),
+            mcp_enabled,
         ));
-        if !assistant.get_mcp_config().get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
-            mcp.stop();
-        }
         let (ipc, ipc_rx) = match start_ipc_server(rt_dir.clone(), hwnd, WM_IPC_EVENT) {
             Ok((h, rx)) => (Some(h), rx),
             Err(_) => (None, mpsc::channel().1),
@@ -451,7 +456,7 @@ fn main() {
             app_root: app_root.clone(),
             rt_dir: rt_dir.clone(),
             cache_root: cache_root.clone(),
-            poses,
+            poses: Arc::clone(&poses),
             i18n,
             hud,
             assistant: Arc::clone(&assistant),
@@ -469,13 +474,22 @@ fn main() {
             companions: CompanionManager::new(hinst, hwnd, cache_root),
             tray_menu: TrayMenuWindow::new(hinst, tray_wake_tx),
             tray_rx,
-            studio_win: StudioWindow::new(hinst, rig_data, app_root, assistant, mcp, st_wake_tx),
+            studio_win: StudioWindow::new(
+                hinst,
+                rig_data,
+                assistant,
+                mcp,
+                st_wake_tx,
+                poses,
+                Arc::clone(&catalog),
+            ),
             studio_ui_rx,
             tray_nid: nid,
             tray_hicon: init_hicon,
             msg_taskbar_created: tb_msg,
             last_tray_tip: String::new(),
             last_mcp_status_fp: 0,
+            catalog,
             catalog_entries,
             profile_list,
             all_models,
@@ -520,6 +534,8 @@ fn main() {
             smooth_vis_bot: 0.0,
             in_menu: false,
             topmost_tick: 0,
+            frame_timer_ms: 16,
+            sync_timer_ms: 500,
         });
 
         state.poll_antigravity_sync();
@@ -539,7 +555,7 @@ fn main() {
             state.open_native_studio();
             state.studio_win.set_tab_by_name(tab_name);
         }
-        SetTimer(hwnd, TIMER_FRAME, 25, None);
+        SetTimer(hwnd, TIMER_FRAME, 16, None);
         SetTimer(hwnd, TIMER_SYNC, 500, None);
 
         let mut msg: MSG = std::mem::zeroed();

@@ -6,6 +6,7 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::core::thumb_io::{decode_png_rgba, write_unpremul_rgba_png, DecodedImage};
 use crate::engine::catalog::CatalogVariant;
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::PetPlayer;
@@ -156,8 +157,12 @@ impl StudioWindow {
         if chibi_path.is_file() {
             return decode_scaled_png_rgba_fit(chibi_path, target, false).map(Arc::from);
         }
-        if let Some(av) = v.avatar_path.as_ref().filter(|p| !is_portrait_png(p)) {
-            return decode_scaled_png_rgba_fit(av, target, false).map(Arc::from);
+        if let Some(av) = v.avatar_path.as_ref() {
+            if let Some(img) = decode_png_rgba(av) {
+                if !is_portrait_decoded(&img) {
+                    return scale_decoded_rgba_fit(&img, target, false).map(Arc::from);
+                }
+            }
         }
         if v.is_baked {
             self.enqueue_chibi_thumb(v);
@@ -166,14 +171,24 @@ impl StudioWindow {
     }
 
     fn load_portrait_thumb(&mut self, v: &CatalogVariant, chibi_path: &Path, target: usize) -> Option<Arc<[u8]>> {
-        let candidate = v
-            .portrait_path
-            .as_deref()
-            .or_else(|| v.avatar_path.as_deref().filter(|p| is_portrait_png(p)))
-            .or_else(|| chibi_path.is_file().then_some(chibi_path))
-            .or(v.avatar_path.as_deref());
-        if let Some(p) = candidate {
+        if let Some(p) = v.portrait_path.as_deref() {
             return decode_scaled_png_rgba_fit(p, target, true).map(Arc::from);
+        }
+        if let Some(av) = v.avatar_path.as_deref() {
+            let av_img = decode_png_rgba(av);
+            if let Some(ref img) = av_img {
+                if is_portrait_decoded(img) {
+                    return scale_decoded_rgba_fit(img, target, true).map(Arc::from);
+                }
+            }
+            if chibi_path.is_file() {
+                return decode_scaled_png_rgba_fit(chibi_path, target, true).map(Arc::from);
+            }
+            if let Some(ref img) = av_img {
+                return scale_decoded_rgba_fit(img, target, true).map(Arc::from);
+            }
+        } else if chibi_path.is_file() {
+            return decode_scaled_png_rgba_fit(chibi_path, target, true).map(Arc::from);
         }
         if v.is_baked {
             self.enqueue_chibi_thumb(v);
@@ -202,6 +217,15 @@ impl StudioWindow {
             CatalogArtMode::Portrait => self.load_portrait_thumb(v, &chibi_path, target),
         };
 
+        if !self.thumb_cache.contains_key(&key) && self.thumb_cache.len() >= 160 {
+            self.thumb_cache.retain(|_, val| val.is_some());
+            if self.thumb_cache.len() >= 160 {
+                let drop_keys: Vec<String> = self.thumb_cache.keys().take(40).cloned().collect();
+                for k in drop_keys {
+                    self.thumb_cache.remove(&k);
+                }
+            }
+        }
         self.thumb_cache.insert(key, loaded.clone());
         loaded
     }
@@ -214,7 +238,7 @@ impl StudioWindow {
             self.chibi_tx = Some(spawn_chibi_worker(
                 self.cache_root.clone(),
                 self.rig_data.join("ark-models").join("thumbs_chibi"),
-                self.poses_path.clone(),
+                Arc::clone(&self.poses),
                 self.hwnd as usize,
             ));
         }
@@ -313,43 +337,8 @@ impl StudioWindow {
     }
 }
 
-struct DecodedImage {
-    w: usize,
-    h: usize,
-    rgba: Vec<u8>,
-}
-
-fn decode_png_rgba(path: &Path) -> Option<DecodedImage> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut dec = png::Decoder::new(file);
-    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = dec.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let (w, h) = (info.width as usize, info.height as usize);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    match info.color_type {
-        png::ColorType::Rgba => {
-            rgba.extend_from_slice(&buf[..w * h * 4]);
-        }
-        png::ColorType::Rgb => {
-            for px in buf[..w * h * 3].as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-        }
-        _ => return None,
-    }
-    Some(DecodedImage { w, h, rgba })
-}
-
 /// Distinguishes square bust portraits (`180x180`, opaque bottom edge) from transparent Chibi crops.
-pub(super) fn is_portrait_png(path: &Path) -> bool {
-    let Some(img) = decode_png_rgba(path) else {
-        return false;
-    };
+fn is_portrait_decoded(img: &DecodedImage) -> bool {
     if img.w != img.h || img.w < 170 {
         return false;
     }
@@ -398,6 +387,9 @@ fn rounded_rect_alpha(x: usize, y: usize, side: usize, radius: f32) -> f32 {
     let fx = x as f32 + 0.5;
     let fy = y as f32 + 0.5;
     let s = side as f32;
+    if (fx >= radius && fx <= s - radius) || (fy >= radius && fy <= s - radius) {
+        return 1.0;
+    }
     let cx = fx.clamp(radius, s - radius);
     let cy = fy.clamp(radius, s - radius);
     let dx = fx - cx;
@@ -412,11 +404,10 @@ fn rounded_rect_alpha(x: usize, y: usize, side: usize, radius: f32) -> f32 {
     }
 }
 
-fn decode_scaled_png_rgba_fit(path: &Path, target: usize, rounded: bool) -> Option<Vec<u8>> {
+fn scale_decoded_rgba_fit(img: &DecodedImage, target: usize, rounded: bool) -> Option<Vec<u8>> {
     if target == 0 {
         return None;
     }
-    let img = decode_png_rgba(path)?;
     let scale = (target as f32 / img.w as f32).min(target as f32 / img.h as f32);
     let dst_w = ((img.w as f32 * scale).round() as usize).clamp(1, target);
     let dst_h = ((img.h as f32 * scale).round() as usize).clamp(1, target);
@@ -431,7 +422,7 @@ fn decode_scaled_png_rgba_fit(path: &Path, target: usize, rounded: bool) -> Opti
         for dx in 0..dst_w {
             let sx = ((dx as f32 + 0.5) * img.w as f32 / dst_w as f32) - 0.5;
             let tx = ox + dx;
-            let mut px = sample_premul_bilinear(&img, sx, sy);
+            let mut px = sample_premul_bilinear(img, sx, sy);
             if rounded {
                 let mask = rounded_rect_alpha(tx, ty, target, radius);
                 for c in &mut px {
@@ -448,52 +439,19 @@ fn decode_scaled_png_rgba_fit(path: &Path, target: usize, rounded: bool) -> Opti
     Some(out)
 }
 
-fn write_unpremul_rgba_png(path: &Path, w: u32, h: u32, premul: &[u8]) -> bool {
-    let Some(parent) = path.parent() else { return false };
-    let _ = std::fs::create_dir_all(parent);
-    let mut straight = vec![0u8; premul.len()];
-    for (src, dst) in premul.as_chunks::<4>().0.iter().zip(straight.as_chunks_mut::<4>().0.iter_mut()) {
-        let a = src[3];
-        if a == 0 {
-            continue;
-        }
-        if a == 255 {
-            dst.copy_from_slice(src);
-        } else {
-            let au = a as u32;
-            dst[0] = ((src[0] as u32 * 255 + au / 2) / au).min(255) as u8;
-            dst[1] = ((src[1] as u32 * 255 + au / 2) / au).min(255) as u8;
-            dst[2] = ((src[2] as u32 * 255 + au / 2) / au).min(255) as u8;
-            dst[3] = a;
-        }
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let Ok(file) = std::fs::File::create(&tmp) else { return false };
-    let w_buf = std::io::BufWriter::new(file);
-    let mut enc = png::Encoder::new(w_buf, w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let ok = enc
-        .write_header()
-        .and_then(|mut writer| writer.write_image_data(&straight))
-        .is_ok();
-    if ok {
-        std::fs::rename(&tmp, path).is_ok()
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-        false
-    }
+fn decode_scaled_png_rgba_fit(path: &Path, target: usize, rounded: bool) -> Option<Vec<u8>> {
+    let img = decode_png_rgba(path)?;
+    scale_decoded_rgba_fit(&img, target, rounded)
 }
 
 fn spawn_chibi_worker(
     cache_root: PathBuf,
     chibi_dir: PathBuf,
-    poses_path: PathBuf,
+    poses: Arc<CustomPoseStore>,
     notify_hwnd: usize,
 ) -> mpsc::Sender<(String, String)> {
     let (tx, rx) = mpsc::channel::<(String, String)>();
     std::thread::spawn(move || {
-        let poses = CustomPoseStore::load(&poses_path);
         let mut rgba = Vec::new();
         while let Ok((vid, safe_key)) = rx.recv() {
             let out_path = chibi_dir.join(format!("{safe_key}.png"));

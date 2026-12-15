@@ -54,6 +54,21 @@ pub struct DibSurface {
 }
 
 impl DibSurface {
+    pub fn empty() -> Self {
+        Self {
+            hdc: std::ptr::null_mut(),
+            hbmp: std::ptr::null_mut(),
+            old_bmp: std::ptr::null_mut(),
+            bits: std::ptr::null_mut(),
+            w: 0,
+            h: 0,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.hdc.is_null() && !self.bits.is_null() && self.w > 0 && self.h > 0
+    }
+
     pub fn new(w: i32, h: i32) -> Self {
         let (w, h) = (w.max(1), h.max(1));
         unsafe {
@@ -88,18 +103,26 @@ impl DibSurface {
     }
 
     pub fn present_rgba(&mut self, rgba: &[u8]) {
+        if !self.is_valid() {
+            return;
+        }
         let bgra = self.as_mut_slice();
-        let n = (bgra.len() / 4).min(rgba.len() / 4);
-        for i in 0..n {
-            let s = i * 4;
-            bgra[s] = rgba[s + 2];
-            bgra[s + 1] = rgba[s + 1];
-            bgra[s + 2] = rgba[s];
-            bgra[s + 3] = rgba[s + 3];
+        for (dst, src) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
+            let px = u32::from_ne_bytes(*src);
+            #[cfg(target_endian = "little")]
+            let swizzled =
+                (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
+            #[cfg(target_endian = "big")]
+            let swizzled =
+                (px & 0x00FF_00FF) | ((px & 0xFF00_0000) >> 16) | ((px & 0x0000_FF00) << 16);
+            *dst = swizzled.to_ne_bytes();
         }
     }
 
     pub fn present_rgba_rect(&mut self, rgba: &[u8], rect: RectI) {
+        if !self.is_valid() {
+            return;
+        }
         let cw = self.w.max(0);
         let ch = self.h.max(0);
         if cw == 0 || ch == 0 {
@@ -606,19 +629,14 @@ pub fn compute_visible_vbounds(rgba: &[u8], w: usize, h: usize) -> (usize, usize
     if w == 0 || h == 0 || rgba.len() < w * h * 4 {
         return (0, h);
     }
+    let stride = w * 4;
     for thresh in [96u8, 28u8] {
-        let mut top = h;
-        let mut bot = 0usize;
-        for y in 0..h {
-            let row = &rgba[y * w * 4..(y + 1) * w * 4];
-            if (0..w).any(|x| row[x * 4 + 3] >= thresh) {
-                if y < top {
-                    top = y;
-                }
-                bot = y + 1;
-            }
-        }
-        if bot > top {
+        let row_hit = |y: usize| -> bool {
+            let row = &rgba[y * stride..(y + 1) * stride];
+            row.as_chunks::<4>().0.iter().any(|px| px[3] >= thresh)
+        };
+        if let Some(top) = (0..h).position(row_hit) {
+            let bot = (top..h).rposition(row_hit).map_or(top + 1, |y| y + 1);
             return (top, bot);
         }
     }

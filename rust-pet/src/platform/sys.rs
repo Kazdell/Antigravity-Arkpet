@@ -5,26 +5,42 @@ use std::process::{Command, Stdio};
 
 use crate::platform::gfx::wide_null;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HWND, LPARAM, MAX_PATH, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GlobalFree, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, MAX_PATH, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, BFFM_INITIALIZED, BFFM_SETSELECTIONW,
-    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+    SHBrowseForFolderW, SHGetPathFromIDListW, SHQueryUserNotificationState, ShellExecuteW,
+    BFFM_INITIALIZED, BFFM_SETSELECTIONW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SendMessageW,
-    SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    BringWindowToTop, CallWindowProcW, DefWindowProcW, EnumWindows, GetClassNameW,
+    GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PostMessageW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindow, GWLP_USERDATA, GWLP_WNDPROC, GWL_STYLE, SW_RESTORE, SW_SHOW, WNDPROC, WS_CAPTION,
+    WS_THICKFRAME,
 };
 
 #[link(name = "user32")]
@@ -755,9 +771,320 @@ pub fn open_folder_in_explorer(path: &str) -> bool {
     Command::new("explorer.exe").arg(p).spawn().is_ok()
 }
 
+fn process_exe_name_by_pid(target_pid: u32) -> String {
+    if target_pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return String::new();
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut out = String::new();
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                if pe.th32ProcessID == target_pid {
+                    let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                    out = String::from_utf16_lossy(&pe.szExeFile[..len]).to_ascii_lowercase();
+                    break;
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        out
+    }
+}
+
+unsafe fn is_ignored_window_class(fg: HWND) -> bool {
+    let mut cls = [0u16; 128];
+    let clen = GetClassNameW(fg, cls.as_mut_ptr(), 128);
+    if clen <= 0 {
+        return false;
+    }
+    let cname = String::from_utf16_lossy(&cls[..clen as usize]);
+    matches!(
+        cname.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TaskListThumbnailWnd"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
+            | "Windows.UI.Core.CoreWindow"
+    )
+}
+
+fn is_ignored_fullscreen_exe(pid: u32) -> bool {
+    let exe = process_exe_name_by_pid(pid);
+    matches!(
+        exe.as_str(),
+        "antigravity.exe"
+            | "code.exe"
+            | "explorer.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "textinputhost.exe"
+            | "lockapp.exe"
+            | "wallpaper32.exe"
+            | "wallpaper64.exe"
+            | "lively.exe"
+            | "rainmeter.exe"
+            | "rust-pet.exe"
+            | "msedgewebview2.exe"
+            | "python.exe"
+            | "pythonw.exe"
+    )
+}
+
+unsafe fn window_covers_monitor(fg: HWND) -> bool {
+    let mut rc: RECT = std::mem::zeroed();
+    let hr = DwmGetWindowAttribute(
+        fg,
+        DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+        &mut rc as *mut _ as *mut _,
+        std::mem::size_of::<RECT>() as u32,
+    );
+    if hr != 0 && GetWindowRect(fg, &mut rc) == 0 {
+        return false;
+    }
+    let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    if hmon.is_null() {
+        return false;
+    }
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(hmon, &mut mi) == 0 {
+        return false;
+    }
+    let m = mi.rcMonitor;
+    rc.left <= m.left && rc.top <= m.top && rc.right >= m.right && rc.bottom >= m.bottom
+}
+
+/// Detects true fullscreen video/games/presentations while NEVER hiding on
+/// Antigravity, VS Code, Explorer desktop, or normal maximized windows
+/// (including when Windows Auto-Hide Taskbar expands work area to full monitor).
+pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null()
+            || fg == self_hwnd
+            || fg == GetDesktopWindow()
+            || fg == GetShellWindow()
+            || IsWindowVisible(fg) == 0
+            || IsIconic(fg) != 0
+        {
+            return false;
+        }
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &mut pid);
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        if is_ignored_window_class(fg) || is_ignored_fullscreen_exe(pid) {
+            return false;
+        }
+
+        // True exclusive D3D fullscreen game (3) or Windows Presentation Mode (4)
+        let mut quns: i32 = 0;
+        if SHQueryUserNotificationState(&mut quns) == 0 && (quns == 3 || quns == 4) {
+            return true;
+        }
+
+        // Normal maximized desktop windows (Edge, Chrome, Discord, Terminal...) keep
+        // WS_CAPTION or WS_THICKFRAME even with Taskbar Auto-Hide enabled; true fullscreen strips them.
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        if (style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME) != 0 {
+            return false;
+        }
+
+        window_covers_monitor(fg)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct WakeSender<T> {
+    tx: std::sync::mpsc::Sender<T>,
+    hwnd: usize,
+    msg_id: u32,
+}
+
+#[allow(dead_code)]
+impl<T> WakeSender<T> {
+    pub fn new(tx: std::sync::mpsc::Sender<T>, hwnd: usize, msg_id: u32) -> Self {
+        Self { tx, hwnd, msg_id }
+    }
+
+    pub fn send(&self, val: T) -> bool {
+        if self.tx.send(val).is_err() {
+            return false;
+        }
+        if self.hwnd != 0 {
+            unsafe {
+                PostMessageW(self.hwnd as HWND, self.msg_id, 0, 0);
+            }
+        }
+        true
+    }
+}
+
+#[allow(dead_code)]
+pub unsafe fn call_orig_wnd_proc(
+    orig: WNDPROC,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if orig.is_some() {
+        CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+#[allow(dead_code)]
+pub unsafe fn restore_and_drop_edit_subclass<T>(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    ptr: *mut T,
+    orig: WNDPROC,
+) -> LRESULT {
+    SetWindowLongPtrW(
+        hwnd,
+        GWLP_WNDPROC,
+        orig.map(|f| f as usize as isize).unwrap_or(0),
+    );
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    drop(Box::from_raw(ptr));
+    call_orig_wnd_proc(orig, hwnd, msg, wparam, lparam)
+}
+
+pub fn is_antigravity_running() -> bool {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return false;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                let name = String::from_utf16_lossy(&pe.szExeFile[..len]).to_ascii_lowercase();
+                if name == "antigravity.exe" {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_VALUE_NAME: &str = "AntigravityPetCompanion";
+
+pub fn is_windows_startup_pointing_here() -> bool {
+    unsafe {
+        let sub = wide_null(RUN_SUBKEY);
+        let val = wide_null(STARTUP_VALUE_NAME);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let mut buf = [0u16; 512];
+        let mut sz = (buf.len() * 2) as u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            val.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut u8,
+            &mut sz,
+        );
+        RegCloseKey(hkey);
+        if rc != 0 {
+            return false;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let s = String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase();
+        s.contains("rust-pet.exe")
+    }
+}
+
+pub fn set_windows_startup(enabled: bool) {
+    unsafe {
+        let sub = wide_null(RUN_SUBKEY);
+        let val = wide_null(STARTUP_VALUE_NAME);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_WRITE, &mut hkey) != 0 {
+            return;
+        }
+        if !enabled {
+            RegDeleteValueW(hkey, val.as_ptr());
+        } else if let Ok(exe) = std::env::current_exe() {
+            let cmd = format!("\"{}\"", exe.display());
+            let wcmd = wide_null(&cmd);
+            RegSetValueExW(
+                hkey,
+                val.as_ptr(),
+                0,
+                REG_SZ,
+                wcmd.as_ptr() as *const u8,
+                (wcmd.len() * 2) as u32,
+            );
+        }
+        RegCloseKey(hkey);
+    }
+}
+
+#[allow(dead_code)]
+pub unsafe fn install_edit_subclass<T>(
+    eh: HWND,
+    hook_proc: WNDPROC,
+    build_state: impl FnOnce(WNDPROC) -> T,
+) {
+    if eh.is_null() || GetWindowLongPtrW(eh, GWLP_USERDATA) != 0 {
+        return;
+    }
+    let orig_raw = GetWindowLongPtrW(eh, GWLP_WNDPROC);
+    let orig: WNDPROC = std::mem::transmute(orig_raw);
+    let boxed = Box::into_raw(Box::new(build_state(orig)));
+    SetWindowLongPtrW(eh, GWLP_USERDATA, boxed as isize);
+    SetWindowLongPtrW(
+        eh,
+        GWLP_WNDPROC,
+        hook_proc.map(|f| f as usize as isize).unwrap_or(0),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_fullscreen_ignores_null_self_safely() {
+        // Should never panic when called even if foreground is null/shell
+        let _ = is_fullscreen_app_active(std::ptr::null_mut());
+    }
 
     #[test]
     fn test_parse_hotkey_spec() {

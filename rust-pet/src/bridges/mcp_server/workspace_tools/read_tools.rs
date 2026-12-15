@@ -1,0 +1,386 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use crate::core::assistant::path_is_hard_denied;
+
+use super::super::McpState;
+use super::safety::{authorize_path_tool, ensure_path_and_parent_safe, is_reparse_or_symlink};
+use super::{
+    auth_err_verdict, is_skipped_dir_name, truncate_chars, try_acquire_ws_slot,
+    MAX_READ_FILE_BYTES,
+};
+
+const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_SEARCH_FILES: usize = 2_000;
+const MAX_SEARCH_DURATION: Duration = Duration::from_secs(8);
+const MAX_READ_LINES: usize = 400;
+const MAX_READ_CHARS: usize = 24_000;
+const MAX_WS_SEARCH_INFLIGHT: usize = 4;
+
+pub(super) fn tool_ws_project_info(state: &McpState) -> Value {
+    match state.store.active_workspace() {
+        Some(ws) => json!({
+            "ok": true,
+            "hasActiveWorkspace": true,
+            "workspace": ws,
+        }),
+        None => json!({
+            "ok": true,
+            "hasActiveWorkspace": false,
+            "message": "No active Workspace Project configured. Please open Desktop Pet Studio -> Workspaces to create or select a Project.",
+        }),
+    }
+}
+
+fn collect_dir_children(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    limit: usize,
+    root: &Path,
+    entries: &mut Vec<Value>,
+    queue: &mut VecDeque<(PathBuf, usize)>,
+) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    let mut children: Vec<_> = rd.filter_map(Result::ok).collect();
+    children.sort_by_key(|e| e.file_name());
+
+    for entry in children {
+        let fpath = entry.path();
+        if path_is_hard_denied(&fpath) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if is_reparse_or_symlink(&entry, &ft) {
+            continue;
+        }
+        let is_dir = ft.is_dir();
+        if is_dir && is_skipped_dir_name(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        let rel = fpath.strip_prefix(root).unwrap_or(&fpath).to_string_lossy().replace('\\', "/");
+        let size = if is_dir { 0 } else { entry.metadata().map(|m| m.len()).unwrap_or(0) };
+        entries.push(json!({ "path": rel, "kind": if is_dir { "dir" } else { "file" }, "size": size }));
+        if entries.len() >= limit {
+            return true;
+        }
+        if is_dir && depth + 1 < max_depth {
+            queue.push_back((fpath, depth + 1));
+        }
+    }
+    false
+}
+
+pub(super) fn tool_ws_list_dir(state: &McpState, args: &Map<String, Value>) -> (Value, String, &'static str) {
+    let raw_path = args.get("path").and_then(|v| v.as_str());
+    let log_target = raw_path.unwrap_or("").to_string();
+    let (root, auth_verdict) = match authorize_path_tool(state, "ws_list_dir", raw_path, true, false) {
+        Ok(res) => res,
+        Err(e) => return (json!({ "ok": false, "error": e }), log_target, auth_err_verdict(&e)),
+    };
+    if !root.is_dir() {
+        return (
+            json!({ "ok": false, "error": format!("Not a directory: {}", root.display()) }),
+            root.to_string_lossy().to_string(),
+            "error",
+        );
+    }
+
+    let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2).clamp(1, 5) as usize;
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200).clamp(1, 500) as usize;
+
+    let mut entries = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back((root.clone(), 0usize));
+    let mut truncated = false;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if collect_dir_children(&dir, depth, max_depth, limit, &root, &mut entries, &mut queue) {
+            truncated = true;
+            break;
+        }
+    }
+
+    (
+        json!({
+            "ok": true,
+            "root": root.to_string_lossy(),
+            "count": entries.len(),
+            "truncated": truncated,
+            "entries": entries,
+        }),
+        root.to_string_lossy().to_string(),
+        auth_verdict,
+    )
+}
+
+pub(super) fn tool_ws_read_file(state: &McpState, args: &Map<String, Value>) -> (Value, String, &'static str) {
+    let raw_path = args.get("path").and_then(|v| v.as_str());
+    let log_target = raw_path.unwrap_or("").to_string();
+    let (path, auth_verdict) = match authorize_path_tool(state, "ws_read_file", raw_path, false, false) {
+        Ok(res) => res,
+        Err(e) => return (json!({ "ok": false, "error": e }), log_target, auth_err_verdict(&e)),
+    };
+    let path_str = path.to_string_lossy().to_string();
+    let Ok(meta) = fs::metadata(&path) else {
+        return (json!({ "ok": false, "error": format!("File not found: {}", path.display()) }), path_str, "error");
+    };
+    if !meta.is_file() {
+        return (json!({ "ok": false, "error": format!("Not a file: {}", path.display()) }), path_str, "error");
+    }
+    if meta.len() > MAX_READ_FILE_BYTES {
+        return (
+            json!({
+                "ok": false,
+                "error": format!("File too large ({} bytes > {} byte limit); use ws_search_text.", meta.len(), MAX_READ_FILE_BYTES),
+            }),
+            path_str,
+            "error",
+        );
+    }
+
+    if let Err(e) = ensure_path_and_parent_safe(&path) {
+        return (json!({ "ok": false, "error": e }), path_str, "denied");
+    }
+    let content = match fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) => return (json!({ "ok": false, "error": format!("Failed to read UTF-8 file: {}", e) }), path_str, "error"),
+    };
+
+    let all_lines: Vec<&str> = content.lines().collect();
+    let total_lines = all_lines.len();
+    let start_line = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+    let req_end = args
+        .get("end_line")
+        .and_then(|v| v.as_u64())
+        .map(|e| e as usize)
+        .unwrap_or(start_line.saturating_add(MAX_READ_LINES - 1));
+    let end_line = req_end.min(start_line.saturating_add(MAX_READ_LINES - 1)).min(total_lines);
+
+    let slice = if start_line <= total_lines && start_line <= end_line {
+        all_lines[start_line - 1..end_line].join("\n")
+    } else {
+        String::new()
+    };
+    let (bounded, chars_truncated) = truncate_chars(&slice, MAX_READ_CHARS);
+
+    (
+        json!({
+            "ok": true,
+            "path": path_str,
+            "startLine": start_line,
+            "endLine": end_line,
+            "totalLines": total_lines,
+            "truncated": chars_truncated || (end_line < total_lines && args.get("end_line").is_none()),
+            "content": bounded,
+        }),
+        path.to_string_lossy().to_string(),
+        auth_verdict,
+    )
+}
+
+fn search_in_file(
+    file_path: &Path,
+    base_root: &Path,
+    query: &str,
+    query_lower: &str,
+    case_sensitive: bool,
+    limit: usize,
+    matches: &mut Vec<Value>,
+) {
+    let Ok(meta) = fs::metadata(file_path) else { return };
+    if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
+        return;
+    }
+    let Ok(mut f) = fs::File::open(file_path) else { return };
+    let mut probe = [0u8; 512];
+    let Ok(n) = f.read(&mut probe) else { return };
+    if probe[..n].contains(&0) {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(file_path) else { return };
+    let rel = file_path
+        .strip_prefix(base_root)
+        .unwrap_or(file_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    for (idx, line) in text.lines().enumerate() {
+        let hit = if case_sensitive {
+            line.contains(query)
+        } else {
+            line.to_ascii_lowercase().contains(query_lower)
+        };
+        if hit {
+            let (snippet, _) = truncate_chars(line.trim_end(), 240);
+            matches.push(json!({
+                "file": rel,
+                "line": idx + 1,
+                "text": snippet,
+            }));
+            if matches.len() >= limit {
+                return;
+            }
+        }
+    }
+}
+
+struct SearchCtx<'a> {
+    root: &'a Path,
+    query: &'a str,
+    query_lower: &'a str,
+    case_sensitive: bool,
+    limit: usize,
+    max_files: usize,
+    max_duration: Duration,
+    started: Instant,
+}
+
+fn scan_dir_entries(
+    dir: &Path,
+    ctx: &SearchCtx<'_>,
+    files_scanned: &mut usize,
+    matches: &mut Vec<Value>,
+    queue: &mut VecDeque<PathBuf>,
+) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if ctx.started.elapsed() >= ctx.max_duration || *files_scanned >= ctx.max_files {
+            return true;
+        }
+        let fpath = entry.path();
+        if path_is_hard_denied(&fpath) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if is_reparse_or_symlink(&entry, &ft) {
+            continue;
+        }
+        if ft.is_dir() {
+            if !is_skipped_dir_name(&entry.file_name().to_string_lossy()) {
+                queue.push_back(fpath);
+            }
+        } else {
+            *files_scanned += 1;
+            search_in_file(&fpath, ctx.root, ctx.query, ctx.query_lower, ctx.case_sensitive, ctx.limit, matches);
+            if matches.len() >= ctx.limit {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn search_dir_bounded(
+    root: &Path,
+    query: &str,
+    query_lower: &str,
+    case_sensitive: bool,
+    limit: usize,
+    max_files: usize,
+    max_duration: Duration,
+) -> (Vec<Value>, usize, bool) {
+    let mut matches = Vec::new();
+    let mut files_scanned = 0usize;
+    let mut budget_exhausted = false;
+    let ctx = SearchCtx {
+        root,
+        query,
+        query_lower,
+        case_sensitive,
+        limit,
+        max_files,
+        max_duration,
+        started: Instant::now(),
+    };
+    let mut queue = VecDeque::new();
+    queue.push_back(root.to_path_buf());
+
+    while let Some(dir) = queue.pop_front() {
+        if ctx.started.elapsed() >= ctx.max_duration || files_scanned >= ctx.max_files {
+            budget_exhausted = true;
+            break;
+        }
+        if scan_dir_entries(&dir, &ctx, &mut files_scanned, &mut matches, &mut queue) {
+            budget_exhausted = true;
+            break;
+        }
+        if matches.len() >= limit {
+            break;
+        }
+    }
+
+    (matches, files_scanned, budget_exhausted)
+}
+
+pub(super) fn tool_ws_search_text(state: &McpState, args: &Map<String, Value>) -> (Value, String, &'static str) {
+    let Some(_slot) = try_acquire_ws_slot(&state.ws_search_inflight, MAX_WS_SEARCH_INFLIGHT) else {
+        return (
+            json!({ "ok": false, "error": "BUSY: too many concurrent workspace searches; retry shortly" }),
+            String::new(),
+            "error",
+        );
+    };
+    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+    if query.is_empty() {
+        return (json!({ "ok": false, "error": "query is required" }), String::new(), "error");
+    }
+    let raw_path = args.get("path").and_then(|v| v.as_str());
+    let log_target = raw_path.filter(|s| !s.trim().is_empty()).unwrap_or(query).to_string();
+    let (root, auth_verdict) = match authorize_path_tool(state, "ws_search_text", raw_path, true, false) {
+        Ok(res) => res,
+        Err(e) => return (json!({ "ok": false, "error": e }), log_target, auth_err_verdict(&e)),
+    };
+    let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool()).unwrap_or(false);
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200) as usize;
+    let query_lower = query.to_ascii_lowercase();
+
+    let (matches, files_scanned, budget_exhausted) = if root.is_file() {
+        let mut m = Vec::new();
+        let base = root.parent().unwrap_or(&root);
+        search_in_file(&root, base, query, &query_lower, case_sensitive, limit, &mut m);
+        (m, 1usize, false)
+    } else if root.is_dir() {
+        search_dir_bounded(
+            &root,
+            query,
+            &query_lower,
+            case_sensitive,
+            limit,
+            MAX_SEARCH_FILES,
+            MAX_SEARCH_DURATION,
+        )
+    } else {
+        return (
+            json!({ "ok": false, "error": format!("Path not found: {}", root.display()) }),
+            root.to_string_lossy().to_string(),
+            "error",
+        );
+    };
+
+    let mut body = json!({
+        "ok": true,
+        "root": root.to_string_lossy(),
+        "count": matches.len(),
+        "filesScanned": files_scanned,
+        "truncated": matches.len() >= limit || budget_exhausted,
+        "matches": matches,
+    });
+    if budget_exhausted {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "note".into(),
+                json!("Search budget reached; pass a narrower 'path' subfolder to search deeper."),
+            );
+        }
+    }
+
+    (body, root.to_string_lossy().to_string(), auth_verdict)
+}
