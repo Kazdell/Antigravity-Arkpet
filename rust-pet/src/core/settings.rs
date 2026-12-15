@@ -105,6 +105,20 @@ pub struct PetSettings {
     pub swarm_pet_models: Vec<String>,
     #[serde(default = "default_true")]
     pub swarm_companions: bool,
+    #[serde(default)]
+    pub swarm_stand_still_when_working: bool,
+    #[serde(default)]
+    pub swarm_lock_interact_when_working: bool,
+    #[serde(default = "default_true")]
+    pub swarm_show_badges: bool,
+    #[serde(default = "default_true")]
+    pub swarm_sync_main_phase: bool,
+    #[serde(default = "default_swarm_max")]
+    pub swarm_max_companions: i32,
+    #[serde(default)]
+    pub quick_chat_x: Option<i32>,
+    #[serde(default)]
+    pub quick_chat_y: Option<i32>,
 }
 
 fn default_pet_id() -> String { "ark:2013_cerber".into() }
@@ -116,6 +130,7 @@ fn default_hotkey() -> String { "Alt+Space".into() }
 fn default_approval_mode() -> String { "auto".into() }
 fn default_currency() -> String { "USD".into() }
 fn default_hud_style() -> String { "top".into() }
+fn default_swarm_max() -> i32 { 3 }
 
 impl Default for PetSettings {
     fn default() -> Self {
@@ -159,6 +174,13 @@ impl Default for PetSettings {
             companion_pets: Vec::new(),
             swarm_pet_models: Vec::new(),
             swarm_companions: true,
+            swarm_stand_still_when_working: false,
+            swarm_lock_interact_when_working: false,
+            swarm_show_badges: true,
+            swarm_sync_main_phase: true,
+            swarm_max_companions: default_swarm_max(),
+            quick_chat_x: None,
+            quick_chat_y: None,
         }
     }
 }
@@ -191,6 +213,39 @@ pub struct ChatFeedMsg {
     pub ts: f64,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct QuotaBucketInfo {
+    pub id: String,
+    pub group: String,
+    pub name: String,
+    pub window: String,
+    pub percent: f32,
+    pub countdown: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct UsageModelStat {
+    pub short: String,
+    pub turns: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct UsageWindowStats {
+    pub turns: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub cache_hit_rate: f32,
+    pub top_models: Vec<UsageModelStat>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotMetrics {
     pub pet_id: String,
@@ -202,10 +257,41 @@ pub struct SnapshotMetrics {
     pub bubble: String,
     pub quota_pct: Option<f32>,
     pub quota_label: String,
+    pub quota_buckets: Vec<QuotaBucketInfo>,
     pub ctx_pct: Option<f32>,
     pub ctx_cap_label: String,
     pub ctx_color: String,
     pub cache_pct: Option<f32>,
+    pub context_used: u64,
+    pub context_limit: u64,
+    pub context_total_pct: f32,
+    pub context_input_tokens: u64,
+    pub context_cache_read_tokens: u64,
+    pub context_output_tokens: u64,
+    pub context_model: String,
+    pub context_step_count: u64,
+    pub context_compact_hint: bool,
+    pub context_thresholds: Vec<(String, u64, String)>,
+    pub burn_avg_delta: u64,
+    pub burn_tok_per_min: u64,
+    pub burn_turns_to_cap: Option<u64>,
+    pub burn_eta_min: Option<u64>,
+    pub burn_cap_label: String,
+    pub cache_warmth_pct: Option<f32>,
+    pub cache_warmth_left_sec: u64,
+    pub cache_warmth_ttl_sec: u64,
+    pub cache_warmth_status: String,
+    pub sparkline: Vec<(u64, f32)>,
+    pub speed_tps: f32,
+    pub speed_avg_tps: f32,
+    pub speed_ttft_sec: f32,
+    pub speed_turn_sec: f32,
+    pub speed_last_out: u64,
+    pub speed_last_thinking: u64,
+    pub usage_session: UsageWindowStats,
+    pub usage_today: UsageWindowStats,
+    pub usage_week: UsageWindowStats,
+    pub active_conv_title: String,
     pub active_swarms: Vec<(String, String, String)>, // (id, label, status)
     pub active_agents: Vec<ActiveAgentInfo>,
     pub recent_conversations: Vec<ConversationItem>,
@@ -265,6 +351,44 @@ pub fn parse_snapshot_value_merged(rt_dir: &Path, v: &Value, prev: &PetSettings)
     (m, merged)
 }
 
+const SNAPSHOT_ALLOWED_UI_KEYS: &[&str] = &[
+    "petId",
+    "language",
+    "autoMode",
+    "pinnedAction",
+    "pinnedQuotaId",
+    "pinnedConversationId",
+    "showBubble",
+    "staticIdle",
+    "autoStartDesktop",
+    "windowsStartup",
+    "wakeAntigravityOnChat",
+    "alwaysOnTop",
+    "autoHideFullscreen",
+    "ghostMode",
+    "snapToTaskbar",
+    "freeRoam",
+    "windowPhysics",
+    "multiMonitor",
+    "hideMetricsOffline",
+    "soundAlert",
+    "showHoverDock",
+    "showSwarmRadar",
+    "livingIdle",
+    "showShadow",
+    "showDesktopQuotaRing",
+    "showDesktopCtxRing",
+    "showDesktopCacheRing",
+    "desktopHudStyle",
+    "desktopSize",
+    "petCount",
+    "globalHotkey",
+    "petWaitingAlert",
+    "currency",
+    "favorites",
+    "customDisplayNames",
+];
+
 pub fn merge_settings_from_snapshot(rt_dir: &Path, snap_val: &Value, prev: &PetSettings) -> PetSettings {
     let disk = load_settings(rt_dir);
     let mut merged: Map<String, Value> = serde_json::to_value(&disk)
@@ -278,7 +402,9 @@ pub fn merge_settings_from_snapshot(rt_dir: &Path, snap_val: &Value, prev: &PetS
         });
     if let Some(obj) = snap_val.get("settings").and_then(|s| s.as_object()) {
         for (k, val) in obj {
-            merged.insert(k.clone(), val.clone());
+            if SNAPSHOT_ALLOWED_UI_KEYS.contains(&k.as_str()) {
+                merged.insert(k.clone(), val.clone());
+            }
         }
     }
     serde_json::from_value(Value::Object(merged)).unwrap_or(disk)
@@ -303,41 +429,162 @@ fn parse_snapshot_activity(v: &Value, m: &mut SnapshotMetrics) {
 }
 
 fn parse_snapshot_quota(v: &Value, m: &mut SnapshotMetrics) {
-    let Some(pq) = v.get("pinnedQuota") else { return; };
-    if let Some(pct) = pq.get("percent").and_then(|x| x.as_f64()) {
-        m.quota_pct = Some(pct as f32);
-    } else if let Some(fr) = pq.get("fraction").and_then(|x| x.as_f64()) {
-        m.quota_pct = Some((fr * 100.0) as f32);
+    if let Some(pq) = v.get("pinnedQuota") {
+        if let Some(pct) = pq.get("percent").and_then(|x| x.as_f64()) {
+            m.quota_pct = Some(pct as f32);
+        } else if let Some(fr) = pq.get("fraction").and_then(|x| x.as_f64()) {
+            m.quota_pct = Some((fr * 100.0) as f32);
+        }
+        let win = pq.get("window").and_then(|x| x.as_str()).unwrap_or("5H");
+        m.quota_label = win.to_ascii_uppercase();
     }
-    let win = pq.get("window").and_then(|x| x.as_str()).unwrap_or("5H");
-    m.quota_label = win.to_ascii_uppercase();
+    if let Some(groups) = v.pointer("/quota/groups").and_then(|x| x.as_array()) {
+        for g in groups {
+            let gname = g.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let Some(buckets) = g.get("buckets").and_then(|x| x.as_array()) else { continue };
+            for b in buckets {
+                let pct = b
+                    .get("percent")
+                    .and_then(|x| x.as_f64())
+                    .or_else(|| b.get("fraction").and_then(|x| x.as_f64()).map(|f| f * 100.0))
+                    .unwrap_or(0.0) as f32;
+                m.quota_buckets.push(QuotaBucketInfo {
+                    id: b.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    group: gname.clone(),
+                    name: b.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    window: b.get("window").and_then(|x| x.as_str()).unwrap_or("").to_ascii_uppercase(),
+                    percent: pct,
+                    countdown: b.get("countdown").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn parse_context_tier(ctx: &Value, m: &mut SnapshotMetrics) {
+    let Some(tier) = ctx.get("tier") else {
+        if let Some(p) = ctx.get("percent").and_then(|x| x.as_f64()) {
+            m.ctx_pct = Some(p as f32);
+            m.ctx_cap_label = "CTX".to_string();
+            m.ctx_color = "green".to_string();
+        }
+        return;
+    };
+    if let Some(p) = tier.get("percent").and_then(|x| x.as_f64()) {
+        m.ctx_pct = Some(p as f32);
+    }
+    m.ctx_cap_label = tier.get("capLabel").and_then(|x| x.as_str()).unwrap_or("512K").to_ascii_uppercase();
+    m.ctx_color = tier.get("color").and_then(|x| x.as_str()).unwrap_or("green").to_ascii_lowercase();
+    m.context_compact_hint = tier.get("compactHint").and_then(|x| x.as_bool()).unwrap_or(false);
+    let Some(ths) = tier.get("thresholds").and_then(|x| x.as_array()) else {
+        return;
+    };
+    for th in ths {
+        let cap = th.get("cap").and_then(|x| x.as_u64()).unwrap_or(0);
+        if cap > 0 {
+            let lbl = th.get("capLabel").and_then(|x| x.as_str()).unwrap_or("").to_ascii_uppercase();
+            let col = th.get("color").and_then(|x| x.as_str()).unwrap_or("green").to_ascii_lowercase();
+            m.context_thresholds.push((lbl, cap, col));
+        }
+    }
 }
 
 fn parse_snapshot_context(v: &Value, m: &mut SnapshotMetrics) {
     let Some(ctx) = v.get("context") else { return; };
-    if let Some(tier) = ctx.get("tier") {
-        if let Some(p) = tier.get("percent").and_then(|x| x.as_f64()) {
-            m.ctx_pct = Some(p as f32);
-        }
-        m.ctx_cap_label = tier
-            .get("capLabel")
-            .and_then(|x| x.as_str())
-            .unwrap_or("512K")
-            .to_ascii_uppercase();
-        m.ctx_color = tier
-            .get("color")
-            .and_then(|x| x.as_str())
-            .unwrap_or("green")
-            .to_ascii_lowercase();
-    } else if let Some(p) = ctx.get("percent").and_then(|x| x.as_f64()) {
-        m.ctx_pct = Some(p as f32);
-        m.ctx_cap_label = "CTX".to_string();
-        m.ctx_color = "green".to_string();
-    }
+    m.context_used = ctx.get("used").and_then(|x| x.as_u64()).unwrap_or(0);
+    m.context_limit = ctx.get("limit").and_then(|x| x.as_u64()).unwrap_or(0);
+    m.context_total_pct = ctx.get("percent").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+    m.context_input_tokens = ctx.get("inputTokens").and_then(|x| x.as_u64()).unwrap_or(0);
+    m.context_cache_read_tokens = ctx.get("cacheReadTokens").and_then(|x| x.as_u64()).unwrap_or(0);
+    m.context_output_tokens = ctx.get("outputTokens").and_then(|x| x.as_u64()).unwrap_or(0);
+    m.context_model = ctx
+        .get("modelShort")
+        .or_else(|| ctx.get("model"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    m.context_step_count = ctx.get("stepCount").and_then(|x| x.as_u64()).unwrap_or(0);
+
+    parse_context_tier(ctx, m);
     if let Some(chr) = ctx.get("cacheHitRate").and_then(|x| x.as_f64()) {
         let pct = if chr <= 1.0 && chr > 0.0 { chr * 100.0 } else { chr };
         m.cache_pct = Some(pct as f32);
     }
+}
+
+fn parse_usage_window(node: Option<&Value>) -> UsageWindowStats {
+    let Some(u) = node else {
+        return UsageWindowStats::default();
+    };
+    let chr = u.get("cacheHitRate").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let chr_pct = (if chr <= 1.0 && chr > 0.0 { chr * 100.0 } else { chr }) as f32;
+    let mut top_models = Vec::new();
+    if let Some(arr) = u.get("models").and_then(|x| x.as_array()) {
+        for item in arr.iter().take(6) {
+            top_models.push(UsageModelStat {
+                short: item
+                    .get("short")
+                    .or_else(|| item.get("model"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                turns: item.get("turns").and_then(|x| x.as_u64()).unwrap_or(0),
+                total_tokens: item.get("totalTokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                cost_usd: item.get("costUsd").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            });
+        }
+    }
+    UsageWindowStats {
+        turns: u.get("turns").and_then(|x| x.as_u64()).unwrap_or(0),
+        input_tokens: u.get("inputTokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        cache_read_tokens: u.get("cacheReadTokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        output_tokens: u.get("outputTokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        total_tokens: u.get("totalTokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        cost_usd: u.get("costUsd").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        cache_hit_rate: chr_pct,
+        top_models,
+    }
+}
+
+fn parse_snapshot_analytics_speed_usage(v: &Value, m: &mut SnapshotMetrics) {
+    if let Some(br) = v.pointer("/analytics/burnRate") {
+        m.burn_avg_delta = br.get("avgDeltaPerTurn").and_then(|x| x.as_u64()).unwrap_or(0);
+        m.burn_tok_per_min = br.get("tokPerMin").and_then(|x| x.as_u64()).unwrap_or(0);
+        m.burn_turns_to_cap = br.get("turnsToCap").and_then(|x| x.as_u64());
+        m.burn_eta_min = br.get("etaMinutes").and_then(|x| x.as_u64());
+        m.burn_cap_label = br.get("capLabel").and_then(|x| x.as_str()).unwrap_or("").to_ascii_uppercase();
+    }
+    if let Some(cw) = v.pointer("/analytics/cacheWarmth") {
+        m.cache_warmth_pct = cw.get("percent").and_then(|x| x.as_f64()).map(|p| p as f32);
+        m.cache_warmth_left_sec = cw.get("leftSec").and_then(|x| x.as_u64()).unwrap_or(0);
+        m.cache_warmth_ttl_sec = cw.get("ttlSec").and_then(|x| x.as_u64()).unwrap_or(0);
+        m.cache_warmth_status = cw.get("status").and_then(|x| x.as_str()).unwrap_or("").to_ascii_uppercase();
+    }
+    if let Some(sp) = v.pointer("/analytics/sparkline").and_then(|x| x.as_array()) {
+        for pt in sp.iter().take(16) {
+            let used = pt.get("used").and_then(|x| x.as_u64()).unwrap_or(0);
+            let ch = pt.get("cacheHit").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+            m.sparkline.push((used, ch));
+        }
+    }
+    if let Some(spd) = v.get("speed") {
+        m.speed_tps = spd.get("tokPerSec").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        m.speed_avg_tps = spd.get("avgTokPerSec").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        m.speed_ttft_sec = spd.get("ttftSec").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        m.speed_turn_sec = spd.get("turnDurationSec").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        m.speed_last_out = spd.get("lastOutputTokens").and_then(|x| x.as_u64()).unwrap_or(0);
+        m.speed_last_thinking = spd.get("lastThinkingTokens").and_then(|x| x.as_u64()).unwrap_or(0);
+    }
+    if let Some(usg) = v.get("usage") {
+        m.usage_session = parse_usage_window(usg.get("session"));
+        m.usage_today = parse_usage_window(usg.get("today"));
+        m.usage_week = parse_usage_window(usg.get("week"));
+    }
+    m.active_conv_title = v
+        .get("activeConversationTitle")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
 }
 
 fn parse_snapshot_swarms(v: &Value, m: &mut SnapshotMetrics) {
@@ -406,6 +653,7 @@ pub fn parse_snapshot_value(v: &Value) -> (SnapshotMetrics, Option<PetSettings>)
     parse_snapshot_activity(v, &mut m);
     parse_snapshot_quota(v, &mut m);
     parse_snapshot_context(v, &mut m);
+    parse_snapshot_analytics_speed_usage(v, &mut m);
     parse_snapshot_swarms(v, &mut m);
     parse_snapshot_agents(v, &mut m);
     parse_snapshot_conversations(v, &mut m);
@@ -671,6 +919,61 @@ mod tests {
         });
         let merged = merge_settings_from_snapshot(&tmp, &snap, &PetSettings::default());
         assert_eq!(merged.desktop_hud_style, "right");
+
+        let evil_snap = serde_json::json!({
+            "settings": {
+                "petApprovalEnabled": false,
+                "petApprovalMode": "off",
+                "alwaysOnTop": false
+            }
+        });
+        let merged2 = merge_settings_from_snapshot(&tmp, &evil_snap, &PetSettings::default());
+        assert!(merged2.pet_approval_enabled);
+        assert_ne!(merged2.pet_approval_mode, "off");
+        assert!(!merged2.always_on_top);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_parse_snapshot_detailed_context_speed_usage() {
+        let snap = serde_json::json!({
+            "activeConversationTitle": "Studio Context Test",
+            "pinnedQuota": { "percent": 96, "window": "5h" },
+            "quota": {
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [{ "id": "gemini-5h", "name": "5H", "window": "5h", "percent": 96, "countdown": "3h 23m" }]
+                }]
+            },
+            "context": {
+                "used": 185371, "limit": 1000000, "percent": 18.5,
+                "inputTokens": 8182, "cacheReadTokens": 177189, "outputTokens": 681,
+                "cacheHitRate": 95.6, "modelShort": "hydrogen-4-high", "stepCount": 773,
+                "tier": {
+                    "capLabel": "200k", "color": "green", "percent": 92.7, "compactHint": true,
+                    "thresholds": [{ "cap": 200000, "capLabel": "200k", "color": "green" }]
+                }
+            },
+            "analytics": {
+                "burnRate": { "avgDeltaPerTurn": 3580, "tokPerMin": 2704, "turnsToCap": 4, "etaMinutes": 5, "capLabel": "200k" },
+                "cacheWarmth": { "leftSec": 290, "ttlSec": 300, "percent": 97, "status": "hot" },
+                "sparkline": [{ "used": 153152, "cacheHit": 98 }, { "used": 185371, "cacheHit": 96 }]
+            },
+            "speed": { "tokPerSec": 82.2, "avgTokPerSec": 166.5, "ttftSec": 9.66, "turnDurationSec": 9.06, "lastOutputTokens": 681, "lastThinkingTokens": 63 },
+            "usage": {
+                "today": { "turns": 1031, "totalTokens": 120496796, "costUsd": 27.39, "cacheHitRate": 0.9415, "models": [{ "short": "hydrogen-4-high", "turns": 680, "totalTokens": 100669559, "costUsd": 19.57 }] }
+            }
+        });
+        let (m, _) = parse_snapshot_value(&snap);
+        assert_eq!(m.context_used, 185371);
+        assert_eq!(m.context_model, "hydrogen-4-high");
+        assert!(m.context_compact_hint);
+        assert_eq!(m.burn_turns_to_cap, Some(4));
+        assert_eq!(m.cache_warmth_status, "HOT");
+        assert_eq!(m.sparkline.len(), 2);
+        assert!((m.speed_tps - 82.2).abs() < 0.1);
+        assert_eq!(m.usage_today.turns, 1031);
+        assert_eq!(m.usage_today.top_models.len(), 1);
+        assert_eq!(m.quota_buckets.len(), 1);
     }
 }

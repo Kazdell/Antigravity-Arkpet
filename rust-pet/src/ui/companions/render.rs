@@ -1,11 +1,20 @@
 use tiny_skia::{Color, FillRule, Paint, PixmapMut, Transform};
-use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
-use windows_sys::Win32::Graphics::Gdi::{HFONT, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
-use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::Graphics::Gdi::HFONT;
 
 use crate::platform::gfx::{
-    blit_rgba_premul, ellipse, fill_circle, fill_rr, stroke_rr, DibSurface, GdiTextMask,
+    blit_rgba_premul, ellipse, fill_circle, fill_rr, present_layered_surface, stroke_rr,
+    DibSurface, GdiTextMask,
 };
+
+#[derive(Default)]
+pub struct CachedBadge {
+    pub label: String,
+    pub status: String,
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<u8>,
+}
 
 pub fn status_rgb(status: &str) -> Option<(u8, u8, u8)> {
     match status {
@@ -62,10 +71,22 @@ fn draw_sprite_halo(
         alpha_val as u8,
     ];
     let (sw, sh) = ssize;
+    let row_stride = sw * 4;
     for sy in 0..sh {
-        let srow = &sprite[sy * sw * 4..(sy + 1) * sw * 4];
+        let row_off = sy * row_stride;
         for sx in 0..sw {
-            if srow[sx * 4 + 3] >= 64 {
+            if sprite[row_off + sx * 4 + 3] < 64 {
+                continue;
+            }
+            let is_edge = sx == 0
+                || sx + 1 == sw
+                || sy == 0
+                || sy + 1 == sh
+                || sprite[row_off + (sx - 1) * 4 + 3] < 64
+                || sprite[row_off + (sx + 1) * 4 + 3] < 64
+                || sprite[(sy - 1) * row_stride + sx * 4 + 3] < 64
+                || sprite[(sy + 1) * row_stride + sx * 4 + 3] < 64;
+            if is_edge {
                 stamp_halo_around_pixel(canvas, csize, (dst.0 + sx as i32, dst.1 + sy as i32), halo_rgba);
             }
         }
@@ -149,6 +170,39 @@ pub fn draw_badge_pill(
     );
 }
 
+pub fn draw_cached_badge_pill(
+    canvas: &mut [u8],
+    csize: (u32, u32),
+    mask: &mut GdiTextMask,
+    font_badge: HFONT,
+    label: &str,
+    status: &str,
+    cache: &mut Option<CachedBadge>,
+) {
+    const BADGE_H: usize = 26;
+    let cw = csize.0 as usize;
+    let needs_rebuild = match cache.as_ref() {
+        Some(c) => c.w != cw || c.label != label || c.status != status,
+        None => true,
+    };
+    if needs_rebuild {
+        let mut buf = cache.take().map(|c| c.rgba).unwrap_or_default();
+        buf.resize(cw * BADGE_H * 4, 0);
+        buf.fill(0);
+        draw_badge_pill(&mut buf, (csize.0, BADGE_H as u32), mask, font_badge, label, status);
+        *cache = Some(CachedBadge {
+            label: label.to_string(),
+            status: status.to_string(),
+            w: cw,
+            h: BADGE_H,
+            rgba: buf,
+        });
+    }
+    if let Some(c) = cache.as_ref() {
+        blit_rgba_premul(canvas, (cw, csize.1 as usize), &c.rgba, (c.w, c.h), (0, 0));
+    }
+}
+
 pub struct SlotRenderCtx<'a> {
     pub win_size: (i32, i32),
     pub win_pos: (i32, i32),
@@ -171,6 +225,7 @@ pub fn render_companion_frame(
     canvas_rgba: &mut [u8],
     sprite_rgba: &[u8],
     mask: &mut GdiTextMask,
+    cached_badge: &mut Option<CachedBadge>,
     ctx: &SlotRenderCtx<'_>,
 ) {
     let (ww, wh) = ctx.win_size;
@@ -200,7 +255,15 @@ pub fn render_companion_frame(
     );
 
     if !ctx.badge_label.is_empty() {
-        draw_badge_pill(canvas_rgba, (cw as u32, ch as u32), mask, ctx.font_badge, ctx.badge_label, ctx.swarm_status);
+        draw_cached_badge_pill(
+            canvas_rgba,
+            (cw as u32, ch as u32),
+            mask,
+            ctx.font_badge,
+            ctx.badge_label,
+            ctx.swarm_status,
+            cached_badge,
+        );
     }
 
     for &(hx, hy, rem) in ctx.hearts {
@@ -223,29 +286,8 @@ pub fn present_layered_slot(
     surface: &mut DibSurface,
     canvas_rgba: &[u8],
     pos: (i32, i32),
-    size: (i32, i32),
+    _size: (i32, i32),
 ) {
     surface.present_rgba(canvas_rgba);
-    let pt_dst = POINT { x: pos.0, y: pos.1 };
-    let sz = SIZE { cx: size.0, cy: size.1 };
-    let pt_src = POINT { x: 0, y: 0 };
-    let blend = BLENDFUNCTION {
-        BlendOp: AC_SRC_OVER as u8,
-        BlendFlags: 0,
-        SourceConstantAlpha: 255,
-        AlphaFormat: AC_SRC_ALPHA as u8,
-    };
-    unsafe {
-        UpdateLayeredWindow(
-            hwnd,
-            std::ptr::null_mut(),
-            &pt_dst,
-            &sz,
-            surface.hdc,
-            &pt_src,
-            0 as COLORREF,
-            &blend,
-            ULW_ALPHA,
-        );
-    }
+    present_layered_surface(hwnd, surface, POINT { x: pos.0, y: pos.1 });
 }

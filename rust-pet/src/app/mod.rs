@@ -33,6 +33,7 @@ pub(crate) fn list_all_cached_models(cache_root: &Path) -> Vec<String> {
 use crate::bridges::agy_stream::AgyStreamEvent;
 use crate::bridges::ipc::{IpcEvent, LocalIpcHandle};
 use crate::bridges::mcp_server::{McpPetCommand, McpServerHandle};
+use crate::bridges::pet_chat::PetChatEvent;
 use crate::core::assistant::AssistantStore;
 use crate::core::i18n::I18nStore;
 use crate::core::settings::{PetSettings, SnapshotMetrics};
@@ -66,6 +67,8 @@ pub(crate) struct AppState {
     pub(crate) agy_tx: mpsc::Sender<AgyStreamEvent>,
     pub(crate) agy_rx: mpsc::Receiver<AgyStreamEvent>,
     pub(crate) agy_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) pet_chat_tx: mpsc::Sender<PetChatEvent>,
+    pub(crate) pet_chat_rx: mpsc::Receiver<PetChatEvent>,
     pub(crate) approval_card: ApprovalCardWindow,
     pub(crate) companions: CompanionManager,
     pub(crate) tray_menu: TrayMenuWindow,
@@ -75,8 +78,8 @@ pub(crate) struct AppState {
     pub(crate) tray_nid: NOTIFYICONDATAW,
     pub(crate) tray_hicon: HICON,
     pub(crate) msg_taskbar_created: u32,
-    pub(crate) last_tray_icon_key: (String, bool),
     pub(crate) last_tray_tip: String,
+    pub(crate) last_mcp_status_fp: u64,
     pub(crate) catalog_entries: Vec<CatalogVariant>,
     pub(crate) profile_list: Vec<(String, String)>,
     pub(crate) all_models: Vec<String>,

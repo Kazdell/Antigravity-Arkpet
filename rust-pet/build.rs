@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -38,4 +38,61 @@ fn main() {
     }
     build.file(native_dir.join("spine38_native.c"));
     build.compile("spine38_native");
+
+    embed_windows_icon(&manifest_dir);
+}
+
+fn embed_windows_icon(manifest_dir: &Path) {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let assets_dir = manifest_dir.join("assets");
+    let rc_path = assets_dir.join("app.rc");
+    let ico_path = assets_dir.join("app.ico");
+    println!("cargo:rerun-if-changed={}", rc_path.display());
+    println!("cargo:rerun-if-changed={}", ico_path.display());
+    if !rc_path.is_file() || !ico_path.is_file() {
+        return;
+    }
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_env == "msvc" {
+        let res_path = out_dir.join("app.res");
+        let ok = std::process::Command::new("rc")
+            .args(["/nologo", "/fo"])
+            .arg(&res_path)
+            .arg(&rc_path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            println!("cargo:rustc-link-arg-bin=rust-pet={}", res_path.display());
+        }
+        return;
+    }
+    let obj_path = out_dir.join("app_res.o");
+    let windres_ok = std::process::Command::new("windres")
+        .arg("-I")
+        .arg(&assets_dir)
+        .args(["-i"])
+        .arg(&rc_path)
+        .args(["-O", "coff", "-o"])
+        .arg(&obj_path)
+        .status()
+        .is_ok_and(|s| s.success());
+    if windres_ok {
+        println!("cargo:rustc-link-arg-bin=rust-pet={}", obj_path.display());
+        return;
+    }
+    let res_path = out_dir.join("app.res");
+    let llvm_rc_ok = std::process::Command::new("llvm-rc")
+        .arg("/I")
+        .arg(&assets_dir)
+        .arg("/FO")
+        .arg(&res_path)
+        .arg(&rc_path)
+        .status()
+        .is_ok_and(|s| s.success());
+    if llvm_rc_ok {
+        println!("cargo:rustc-link-arg-bin=rust-pet={}", res_path.display());
+    }
 }

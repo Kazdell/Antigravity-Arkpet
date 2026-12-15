@@ -8,6 +8,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, ShowWindow, SW_H
 use crate::app::{list_all_cached_models, AppState, HOTKEY_ID_QUICK_CHAT, WM_AGY_EVENT};
 use crate::bridges::ipc::IpcEvent;
 use crate::bridges::mcp_server::McpPetCommand;
+use crate::bridges::pet_chat::{spawn_pet_chat, PetChatEvent, PetChatRequest};
 use crate::core::settings::{
     is_windows_startup_pointing_here, load_settings, parse_snapshot_value_merged,
     patch_settings_atomic, set_windows_startup, PetSettings, SnapshotMetrics,
@@ -18,7 +19,7 @@ use crate::platform::sys::{
     register_global_hotkey, unregister_global_hotkey, wake_or_focus_antigravity,
 };
 use crate::ui::approval::ApprovalDecision;
-use crate::ui::quick_chat::{spawn_agy_stream, AgyStreamEvent, QuickChatAction};
+use crate::ui::quick_chat::{spawn_agy_stream, AgyStreamEvent, ChatTargetMode, QuickChatAction};
 use crate::ui::studio::StudioAction;
 use crate::ui::tray_menu::TrayAction;
 
@@ -56,6 +57,19 @@ impl AppState {
         }
         let val = serde_json::to_value(&self.settings.favorite_pets).unwrap_or(Value::Array(vec![]));
         self.patch_setting("favoritePets", val);
+    }
+
+    fn toggle_current_favorite(&mut self) {
+        let canonical_id = self
+            .find_catalog_entry(&self.settings.pet_id)
+            .map(|v| v.id.clone())
+            .unwrap_or_else(|| self.settings.pet_id.clone());
+        let target = if self.settings.favorite_pets.iter().any(|x| x == &self.settings.pet_id) {
+            self.settings.pet_id.clone()
+        } else {
+            canonical_id
+        };
+        self.toggle_favorite(target);
     }
 
     pub(crate) fn apply_snapshot_result(&mut self, metrics: SnapshotMetrics, merged_st: PetSettings) {
@@ -161,6 +175,7 @@ impl AppState {
     }
 
     pub(crate) fn open_quick_chat(&mut self, prefill: Option<&str>) {
+        self.drain_quick_chat_and_agy();
         if prefill.is_none() && self.quick_chat.is_visible() {
             self.quick_chat.close();
             return;
@@ -173,22 +188,6 @@ impl AppState {
             &self.settings,
             prefill,
         );
-    }
-
-    pub(crate) fn ask_clipboard(&mut self) {
-        if let Some(clip) = read_clipboard_text() {
-            let clean = clip.trim();
-            if !clean.is_empty() {
-                let preview: String = clean.chars().take(1200).collect();
-                let prefill = format!("Hãy xem giúp đoạn này từ Clipboard:\n{preview}\n");
-                self.open_quick_chat(Some(&prefill));
-                return;
-            }
-        }
-        self.local_bubble = Some((
-            "Clipboard đang trống!".into(),
-            Instant::now() + std::time::Duration::from_secs_f32(2.6),
-        ));
     }
 
     pub(crate) fn toggle_focus_timer(&mut self, mins: u64) {
@@ -313,28 +312,113 @@ impl AppState {
             .push_message("assistant", &format!("\nNhắc nhở đang chờ:\n{}", lines.join("\n")));
     }
 
-    pub(crate) fn drain_quick_chat_and_agy(&mut self) {
-        for act in self.quick_chat.poll_actions() {
-            self.handle_quick_chat_action(act);
-        }
-        while let Ok(ev) = self.agy_rx.try_recv() {
-            match ev {
-                AgyStreamEvent::Chunk(txt) => self.quick_chat.push_message("assistant", &txt),
-                AgyStreamEvent::Tool(name) => self.quick_chat.set_busy(true, &format!("Tool: {name}")),
-                AgyStreamEvent::Status(st) => self.quick_chat.set_busy(true, &st),
-                AgyStreamEvent::Done(ok, msg) => {
-                    self.agy_cancel = None;
-                    self.quick_chat.set_busy(false, if ok { "Sẵn sàng" } else { &msg });
-                    if !ok && !msg.trim().is_empty() {
-                        self.quick_chat.push_message("assistant", &format!("\n{msg}"));
-                    }
+    fn handle_agy_stream_event(&mut self, ev: AgyStreamEvent) {
+        match ev {
+            AgyStreamEvent::Chunk(txt) => self.quick_chat.push_agy_message("assistant", &txt),
+            AgyStreamEvent::Tool(name) => self.quick_chat.set_busy(true, &format!("Tool: {name}")),
+            AgyStreamEvent::Status(st) => self.quick_chat.set_busy(true, &st),
+            AgyStreamEvent::Done(ok, msg) => {
+                self.agy_cancel = None;
+                self.quick_chat.set_busy(false, if ok { "Sẵn sàng" } else { &msg });
+                if !ok && !msg.trim().is_empty() {
+                    self.quick_chat.push_agy_message("assistant", &format!("\n{msg}"));
                 }
             }
         }
     }
 
+    fn handle_pet_chat_event(&mut self, ev: PetChatEvent) {
+        match ev {
+            PetChatEvent::Done { text, model_label } => {
+                self.quick_chat.finish_pet_reply(&text, true);
+                self.quick_chat
+                    .set_busy(false, &format!("Pet Chat ({model_label}) · WinHTTP"));
+                let preview: String = text.chars().take(90).collect();
+                let bubble = if text.chars().count() > 90 { format!("{preview}...") } else { preview };
+                self.local_bubble = Some((bubble, Instant::now() + std::time::Duration::from_secs_f32(4.5)));
+            }
+            PetChatEvent::Error(err) => {
+                self.quick_chat.finish_pet_reply(&err, false);
+                let short: String = err.chars().take(70).collect();
+                self.local_bubble = Some((
+                    format!("Pet Chat lỗi: {short}"),
+                    Instant::now() + std::time::Duration::from_secs_f32(4.5),
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn drain_quick_chat_and_agy(&mut self) {
+        for act in self.quick_chat.poll_actions() {
+            self.handle_quick_chat_action(act);
+        }
+        while let Ok(ev) = self.agy_rx.try_recv() {
+            self.handle_agy_stream_event(ev);
+        }
+        while let Ok(ev) = self.pet_chat_rx.try_recv() {
+            self.handle_pet_chat_event(ev);
+        }
+    }
+
+    fn send_pet_chat_prompt(&mut self, prompt: String) {
+        let pet_name = if !self.metrics.pet_display_name.trim().is_empty() {
+            self.metrics.pet_display_name.clone()
+        } else if let Some(entry) = self.find_catalog_entry(&self.settings.pet_id) {
+            entry.name.clone()
+        } else {
+            self.settings
+                .pet_id
+                .strip_prefix("ark:")
+                .unwrap_or(&self.settings.pet_id)
+                .to_string()
+        };
+        let pinned_notes: Vec<String> = self
+            .assistant
+            .list_notes(12)
+            .into_iter()
+            .filter(|v| v.get("pinned").and_then(|b| b.as_bool()).unwrap_or(false))
+            .filter_map(|v| v.get("text").and_then(|s| s.as_str()).map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let history = self.quick_chat.pet_history_turns();
+        match spawn_pet_chat(
+            PetChatRequest {
+                rt_dir: self.rt_dir.clone(),
+                pet_name,
+                pinned_notes,
+                history,
+                prompt,
+            },
+            self.pet_chat_tx.clone(),
+            self.hwnd as isize,
+            WM_AGY_EVENT,
+        ) {
+            Ok(model_label) => self.quick_chat.begin_pet_reply(&model_label),
+            Err(msg) => self.quick_chat.finish_pet_reply(&msg, false),
+        }
+    }
+
     fn handle_quick_chat_action(&mut self, act: QuickChatAction) {
         match act {
+            QuickChatAction::SendPrompt {
+                mode: ChatTargetMode::PetChat,
+                prompt,
+            } => self.send_pet_chat_prompt(prompt),
+            QuickChatAction::SendPrompt {
+                mode: ChatTargetMode::AntigravityCode,
+                prompt,
+            } => {
+                self.handle_quick_chat_action(QuickChatAction::SendToAgy {
+                    prompt,
+                    conversation_id: String::new(),
+                });
+            }
+            QuickChatAction::SendPrompt {
+                mode: ChatTargetMode::GeminiApp,
+                prompt,
+            } => {
+                self.handle_quick_chat_action(QuickChatAction::HandoffGemini { prompt });
+            }
             QuickChatAction::SendToAgy { prompt, conversation_id } => {
                 if self.settings.wake_antigravity_on_chat && !self.antigravity_open {
                     let _ = wake_or_focus_antigravity();
@@ -370,6 +454,27 @@ impl AppState {
                 );
             }
             QuickChatAction::LocalCommand { raw } => self.handle_local_chat_command(&raw),
+            QuickChatAction::SaveLastNote(text) => {
+                let clean = text.trim();
+                if clean.is_empty() {
+                    self.quick_chat
+                        .set_busy(false, "Chưa có nội dung để lưu ghi chú.");
+                    return;
+                }
+                match self.assistant.add_note(clean) {
+                    Ok(_) => {
+                        self.quick_chat.set_busy(false, "✓ Đã lưu vào Ghi chú");
+                        self.local_bubble = Some((
+                            "Đã lưu ghi chú từ Quick Chat!".into(),
+                            Instant::now() + std::time::Duration::from_secs_f32(3.0),
+                        ));
+                    }
+                    Err(e) => {
+                        self.quick_chat
+                            .set_busy(false, &format!("Lỗi lưu ghi chú: {e}"));
+                    }
+                }
+            }
             QuickChatAction::PickAttachment => {
                 let Some(clip) = read_clipboard_text() else {
                     return;
@@ -383,6 +488,22 @@ impl AppState {
                 } else {
                     self.quick_chat.push_message("user", &format!("[Clipboard] {clean}"));
                 }
+            }
+            QuickChatAction::Moved { x, y } => {
+                self.settings.quick_chat_x = Some(x);
+                self.settings.quick_chat_y = Some(y);
+                let mut patch = Map::new();
+                patch.insert("quickChatX".into(), Value::from(x));
+                patch.insert("quickChatY".into(), Value::from(y));
+                patch_settings_atomic(&self.rt_dir, patch);
+            }
+            QuickChatAction::ResetPosition => {
+                self.settings.quick_chat_x = None;
+                self.settings.quick_chat_y = None;
+                let mut patch = Map::new();
+                patch.insert("quickChatX".into(), Value::Null);
+                patch.insert("quickChatY".into(), Value::Null);
+                patch_settings_atomic(&self.rt_dir, patch);
             }
             QuickChatAction::Closed => {}
         }
@@ -400,8 +521,68 @@ impl AppState {
                     self.approval_card.enqueue_ipc_request(payload, reply_tx);
                 }
                 IpcEvent::Command { cmd, args } => self.handle_ipc_command(&cmd, &args),
+                IpcEvent::BridgeQuery {
+                    cmd,
+                    args,
+                    reply_tx,
+                } => self.handle_ipc_bridge_query(&cmd, &args, reply_tx),
             }
         }
+    }
+
+    fn handle_ipc_bridge_query(
+        &mut self,
+        cmd: &str,
+        args: &Value,
+        reply_tx: std::sync::mpsc::Sender<Value>,
+    ) {
+        let resp = match cmd {
+            "bridge_list" => {
+                let to = args.get("to").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+                let status = args
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(20);
+                let tasks = self.assistant.list_bridge_tasks(to, status, limit);
+                serde_json::json!({ "ok": true, "tasks": tasks })
+            }
+            "bridge_send" => {
+                let to = args
+                    .get("to")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("gemini_web");
+                let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                let conv_id = args
+                    .get("convId")
+                    .or_else(|| args.get("conv_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+                match self
+                    .assistant
+                    .create_bridge_task("antigravity", to, title, body, cwd, conv_id)
+                {
+                    Ok(task) => {
+                        self.local_bubble = Some((
+                            format!("Bridge -> {to}: {}", task.title),
+                            Instant::now() + std::time::Duration::from_secs_f32(4.2),
+                        ));
+                        serde_json::json!({ "ok": true, "task": task })
+                    }
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                }
+            }
+            _ => serde_json::json!({ "ok": false, "error": format!("Unknown bridge command: {cmd}") }),
+        };
+        let _ = reply_tx.send(resp);
     }
 
     fn apply_hook_event(&mut self, v: &Value) {
@@ -441,6 +622,26 @@ impl AppState {
         }
     }
 
+    fn handle_mcp_switch_pet(&mut self, pet_id: &str, mode: &str) {
+        let q = pet_id.trim();
+        let q_lc = q.to_ascii_lowercase();
+        let matched = self.catalog_entries.iter().find(|v| v.id.eq_ignore_ascii_case(q))
+            .or_else(|| self.catalog_entries.iter().find(|v| v.name.eq_ignore_ascii_case(q)))
+            .or_else(|| self.catalog_entries.iter().find(|v| {
+                v.id.to_ascii_lowercase().contains(&q_lc)
+                    || v.name.to_ascii_lowercase().contains(&q_lc)
+            }));
+        let (resolved_id, resolved_name) = match matched {
+            Some(v) => (v.id.clone(), self.resolve_pet_display(&v.id)),
+            None => (q.to_string(), self.resolve_pet_display(q)),
+        };
+        if mode == "companion" {
+            self.add_companion_pet(Some(resolved_id));
+        } else {
+            self.switch_pet_by_id(&resolved_id, &resolved_name, true);
+        }
+    }
+
     pub(crate) fn drain_mcp_commands(&mut self) {
         while let Ok(cmd) = self.mcp_rx.try_recv() {
             match cmd {
@@ -460,23 +661,12 @@ impl AppState {
                     }
                 }
                 McpPetCommand::SwitchPet { pet_id, mode } => {
-                    let q = pet_id.trim();
-                    let q_lc = q.to_ascii_lowercase();
-                    let matched = self.catalog_entries.iter().find(|v| v.id.eq_ignore_ascii_case(q))
-                        .or_else(|| self.catalog_entries.iter().find(|v| v.name.eq_ignore_ascii_case(q)))
-                        .or_else(|| self.catalog_entries.iter().find(|v| {
-                            v.id.to_ascii_lowercase().contains(&q_lc)
-                                || v.name.to_ascii_lowercase().contains(&q_lc)
-                        }));
-                    let (resolved_id, resolved_name) = match matched {
-                        Some(v) => (v.id.clone(), v.name.clone()),
-                        None => (q.to_string(), q.to_string()),
-                    };
-                    if mode == "companion" {
-                        self.add_companion_pet(Some(resolved_id));
-                    } else {
-                        self.switch_pet_by_id(&resolved_id, &resolved_name, true);
-                    }
+                    self.handle_mcp_switch_pet(&pet_id, &mode);
+                }
+                McpPetCommand::RequestApproval { payload, reply_tx } => {
+                    self.approval_card.enqueue_ipc_request(payload, reply_tx);
+                    self.phys.oneshot_clip = Some("work");
+                    self.phys.oneshot_timer = 1.6;
                 }
             }
         }
@@ -502,7 +692,6 @@ impl AppState {
             TrayAction::ToggleVisible => self.toggle_visibility_state(),
             TrayAction::OpenStudio => self.open_native_studio(),
             TrayAction::QuickChat => self.open_quick_chat(None),
-            TrayAction::AskClipboard => self.ask_clipboard(),
             TrayAction::ToggleFocusTimer => self.toggle_focus_timer(25),
             TrayAction::OpenIde => {
                 let _ = wake_or_focus_antigravity();
@@ -512,9 +701,14 @@ impl AppState {
                     let _ = open_or_focus_gemini_app();
                 });
             }
+            TrayAction::ToggleCurrentFavorite => self.toggle_current_favorite(),
             TrayAction::RandomModel => self.switch_random_model(),
             TrayAction::SelectPet(pid, lbl) => self.switch_pet_by_id(&pid, &lbl, true),
             TrayAction::AddRandomCompanion => self.add_companion_pet(None),
+            TrayAction::GatherCompanions => {
+                self.companions.gather_near(self.phys.x, self.phys.y, &self.scr);
+            }
+            TrayAction::ShuffleSwarmModels => self.shuffle_swarm_and_save(),
             TrayAction::ClearCompanions => self.clear_companion_pets(),
             TrayAction::RemoveCompanion(pid) => self.remove_companion_pet(&pid),
             TrayAction::ToggleRoam => {
@@ -574,6 +768,19 @@ impl AppState {
         }
     }
 
+    fn shuffle_swarm_and_save(&mut self) {
+        let main_pid = self.settings.pet_id.clone();
+        if self.companions.shuffle_swarm_models(
+            &self.catalog_entries,
+            &main_pid,
+            &mut self.settings,
+        ) {
+            let val = serde_json::to_value(&self.settings.swarm_pet_models)
+                .unwrap_or(Value::Array(vec![]));
+            self.patch_setting("swarmPetModels", val);
+        }
+    }
+
     pub(crate) fn drain_studio_ui_actions(&mut self) {
         let mut any = false;
         while let Ok(act) = self.studio_ui_rx.try_recv() {
@@ -582,6 +789,10 @@ impl AppState {
                 StudioAction::SelectPet(pid, name) => self.switch_pet_by_id(&pid, &name, true),
                 StudioAction::ToggleFavorite(pid) => self.toggle_favorite(pid),
                 StudioAction::AddCompanion(opt) => self.add_companion_pet(opt),
+                StudioAction::GatherCompanions => {
+                    self.companions.gather_near(self.phys.x, self.phys.y, &self.scr);
+                }
+                StudioAction::ShuffleSwarmModels => self.shuffle_swarm_and_save(),
                 StudioAction::RemoveCompanion(pid) => self.remove_companion_pet(&pid),
                 StudioAction::ClearCompanions => self.clear_companion_pets(),
                 StudioAction::ToggleVisible => self.toggle_visibility_state(),
@@ -602,6 +813,7 @@ impl AppState {
                         &self.catalog_entries,
                         &self.settings.language,
                     );
+                    self.quick_chat.sync_snapshot(&self.metrics, &self.settings, &self.settings.language);
                 }
                 StudioAction::SetWindowsStartup(en) => set_windows_startup(en),
                 StudioAction::CatalogReloaded => {
@@ -622,7 +834,8 @@ impl AppState {
 
     pub(crate) fn poll_approval_and_chat(&mut self) {
         let now = Instant::now();
-        if now.duration_since(self.last_card_check).as_secs_f32() < 0.1 {
+        let interval = if self.approval_card.is_open() { 0.1 } else { 0.35 };
+        if now.duration_since(self.last_card_check).as_secs_f32() < interval {
             return;
         }
         self.last_card_check = now;

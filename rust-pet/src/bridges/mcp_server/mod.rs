@@ -4,145 +4,61 @@
 //! - Host header validation, strict CORS Origin allowlist, 256 KB pre/post-gzip body cap.
 //! - Full OAuth 2.1 + PKCE S256 (RFC 9728, RFC 8414, RFC 7591) + 9 safe assistant tools.
 
+mod bridge_tools;
+mod http_router;
 mod oauth;
+mod rate_limit;
+mod sse;
 mod tools;
 mod tunnels;
+mod workspace_tools;
 
+pub(super) use http_router::{extract_hostname, read_bounded_body_from_reader};
+#[cfg(test)]
+use http_router::{handle_post_mcp_body, is_valid_mcp_host, resolve_allowed_origin, MAX_BODY_BYTES};
+use http_router::{get_header, handle_http_request, is_valid_cf_host, public_origin, send_json, send_oauth_redirect, send_response};
 #[cfg(test)]
 use oauth::{is_allowed_oauth_redirect_uri, pkce_s256};
-pub use tools::{mcp_tools_schema, McpPetCommand};
+use rate_limit::{ToolRateLimiter, MAX_CMDS_PER_CHAT_PER_MIN, MAX_CONCURRENT_CHATS, MAX_GLOBAL_CMDS_PER_MIN};
+pub use tools::{mcp_tools_schema_ref, McpPetCommand};
 
-use std::collections::HashMap;
-use std::io::Read;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use flate2::read::GzDecoder;
 use serde_json::{json, Value};
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use tiny_http::{Request, Server};
 
-use crate::core::assistant::{now_epoch_f64, random_urlsafe_token, AssistantStore, DEFAULT_MCP_PORT};
-
-use oauth::{
-    encode_query_params, handle_oauth_auth_server_metadata, handle_oauth_authorize_get,
-    handle_oauth_authorize_post, handle_oauth_protected_resource, handle_oauth_register_post,
-    handle_oauth_token_post,
+use crate::core::assistant::{
+    format_epoch_hm_dm, now_epoch_f64, random_urlsafe_token, AssistantStore, DEFAULT_MCP_PORT,
 };
+
+use oauth::parse_query_params;
+#[cfg(test)]
 use tools::handle_jsonrpc;
 use tunnels::PublicTunnelManager;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
-pub const MAX_BODY_BYTES: usize = 262_144; // 256 KB
 const OAUTH_CSRF_TTL_SEC: f64 = 600.0;
-const WORKER_POOL_SIZE: usize = 6;
+const WORKER_POOL_SIZE: usize = 32;
 
 pub(crate) fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-// ---------- Security & Validation Helpers ----------
+// ---------- Core Server State ----------
 
-fn is_valid_label(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolActivityEntry {
+    pub ts: String,
+    pub tool: String,
+    pub target: String,
+    pub verdict: String,
 }
-
-fn is_valid_ts_host(hostname: &str) -> bool {
-    let Some(prefix) = hostname.strip_suffix(".ts.net") else { return false; };
-    if prefix.is_empty() { return false; }
-    let labels: Vec<&str> = prefix.split('.').collect();
-    labels.len() >= 2 && labels.iter().all(|l| is_valid_label(l))
-}
-
-pub(super) fn is_valid_cf_host(hostname: &str) -> bool {
-    hostname.strip_suffix(".trycloudflare.com").is_some_and(is_valid_label)
-}
-
-pub fn extract_hostname(host_header: &str) -> String {
-    let h = host_header.trim().to_ascii_lowercase();
-    if h.starts_with('[') {
-        if let Some(end) = h.find(']') { return h[..=end].to_string(); }
-    }
-    if let Some((hostname, port)) = h.rsplit_once(':') {
-        if port.bytes().all(|b| b.is_ascii_digit()) { return hostname.to_string(); }
-    }
-    h
-}
-
-fn split_host_and_validate_port(host: &str) -> Option<&str> {
-    if host.starts_with('[') {
-        let end = host.find(']')?;
-        let after = &host[end + 1..];
-        if !after.is_empty() {
-            let port = after.strip_prefix(':')?;
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) { return None; }
-        }
-        return Some(&host[..=end]);
-    }
-    if let Some((h, port)) = host.rsplit_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) { return None; }
-        return Some(h);
-    }
-    Some(host)
-}
-
-pub fn is_valid_mcp_host(host_header: &str, allow_tunnel: bool, extra_hosts: &[String]) -> bool {
-    let host = host_header.trim().to_ascii_lowercase();
-    if host.is_empty() { return false; }
-    let Some(hostname) = split_host_and_validate_port(&host) else { return false; };
-    if matches!(hostname, "127.0.0.1" | "localhost" | "[::1]") { return true; }
-    if extra_hosts.iter().any(|eh| !eh.is_empty() && hostname == eh.trim().to_ascii_lowercase()) {
-        return true;
-    }
-    allow_tunnel && (is_valid_cf_host(hostname) || is_valid_ts_host(hostname))
-}
-
-fn is_allowed_http_origin(lower: &str) -> bool {
-    let Some(rest) = lower.strip_prefix("http://").filter(|r| !r.contains('/') && !r.contains('@')) else {
-        return false;
-    };
-    matches!(extract_hostname(rest).as_str(), "127.0.0.1" | "localhost" | "[::1]")
-}
-
-pub fn resolve_allowed_origin(origin_header: &str, extra_origins: &[String]) -> Option<String> {
-    let origin = origin_header.trim();
-    if origin.is_empty() { return None; }
-    let lower = origin.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "https://gemini.google.com"
-            | "https://aistudio.google.com"
-            | "https://claude.ai"
-            | "https://chatgpt.com"
-            | "https://chat.openai.com"
-    ) || is_allowed_http_origin(&lower)
-    {
-        return Some(origin.to_string());
-    }
-    extra_origins.iter().any(|eo| !eo.is_empty() && lower == eo.trim().to_ascii_lowercase())
-        .then(|| origin.to_string())
-}
-
-pub fn read_bounded_body_from_reader<R: Read>(
-    reader: R, content_encoding: &str,
-) -> Result<Vec<u8>, (u16, &'static str)> {
-    let mut raw = Vec::new();
-    reader.take((MAX_BODY_BYTES + 1) as u64).read_to_end(&mut raw)
-        .map_err(|_| (400, "Failed to read request body"))?;
-    if raw.len() > MAX_BODY_BYTES { return Err((413, "Payload too large")); }
-
-    if content_encoding.trim().eq_ignore_ascii_case("gzip") {
-        let mut out = Vec::new();
-        GzDecoder::new(&raw[..]).take((MAX_BODY_BYTES + 1) as u64).read_to_end(&mut out)
-            .map_err(|_| (400, "Invalid gzip body"))?;
-        if out.len() > MAX_BODY_BYTES { return Err((413, "Decompressed payload too large")); }
-        return Ok(out);
-    }
-    Ok(raw)
-}
-
-// ---------- Core Server State & HTTP Helpers ----------
 
 pub(super) struct McpState {
     pub(super) store: Arc<AssistantStore>,
@@ -150,9 +66,24 @@ pub(super) struct McpState {
     pub(super) pet_status: Mutex<Value>,
     tunnel: PublicTunnelManager,
     csrf_nonces: Mutex<HashMap<String, f64>>,
+    active_sessions: Mutex<HashMap<String, f64>>,
+    auth_fail_state: Mutex<(u32, f64)>,
+    register_timestamps: Mutex<VecDeque<f64>>,
+    authorize_timestamps: Mutex<VecDeque<f64>>,
+    token_timestamps: Mutex<VecDeque<f64>>,
+    tool_rate_limiter: Mutex<ToolRateLimiter>,
+    sse_streams: AtomicUsize,
+    sse_wake_lock: Mutex<()>,
+    sse_wake_cv: Condvar,
+    access_logs: Mutex<VecDeque<String>>,
+    tool_logs: Mutex<VecDeque<ToolActivityEntry>>,
     bound_port: AtomicU16,
     running: AtomicBool,
+    pub(super) status_seq: Arc<AtomicU64>,
     pub(super) call_count: AtomicU64,
+    pub(super) agy_ask_inflight: AtomicUsize,
+    pub(super) ws_cmd_inflight: AtomicUsize,
+    pub(super) ws_search_inflight: AtomicUsize,
     pub(super) last_tool_name: Mutex<String>,
     pub(super) last_call_at: Mutex<f64>,
     server_ref: Mutex<Option<Arc<Server>>>,
@@ -175,7 +106,20 @@ impl McpState {
         lock_mutex(&self.csrf_nonces).remove(nonce.trim()).is_some_and(|exp| exp > now)
     }
 
-    fn verify_request_token(&self, req: &Request) -> bool {
+    fn extract_query_key(query_str: &str) -> Option<String> {
+        if query_str.is_empty() {
+            return None;
+        }
+        parse_query_params(query_str)
+            .remove("key")
+            .filter(|k| !k.trim().is_empty())
+    }
+
+    pub(super) fn bump_status_seq(&self) {
+        self.status_seq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn verify_request_token(&self, req: &Request, query_str: &str) -> Option<Vec<String>> {
         let mut cand = String::new();
         for h in req.headers() {
             if h.field.equiv("Authorization") {
@@ -188,189 +132,106 @@ impl McpState {
                 cand = h.value.as_str().trim().to_string();
             }
         }
-        !cand.is_empty() && self.store.verify_bearer_token(&cand).is_some()
+        if !cand.is_empty() {
+            if let Some(scopes) = self.store.verify_bearer_token(&cand) {
+                return Some(scopes);
+            }
+        }
+        if let Some(k) = Self::extract_query_key(query_str) {
+            if self.store.verify_url_key(&k) {
+                return Some(vec!["pet:read".into(), "pet:write".into()]);
+            }
+        }
+        None
     }
-}
 
-pub(super) fn get_header(req: &Request, name: &str) -> String {
-    req.headers().iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str().to_string())
-        .unwrap_or_default()
-}
-
-pub(super) fn public_origin(req: &Request, bound_port: u16) -> String {
-    let mut host_hdr = get_header(req, "Host").trim().to_string();
-    let hostname = extract_hostname(&host_hdr);
-    let xf_proto = get_header(req, "X-Forwarded-Proto")
-        .split(',').next().unwrap_or("").trim().to_ascii_lowercase();
-    let scheme = if xf_proto == "http" || xf_proto == "https" { xf_proto }
-        else if hostname.ends_with(".ts.net") || hostname.ends_with(".trycloudflare.com") { "https".into() }
-        else { "http".into() };
-    if !host_hdr.is_empty() {
-        if scheme == "https" && host_hdr.ends_with(":443") { host_hdr.truncate(host_hdr.len() - 4); }
-        format!("{}://{}", scheme, host_hdr)
-    } else {
-        format!("http://127.0.0.1:{}", bound_port)
+    pub(super) fn record_access_log(&self, method: &str, raw_url: &str, status: u16) {
+        let masked = match raw_url.split_once('?') {
+            Some((path, qs)) => {
+                let masked_qs: Vec<String> = qs
+                    .split('&')
+                    .map(|part| {
+                        if part.starts_with("key=") {
+                            "key=***".to_string()
+                        } else {
+                            part.to_string()
+                        }
+                    })
+                    .collect();
+                format!("{}?{}", path, masked_qs.join("&"))
+            }
+            None => raw_url.to_string(),
+        };
+        let ts = format_epoch_hm_dm(now_epoch_f64());
+        let line = format!("[{}] {} {} -> {}", ts, method, masked, status);
+        let mut g = lock_mutex(&self.access_logs);
+        if g.len() >= 40 {
+            g.pop_front();
+        }
+        g.push_back(line);
+        self.bump_status_seq();
     }
-}
 
-pub(super) fn send_response(
-    req: Request, status: u16, body: Vec<u8>, ctype: &str,
-    origin_hdr: &str, extra_origins: &[String], extra_headers: &[(&str, &str)],
-) {
-    let payload = if *req.method() == Method::Head { Vec::new() } else { body };
-    let mut resp = Response::from_data(payload).with_status_code(StatusCode(status));
-    let mut add_hdr = |k: &str, v: &str| {
-        if let Ok(h) = Header::from_bytes(k, v) { resp.add_header(h); }
-    };
-    add_hdr("Content-Type", ctype);
-    add_hdr("Cache-Control", "no-store");
-    add_hdr("X-Content-Type-Options", "nosniff");
-    if let Some(allowed) = resolve_allowed_origin(origin_hdr, extra_origins) {
-        add_hdr("Access-Control-Allow-Origin", &allowed);
-        add_hdr("Vary", "Origin");
-    }
-    add_hdr("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS");
-    add_hdr("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-API-Key");
-    add_hdr("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id");
-    for (k, v) in extra_headers { add_hdr(k, v); }
-    let _ = req.respond(resp);
-}
-
-pub(super) fn send_json(
-    req: Request, status: u16, val: &Value,
-    origin_hdr: &str, extra_origins: &[String], extra_headers: &[(&str, &str)],
-) {
-    let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
-    send_response(req, status, bytes, "application/json; charset=utf-8", origin_hdr, extra_origins, extra_headers);
-}
-
-fn send_err(req: Request, status: u16, msg: &str, origin_hdr: &str, extra_origins: &[String]) {
-    send_json(req, status, &json!({ "error": msg }), origin_hdr, extra_origins, &[]);
-}
-
-fn send_unauthorized(req: Request, bound_port: u16, origin_hdr: &str, extra_origins: &[String]) {
-    let www_auth = format!(
-        "Bearer realm=\"antigravity-pet\", resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
-        public_origin(&req, bound_port)
-    );
-    let body = json!({ "error": "invalid_token", "error_description": "OAuth Bearer token required" });
-    send_json(req, 401, &body, origin_hdr, extra_origins, &[("WWW-Authenticate", &www_auth)]);
-}
-
-pub(super) fn send_oauth_redirect(
-    req: Request, redirect_uri: &str, params: &[(&str, &str)], origin_hdr: &str, extra_origins: &[String],
-) {
-    let sep = if redirect_uri.contains('?') { '&' } else { '?' };
-    let loc = format!("{}{}{}", redirect_uri, sep, encode_query_params(params));
-    send_response(req, 303, Vec::new(), "text/plain", origin_hdr, extra_origins, &[("Location", &loc)]);
-}
-
-fn extra_allowed_origins(state: &McpState) -> Vec<String> {
-    state.store.get_mcp_config().get("allowedOrigins").and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-        .unwrap_or_default()
-}
-
-fn handle_get_head(
-    req: Request, state: &McpState, port: u16, path: &str, query_str: &str,
-    origin_hdr: &str, extra_origins: &[String],
-) {
-    if path == "/" || path == "/health" {
-        send_json(req, 200, &json!({ "ok": true, "server": "antigravity-pet-assistant" }), origin_hdr, extra_origins, &[]);
-    } else if path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/") {
-        handle_oauth_protected_resource(req, port, origin_hdr, extra_origins);
-    } else if path == "/.well-known/oauth-authorization-server"
-        || path.starts_with("/.well-known/oauth-authorization-server/")
-        || path == "/.well-known/openid-configuration"
-    {
-        handle_oauth_auth_server_metadata(req, port, origin_hdr, extra_origins);
-    } else if path == "/oauth/authorize" {
-        handle_oauth_authorize_get(req, state, port, query_str, origin_hdr, extra_origins);
-    } else if path == "/mcp" {
-        if !state.verify_request_token(&req) {
-            send_unauthorized(req, port, origin_hdr, extra_origins);
+    pub(super) fn record_tool_log(&self, tool: &str, target: &str, verdict: &str) {
+        let ts = format_epoch_hm_dm(now_epoch_f64());
+        let clean_target = target.trim();
+        let truncated_target = if let Some((idx, _)) = clean_target.char_indices().nth(64) {
+            let cut = clean_target
+                .char_indices()
+                .nth(61)
+                .map(|(i, _)| i)
+                .unwrap_or(idx);
+            format!("{}...", &clean_target[..cut])
         } else {
-            send_err(req, 405, "Use POST /mcp for JSON-RPC requests", origin_hdr, extra_origins);
+            clean_target.to_string()
+        };
+        let entry = ToolActivityEntry {
+            ts,
+            tool: tool.to_string(),
+            target: truncated_target,
+            verdict: verdict.to_string(),
+        };
+        let mut g = lock_mutex(&self.tool_logs);
+        if g.len() >= 40 {
+            g.pop_front();
         }
-    } else {
-        send_err(req, 404, "Not found", origin_hdr, extra_origins);
+        g.push_back(entry);
+        self.bump_status_seq();
     }
-}
 
-fn handle_post_mcp(
-    mut req: Request, state: &McpState, port: u16, content_encoding: &str,
-    origin_hdr: &str, extra_origins: &[String],
-) {
-    if !state.verify_request_token(&req) {
-        return send_unauthorized(req, port, origin_hdr, extra_origins);
-    }
-    let session_hdr = get_header(&req, "Mcp-Session-Id");
-    let raw = match read_bounded_body_from_reader(req.as_reader(), content_encoding) {
-        Ok(b) => b,
-        Err((st, msg)) => return send_err(req, st, msg, origin_hdr, extra_origins),
-    };
-    let Ok(body) = serde_json::from_slice::<Value>(&raw) else {
-        let err = json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } });
-        return send_json(req, 400, &err, origin_hdr, extra_origins, &[]);
-    };
-    if let Some(arr) = body.as_array() {
-        let responses: Vec<Value> = arr.iter().filter(|i| i.is_object()).filter_map(|i| handle_jsonrpc(state, i)).collect();
-        if responses.is_empty() {
-            return send_response(req, 202, Vec::new(), "text/plain", origin_hdr, extra_origins, &[]);
+    #[cfg(test)]
+    pub(super) fn new_for_test(store: Arc<AssistantStore>, cmd_tx: mpsc::Sender<McpPetCommand>) -> Self {
+        let status_seq = Arc::new(AtomicU64::new(1));
+        Self {
+            tunnel: PublicTunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq)),
+            store,
+            cmd_tx,
+            pet_status: Mutex::new(json!({ "petId": "amiya" })),
+            csrf_nonces: Mutex::new(HashMap::new()),
+            active_sessions: Mutex::new(HashMap::new()),
+            auth_fail_state: Mutex::new((0, 0.0)),
+            register_timestamps: Mutex::new(VecDeque::new()),
+            authorize_timestamps: Mutex::new(VecDeque::new()),
+            token_timestamps: Mutex::new(VecDeque::new()),
+            tool_rate_limiter: Mutex::new(ToolRateLimiter::default()),
+            sse_streams: AtomicUsize::new(0),
+            sse_wake_lock: Mutex::new(()),
+            sse_wake_cv: Condvar::new(),
+            access_logs: Mutex::new(VecDeque::with_capacity(40)),
+            tool_logs: Mutex::new(VecDeque::with_capacity(40)),
+            bound_port: AtomicU16::new(DEFAULT_MCP_PORT),
+            running: AtomicBool::new(false),
+            status_seq,
+            call_count: AtomicU64::new(0),
+            agy_ask_inflight: AtomicUsize::new(0),
+            ws_cmd_inflight: AtomicUsize::new(0),
+            ws_search_inflight: AtomicUsize::new(0),
+            last_tool_name: Mutex::new(String::new()),
+            last_call_at: Mutex::new(0.0),
+            server_ref: Mutex::new(None),
+            stop_flag: AtomicBool::new(false),
+            threads: Mutex::new(Vec::new()),
         }
-        return send_json(req, 200, &Value::Array(responses), origin_hdr, extra_origins, &[]);
-    }
-    if !body.is_object() {
-        let err = json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "Invalid Request" } });
-        return send_json(req, 400, &err, origin_hdr, extra_origins, &[]);
-    }
-    let is_init = body.get("method").and_then(|v| v.as_str()) == Some("initialize");
-    let sess_id = if session_hdr.is_empty() { format!("pet_{}", random_urlsafe_token(8)) } else { session_hdr };
-    match handle_jsonrpc(state, &body) {
-        None => send_response(req, 202, Vec::new(), "text/plain", origin_hdr, extra_origins, &[]),
-        Some(resp) if is_init => send_json(req, 200, &resp, origin_hdr, extra_origins, &[("Mcp-Session-Id", &sess_id)]),
-        Some(resp) => send_json(req, 200, &resp, origin_hdr, extra_origins, &[]),
-    }
-}
-
-fn handle_http_request(req: Request, state: &McpState) {
-    let origin_hdr = get_header(&req, "Origin");
-    let host_hdr = get_header(&req, "Host");
-    let extra_origins = extra_allowed_origins(state);
-    let port = state.bound_port.load(Ordering::Relaxed);
-    let allow_tun = state.tunnel.is_any_tunnel_allowed(port);
-    let extra_hosts = state.tunnel.allowed_public_hosts(port);
-
-    if !is_valid_mcp_host(&host_hdr, allow_tun, &extra_hosts) {
-        return send_err(req, 403, "Forbidden: invalid Host header", &origin_hdr, &extra_origins);
-    }
-
-    let url = req.url().to_string();
-    let (path, query_str) = url.split_once('?').unwrap_or((&url, ""));
-
-    match req.method() {
-        Method::Options => send_response(req, 204, Vec::new(), "text/plain", &origin_hdr, &extra_origins, &[]),
-        Method::Get | Method::Head => handle_get_head(req, state, port, path, query_str, &origin_hdr, &extra_origins),
-        Method::Delete => {
-            if path == "/mcp" && !state.verify_request_token(&req) {
-                send_unauthorized(req, port, &origin_hdr, &extra_origins);
-            } else {
-                send_response(req, if path == "/mcp" { 204 } else { 404 }, Vec::new(), "text/plain", &origin_hdr, &extra_origins, &[]);
-            }
-        }
-        Method::Post => {
-            let enc = get_header(&req, "Content-Encoding");
-            match path {
-                "/oauth/register" => handle_oauth_register_post(req, state, &enc, &origin_hdr, &extra_origins),
-                "/oauth/authorize" => handle_oauth_authorize_post(req, state, port, &enc, &origin_hdr, &extra_origins),
-                "/oauth/token" => handle_oauth_token_post(req, state, &enc, &origin_hdr, &extra_origins),
-                "/mcp" => handle_post_mcp(req, state, port, &enc, &origin_hdr, &extra_origins),
-                _ => send_err(req, 404, "Not found", &origin_hdr, &extra_origins),
-            }
-        }
-        _ => send_err(req, 405, "Method not allowed", &origin_hdr, &extra_origins),
     }
 }
 
@@ -384,11 +245,28 @@ impl McpServerHandle {
     pub fn start(
         store: Arc<AssistantStore>, _rt_dir: PathBuf, cmd_tx: mpsc::Sender<McpPetCommand>, initial_pet_status: Value,
     ) -> Self {
-        let tunnel = PublicTunnelManager::new(Arc::clone(&store));
+        let status_seq = Arc::new(AtomicU64::new(1));
+        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq));
+        let persisted_sessions = store.load_mcp_sessions();
         let state = Arc::new(McpState {
             store, cmd_tx, pet_status: Mutex::new(initial_pet_status), tunnel,
-            csrf_nonces: Mutex::new(HashMap::new()), bound_port: AtomicU16::new(0),
-            running: AtomicBool::new(false), call_count: AtomicU64::new(0),
+            csrf_nonces: Mutex::new(HashMap::new()),
+            active_sessions: Mutex::new(persisted_sessions),
+            auth_fail_state: Mutex::new((0, 0.0)),
+            register_timestamps: Mutex::new(VecDeque::new()),
+            authorize_timestamps: Mutex::new(VecDeque::new()),
+            token_timestamps: Mutex::new(VecDeque::new()),
+            tool_rate_limiter: Mutex::new(ToolRateLimiter::default()),
+            sse_streams: AtomicUsize::new(0),
+            sse_wake_lock: Mutex::new(()),
+            sse_wake_cv: Condvar::new(),
+            access_logs: Mutex::new(VecDeque::with_capacity(40)),
+            tool_logs: Mutex::new(VecDeque::with_capacity(40)),
+            bound_port: AtomicU16::new(0),
+            running: AtomicBool::new(false), status_seq, call_count: AtomicU64::new(0),
+            agy_ask_inflight: AtomicUsize::new(0),
+            ws_cmd_inflight: AtomicUsize::new(0),
+            ws_search_inflight: AtomicUsize::new(0),
             last_tool_name: Mutex::new(String::new()), last_call_at: Mutex::new(0.0),
             server_ref: Mutex::new(None), stop_flag: AtomicBool::new(false), threads: Mutex::new(Vec::new()),
         });
@@ -431,7 +309,17 @@ impl McpServerHandle {
     fn spawn_listener(&self) -> bool {
         let cfg = self.state.store.get_mcp_config();
         let pref_port = cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MCP_PORT as u64) as u16;
-        let Ok(srv) = Server::http(("127.0.0.1", pref_port)).or_else(|_| Server::http(("127.0.0.1", 0))) else {
+        let mut bound = None;
+        for attempt in 0..4 {
+            if let Ok(srv) = Server::http(("127.0.0.1", pref_port)) {
+                bound = Some(srv);
+                break;
+            }
+            if attempt < 3 {
+                thread::sleep(Duration::from_millis(60));
+            }
+        }
+        let Some(srv) = bound.or_else(|| Server::http(("127.0.0.1", 0)).ok()) else {
             self.state.running.store(false, Ordering::SeqCst);
             return false;
         };
@@ -443,7 +331,7 @@ impl McpServerHandle {
         self.state.running.store(true, Ordering::SeqCst);
         *lock_mutex(&self.state.server_ref) = Some(Arc::clone(&srv_arc));
 
-        let (tx, rx) = mpsc::sync_channel::<Request>(128);
+        let (tx, rx) = mpsc::sync_channel::<Request>(512);
         let rx_arc = Arc::new(Mutex::new(rx));
         let mut handles = Vec::with_capacity(WORKER_POOL_SIZE + 1);
         for i in 0..WORKER_POOL_SIZE {
@@ -455,32 +343,65 @@ impl McpServerHandle {
             handles.push(jh);
         }
         *lock_mutex(&self.state.threads) = handles;
+        self.state.bump_status_seq();
+        self.state.tunnel.warmup(actual_port);
         true
     }
 
     pub fn set_pet_status(&self, status: Value) { *lock_mutex(&self.state.pet_status) = status; }
 
+    pub fn status_seq(&self) -> u64 { self.state.status_seq.load(Ordering::Relaxed) }
+
     pub fn start_tunnel(&self, provider: Option<&str>) -> Value {
         let port = self.state.bound_port.load(Ordering::Relaxed);
-        self.state.tunnel.start(if port > 0 { port } else { DEFAULT_MCP_PORT }, provider)
+        let res = self.state.tunnel.start(if port > 0 { port } else { DEFAULT_MCP_PORT }, provider);
+        self.state.bump_status_seq();
+        res
     }
 
     pub fn stop_tunnel(&self, provider: Option<&str>) -> Value {
         let port = self.state.bound_port.load(Ordering::Relaxed);
-        self.state.tunnel.stop(if port > 0 { port } else { DEFAULT_MCP_PORT }, provider, false)
+        let res = self.state.tunnel.stop(if port > 0 { port } else { DEFAULT_MCP_PORT }, provider, false);
+        self.state.bump_status_seq();
+        res
     }
 
     pub fn set_tunnel_provider(&self, provider: &str) {
         self.state.store.update_mcp_config(&json!({ "tunnelProvider": provider }));
+        self.state.bump_status_seq();
     }
 
     pub fn rotate_token(&self) -> String {
-        self.state.store.update_mcp_config(&json!({ "rotateToken": true }))
-            .get("token").and_then(|v| v.as_str()).unwrap_or("").to_string()
+        let tok = self.state.store.update_mcp_config(&json!({ "rotateToken": true }))
+            .get("token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        self.state.bump_status_seq();
+        tok
+    }
+
+    pub fn set_url_key_enabled(&self, enabled: bool) {
+        self.state.store.update_mcp_config(&json!({ "urlKeyEnabled": enabled }));
+        self.state.bump_status_seq();
+    }
+
+    pub fn rotate_url_token(&self) -> String {
+        let tok = self.state.store.update_mcp_config(&json!({ "rotateUrlToken": true }))
+            .get("urlToken").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        self.state.bump_status_seq();
+        tok
+    }
+
+    pub fn access_logs(&self) -> Vec<String> {
+        lock_mutex(&self.state.access_logs).iter().cloned().collect()
+    }
+
+    pub fn tool_logs(&self) -> Vec<ToolActivityEntry> {
+        lock_mutex(&self.state.tool_logs).iter().cloned().collect()
     }
 
     pub fn revoke_oauth(&self) -> usize {
-        self.state.store.revoke_all_oauth()
+        let n = self.state.store.revoke_all_oauth();
+        self.state.bump_status_seq();
+        n
     }
 
     pub fn is_running(&self) -> bool { self.state.running.load(Ordering::SeqCst) }
@@ -493,24 +414,50 @@ impl McpServerHandle {
         } else {
             cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MCP_PORT as u64) as u16
         };
-        let tools_summary: Vec<Value> = mcp_tools_schema().as_array().map(|arr| {
-            arr.iter().map(|t| json!({
-                "name": t.get("name").cloned().unwrap_or(Value::Null),
-                "description": t.get("description").cloned().unwrap_or(Value::Null),
-            })).collect()
-        }).unwrap_or_default();
+        static TOOLS_SUMMARY: OnceLock<Vec<Value>> = OnceLock::new();
+        let tools_summary: &Vec<Value> = TOOLS_SUMMARY.get_or_init(|| {
+            mcp_tools_schema_ref()
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|t| json!({
+                            "name": t.get("name").cloned().unwrap_or(Value::Null),
+                            "description": t.get("description").cloned().unwrap_or(Value::Null),
+                        }))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+
+        let active_ws = self.state.store.active_workspace().map(|w| {
+            json!({
+                "id": w.id,
+                "name": w.name,
+                "rootCount": w.roots.len(),
+            })
+        });
 
         json!({
             "enabled": cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
             "running": running, "port": port, "localUrl": format!("http://127.0.0.1:{}/mcp", port),
             "token": cfg.get("token").and_then(|v| v.as_str()).unwrap_or(""),
+            "urlToken": cfg.get("urlToken").and_then(|v| v.as_str()).unwrap_or(""),
+            "urlKeyEnabled": cfg.get("urlKeyEnabled").and_then(|v| v.as_bool()).unwrap_or(false),
             "passcodeConfigured": cfg.get("passcodeConfigured").and_then(|v| v.as_bool()).unwrap_or(false),
             "oauthClientId": cfg.get("oauthClientId").and_then(|v| v.as_str()).unwrap_or("antigravity-pet-mcp"),
             "oauthConnectedCount": cfg.get("oauthConnectedCount").and_then(|v| v.as_u64()).unwrap_or(0),
             "callCount": self.state.call_count.load(Ordering::Relaxed),
             "lastTool": *lock_mutex(&self.state.last_tool_name),
             "lastCallAt": *lock_mutex(&self.state.last_call_at),
+            "maxConcurrentChats": MAX_CONCURRENT_CHATS,
+            "maxCmdsPerChatPerMin": MAX_CMDS_PER_CHAT_PER_MIN,
+            "maxGlobalCmdsPerMin": MAX_GLOBAL_CMDS_PER_MIN,
+            "activeSseStreams": self.state.sse_streams.load(Ordering::Relaxed),
             "toolCount": tools_summary.len(), "tools": tools_summary,
+            "accessLogs": self.access_logs(),
+            "toolLogs": self.tool_logs(),
+            "diagnostics": crate::core::diagnostic_logs(),
+            "activeWorkspace": active_ws,
             "tunnel": self.state.tunnel.status(port),
         })
     }
@@ -518,10 +465,12 @@ impl McpServerHandle {
     fn shutdown_listener(&self) {
         self.state.stop_flag.store(true, Ordering::SeqCst);
         self.state.running.store(false, Ordering::SeqCst);
+        self.state.sse_wake_cv.notify_all();
         if let Some(srv) = lock_mutex(&self.state.server_ref).take() { srv.unblock(); }
         let handles: Vec<JoinHandle<()>> = lock_mutex(&self.state.threads).drain(..).collect();
         for h in handles { let _ = h.join(); }
         self.state.bound_port.store(0, Ordering::SeqCst);
+        self.state.bump_status_seq();
     }
 
     pub fn restart_listener(&self) -> bool { self.shutdown_listener(); self.spawn_listener() }
@@ -554,8 +503,10 @@ mod tests {
         assert!(!is_valid_mcp_host("", false, &[]));
         assert!(!is_valid_mcp_host("evil.com", false, &[]));
         assert!(!is_valid_mcp_host("mybox.tailnet.ts.net", false, &[]));
-        assert!(is_valid_mcp_host("mybox.tailnet.ts.net", true, &[]));
-        assert!(is_valid_mcp_host("abc-123.trycloudflare.com", true, &[]));
+        assert!(!is_valid_mcp_host("mybox.tailnet.ts.net", true, &[]));
+        assert!(is_valid_mcp_host("mybox.tailnet.ts.net", true, &["mybox.tailnet.ts.net".into()]));
+        assert!(!is_valid_mcp_host("abc-123.trycloudflare.com", true, &[]));
+        assert!(is_valid_mcp_host("abc-123.trycloudflare.com", true, &["abc-123.trycloudflare.com".into()]));
         assert!(!is_valid_mcp_host("bad.sub.trycloudflare.com", true, &[]));
 
         assert!(resolve_allowed_origin("https://gemini.google.com", &[]).is_some());
@@ -597,26 +548,320 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let store = Arc::new(AssistantStore::load(&dir));
         let (tx, _rx) = mpsc::channel();
-        let state = McpState {
-            store, cmd_tx: tx, pet_status: Mutex::new(json!({ "petId": "amiya" })),
-            tunnel: PublicTunnelManager::new(Arc::new(AssistantStore::load(&dir))),
-            csrf_nonces: Mutex::new(HashMap::new()), bound_port: AtomicU16::new(DEFAULT_MCP_PORT),
-            running: AtomicBool::new(false), call_count: AtomicU64::new(0),
-            last_tool_name: Mutex::new(String::new()), last_call_at: Mutex::new(0.0),
-            server_ref: Mutex::new(None), stop_flag: AtomicBool::new(false), threads: Mutex::new(Vec::new()),
-        };
+        let state = McpState::new_for_test(store, tx);
 
-        let resp = handle_jsonrpc(&state, &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
+        let scopes = vec!["pet:read".to_string(), "pet:write".to_string()];
+        let resp = handle_jsonrpc(&state, &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }), &scopes).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert!(tools.len() >= 16, "Expected >= 16 tools, got {}", tools.len());
         let names: Vec<&str> = tools.iter().filter_map(|t| t.get("name").and_then(|v| v.as_str())).collect();
         for expected in [
             "get_pet_status", "notify_pet", "add_note", "list_notes", "delete_note",
             "set_reminder", "list_reminders", "complete_reminder", "switch_pet",
+            "ws_project_info", "ws_list_dir", "ws_read_file", "ws_search_text",
+            "ws_write_file", "ws_edit_file", "ws_run_command",
         ] {
             assert!(names.contains(&expected), "Missing tool {}", expected);
         }
-        assert!(handle_jsonrpc(&state, &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
+        for tool in tools {
+            let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let ann = &tool["annotations"];
+            assert!(ann.is_object(), "Missing annotations on {}", name);
+            if matches!(name, "get_pet_status" | "ws_read_file" | "ws_search_text" | "ws_list_dir") {
+                assert_eq!(ann["readOnlyHint"], true, "{} must be readOnlyHint", name);
+                assert_eq!(ann["destructiveHint"], false, "{} must not be destructive", name);
+            } else if matches!(name, "ws_write_file" | "ws_run_command") {
+                assert_eq!(ann["readOnlyHint"], false, "{} must not be readOnlyHint", name);
+                assert_eq!(ann["destructiveHint"], true, "{} must be destructiveHint", name);
+            }
+        }
+        assert!(handle_jsonrpc(&state, &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &scopes).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_url_key_auth_enabled_vs_disabled() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_key_test_{}", crate::core::assistant::new_id("k")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let tok = store.get_url_token();
+        assert!(!tok.is_empty());
+        assert!(!store.is_url_key_enabled());
+
+        let qs = format!("foo=1&key={}", tok);
+        let extracted = McpState::extract_query_key(&qs).unwrap();
+        assert!(!store.verify_url_key(&extracted));
+
+        store.update_mcp_config(&json!({ "urlKeyEnabled": true }));
+        assert!(store.is_url_key_enabled());
+        assert!(store.verify_url_key(&extracted));
+        assert!(!store.verify_url_key("wrong_token"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_stale_mcp_session_returns_404() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_sess_test_{}", crate::core::assistant::new_id("s")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = McpState::new_for_test(store, tx);
+
+        let scopes = vec!["pet:read".to_string(), "pet:write".to_string()];
+        let (st_init, _resp_init, sess_opt) = handle_post_mcp_body(
+            &state,
+            "",
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            &scopes,
+        );
+        assert_eq!(st_init, 200);
+        let sid = sess_opt.expect("initialize must return Mcp-Session-Id");
+
+        let (st_ok, _, _) = handle_post_mcp_body(
+            &state,
+            &sid,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+            &scopes,
+        );
+        assert_eq!(st_ok, 200);
+
+        let (st_stale, resp_stale, _) = handle_post_mcp_body(
+            &state,
+            "pet_stale_session",
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }),
+            &scopes,
+        );
+        assert_eq!(st_stale, 404);
+        let err_json = resp_stale.unwrap();
+        assert_eq!(err_json["error"]["code"], -32001);
+        assert_eq!(err_json["id"], 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_record_access_log_masks_key() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_log_test_{}", crate::core::assistant::new_id("l")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = McpState::new_for_test(store, tx);
+
+        state.record_access_log("POST", "/mcp?foo=bar&key=super_secret_123&baz=1", 200);
+        let logs = lock_mutex(&state.access_logs);
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].contains("key=***"));
+        assert!(!logs[0].contains("super_secret_123"));
+        drop(logs);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tool_logs_records_tool_and_verdict() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_tlog_test_{}", crate::core::assistant::new_id("tl")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = McpState::new_for_test(store, tx);
+
+        let scopes = vec!["pet:read".to_string(), "pet:write".to_string()];
+        let _ = handle_jsonrpc(&state, &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_pet_status", "arguments": {} }
+        }), &scopes);
+        let _ = handle_jsonrpc(&state, &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "delete_note", "arguments": { "id": "missing_id" } }
+        }), &scopes);
+
+        let logs = lock_mutex(&state.tool_logs);
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].tool, "get_pet_status");
+        assert_eq!(logs[0].verdict, "ok");
+        assert_eq!(logs[1].tool, "delete_note");
+        assert_eq!(logs[1].target, "missing_id");
+        assert_eq!(logs[1].verdict, "error");
+        drop(logs);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_read_only_scope_blocks_write_tools() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_scope_test_{}", crate::core::assistant::new_id("sc")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = McpState::new_for_test(store, tx);
+
+        let read_scopes = vec!["pet:read".to_string()];
+        let ok_resp = handle_jsonrpc(&state, &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_pet_status", "arguments": {} }
+        }), &read_scopes).unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false);
+
+        for write_tool in ["ws_write_file", "ws_run_command", "add_note", "agy_ask"] {
+            let denied = handle_jsonrpc(&state, &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": write_tool, "arguments": {} }
+            }), &read_scopes).unwrap();
+            assert_eq!(denied["result"]["isError"], true, "Expected {} to be denied for pet:read", write_tool);
+            assert!(denied["result"]["content"][0]["text"].as_str().unwrap().contains("ACCESS_DENIED"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_batch_initialize_issues_session_and_persists() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_batch_test_{}", crate::core::assistant::new_id("b")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = McpState::new_for_test(Arc::clone(&store), tx);
+        let scopes = vec!["pet:read".into(), "pet:write".into()];
+
+        let batch = json!([{ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }]);
+        let (st, resp, sid_opt) = handle_post_mcp_body(&state, "", &batch, &scopes);
+        assert_eq!(st, 200);
+        assert!(resp.unwrap().is_array());
+        let sid = sid_opt.expect("batch initialize must return Mcp-Session-Id");
+        assert!(store.load_mcp_sessions().contains_key(&sid));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_oauth_cimd_and_independent_rate_buckets() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_cimd_test_{}", crate::core::assistant::new_id("c")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = McpState::new_for_test(Arc::clone(&store), tx);
+
+        assert!(oauth::verify_oauth_client(store.as_ref(), "https://www.gstatic.com/gemini/mcp.json", ""));
+        assert!(!oauth::verify_oauth_client(store.as_ref(), "https://www.gstatic.com/gemini/mcp.json", "secret"));
+        assert!(!oauth::verify_oauth_client(store.as_ref(), "random_unregistered", ""));
+
+        for _ in 0..30 {
+            assert!(state.check_register_rate());
+        }
+        assert!(!state.check_register_rate());
+        assert!(state.check_authorize_rate());
+        assert!(state.check_token_rate());
+
+        for i in 0..55 {
+            let rec = json!({
+                "client_id": format!("cli_{i}"),
+                "redirect_uris": ["https://gemini.google.com/oauth"],
+                "createdAt": i as f64,
+            });
+            store.register_oauth_client(rec).unwrap();
+        }
+        assert!(store.find_oauth_client("cli_54").is_some());
+        assert!(store.find_oauth_client("cli_0").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_http_get_mcp_sse_and_405_without_accept() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let free_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dir = std::env::temp_dir().join(format!("rust_pet_sse_test_{}", crate::core::assistant::new_id("se")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        store.update_mcp_config(&json!({ "enabled": true, "port": free_port }));
+        let tok = store.get_mcp_config()["token"].as_str().unwrap().to_string();
+        let (tx, _rx) = mpsc::channel();
+
+        let srv = McpServerHandle::start(store, dir.clone(), tx, json!({ "petId": "amiya" }));
+        let port = srv.state.bound_port.load(Ordering::Relaxed);
+
+        let mut s405 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s405.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(
+            s405,
+            "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        ).unwrap();
+        let mut r405 = String::new();
+        std::io::Read::read_to_string(&mut s405, &mut r405).unwrap();
+        assert!(r405.starts_with("HTTP/1.1 405"), "Expected 405, got: {r405}");
+
+        let mut sse = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sse.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(
+            sse,
+            "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nAccept: text/event-stream\r\n\r\n"
+        ).unwrap();
+        let mut br = BufReader::new(sse);
+        let mut status_line = String::new();
+        br.read_line(&mut status_line).unwrap();
+        assert!(status_line.starts_with("HTTP/1.1 200"), "Expected 200 SSE, got: {status_line}");
+        let mut saw_ct = false;
+        let mut saw_connected = false;
+        for _ in 0..16 {
+            let mut line = String::new();
+            if br.read_line(&mut line).unwrap_or(0) == 0 { break; }
+            if line.to_ascii_lowercase().contains("text/event-stream") { saw_ct = true; }
+            if line.contains(": connected") { saw_connected = true; break; }
+        }
+        assert!(saw_ct && saw_connected, "Expected text/event-stream & ': connected' comment");
+        drop(br);
+
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_5_chats_rate_limits_per_chat_and_global() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_rate_test_{}", crate::core::assistant::new_id("rt")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = McpState::new_for_test(Arc::clone(&store), tx);
+
+        for _ in 0..MAX_CMDS_PER_CHAT_PER_MIN {
+            assert!(state.check_tool_cmd_rate("solo_chat", 1).is_ok());
+        }
+        assert!(state.check_tool_cmd_rate("solo_chat", 1).is_err());
+
+        let state_global = McpState::new_for_test(store, mpsc::channel().0);
+        let per_chat_even = MAX_GLOBAL_CMDS_PER_MIN / MAX_CONCURRENT_CHATS;
+        for c in 0..MAX_CONCURRENT_CHATS {
+            let sid = format!("chat_{c}");
+            for _ in 0..per_chat_even {
+                assert!(state_global.check_tool_cmd_rate(&sid, 1).is_ok());
+            }
+        }
+        assert!(state_global.check_tool_cmd_rate("chat_0", 1).is_err());
+
+        let state_anon = McpState::new_for_test(AssistantStore::load(&dir).into(), mpsc::channel().0);
+        for _ in 0..MAX_CMDS_PER_CHAT_PER_MIN {
+            assert!(state_anon.check_tool_cmd_rate("", 1).is_ok());
+        }
+        assert!(state_anon.check_tool_cmd_rate("   ", 1).is_err());
+
+        let seq_before = state_anon.status_seq.load(Ordering::Relaxed);
+        state_anon.record_tool_log("get_pet_status", "", "ok");
+        assert!(state_anon.status_seq.load(Ordering::Relaxed) > seq_before);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

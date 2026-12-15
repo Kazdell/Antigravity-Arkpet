@@ -1,29 +1,13 @@
-use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, PixmapMut, Stroke, Transform};
+use tiny_skia::PixmapMut;
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 
 use super::{HitAction, HitZone, MenuPage, TrayMenuSnapshot};
 use crate::platform::gfx::{
-    blend_premul_pixel, circle, draw_line, fill_circle, fill_rr, fill_rr_vgrad, rrect, stroke_rr,
+    blend_premul_pixel, draw_line, fill_circle, fill_rr, fill_rr_vgrad, stroke_rr,
     stroke_top_rim, GdiTextMask, RectI,
 };
-
-#[derive(Debug, Clone, Copy)]
-pub(super) enum IconKind {
-    Chat,
-    Clipboard,
-    Clock,
-    Ide,
-    Sparkle,
-    Star,
-    Shuffle,
-    Mask,
-    Users,
-    Sliders,
-    Close,
-    Back,
-    Eye,
-    Studio,
-}
+use crate::ui::icons::{draw_icon, IconKind};
+use crate::ui::theme::BG_INSET;
 
 pub(super) struct TrayFonts {
     pub title: HFONT,
@@ -59,13 +43,39 @@ impl<'a> TrayRenderCtx<'a> {
             let bg = if hovered { [39, 47, 67, 245] } else { [23, 27, 38, 245] };
             fill_rr(&mut pm, (10.0, 10.0, self.win_w as f32 - 20.0, 34.0), 8.0, bg);
             stroke_top_rim(&mut pm, (10.0, 10.0, self.win_w as f32 - 20.0, 34.0), 8.0, [255, 255, 255, 16]);
-            draw_icon(&mut pm, IconKind::Back, 24.0, 27.0, [164, 198, 245]);
+            draw_icon(&mut pm, IconKind::Back, 24.0, 27.0, 14.5, [164, 198, 245, 240]);
         }
         self.draw_text(self.fonts.title, title, (40, 18), [232, 237, 245, 255]);
         self.zones.push(HitZone {
             rect: RectI::new(10, 10, self.win_w - 20, 34),
             action: HitAction::GoPage(MenuPage::Main),
         });
+    }
+
+    fn draw_header_pill_bg(
+        pm: &mut PixmapMut,
+        rect: RectI,
+        icon: IconKind,
+        is_accent: bool,
+        hovered: bool,
+    ) {
+        let r = (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32);
+        let ix = (rect.x + 14) as f32;
+        let iy = (rect.y + rect.h / 2) as f32;
+        if is_accent {
+            let top = if hovered { [89, 154, 252, 255] } else { [75, 143, 248, 255] };
+            let bot = if hovered { [46, 111, 242, 255] } else { [37, 99, 235, 255] };
+            fill_rr_vgrad(pm, r, 7.0, top, bot);
+            stroke_top_rim(pm, r, 7.0, [255, 255, 255, 44]);
+            draw_icon(pm, icon, ix, iy, 14.5, [255, 255, 255, 240]);
+            return;
+        }
+        let bg = if hovered { [39, 47, 67, 250] } else { [29, 35, 50, 245] };
+        fill_rr(pm, r, 7.0, bg);
+        if hovered {
+            stroke_top_rim(pm, r, 7.0, [255, 255, 255, 20]);
+        }
+        draw_icon(pm, icon, ix, iy, 14.5, [164, 198, 245, 240]);
     }
 
     pub fn draw_header_pill(
@@ -78,24 +88,12 @@ impl<'a> TrayRenderCtx<'a> {
     ) {
         let zidx = self.zones.len();
         let hovered = self.hover_idx == Some(zidx);
+        let is_accent = accent[0] > 180; // Pet Studio CTA pill
         if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
-            let r = (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32);
-            let is_accent = accent[0] > 180; // Pet Studio CTA pill
-            if is_accent {
-                let top = if hovered { [89, 154, 252, 255] } else { [75, 143, 248, 255] };
-                let bot = if hovered { [46, 111, 242, 255] } else { [37, 99, 235, 255] };
-                fill_rr_vgrad(&mut pm, r, 7.0, top, bot);
-                stroke_top_rim(&mut pm, r, 7.0, [255, 255, 255, 44]);
-                draw_icon(&mut pm, icon, (rect.x + 14) as f32, (rect.y + rect.h / 2) as f32, [255, 255, 255]);
-            } else {
-                let bg = if hovered { [39, 47, 67, 250] } else { [29, 35, 50, 245] };
-                fill_rr(&mut pm, r, 7.0, bg);
-                if hovered { stroke_top_rim(&mut pm, r, 7.0, [255, 255, 255, 20]); }
-                draw_icon(&mut pm, icon, (rect.x + 14) as f32, (rect.y + rect.h / 2) as f32, [164, 198, 245]);
-            }
+            Self::draw_header_pill_bg(&mut pm, rect, icon, is_accent, hovered);
         }
         let txt = self.tmask.truncate(self.fonts.sub, label, rect.w - 28);
-        let txt_col = if accent[0] > 180 { [255, 255, 255, 255] } else { [226, 232, 240, 250] };
+        let txt_col = if is_accent { [255, 255, 255, 255] } else { [226, 232, 240, 250] };
         self.draw_text(self.fonts.sub, &txt, (rect.x + 25, rect.y + 6), txt_col);
         self.zones.push(HitZone { rect, action });
     }
@@ -129,7 +127,7 @@ impl<'a> TrayRenderCtx<'a> {
             if hovered {
                 fill_rr(&mut pm, (10.0, y as f32, self.win_w as f32 - 20.0, 30.0), 8.0, [255, 255, 255, 13]);
             }
-            draw_icon(&mut pm, icon, 24.0, (y + 15) as f32, icon_col);
+            draw_icon(&mut pm, icon, 24.0, (y + 15) as f32, 14.5, [icon_col[0], icon_col[1], icon_col[2], 240]);
         }
         let max_lw = if right_txt.is_empty() { self.win_w - 52 } else { self.win_w - 110 };
         let txt = self.tmask.truncate(self.fonts.item, label, max_lw);
@@ -222,13 +220,29 @@ impl<'a> TrayRenderCtx<'a> {
             if hovered {
                 fill_rr(&mut pm, (10.0, y as f32, self.win_w as f32 - 20.0, 30.0), 8.0, [127, 29, 29, 150]);
             }
-            draw_icon(&mut pm, icon, 24.0, (y + 15) as f32, [248, 113, 113]);
+            draw_icon(&mut pm, icon, 24.0, (y + 15) as f32, 14.5, [248, 113, 113, 240]);
         }
         self.draw_text(self.fonts.item, label, (39, y + 7), [252, 165, 165, 245]);
         self.zones.push(HitZone {
             rect: RectI::new(10, y, self.win_w - 20, 30),
             action,
         });
+    }
+
+    pub fn draw_scrollbar_hint(&mut self, scroll_y: i32, max_scroll: i32) {
+        if max_scroll <= 0 {
+            return;
+        }
+        let track_y = 50.0f32;
+        let track_h = (self.win_h as f32 - 60.0).max(32.0);
+        let total = (track_h + max_scroll as f32).max(1.0);
+        let thumb_h = ((track_h / total) * track_h).clamp(24.0, track_h);
+        let frac = (scroll_y.clamp(0, max_scroll) as f32) / (max_scroll.max(1) as f32);
+        let thumb_y = track_y + frac * (track_h - thumb_h);
+        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
+            fill_rr(&mut pm, ((self.win_w - 8) as f32, track_y, 4.0, track_h), 2.0, BG_INSET);
+            fill_rr(&mut pm, ((self.win_w - 8) as f32, thumb_y, 4.0, thumb_h), 2.0, [148, 163, 184, 140]);
+        }
     }
 
     pub fn draw_separator(&mut self, y: i32) {
@@ -289,7 +303,7 @@ impl<'a> TrayRenderCtx<'a> {
         }
         if !self.try_blit_avatar_crop(dx, dy, box_sz, snap) {
             if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
-                draw_icon(&mut pm, IconKind::Sparkle, dx as f32 + box_sz as f32 * 0.5, dy as f32 + box_sz as f32 * 0.5, [164, 198, 245]);
+                draw_icon(&mut pm, IconKind::Paw, dx as f32 + box_sz as f32 * 0.5, dy as f32 + box_sz as f32 * 0.5, 15.0, [164, 198, 245, 240]);
             }
         }
     }
@@ -339,7 +353,7 @@ fn blit_tray_avatar(rgba: &mut [u8], avatar_rgba: &[u8], avatar_side: usize) -> 
 
 /// Renders a crisp 32x32 premultiplied RGBA icon for Windows System Tray & App Window.
 /// Uses the active pet avatar inside a dark squircle badge with accent rim + live status dot,
-/// or falls back cleanly to the Antigravity 4-point star vector emblem.
+/// or falls back cleanly to the paw vector emblem.
 pub fn render_tray_icon_rgba(avatar_rgba: &[u8], avatar_side: usize, online: bool) -> Vec<u8> {
     let side = 32u32;
     let mut rgba = vec![0u8; (side * side * 4) as usize];
@@ -353,192 +367,11 @@ pub fn render_tray_icon_rgba(avatar_rgba: &[u8], avatar_side: usize, online: boo
 
     if let Some(mut pm) = PixmapMut::from_bytes(&mut rgba, side, side) {
         if !has_pet_px {
-            draw_icon(&mut pm, IconKind::Sparkle, 16.0, 16.0, [103, 152, 238]);
+            draw_icon(&mut pm, IconKind::Paw, 16.0, 16.0, 15.0, [103, 152, 238, 240]);
         }
         fill_circle(&mut pm, 25.5, 25.5, 4.6, [18, 23, 36, 255]);
         let c = if online { [74, 222, 128, 255] } else { [148, 163, 184, 255] };
         fill_circle(&mut pm, 25.5, 25.5, 3.2, c);
     }
     rgba
-}
-
-pub(super) fn draw_icon(pm: &mut PixmapMut, kind: IconKind, cx: f32, cy: f32, col: [u8; 3]) {
-    let mut p = Paint::default();
-    p.set_color(Color::from_rgba8(col[0], col[1], col[2], 240));
-    p.anti_alias = true;
-    let st = Stroke {
-        width: 1.4,
-        line_cap: LineCap::Round,
-        ..Default::default()
-    };
-
-    match kind {
-        IconKind::Sparkle | IconKind::Chat | IconKind::Clipboard | IconKind::Clock | IconKind::Ide | IconKind::Star => {
-            draw_primary_icon(pm, kind, cx, cy, &p, &st);
-        }
-        _ => {
-            draw_secondary_icon(pm, kind, cx, cy, &p, &st);
-        }
-    }
-}
-
-fn draw_icon_sparkle(pm: &mut PixmapMut, cx: f32, cy: f32, p: &Paint) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx, cy - 6.0);
-    pb.quad_to(cx + 1.0, cy - 1.0, cx + 6.0, cy);
-    pb.quad_to(cx + 1.0, cy + 1.0, cx, cy + 6.0);
-    pb.quad_to(cx - 1.0, cy + 1.0, cx - 6.0, cy);
-    pb.quad_to(cx - 1.0, cy - 1.0, cx, cy - 6.0);
-    pb.close();
-    if let Some(path) = pb.finish() {
-        pm.fill_path(&path, p, FillRule::Winding, Transform::identity(), None);
-    }
-}
-
-fn draw_icon_clipboard(pm: &mut PixmapMut, cx: f32, cy: f32, p: &Paint, st: &Stroke) {
-    if let Some(b) = rrect(cx - 4.5, cy - 5.0, 9.0, 10.5, 1.5) {
-        pm.stroke_path(&b, p, st, Transform::identity(), None);
-    }
-    if let Some(top) = rrect(cx - 2.5, cy - 6.0, 5.0, 2.5, 1.0) {
-        pm.fill_path(&top, p, FillRule::Winding, Transform::identity(), None);
-    }
-}
-
-fn draw_icon_clock(pm: &mut PixmapMut, cx: f32, cy: f32, p: &Paint, st: &Stroke) {
-    if let Some(c) = circle(cx, cy, 5.5) {
-        pm.stroke_path(&c, p, st, Transform::identity(), None);
-    }
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx, cy - 3.0);
-    pb.line_to(cx, cy);
-    pb.line_to(cx + 2.5, cy + 1.5);
-    if let Some(hand) = pb.finish() {
-        pm.stroke_path(&hand, p, st, Transform::identity(), None);
-    }
-}
-
-fn draw_icon_ide(pm: &mut PixmapMut, cx: f32, cy: f32, p: &Paint, st: &Stroke) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - 2.0, cy - 3.5);
-    pb.line_to(cx - 5.5, cy);
-    pb.line_to(cx - 2.0, cy + 3.5);
-    pb.move_to(cx + 2.0, cy - 3.5);
-    pb.line_to(cx + 5.5, cy);
-    pb.line_to(cx + 2.0, cy + 3.5);
-    if let Some(br) = pb.finish() {
-        pm.stroke_path(&br, p, st, Transform::identity(), None);
-    }
-}
-
-fn draw_icon_star(pm: &mut PixmapMut, cx: f32, cy: f32, p: &Paint) {
-    let mut pb = PathBuilder::new();
-    for i in 0..10 {
-        let rad = if i % 2 == 0 { 6.0 } else { 2.7 };
-        let ang = (i as f32) * std::f32::consts::PI / 5.0 - std::f32::consts::FRAC_PI_2;
-        let (px, py) = (cx + rad * ang.cos(), cy + rad * ang.sin());
-        if i == 0 { pb.move_to(px, py); } else { pb.line_to(px, py); }
-    }
-    pb.close();
-    if let Some(path) = pb.finish() {
-        pm.fill_path(&path, p, FillRule::Winding, Transform::identity(), None);
-    }
-}
-
-fn draw_primary_icon(pm: &mut PixmapMut, kind: IconKind, cx: f32, cy: f32, p: &Paint, st: &Stroke) {
-    match kind {
-        IconKind::Sparkle => draw_icon_sparkle(pm, cx, cy, p),
-        IconKind::Chat => {
-            if let Some(b) = rrect(cx - 6.0, cy - 5.0, 12.0, 8.5, 2.5) {
-                pm.stroke_path(&b, p, st, Transform::identity(), None);
-            }
-        }
-        IconKind::Clipboard => draw_icon_clipboard(pm, cx, cy, p, st),
-        IconKind::Clock => draw_icon_clock(pm, cx, cy, p, st),
-        IconKind::Ide => draw_icon_ide(pm, cx, cy, p, st),
-        IconKind::Star => draw_icon_star(pm, cx, cy, p),
-        _ => {}
-    }
-}
-
-fn draw_icon_box_dot(pm: &mut PixmapMut, cx: f32, cy: f32, p: &Paint, st: &Stroke) {
-    if let Some(b) = rrect(cx - 5.2, cy - 5.2, 10.4, 10.4, 3.0) {
-        pm.stroke_path(&b, p, st, Transform::identity(), None);
-    }
-    if let Some(d) = circle(cx, cy, 2.0) {
-        pm.fill_path(&d, p, FillRule::Winding, Transform::identity(), None);
-    }
-}
-
-fn draw_icon_users(pm: &mut PixmapMut, cx: f32, cy: f32, p: &Paint) {
-    if let Some(h1) = circle(cx - 2.0, cy - 2.2, 2.3) {
-        pm.fill_path(&h1, p, FillRule::Winding, Transform::identity(), None);
-    }
-    if let Some(h2) = circle(cx + 3.0, cy - 1.5, 1.8) {
-        pm.fill_path(&h2, p, FillRule::Winding, Transform::identity(), None);
-    }
-    if let Some(b) = rrect(cx - 5.5, cy + 1.2, 7.0, 3.5, 1.8) {
-        pm.fill_path(&b, p, FillRule::Winding, Transform::identity(), None);
-    }
-}
-
-fn draw_icon_sliders(pm: &mut PixmapMut, cx: f32, cy: f32, p: &Paint, st: &Stroke) {
-    let mut pb = PathBuilder::new();
-    for dy in [-3.5f32, 0.0, 3.5] {
-        pb.move_to(cx - 5.5, cy + dy);
-        pb.line_to(cx + 5.5, cy + dy);
-    }
-    if let Some(lines) = pb.finish() {
-        pm.stroke_path(&lines, p, st, Transform::identity(), None);
-    }
-    for (dx, dy) in [(-2.0f32, -3.5f32), (2.2, 0.0), (-1.0, 3.5)] {
-        if let Some(dot) = circle(cx + dx, cy + dy, 1.8) {
-            pm.fill_path(&dot, p, FillRule::Winding, Transform::identity(), None);
-        }
-    }
-}
-
-fn draw_icon_close(pm: &mut PixmapMut, cx: f32, cy: f32, p: &Paint, st: &Stroke) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - 4.0, cy - 4.0);
-    pb.line_to(cx + 4.0, cy + 4.0);
-    pb.move_to(cx + 4.0, cy - 4.0);
-    pb.line_to(cx - 4.0, cy + 4.0);
-    if let Some(x) = pb.finish() {
-        pm.stroke_path(&x, p, st, Transform::identity(), None);
-    }
-}
-
-fn draw_icon_back(pm: &mut PixmapMut, cx: f32, cy: f32, p: &Paint, st: &Stroke) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx + 2.0, cy - 4.5);
-    pb.line_to(cx - 3.0, cy);
-    pb.line_to(cx + 2.0, cy + 4.5);
-    if let Some(arr) = pb.finish() {
-        pm.stroke_path(&arr, p, st, Transform::identity(), None);
-    }
-}
-
-fn draw_icon_eye(pm: &mut PixmapMut, cx: f32, cy: f32, p: &Paint, st: &Stroke) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - 6.0, cy);
-    pb.quad_to(cx, cy - 4.8, cx + 6.0, cy);
-    pb.quad_to(cx, cy + 4.8, cx - 6.0, cy);
-    if let Some(eye) = pb.finish() {
-        pm.stroke_path(&eye, p, st, Transform::identity(), None);
-    }
-    if let Some(pupil) = circle(cx, cy, 1.8) {
-        pm.fill_path(&pupil, p, FillRule::Winding, Transform::identity(), None);
-    }
-}
-
-fn draw_secondary_icon(pm: &mut PixmapMut, kind: IconKind, cx: f32, cy: f32, p: &Paint, st: &Stroke) {
-    match kind {
-        IconKind::Shuffle | IconKind::Mask | IconKind::Studio => draw_icon_box_dot(pm, cx, cy, p, st),
-        IconKind::Users => draw_icon_users(pm, cx, cy, p),
-        IconKind::Sliders => draw_icon_sliders(pm, cx, cy, p, st),
-        IconKind::Close => draw_icon_close(pm, cx, cy, p, st),
-        IconKind::Back => draw_icon_back(pm, cx, cy, p, st),
-        IconKind::Eye => draw_icon_eye(pm, cx, cy, p, st),
-        _ => {}
-    }
 }

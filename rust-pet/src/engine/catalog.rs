@@ -26,6 +26,8 @@ pub struct CatalogVariant {
     pub search_text: String,
     #[serde(skip)]
     pub avatar_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub portrait_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,6 +121,7 @@ struct ArkCatalogCtx<'a> {
     lc: &'a str,
     cache_dir: &'a Path,
     thumbs_dir: &'a Path,
+    avatars_dir: &'a Path,
     ark_i18n: &'a Value,
     overrides: &'a Value,
 }
@@ -245,6 +248,7 @@ fn process_ark_entry(
     let rarity = parse_rarity(tags);
     let is_ready = find_rig_files(ctx.cache_dir, key).is_some();
     let avatar_path = find_thumb(ctx.thumbs_dir, &skey);
+    let portrait_path = find_thumb(ctx.avatars_dir, &skey);
     let series = if is_op { "ark-op" } else { "ark-boss" };
     let search_text = format!("{name_en} {name_vi} {name_zh} {key} {skin_label}").to_ascii_lowercase();
 
@@ -260,9 +264,10 @@ fn process_ark_entry(
         is_default,
         is_custom: false,
         is_baked: is_ready,
-        has_thumb: avatar_path.is_some(),
+        has_thumb: avatar_path.is_some() || portrait_path.is_some(),
         search_text,
         avatar_path,
+        portrait_path,
     };
 
     push_ark_variant(acc, is_op, series, &name_en, display_name, variant);
@@ -293,6 +298,7 @@ fn collect_custom_models(custom_raw: &Value, ctx: &ArkCatalogCtx<'_>, acc: &mut 
         let cname = cm.get("name").and_then(|v| v.as_str()).unwrap_or(key).trim().to_string();
         let is_ready = find_rig_files(ctx.cache_dir, key).is_some();
         let avatar_path = find_thumb(ctx.thumbs_dir, &skey);
+        let portrait_path = find_thumb(ctx.avatars_dir, &skey);
         let variant = CatalogVariant {
             id: pid.clone(),
             ark_key: key.to_string(),
@@ -305,9 +311,10 @@ fn collect_custom_models(custom_raw: &Value, ctx: &ArkCatalogCtx<'_>, acc: &mut 
             is_default: true,
             is_custom: true,
             is_baked: is_ready,
-            has_thumb: avatar_path.is_some(),
+            has_thumb: avatar_path.is_some() || portrait_path.is_some(),
             search_text: format!("{cname} {key} custom spine").to_ascii_lowercase(),
             avatar_path,
+            portrait_path,
         };
         if is_ready {
             acc.baked_items.push(variant.clone());
@@ -350,11 +357,24 @@ fn finalize_ark_groups(map: HashMap<String, CatalogGroup>) -> Vec<CatalogGroup> 
     out
 }
 
+pub fn find_catalog_variant<'a>(entries: &'a [CatalogVariant], pet_id: &str) -> Option<&'a CatalogVariant> {
+    let raw_key = pet_id.strip_prefix("ark:").unwrap_or(pet_id);
+    entries
+        .iter()
+        .find(|v| v.id == pet_id)
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|v| v.safe_key == raw_key || v.ark_key == raw_key)
+        })
+}
+
 pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatalog {
     let lc = I18nStore::normalize_lang(lang);
     let ark_dir = rig_data.join("ark-models");
     let cache_dir = ark_dir.join("cache");
     let thumbs_dir = ark_dir.join("thumbs");
+    let avatars_dir = ark_dir.join("avatars");
 
     let raw_index = read_json_value(&ark_dir.join("models_data.json"));
     let ark_i18n = read_json_value(&ark_dir.join("ark_i18n_en.json"));
@@ -365,6 +385,7 @@ pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatal
         lc,
         cache_dir: &cache_dir,
         thumbs_dir: &thumbs_dir,
+        avatars_dir: &avatars_dir,
         ark_i18n: &ark_i18n,
         overrides: &overrides,
     };
@@ -387,5 +408,138 @@ pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatal
         boss_groups,
         baked_items: acc.baked_items,
         by_id: acc.by_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_find_catalog_variant_canonical_ark_and_aliases() {
+        let entries = vec![
+            CatalogVariant {
+                id: "ark:char_002_amiya".into(),
+                ark_key: "char_002_amiya".into(),
+                safe_key: "char_002_amiya".into(),
+                kind: "spine".into(),
+                series: "ark-op".into(),
+                name: "Amiya".into(),
+                rarity: 5,
+                skin_label: "Default".into(),
+                is_default: true,
+                is_custom: false,
+                is_baked: true,
+                has_thumb: false,
+                search_text: "amiya".into(),
+                avatar_path: None,
+                portrait_path: None,
+            },
+            CatalogVariant {
+                id: "ark:char_1037_texas2#winter#1".into(),
+                ark_key: "char_1037_texas2#winter#1".into(),
+                safe_key: "char_1037_texas2_winter_1".into(),
+                kind: "spine".into(),
+                series: "ark-op".into(),
+                name: "Texas the Omertosa".into(),
+                rarity: 6,
+                skin_label: "Winter".into(),
+                is_default: false,
+                is_custom: false,
+                is_baked: false,
+                has_thumb: false,
+                search_text: "texas winter".into(),
+                avatar_path: None,
+                portrait_path: None,
+            },
+        ];
+
+        assert_eq!(
+            find_catalog_variant(&entries, "ark:char_002_amiya").map(|v| v.name.as_str()),
+            Some("Amiya")
+        );
+        assert_eq!(
+            find_catalog_variant(&entries, "char_002_amiya").map(|v| v.id.as_str()),
+            Some("ark:char_002_amiya")
+        );
+        assert_eq!(
+            find_catalog_variant(&entries, "ark:char_1037_texas2_winter_1").map(|v| v.id.as_str()),
+            Some("ark:char_1037_texas2#winter#1")
+        );
+        assert_eq!(
+            find_catalog_variant(&entries, "char_1037_texas2#winter#1").map(|v| v.id.as_str()),
+            Some("ark:char_1037_texas2#winter#1")
+        );
+        assert!(find_catalog_variant(&entries, "ark:unknown_char").is_none());
+    }
+
+    #[test]
+    fn test_load_catalog_operators_bosses_custom_and_sorting() {
+        let base = std::env::temp_dir().join(format!(
+            "rust_pet_catalog_test_{}",
+            crate::core::assistant::new_id("cat")
+        ));
+        let ark_dir = base.join("rig-data").join("ark-models");
+        let app_dir = base.join("app");
+        let _ = std::fs::create_dir_all(ark_dir.join("cache").join("char_002_amiya"));
+        let _ = std::fs::create_dir_all(ark_dir.join("thumbs"));
+        let _ = std::fs::create_dir_all(ark_dir.join("avatars"));
+        let _ = std::fs::create_dir_all(app_dir.join("i18n"));
+
+        // Minimal rig files so Amiya counts as baked
+        std::fs::write(ark_dir.join("cache").join("char_002_amiya").join("model.skel"), b"x").unwrap();
+        std::fs::write(ark_dir.join("cache").join("char_002_amiya").join("model.atlas"), b"x").unwrap();
+        std::fs::write(ark_dir.join("cache").join("char_002_amiya").join("model.png"), b"x").unwrap();
+
+        let models = json!({
+            "data": {
+                "char_002_amiya": {
+                    "type": "Operator",
+                    "name": "阿米娅",
+                    "appellation": "Amiya",
+                    "sortTags": ["Rarity_5"],
+                    "style": "BuildingDefault"
+                },
+                "enemy_1500_skzbos": {
+                    "type": "Enemy",
+                    "name": "爱国者",
+                    "appellation": "Patriot",
+                    "sortTags": ["EnemyBoss", "Rarity_99"]
+                },
+                "enemy_1000_grunt": {
+                    "type": "Enemy",
+                    "name": "Originium Slug",
+                    "sortTags": ["EnemyNormal"]
+                }
+            }
+        });
+        std::fs::write(ark_dir.join("models_data.json"), serde_json::to_vec(&models).unwrap()).unwrap();
+        std::fs::write(
+            ark_dir.join("ark_i18n_en.json"),
+            serde_json::to_vec(&json!({ "operators": { "char_002_amiya": "Amiya" }, "bosses": {} })).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            ark_dir.join("custom_models.json"),
+            serde_json::to_vec(&json!([{ "arkKey": "my_custom_pet", "name": "My Custom" }])).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(app_dir.join("i18n").join("ark-overrides.json"), b"{}").unwrap();
+
+        let cat = load_catalog(&base.join("rig-data"), &app_dir, "en");
+        assert_eq!(cat.lang, "en");
+        // Operator groups contain both custom (rarity 7 sorted first) and Amiya (rarity 5)
+        assert_eq!(cat.operator_groups.len(), 2);
+        assert!(cat.operator_groups[0].is_custom);
+        assert_eq!(cat.operator_groups[1].name, "Amiya");
+        // Boss groups filter out non-boss enemies and clamp rarity to <= 6
+        assert_eq!(cat.boss_groups.len(), 1);
+        assert_eq!(cat.boss_groups[0].name, "Patriot");
+        assert_eq!(cat.boss_groups[0].rarity, 6);
+        assert_eq!(cat.baked_items.len(), 1);
+        assert_eq!(cat.baked_items[0].id, "ark:char_002_amiya");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

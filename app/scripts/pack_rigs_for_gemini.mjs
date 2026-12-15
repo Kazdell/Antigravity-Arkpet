@@ -76,6 +76,8 @@ function parseSkeletonRig(spine, atlasText, skelBytes, isJson) {
     dispose: () => {},
   };
   const atlas = new spine.TextureAtlas(atlasText, () => stubTex);
+  const origFindRegion = atlas.findRegion.bind(atlas);
+  atlas.findRegion = (name) => origFindRegion(name) || (name && origFindRegion(name.trim())) || atlas.regions[0];
   const atlasLoader = new spine.AtlasAttachmentLoader(atlas);
   const loader = isJson
     ? new spine.SkeletonJson(atlasLoader)
@@ -86,7 +88,16 @@ function parseSkeletonRig(spine, atlasText, skelBytes, isJson) {
   skeleton.setToSetupPose();
   skeleton.updateWorldTransform();
 
+  const rawAnimNames = skeletonData.animations.map((a) => a.name);
   const animations = skeletonData.animations.map((a) => `${a.name}(${a.duration.toFixed(2)}s)`);
+  const recommendedBaseAnim =
+    rawAnimNames.find((n) => /^relax$/i.test(n)) ||
+    rawAnimNames.find((n) => /^idle$/i.test(n)) ||
+    rawAnimNames.find((n) => /idle/i.test(n)) ||
+    rawAnimNames.find((n) => /^default$/i.test(n)) ||
+    rawAnimNames.find((n) => /stand/i.test(n)) ||
+    rawAnimNames[0] ||
+    'Relax';
 
   // Compute world rotation of each bone's parent so LLM knows exact dx/dy directions
   const boneWorldRot = (b) => {
@@ -163,6 +174,7 @@ function parseSkeletonRig(spine, atlasText, skelBytes, isJson) {
 
   return {
     animations,
+    recommendedBaseAnim,
     rootFrontRot,
     hipAxis,
     totalBones: bones.length,
@@ -212,7 +224,8 @@ function findCachedFiles(key) {
   const atlasName = files.find((f) => f.toLowerCase().endsWith('.atlas'));
   const skelName =
     files.find((f) => f.toLowerCase().endsWith('.skel')) ||
-    files.find((f) => f.toLowerCase().endsWith('.json') && f.toLowerCase() !== 'meta.json');
+    files.find((f) => f.toLowerCase().endsWith('.json') && f.toLowerCase() !== 'meta.json') ||
+    files.find((f) => !/\.(atlas|png|json|skel|txt|md)$/i.test(f));
   if (!atlasName || !skelName) return null;
   return { dir, atlasName, skelName };
 }
@@ -233,7 +246,7 @@ function buildCompactModelBlock(key, meta, rig, indexNum) {
   const title = `${meta.enName}${meta.skinLabel && meta.skinLabel !== 'Default' ? ` (${meta.skinLabel})` : ' (Default)'}`;
   lines.push(`### ${indexNum}. \`${key}\` — ${title} [${meta.rarity || meta.type}]`);
   lines.push(`- **Outfit / Skin Theme**: ${classifySkinTheme(meta.skinGroupId, meta.skinLabel)}`);
-  lines.push(`- **Animations**: ${rig.animations.slice(0, 12).join(', ')}`);
+  lines.push(`- **Recommended baseAnim**: \`${rig.recommendedBaseAnim}\` (Animations: ${rig.animations.slice(0, 12).join(', ')})`);
   lines.push(`- **Coord Axis**: rootFrontRot=${rig.rootFrontRot}deg | ${rig.hipAxis}`);
   if (rig.iks.length) {
     lines.push(
@@ -346,7 +359,7 @@ Design **distinct, personality-driven** \`grab\` (picked up by collar/scruff wit
   - **Bold / Cool / Streetwear** (e.g., Hoshiguma, Blaze): fearless swagger, relaxed confident swing in \`grab\`, steady heroic drop in \`fall\`.
 
 ## STRICT TECHNICAL RULES (DO NOT VIOLATE)
-1. **EXACT BONE NAMES ONLY**: Only reference bone names, IK names, and Transform constraint names explicitly listed in that character's rig block. Never invent bone names!
+1. **EXACT BONE NAMES & \`baseAnim\`**: Only reference bone names, IK names, and Transform constraint names explicitly listed in that character's rig block. Always set \`baseAnim\` to that model's **Recommended baseAnim** (Operators use \`"Relax"\`; Enemy Bosses typically use \`"Idle"\`, \`"A_Idle"\`, \`"Default"\`, etc.). For non-humanoid Enemy Bosses without standard \`F_Hip\`/limbs, lift the root body bone (checking \`Coord Axis\`/\`pRot\`) and lift all ground leg/wheel IK targets cleanly.
 2. **RESPECT EACH RIG'S COORDINATE AXES** (\`Coord Axis\` & \`[rot/pRot]\`):
    - In Spine 3.8, \`dx\`/\`dy\` are in the **bone's parent local space**.
    - If \`pRot = 90\` (common in older Arknights rigs like \`002_amiya\`): \`+dx\` moves **UP**, \`-dx\` moves **DOWN**, \`+dy\` moves **LEFT**, \`-dy\` moves **RIGHT**.
@@ -503,7 +516,9 @@ async function main() {
     try {
       const atlasText = fs.readFileSync(path.join(files.dir, files.atlasName), 'utf8');
       const skelBytes = fs.readFileSync(path.join(files.dir, files.skelName));
-      const isJson = files.skelName.toLowerCase().endsWith('.json');
+      const isJson =
+        files.skelName.toLowerCase().endsWith('.json') ||
+        skelBytes.toString('utf8', 0, 32).trimStart().startsWith('{');
       const rig = parseSkeletonRig(spine, atlasText, skelBytes, isJson);
 
       const entry = (idx.data || {})[key] || {};

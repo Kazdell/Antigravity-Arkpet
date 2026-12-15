@@ -39,6 +39,15 @@ impl I18nStore {
         }
     }
 
+    /// Zero-allocation static UI string selector (`vi` | `en` | `zh`).
+    pub fn tr(lang: &str, vi: &'static str, en: &'static str, zh: &'static str) -> &'static str {
+        match Self::normalize_lang(lang) {
+            "en" => en,
+            "zh" => zh,
+            _ => vi,
+        }
+    }
+
     fn get_path<'a>(&'a self, lang: &str, dot_key: &str) -> Option<&'a Value> {
         let mut cur = self.locales.get(lang)?;
         for part in dot_key.split('.') {
@@ -119,4 +128,25 @@ pub fn find_app_root(rig_data: &Path) -> PathBuf {
         }
     }
     PathBuf::from(r"D:\DesktopPet\app")
+}
+
+/// Shorthand for `I18nStore::tr`.
+#[inline]
+pub fn tr(lang: &str, vi: &'static str, en: &'static str, zh: &'static str) -> &'static str {
+    I18nStore::tr(lang, vi, en, zh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tr_selects_expected_language() {
+        assert_eq!(tr("vi", "Xin chào", "Hello", "你好"), "Xin chào");
+        assert_eq!(tr("en", "Xin chào", "Hello", "你好"), "Hello");
+        assert_eq!(tr("EN-US", "Xin chào", "Hello", "你好"), "Hello");
+        assert_eq!(tr("zh", "Xin chào", "Hello", "你好"), "你好");
+        assert_eq!(tr("zh-CN", "Xin chào", "Hello", "你好"), "你好");
+        assert_eq!(tr("", "Xin chào", "Hello", "你好"), "Xin chào");
+    }
 }

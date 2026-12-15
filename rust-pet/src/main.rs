@@ -28,11 +28,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use app::tray_bridge::{add_tray_icon, create_hicon_from_rgba};
+use app::tray_bridge::{add_tray_icon, load_app_icon};
 use app::{list_all_cached_models, AppState, HOTKEY_ID_QUICK_CHAT, WM_AGY_EVENT};
 use bridges::agy_stream::AgyStreamEvent;
 use bridges::ipc::{start_ipc_server, try_send_existing_instance};
 use bridges::mcp_server::McpServerHandle;
+use bridges::pet_chat::PetChatEvent;
 use core::assistant::AssistantStore;
 use core::i18n::{find_app_root, I18nStore};
 use core::settings::{is_antigravity_running, load_settings, runtime_dir, PetSettings, SnapshotMetrics};
@@ -48,7 +49,7 @@ use ui::companions::CompanionManager;
 use ui::hud::HudRenderer;
 use ui::quick_chat::QuickChatWindow;
 use ui::studio::StudioWindow;
-use ui::tray_menu::{render_tray_icon_rgba, TrayMenuWindow};
+use ui::tray_menu::TrayMenuWindow;
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_IPC_EVENT: u32 = WM_APP + 3;
@@ -397,7 +398,7 @@ fn main() {
     let catalog_entries: Vec<CatalogVariant> = catalog.by_id.values().cloned().collect();
     let profile_list = poses.profile_keys();
     let all_models = list_all_cached_models(&cache_root);
-    let mut active_player = load_initial_player(&cache_root, &all_models, &settings, &args, &poses);
+    let active_player = load_initial_player(&cache_root, &all_models, &settings, &args, &poses);
 
     let (pet_size, pet_h, win_w, win_h) =
         AppState::compute_layout(settings.desktop_size, &settings.desktop_hud_style);
@@ -428,6 +429,7 @@ fn main() {
         };
         let init_online = is_antigravity_running();
         let (agy_tx, agy_rx) = mpsc::channel::<AgyStreamEvent>();
+        let (pet_chat_tx, pet_chat_rx) = mpsc::channel::<PetChatEvent>();
         let (tray_wake_tx, tray_rx) = relay_channel(hwnd_raw, WM_TRAY_ACTION);
         let (st_wake_tx, studio_ui_rx) = relay_channel(hwnd_raw, WM_STUDIO_UI_ACT);
 
@@ -435,10 +437,7 @@ fn main() {
         let reg_hk = settings.global_hotkey.clone();
         register_global_hotkey(hwnd, HOTKEY_ID_QUICK_CHAT, &reg_hk);
 
-        let mut init_av = Vec::new();
-        active_player.step_and_render_rgba("idle", 0.016, false, 64, 64, &mut init_av);
-        let init_icon_rgba = render_tray_icon_rgba(&init_av, 64, init_online);
-        let init_hicon = create_hicon_from_rgba(&init_icon_rgba, 32, 32);
+        let init_hicon = load_app_icon(hinst, 32);
         if !init_hicon.is_null() {
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, init_hicon as isize);
             SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, init_hicon as isize);
@@ -464,6 +463,8 @@ fn main() {
             agy_tx,
             agy_rx,
             agy_cancel: None,
+            pet_chat_tx,
+            pet_chat_rx,
             approval_card: ApprovalCardWindow::new(hinst, rt_dir),
             companions: CompanionManager::new(hinst, hwnd, cache_root),
             tray_menu: TrayMenuWindow::new(hinst, tray_wake_tx),
@@ -473,8 +474,8 @@ fn main() {
             tray_nid: nid,
             tray_hicon: init_hicon,
             msg_taskbar_created: tb_msg,
-            last_tray_icon_key: (settings.pet_id.clone(), init_online),
             last_tray_tip: String::new(),
+            last_mcp_status_fp: 0,
             catalog_entries,
             profile_list,
             all_models,
@@ -538,8 +539,8 @@ fn main() {
             state.open_native_studio();
             state.studio_win.set_tab_by_name(tab_name);
         }
-        SetTimer(hwnd, TIMER_FRAME, 16, None);
-        SetTimer(hwnd, TIMER_SYNC, 450, None);
+        SetTimer(hwnd, TIMER_FRAME, 25, None);
+        SetTimer(hwnd, TIMER_SYNC, 500, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

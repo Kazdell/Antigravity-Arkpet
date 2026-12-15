@@ -1,13 +1,14 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use serde_json::Value;
-use windows_sys::Win32::Foundation::{COLORREF, POINT, SIZE};
-use windows_sys::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongW, SetWindowLongW, SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GetWindowLongW, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use crate::app::AppState;
@@ -16,9 +17,30 @@ use crate::core::settings::{
 };
 use crate::engine::physics::{enumerate_window_barriers, query_screen_metrics, StepCtx};
 use crate::engine::PetPlayer;
-use crate::platform::gfx::{blit_rgba_premul, compute_visible_vbounds, DibSurface};
+use crate::platform::gfx::{
+    blit_rgba_premul, compute_visible_vbounds, present_layered_surface, DibSurface,
+};
 use crate::platform::sys::play_subtle_chime;
 use crate::ui::companions::CompanionStepCtx;
+use crate::ui::hud::HudRenderCtx;
+
+static AGY_RUNNING_CACHE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+fn cached_antigravity_running() -> bool {
+    let flag = AGY_RUNNING_CACHE.get_or_init(|| {
+        let initial = is_antigravity_running();
+        let state = Arc::new(AtomicBool::new(initial));
+        let bg = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("agy-proc-poll".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+                bg.store(is_antigravity_running(), Ordering::Relaxed);
+            });
+        state
+    });
+    flag.load(Ordering::Relaxed)
+}
 
 impl AppState {
     pub(crate) fn compute_layout(pet_size: i32, hud_style: &str) -> (i32, i32, i32, i32) {
@@ -109,8 +131,12 @@ impl AppState {
     }
 
     fn sync_ghost_clickthrough(&mut self) {
-        let alt_down = unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
-        let want = self.settings.ghost_mode && !alt_down;
+        let want = if self.settings.ghost_mode {
+            let alt_down = unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
+            !alt_down
+        } else {
+            false
+        };
         if want == self.ghost_clickthrough {
             return;
         }
@@ -136,8 +162,14 @@ impl AppState {
         self.phys.oneshot_clip = Some("interact");
         self.phys.oneshot_timer = 1.6;
         self.settings.pet_id = pet_id.to_string();
+        let resolved_nice;
         let nice = if display_name.is_empty() {
-            self.player.id_label()
+            resolved_nice = self.resolve_pet_display(pet_id);
+            if resolved_nice.is_empty() {
+                self.player.id_label()
+            } else {
+                resolved_nice.as_str()
+            }
         } else {
             display_name
         };
@@ -162,7 +194,12 @@ impl AppState {
             .wrapping_add(self.last_frame_t.elapsed().subsec_nanos() as usize)
             % self.all_models.len();
         let key = self.all_models[idx].clone();
-        self.switch_pet_by_id(&format!("ark:{key}"), &key, true);
+        let pet_id = self
+            .find_catalog_entry(&key)
+            .map(|v| v.id.clone())
+            .unwrap_or_else(|| format!("ark:{key}"));
+        let display = self.resolve_pet_display(&pet_id);
+        self.switch_pet_by_id(&pet_id, &display, true);
     }
 
     pub(crate) fn bring_to_front(&mut self) {
@@ -186,10 +223,17 @@ impl AppState {
         let now = Instant::now();
         let cx = self.phys.x.round() as i32 + self.win_w / 2;
         let cy = self.phys.y.round() as i32 + self.win_h / 2;
-        self.scr = query_screen_metrics(cx, cy, self.settings.multi_monitor);
-        if self.settings.window_physics {
-            self.barriers = enumerate_window_barriers(self.hwnd);
-        } else {
+        let is_grabbed = self.dragging && self.drag_moved;
+        if !is_grabbed && (self.topmost_tick.is_multiple_of(5) || !self.scr.contains_point(cx, cy)) {
+            self.scr = query_screen_metrics(cx, cy, self.settings.multi_monitor);
+            if self.settings.window_physics {
+                self.barriers = enumerate_window_barriers(self.hwnd);
+            } else {
+                self.barriers.clear();
+            }
+        } else if is_grabbed && !self.scr.contains_point(cx, cy) {
+            self.scr = query_screen_metrics(cx, cy, self.settings.multi_monitor);
+        } else if !self.settings.window_physics && !self.barriers.is_empty() {
             self.barriers.clear();
         }
         self.topmost_tick = self.topmost_tick.wrapping_add(1);
@@ -238,13 +282,13 @@ impl AppState {
             return;
         }
         let ex = unsafe { GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 };
-        if (ex & WS_EX_TOPMOST) == 0 || self.topmost_tick.is_multiple_of(3) {
+        if (ex & WS_EX_TOPMOST) == 0 {
             self.apply_topmost();
         }
     }
 
     fn tick_slow_sync(&mut self, now: Instant) {
-        self.antigravity_open = is_antigravity_running();
+        self.antigravity_open = cached_antigravity_running();
         self.sync_fullscreen_visibility();
         self.flush_pet_count();
         self.check_due_alarms(now);
@@ -336,30 +380,7 @@ impl AppState {
     }
 
     fn present_layered_window(&self, pt_dst: POINT) {
-        let sz = SIZE {
-            cx: self.win_w,
-            cy: self.win_h,
-        };
-        let pt_src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        unsafe {
-            UpdateLayeredWindow(
-                self.hwnd,
-                std::ptr::null_mut(),
-                &pt_dst,
-                &sz,
-                self.surface.hdc,
-                &pt_src,
-                0 as COLORREF,
-                &blend,
-                ULW_ALPHA,
-            );
-        }
+        present_layered_surface(self.hwnd, &self.surface, pt_dst);
     }
 
     fn step_companions(&mut self, dt: f32) {
@@ -507,26 +528,6 @@ impl AppState {
         self.step_companions(dt);
     }
 
-    fn draw_default_hud_and_bubble(
-        &mut self,
-        bubble: Option<String>,
-        csize: (u32, u32),
-        cx: f32,
-        head_y: f32,
-        show_metrics: bool,
-    ) {
-        let (cw, ch) = csize;
-        let min_pill_y = if bubble.is_some() { 38.0 } else { 4.0 };
-        let pill_y = (head_y - 24.0).max(min_pill_y);
-        if show_metrics {
-            self.hud.draw_top_mini_strip(&mut self.canvas_rgba, cw, ch, &self.metrics, &self.settings, pill_y);
-        }
-        if let Some(txt) = bubble {
-            let bub_bottom = if show_metrics { (pill_y - 4.0).max(30.0) } else { head_y - 2.0 };
-            self.hud.draw_speech_bubble(&mut self.canvas_rgba, cw, ch, &txt, cx, bub_bottom);
-        }
-    }
-
     fn draw_hud_and_bubble(
         &mut self,
         now: Instant,
@@ -535,40 +536,20 @@ impl AppState {
         head_y: f32,
         foot_off: i32,
     ) {
-        let (cw, ch) = csize;
         let bubble = self.current_bubble_text(now);
-        let hud_style = self.settings.desktop_hud_style.as_str();
-        let show_metrics = self.metrics_visible() && hud_style != "off";
-        if show_metrics && hud_style == "right" {
-            if let Some(txt) = bubble {
-                self.hud.draw_speech_bubble(&mut self.canvas_rgba, cw, ch, &txt, cx, head_y - 2.0);
-            }
-            let right_x = cx + (self.pet_size as f32) * 0.42;
-            let mid_y = (head_y + (foot_off as f32 - head_y) * 0.45).max(34.0);
-            self.hud.draw_right_metrics_card(
-                &mut self.canvas_rgba,
-                (cw, ch),
-                &self.metrics,
-                &self.settings,
-                right_x,
-                mid_y,
-            );
-            return;
-        }
-        if show_metrics && hud_style == "rings" && self.phys.standing_bar.is_none() {
-            if let Some(txt) = bubble {
-                self.hud.draw_speech_bubble(&mut self.canvas_rgba, cw, ch, &txt, cx, head_y - 2.0);
-            }
-            self.hud.draw_bottom_rings(
-                &mut self.canvas_rgba,
-                cw,
-                ch,
-                &self.metrics,
-                &self.settings,
-                (foot_off + 36) as f32,
-            );
-            return;
-        }
-        self.draw_default_hud_and_bubble(bubble, csize, cx, head_y, show_metrics);
+        let show_metrics = self.metrics_visible() && self.settings.desktop_hud_style != "off";
+        let ctx = HudRenderCtx {
+            csize,
+            cx,
+            head_y,
+            foot_off,
+            pet_size: self.pet_size,
+            standing_on_bar: self.phys.standing_bar.is_some(),
+            show_metrics,
+            bubble: bubble.as_deref(),
+            metrics: &self.metrics,
+            settings: &self.settings,
+        };
+        self.hud.draw_hud_cached(&mut self.canvas_rgba, &ctx);
     }
 }

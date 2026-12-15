@@ -5,14 +5,15 @@ use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LinearGradient, Paint, Path, PathBuilder, PixmapMut,
     Point, RadialGradient, SpreadMode, Stroke, Transform,
 };
-use windows_sys::Win32::Foundation::SIZE;
+use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    GetTextExtentPoint32W, SelectObject, SetBkMode, SetTextColor, TextOutW, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, FF_SWISS, FW_BOLD, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ,
-    OUT_TT_PRECIS, TRANSPARENT,
+    GetTextExtentPoint32W, SelectObject, SetBkMode, SetTextColor, TextOutW, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_SWISS, FW_BOLD,
+    FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, TRANSPARENT,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 pub const KAPPA: f32 = 0.552_284_8;
 
@@ -24,7 +25,7 @@ pub fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().collect()
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RectI {
     pub x: i32,
     pub y: i32,
@@ -95,6 +96,36 @@ impl DibSurface {
             bgra[s + 1] = rgba[s + 1];
             bgra[s + 2] = rgba[s];
             bgra[s + 3] = rgba[s + 3];
+        }
+    }
+
+    pub fn present_rgba_rect(&mut self, rgba: &[u8], rect: RectI) {
+        let cw = self.w.max(0);
+        let ch = self.h.max(0);
+        if cw == 0 || ch == 0 {
+            return;
+        }
+        let x0 = rect.x.clamp(0, cw) as usize;
+        let x1 = (rect.x + rect.w).clamp(0, cw) as usize;
+        let y0 = rect.y.clamp(0, ch) as usize;
+        let y1 = (rect.y + rect.h).clamp(0, ch) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let stride = cw as usize * 4;
+        let bgra = self.as_mut_slice();
+        if bgra.len() < (cw as usize) * (ch as usize) * 4 || rgba.len() < bgra.len() {
+            return;
+        }
+        for y in y0..y1 {
+            let row_off = y * stride;
+            for x in x0..x1 {
+                let s = row_off + x * 4;
+                bgra[s] = rgba[s + 2];
+                bgra[s + 1] = rgba[s + 1];
+                bgra[s + 2] = rgba[s];
+                bgra[s + 3] = rgba[s + 3];
+            }
         }
     }
 }
@@ -269,48 +300,59 @@ impl GdiTextMask {
             return;
         }
 
-        let (dst_x, dst_y) = pos;
-        let (cr, cg, cb, ca) = (
-            color[0] as f32 / 255.0,
-            color[1] as f32 / 255.0,
-            color[2] as f32 / 255.0,
-            color[3] as f32 / 255.0,
-        );
         if self.bits.is_null() {
             return;
         }
         let sw = self.w as usize;
         let src_slice = unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize) };
-
-        for row in 0..rh as usize {
-            let py = dst_y + row as i32 - 1;
-            if py < y_min || py >= y_max {
-                continue;
-            }
-            let srow = &src_slice[row * sw * 4..row * sw * 4 + (rw as usize) * 4];
-            let drow = &mut rgba[py as usize * cw * 4..(py as usize + 1) * cw * 4];
-            for col in 0..rw as usize {
-                let si = col * 4;
-                // Subpixel luminance blend for crisp ClearType hinting
-                let cov = ((srow[si + 2] as u32 * 77 + srow[si + 1] as u32 * 150 + srow[si] as u32 * 29) >> 8) as u8;
-                if cov == 0 {
-                    continue;
-                }
-                let px_i = dst_x + col as i32 - 1;
-                if px_i < x_min || px_i >= x_max {
-                    continue;
-                }
-                let sa = (cov as f32 / 255.0) * ca;
-                let inv = 1.0 - sa;
-                let di = px_i as usize * 4;
-                let da = drow[di + 3] as f32 / 255.0;
-                let oa = (sa + da * inv).clamp(0.0, 1.0);
-                drow[di] = ((cr * sa + (drow[di] as f32 / 255.0) * inv).clamp(0.0, oa) * 255.0 + 0.5) as u8;
-                drow[di + 1] = ((cg * sa + (drow[di + 1] as f32 / 255.0) * inv).clamp(0.0, oa) * 255.0 + 0.5) as u8;
-                drow[di + 2] = ((cb * sa + (drow[di + 2] as f32 / 255.0) * inv).clamp(0.0, oa) * 255.0 + 0.5) as u8;
-                drow[di + 3] = (oa * 255.0 + 0.5) as u8;
-            }
+        let (dst_x, dst_y) = pos;
+        let row_start = (y_min - dst_y + 1).max(0) as usize;
+        let row_end = (y_max - dst_y + 1).clamp(0, rh) as usize;
+        let col_start = (x_min - dst_x + 1).max(0) as usize;
+        let col_end = (x_max - dst_x + 1).clamp(0, rw) as usize;
+        if row_start >= row_end || col_start >= col_end {
+            return;
         }
+        let cf = [
+            color[0] as f32 / 255.0,
+            color[1] as f32 / 255.0,
+            color[2] as f32 / 255.0,
+            color[3] as f32 / 255.0,
+        ];
+
+        for row in row_start..row_end {
+            let py = (dst_y + row as i32 - 1) as usize;
+            let srow = &src_slice[row * sw * 4..row * sw * 4 + (rw as usize) * 4];
+            let drow = &mut rgba[py * cw * 4..(py + 1) * cw * 4];
+            blend_text_mask_row(drow, srow, col_start..col_end, dst_x, cf);
+        }
+    }
+}
+
+fn blend_text_mask_row(
+    drow: &mut [u8],
+    srow: &[u8],
+    cols: std::ops::Range<usize>,
+    dst_x: i32,
+    cf: [f32; 4],
+) {
+    let [cr, cg, cb, ca] = cf;
+    for col in cols {
+        let si = col * 4;
+        // Subpixel luminance blend for crisp ClearType hinting
+        let cov = ((srow[si + 2] as u32 * 77 + srow[si + 1] as u32 * 150 + srow[si] as u32 * 29) >> 8) as u8;
+        if cov == 0 {
+            continue;
+        }
+        let sa = (cov as f32 / 255.0) * ca;
+        let inv = 1.0 - sa;
+        let di = (dst_x + col as i32 - 1) as usize * 4;
+        let da = drow[di + 3] as f32 / 255.0;
+        let oa = (sa + da * inv).clamp(0.0, 1.0);
+        drow[di] = ((cr * sa + (drow[di] as f32 / 255.0) * inv).clamp(0.0, oa) * 255.0 + 0.5) as u8;
+        drow[di + 1] = ((cg * sa + (drow[di + 1] as f32 / 255.0) * inv).clamp(0.0, oa) * 255.0 + 0.5) as u8;
+        drow[di + 2] = ((cb * sa + (drow[di + 2] as f32 / 255.0) * inv).clamp(0.0, oa) * 255.0 + 0.5) as u8;
+        drow[di + 3] = (oa * 255.0 + 0.5) as u8;
     }
 }
 
@@ -581,6 +623,33 @@ pub fn compute_visible_vbounds(rgba: &[u8], w: usize, h: usize) -> (usize, usize
         }
     }
     (0, h)
+}
+
+pub fn present_layered_surface(hwnd: HWND, surface: &DibSurface, pt_dst: POINT) {
+    let sz = SIZE {
+        cx: surface.w,
+        cy: surface.h,
+    };
+    let pt_src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    unsafe {
+        UpdateLayeredWindow(
+            hwnd,
+            std::ptr::null_mut(),
+            &pt_dst,
+            &sz,
+            surface.hdc,
+            &pt_src,
+            0 as COLORREF,
+            &blend,
+            ULW_ALPHA,
+        );
+    }
 }
 
 pub fn blit_rgba_premul(

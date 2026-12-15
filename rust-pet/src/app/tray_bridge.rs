@@ -1,5 +1,5 @@
 use serde_json::json;
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -8,8 +8,8 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, LoadIconW, PostMessageW, HICON, ICONINFO, ICON_BIG,
-    ICON_SMALL, IDI_APPLICATION, WM_SETICON,
+    CreateIconIndirect, LoadIconW, LoadImageW, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR,
 };
 
 use crate::app::AppState;
@@ -73,6 +73,27 @@ pub(crate) fn create_hicon_from_rgba(rgba: &[u8], w: i32, h: i32) -> HICON {
     }
 }
 
+/// Loads the embedded app logo icon (`assets/app.ico`, resource ID `1`) so the Windows
+/// System Tray and main window match the Pet Studio taskbar icon.
+pub(crate) fn load_app_icon(hinst: HINSTANCE, side: i32) -> HICON {
+    unsafe {
+        let app_icon_res = std::ptr::without_provenance::<u16>(1);
+        let mut hicon =
+            LoadImageW(hinst, app_icon_res, IMAGE_ICON, side, side, LR_DEFAULTCOLOR) as HICON;
+        if hicon.is_null() {
+            hicon = LoadIconW(hinst, app_icon_res);
+        }
+        if hicon.is_null() {
+            let fb = render_tray_icon_rgba(&[], 0, false);
+            hicon = create_hicon_from_rgba(&fb, 32, 32);
+        }
+        if hicon.is_null() {
+            hicon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        }
+        hicon
+    }
+}
+
 pub(crate) fn add_tray_icon(
     hwnd: HWND,
     hicon: HICON,
@@ -100,10 +121,49 @@ pub(crate) fn add_tray_icon(
 }
 
 impl AppState {
-    pub(crate) fn push_mcp_pet_status(&self) {
+    pub(crate) fn push_mcp_pet_status(&mut self) {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let pending_reminders = self.assistant.pending_count();
+        let mut hasher = DefaultHasher::new();
+        self.settings.pet_id.hash(&mut hasher);
+        self.metrics.phase.hash(&mut hasher);
+        self.metrics.action.hash(&mut hasher);
+        self.metrics.bubble.hash(&mut hasher);
+        self.antigravity_open.hash(&mut hasher);
+        self.metrics.quota_pct.map(f32::to_bits).hash(&mut hasher);
+        self.metrics.ctx_pct.map(f32::to_bits).hash(&mut hasher);
+        self.metrics.cache_pct.map(f32::to_bits).hash(&mut hasher);
+        self.settings.pet_count.hash(&mut hasher);
+        pending_reminders.hash(&mut hasher);
+        for c in self.metrics.recent_conversations.iter().take(10) {
+            c.id.hash(&mut hasher);
+            c.title.hash(&mut hasher);
+            c.used.hash(&mut hasher);
+        }
+        let fp = hasher.finish();
+        if fp == self.last_mcp_status_fp {
+            return;
+        }
+        self.last_mcp_status_fp = fp;
+
+        let recent_conversations: Vec<serde_json::Value> = self
+            .metrics
+            .recent_conversations
+            .iter()
+            .take(10)
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "title": c.title,
+                    "used": c.used,
+                })
+            })
+            .collect();
         self.mcp.set_pet_status(json!({
             "petId": self.settings.pet_id,
-            "name": self.player.id_label(),
+            "name": self.resolve_pet_display(&self.settings.pet_id),
             "phase": self.metrics.phase,
             "action": self.metrics.action,
             "bubble": self.metrics.bubble,
@@ -112,7 +172,8 @@ impl AppState {
             "ctxPct": self.metrics.ctx_pct,
             "cachePct": self.metrics.cache_pct,
             "petCount": self.settings.pet_count,
-            "pendingReminders": self.assistant.pending_count(),
+            "pendingReminders": pending_reminders,
+            "recentConversations": recent_conversations,
         }));
     }
 
@@ -125,8 +186,12 @@ impl AppState {
         );
     }
 
+    pub(crate) fn find_catalog_entry(&self, pet_id: &str) -> Option<&crate::engine::catalog::CatalogVariant> {
+        crate::engine::catalog::find_catalog_variant(&self.catalog_entries, pet_id)
+    }
+
     pub(crate) fn resolve_pet_display(&self, pet_id: &str) -> String {
-        if let Some(v) = self.catalog_entries.iter().find(|v| v.id == pet_id) {
+        if let Some(v) = self.find_catalog_entry(pet_id) {
             if !v.skin_label.is_empty() && !v.is_default {
                 return format!("{} · {}", v.name, v.skin_label);
             }
@@ -149,38 +214,6 @@ impl AppState {
             tmp_out[dst_off..dst_off + side * 4].copy_from_slice(&self.sprite_rgba[src_off..src_off + side * 4]);
         }
         side
-    }
-
-    fn update_tray_icon(&mut self) -> bool {
-        let mut tmp_rgba = Vec::new();
-        let src_side = if self.sprite_w > 0 && self.sprite_w == self.sprite_h && self.sprite_rgba.len() >= self.sprite_w * self.sprite_h * 4 {
-            self.sprite_h
-        } else {
-            let cropped = self.current_square_avatar(&mut tmp_rgba);
-            if cropped > 0 {
-                cropped
-            } else {
-                self.player
-                    .step_and_render_rgba("idle", 0.016, false, 64, 64, &mut tmp_rgba);
-                64
-            }
-        };
-        let src_rgba: &[u8] = if tmp_rgba.is_empty() { &self.sprite_rgba } else { &tmp_rgba };
-        let icon_rgba = render_tray_icon_rgba(src_rgba, src_side, self.antigravity_open);
-        let new_hicon = create_hicon_from_rgba(&icon_rgba, 32, 32);
-        if new_hicon.is_null() {
-            return false;
-        }
-        unsafe {
-            if !self.tray_hicon.is_null() {
-                DestroyIcon(self.tray_hicon);
-            }
-            self.tray_hicon = new_hicon;
-            self.tray_nid.hIcon = new_hicon;
-            PostMessageW(self.hwnd, WM_SETICON, ICON_SMALL as usize, new_hicon as isize);
-            PostMessageW(self.hwnd, WM_SETICON, ICON_BIG as usize, new_hicon as isize);
-        }
-        true
     }
 
     fn format_tray_tip(&self) -> String {
@@ -206,16 +239,9 @@ impl AppState {
         }
     }
 
-    pub(crate) fn refresh_tray_badge(&mut self, force_icon: bool) {
-        let cur_key = (self.settings.pet_id.clone(), self.antigravity_open);
-        let changed_icon = if force_icon || cur_key != self.last_tray_icon_key {
-            self.last_tray_icon_key = cur_key;
-            self.update_tray_icon()
-        } else {
-            false
-        };
+    pub(crate) fn refresh_tray_badge(&mut self, _force_icon: bool) {
         let tip_str = self.format_tray_tip();
-        if changed_icon || tip_str != self.last_tray_tip {
+        if tip_str != self.last_tray_tip {
             self.apply_tray_tip(&tip_str);
         }
     }
@@ -267,7 +293,18 @@ impl AppState {
         let mut avatar_rgba = Vec::new();
         let avatar_side = self.current_square_avatar(&mut avatar_rgba);
 
+        let canonical_id = self
+            .find_catalog_entry(&self.settings.pet_id)
+            .map(|v| v.id.as_str())
+            .unwrap_or(self.settings.pet_id.as_str());
+        let current_is_favorite = self
+            .settings
+            .favorite_pets
+            .iter()
+            .any(|id| id == &self.settings.pet_id || id == canonical_id);
+
         TrayMenuSnapshot {
+            lang: self.settings.language.clone(),
             pet_display_name: self.resolve_pet_display(&self.settings.pet_id),
             online: self.antigravity_open,
             visible: self.user_visible && !self.hidden_by_fullscreen,
@@ -275,9 +312,11 @@ impl AppState {
             hotkey: self.settings.global_hotkey.clone(),
             focus_active: self.focus_until.is_some(),
             all_models_count: self.all_models.len(),
+            current_is_favorite,
             favorites,
             profiles,
             companions,
+            max_companions: self.settings.swarm_max_companions.clamp(1, 5) as usize,
             free_roam: self.settings.free_roam,
             window_physics: self.settings.window_physics,
             show_bubble: self.settings.show_bubble,

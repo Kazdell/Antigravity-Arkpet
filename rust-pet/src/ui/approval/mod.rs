@@ -30,6 +30,8 @@ use render::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Allow,
+    AllowAlways,
+    AllowFolder,
     Deny,
     Ask,
 }
@@ -38,9 +40,19 @@ impl ApprovalDecision {
     pub fn as_str(&self) -> &'static str {
         match self {
             ApprovalDecision::Allow => "allow",
+            ApprovalDecision::AllowAlways => "allow_always",
+            ApprovalDecision::AllowFolder => "allow_folder",
             ApprovalDecision::Deny => "deny",
             ApprovalDecision::Ask => "ask",
         }
+    }
+}
+
+pub fn normalize_expires_ms(raw: f64) -> f64 {
+    if raw > 0.0 && raw < 10_000_000_000.0 {
+        raw * 1000.0
+    } else {
+        raw
     }
 }
 
@@ -257,7 +269,28 @@ impl ApprovalCardWindow {
         self.ipc_queue.push_back(IpcQueuedReq { payload, reply_tx });
     }
 
+    fn is_mcp_source(req: &Value) -> bool {
+        req.get("source").and_then(|x| x.as_str()) == Some("mcp")
+    }
+
+    fn active_is_mcp(&self) -> bool {
+        self.active_req.as_ref().is_some_and(Self::is_mcp_source)
+    }
+
+    fn active_is_mcp_readonly(&self) -> bool {
+        self.active_req.as_ref().is_some_and(|req| {
+            Self::is_mcp_source(req)
+                && matches!(
+                    req.get("tool").and_then(|x| x.as_str()).unwrap_or(""),
+                    "ws_list_dir" | "ws_read_file" | "ws_search_text"
+                )
+        })
+    }
+
     fn should_auto_allow(enabled: bool, mode: &str, req: &Value) -> bool {
+        if req.get("forcePrompt").and_then(|x| x.as_bool()).unwrap_or(false) {
+            return false;
+        }
         if !enabled || mode.eq_ignore_ascii_case("off") || mode.eq_ignore_ascii_case("auto_allow") {
             return true;
         }
@@ -293,7 +326,7 @@ impl ApprovalCardWindow {
             let Some(rid) = val.get("id").and_then(|x| x.as_str()) else {
                 continue;
             };
-            let exp = val.get("expiresAt").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let exp = normalize_expires_ms(val.get("expiresAt").and_then(|x| x.as_f64()).unwrap_or(0.0));
             if exp > 0.0 && t_ms > exp + 1000.0 {
                 continue;
             }
@@ -303,8 +336,8 @@ impl ApprovalCardWindow {
             out.push(val);
         }
         out.sort_by(|a, b| {
-            let ca = a.get("createdAt").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            let cb = b.get("createdAt").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let ca = normalize_expires_ms(a.get("createdAt").and_then(|x| x.as_f64()).unwrap_or(0.0));
+            let cb = normalize_expires_ms(b.get("createdAt").and_then(|x| x.as_f64()).unwrap_or(0.0));
             ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
         });
         out
@@ -343,7 +376,7 @@ impl ApprovalCardWindow {
         let reason = match decision {
             ApprovalDecision::Deny => "Denied by user via Desktop Pet.",
             ApprovalDecision::Ask => "Deferred to Antigravity window.",
-            ApprovalDecision::Allow => "",
+            ApprovalDecision::Allow | ApprovalDecision::AllowAlways | ApprovalDecision::AllowFolder => "",
         };
 
         let resp_json = json!({
@@ -361,7 +394,7 @@ impl ApprovalCardWindow {
             write_json_atomic(&res_path, &resp_json, false);
         }
 
-        if focus_app {
+        if focus_app && !matches!(decision, ApprovalDecision::AllowAlways | ApprovalDecision::AllowFolder) {
             wake_or_focus_antigravity();
         }
         self.last_outcome = Some(ApprovalCardOutcome {
@@ -412,7 +445,9 @@ impl ApprovalCardWindow {
 
     fn prune_expired_ipc(&mut self, t_ms: f64) {
         while let Some(front) = self.ipc_queue.front() {
-            let exp = front.payload.get("expiresAt").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let exp = normalize_expires_ms(
+                front.payload.get("expiresAt").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            );
             if exp > 0.0 && exp <= t_ms {
                 self.ipc_queue.pop_front();
             } else {
@@ -425,7 +460,7 @@ impl ApprovalCardWindow {
         if self.active_req.is_some() {
             return None;
         }
-        if let Some(ipc_item) = self.ipc_queue.pop_front() {
+        if let Some(mut ipc_item) = self.ipc_queue.pop_front() {
             if Self::should_auto_allow(enabled, mode, &ipc_item.payload) {
                 let rid = ipc_item.payload.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let _ = ipc_item.reply_tx.send("allow".to_string());
@@ -434,6 +469,21 @@ impl ApprovalCardWindow {
                     decision: ApprovalDecision::Allow,
                     is_waiting: false,
                 });
+            }
+            if let Some(obj) = ipc_item.payload.as_object_mut() {
+                let cur_exp = obj
+                    .get("expiresAt")
+                    .and_then(|x| x.as_f64())
+                    .map(normalize_expires_ms)
+                    .unwrap_or(0.0);
+                obj.insert("expiresAt".to_string(), json!(cur_exp.max(t_ms + 55_000.0)));
+                let created = obj
+                    .get("createdAt")
+                    .and_then(|x| x.as_f64())
+                    .map(normalize_expires_ms)
+                    .filter(|&v| v > 0.0)
+                    .unwrap_or(t_ms);
+                obj.insert("createdAt".to_string(), json!(created));
             }
             self.active_req = Some(ipc_item.payload);
             self.active_reply_tx = Some(ipc_item.reply_tx);
@@ -468,7 +518,12 @@ impl ApprovalCardWindow {
         anchor: (i32, i32, i32, i32),
     ) -> Option<Option<ApprovalCardOutcome>> {
         let req = self.active_req.clone()?;
-        let exp = req.get("expiresAt").and_then(|x| x.as_f64()).unwrap_or(t_ms + 55_000.0);
+        let exp = req
+            .get("expiresAt")
+            .and_then(|x| x.as_f64())
+            .map(normalize_expires_ms)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(t_ms + 55_000.0);
         if t_ms > exp + 1000.0 {
             self.active_req = None;
             self.active_reply_tx = None;
@@ -649,8 +704,14 @@ impl ApprovalCardWindow {
             self.respond_active(ApprovalDecision::Allow, false);
         } else if self.rects.deny.contains(x, y) {
             self.respond_active(ApprovalDecision::Deny, false);
+        } else if self.rects.folder.contains(x, y) && self.active_is_mcp_readonly() {
+            self.respond_active(ApprovalDecision::AllowFolder, false);
         } else if self.rects.ask.contains(x, y) {
-            self.respond_active(ApprovalDecision::Ask, true);
+            if self.active_is_mcp() {
+                self.respond_active(ApprovalDecision::AllowAlways, false);
+            } else {
+                self.respond_active(ApprovalDecision::Ask, true);
+            }
         }
     }
 
@@ -665,7 +726,12 @@ impl ApprovalCardWindow {
     fn handle_lbutton_down(&mut self, x: i32, y: i32) {
         if self.rects.close.contains(x, y) {
             if self.mode == CardMode::Approval {
-                self.respond_active(ApprovalDecision::Ask, false);
+                let dec = if self.active_is_mcp() {
+                    ApprovalDecision::Deny
+                } else {
+                    ApprovalDecision::Ask
+                };
+                self.respond_active(dec, false);
             } else {
                 self.dismiss_waiting(false);
             }
@@ -683,7 +749,19 @@ impl ApprovalCardWindow {
             CardMode::Approval => match vk {
                 0x59 | 0x0D => self.respond_active(ApprovalDecision::Allow, false), // Y or Enter
                 0x4E => self.respond_active(ApprovalDecision::Deny, false),         // N
-                0x1B => self.respond_active(ApprovalDecision::Ask, true),           // Esc
+                0x53 if self.active_is_mcp() => {
+                    self.respond_active(ApprovalDecision::AllowAlways, false);      // S
+                }
+                0x46 if self.active_is_mcp_readonly() => {
+                    self.respond_active(ApprovalDecision::AllowFolder, false);      // F
+                }
+                0x1B => {
+                    if self.active_is_mcp() {
+                        self.respond_active(ApprovalDecision::Deny, false);         // Esc
+                    } else {
+                        self.respond_active(ApprovalDecision::Ask, true);           // Esc
+                    }
+                }
                 _ => {}
             },
             CardMode::Waiting => match vk {
@@ -767,5 +845,36 @@ mod tests {
         assert!(detect_risk_tags("run_command", "", "git push --force origin main").contains(&"git"));
         assert!(detect_risk_tags("mcp_supabase_query", "", "select 1").contains(&"mcp"));
         assert!(detect_risk_tags("read_file", "README.md", "view").is_empty());
+    }
+
+    #[test]
+    fn test_should_auto_allow_force_prompt() {
+        assert!(!ApprovalCardWindow::should_auto_allow(false, "off", &json!({"forcePrompt": true})));
+        assert!(!ApprovalCardWindow::should_auto_allow(true, "auto_allow", &json!({"forcePrompt": true})));
+        assert!(ApprovalCardWindow::should_auto_allow(true, "auto_allow", &json!({"forcePrompt": false})));
+    }
+
+    #[test]
+    fn test_mcp_approval_not_pruned_as_expired() {
+        assert_eq!(normalize_expires_ms(1_700_000_000.0), 1_700_000_000_000.0);
+        assert_eq!(normalize_expires_ms(1_700_000_000_000.0), 1_700_000_000_000.0);
+        assert_eq!(normalize_expires_ms(0.0), 0.0);
+
+        let rt = std::env::temp_dir().join(format!("rust_pet_approval_test_{}", std::process::id()));
+        let mut win = ApprovalCardWindow::new(std::ptr::null_mut(), rt.clone());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let t_ms = 1_700_000_000_000.0;
+
+        win.enqueue_ipc_request(json!({"id": "expired-sec", "expiresAt": 1_699_999_990.0}), tx.clone());
+        win.enqueue_ipc_request(json!({"id": "valid-sec", "expiresAt": 1_700_000_050.0}), tx.clone());
+        win.enqueue_ipc_request(json!({"id": "valid-ms", "expiresAt": 1_700_000_050_000.0}), tx);
+
+        win.prune_expired_ipc(t_ms);
+        assert_eq!(win.ipc_queue.len(), 2);
+        assert_eq!(win.ipc_queue[0].payload.get("id").and_then(|x| x.as_str()), Some("valid-sec"));
+        assert_eq!(win.ipc_queue[1].payload.get("id").and_then(|x| x.as_str()), Some("valid-ms"));
+
+        drop(win);
+        let _ = std::fs::remove_dir_all(&rt);
     }
 }

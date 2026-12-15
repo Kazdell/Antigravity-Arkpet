@@ -348,6 +348,17 @@ EXPORT_API void* sp38_create(const char* atlas_path, const char* skel_path, floa
     spSkeletonData* sdata = NULL;
     size_t slen = strlen(skel_path);
     int is_json = (slen >= 5 && _stricmp(skel_path + slen - 5, ".json") == 0);
+    if (!is_json) {
+        FILE* f = fopen(skel_path, "rb");
+        if (f) {
+            unsigned char buf[16];
+            size_t n = fread(buf, 1, sizeof(buf), f);
+            fclose(f);
+            size_t idx = (n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) ? 3 : 0;
+            while (idx < n && (buf[idx] == ' ' || buf[idx] == '\t' || buf[idx] == '\r' || buf[idx] == '\n')) idx++;
+            if (idx < n && buf[idx] == '{') is_json = 1;
+        }
+    }
     if (is_json) {
         spSkeletonJson* sj = spSkeletonJson_create(atlas);
         sj->scale = (scale > 0.0f) ? scale : 1.0f;

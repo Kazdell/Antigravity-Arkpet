@@ -3,9 +3,41 @@ use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 
 use crate::core::settings::{PetSettings, SnapshotMetrics};
 use crate::platform::gfx::{
-    arc, circle, ellipse, fill_circle, fill_rr, fill_rr_border, make_font, stroke_rr, to_wide,
-    GdiTextMask,
+    arc, blit_rgba_premul, circle, ellipse, fill_circle, fill_rr, fill_rr_border, make_font,
+    stroke_rr, to_wide, GdiTextMask,
 };
+use crate::ui::theme::{ACCENT_RING, BG_CARD, INK_MUTED, INK_PRIMARY, INK_SECONDARY, WARN_FG};
+
+#[derive(Clone, PartialEq, Eq)]
+struct HudCacheKey {
+    hud_style: String,
+    show_metrics: bool,
+    show_quota: bool,
+    show_ctx: bool,
+    show_cache: bool,
+    standing_on_bar: bool,
+    pet_size: i32,
+    win_w: u32,
+    win_h: u32,
+    foot_off: i32,
+    quota_str: String,
+    ctx_str: String,
+    cache_str: String,
+    bubble: Option<String>,
+}
+
+pub struct HudRenderCtx<'a> {
+    pub csize: (u32, u32),
+    pub cx: f32,
+    pub head_y: f32,
+    pub foot_off: i32,
+    pub pet_size: i32,
+    pub standing_on_bar: bool,
+    pub show_metrics: bool,
+    pub bubble: Option<&'a str>,
+    pub metrics: &'a SnapshotMetrics,
+    pub settings: &'a PetSettings,
+}
 
 pub struct HudRenderer {
     mask: GdiTextMask,
@@ -14,6 +46,11 @@ pub struct HudRenderer {
     font_ring_val: HFONT,
     font_ring_lbl: HFONT,
     font_heart: HFONT,
+    cached_key: Option<HudCacheKey>,
+    cached_w: u32,
+    cached_h: u32,
+    cached_rgba: Vec<u8>,
+    cached_has_pixels: bool,
 }
 
 impl Default for HudRenderer {
@@ -49,6 +86,104 @@ impl HudRenderer {
             font_ring_val: make_font(13, true),
             font_ring_lbl: make_font(9, true),
             font_heart: make_font(16, true),
+            cached_key: None,
+            cached_w: 0,
+            cached_h: 0,
+            cached_rgba: Vec::new(),
+            cached_has_pixels: false,
+        }
+    }
+
+    pub fn draw_hud_cached(&mut self, canvas_rgba: &mut [u8], ctx: &HudRenderCtx<'_>) {
+        let (cw, ch) = ctx.csize;
+        let key = HudCacheKey {
+            hud_style: ctx.settings.desktop_hud_style.clone(),
+            show_metrics: ctx.show_metrics,
+            show_quota: ctx.settings.show_desktop_quota_ring,
+            show_ctx: ctx.settings.show_desktop_ctx_ring,
+            show_cache: ctx.settings.show_desktop_cache_ring,
+            standing_on_bar: ctx.standing_on_bar,
+            pet_size: ctx.pet_size,
+            win_w: cw,
+            win_h: ch,
+            foot_off: ctx.foot_off,
+            quota_str: if ctx.show_metrics && ctx.settings.show_desktop_quota_ring {
+                ctx.metrics
+                    .quota_pct
+                    .map(|q| format!("{}:{:.0}", ctx.metrics.quota_label, q))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+            ctx_str: if ctx.show_metrics && ctx.settings.show_desktop_ctx_ring {
+                ctx.metrics
+                    .ctx_pct
+                    .map(|c| format!("{}:{:.0}:{}", ctx.metrics.ctx_cap_label, c, ctx.metrics.ctx_color))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+            cache_str: if ctx.show_metrics && ctx.settings.show_desktop_cache_ring {
+                ctx.metrics.cache_pct.map(|c| format!("{:.0}", c)).unwrap_or_default()
+            } else {
+                String::new()
+            },
+            bubble: ctx.bubble.map(str::to_string),
+        };
+
+        if self.cached_key.as_ref() != Some(&key) || self.cached_w != cw || self.cached_h != ch {
+            let need_len = (cw as usize) * (ch as usize) * 4;
+            let mut buf = std::mem::take(&mut self.cached_rgba);
+            buf.resize(need_len, 0);
+            buf.fill(0);
+            self.cached_has_pixels = ctx.show_metrics || ctx.bubble.is_some();
+            if self.cached_has_pixels {
+                self.render_hud_to_buf(&mut buf, ctx);
+            }
+            self.cached_rgba = buf;
+            self.cached_key = Some(key);
+            self.cached_w = cw;
+            self.cached_h = ch;
+        }
+
+        if self.cached_has_pixels {
+            blit_rgba_premul(
+                canvas_rgba,
+                (cw as usize, ch as usize),
+                &self.cached_rgba,
+                (cw as usize, ch as usize),
+                (0, 0),
+            );
+        }
+    }
+
+    fn render_hud_to_buf(&mut self, buf: &mut [u8], ctx: &HudRenderCtx<'_>) {
+        let (cw, ch) = ctx.csize;
+        let hud_style = ctx.settings.desktop_hud_style.as_str();
+        if ctx.show_metrics && hud_style == "right" {
+            if let Some(txt) = ctx.bubble {
+                self.draw_speech_bubble(buf, cw, ch, txt, ctx.cx, ctx.head_y - 2.0);
+            }
+            let right_x = ctx.cx + (ctx.pet_size as f32) * 0.42;
+            let mid_y = (ctx.head_y + (ctx.foot_off as f32 - ctx.head_y) * 0.45).max(34.0);
+            self.draw_right_metrics_card(buf, (cw, ch), ctx.metrics, ctx.settings, right_x, mid_y);
+            return;
+        }
+        if ctx.show_metrics && hud_style == "rings" && !ctx.standing_on_bar {
+            if let Some(txt) = ctx.bubble {
+                self.draw_speech_bubble(buf, cw, ch, txt, ctx.cx, ctx.head_y - 2.0);
+            }
+            self.draw_bottom_rings(buf, cw, ch, ctx.metrics, ctx.settings, (ctx.foot_off + 36) as f32);
+            return;
+        }
+        let min_pill_y = if ctx.bubble.is_some() { 38.0 } else { 4.0 };
+        let pill_y = (ctx.head_y - 24.0).max(min_pill_y);
+        if ctx.show_metrics {
+            self.draw_top_mini_strip(buf, cw, ch, ctx.metrics, ctx.settings, pill_y);
+        }
+        if let Some(txt) = ctx.bubble {
+            let bub_bottom = if ctx.show_metrics { (pill_y - 4.0).max(30.0) } else { ctx.head_y - 2.0 };
+            self.draw_speech_bubble(buf, cw, ch, txt, ctx.cx, bub_bottom);
         }
     }
 
@@ -102,9 +237,10 @@ impl HudRenderer {
         let bx = (anchor_x - bw * 0.5).clamp(6.0, (w as f32 - bw - 6.0).max(6.0));
         let by = (bottom_y - bh - 6.0).max(4.0);
 
+        let bubble_bg = [BG_CARD[0], BG_CARD[1], BG_CARD[2], 226];
         if let Some(mut pm) = PixmapMut::from_bytes(rgba, w, h) {
-            fill_rr(&mut pm, (bx, by, bw, bh), 12.0, [18, 22, 34, 226]);
-            stroke_rr(&mut pm, (bx, by, bw, bh), 12.0, 1.1, [96, 165, 250, 118]);
+            fill_rr(&mut pm, (bx, by, bw, bh), 12.0, bubble_bg);
+            stroke_rr(&mut pm, (bx, by, bw, bh), 12.0, 1.1, ACCENT_RING);
 
             let mut pb = PathBuilder::new();
             let tip_x = anchor_x.clamp(bx + 16.0, bx + bw - 16.0);
@@ -114,7 +250,7 @@ impl HudRenderer {
             pb.close();
             if let Some(tri) = pb.finish() {
                 let mut fill = Paint::default();
-                fill.set_color(Color::from_rgba8(18, 22, 34, 226));
+                fill.set_color(Color::from_rgba8(bubble_bg[0], bubble_bg[1], bubble_bg[2], bubble_bg[3]));
                 fill.anti_alias = true;
                 pm.fill_path(&tri, &fill, FillRule::Winding, Transform::identity(), None);
             }
@@ -128,7 +264,7 @@ impl HudRenderer {
             self.font_bubble,
             &display,
             (tx, ty),
-            [235, 240, 250, 255],
+            INK_PRIMARY,
         );
     }
 
@@ -243,7 +379,7 @@ impl HudRenderer {
                 font,
                 &r.lbl,
                 (lx, ty),
-                [160, 174, 194, 240],
+                [INK_SECONDARY[0], INK_SECONDARY[1], INK_SECONDARY[2], 240],
             );
             let (vw, _) = self.mask.measure_wide(font, &to_wide(&r.val));
             let vx = (bx + bw - pad_x - vw as f32).round() as i32;
@@ -253,7 +389,7 @@ impl HudRenderer {
                 font,
                 &r.val,
                 (vx, ty),
-                [226, 232, 240, 252],
+                [INK_PRIMARY[0], INK_PRIMARY[1], INK_PRIMARY[2], 252],
             );
         }
     }
@@ -306,7 +442,7 @@ impl HudRenderer {
                 (cx - vw as f32 * 0.5).round() as i32,
                 (cy - vh as f32 * 0.72).round() as i32,
             ),
-            [241, 245, 249, 255],
+            INK_PRIMARY,
         );
 
         let (lw, _lh) = self.mask.measure_wide(self.font_ring_lbl, &to_wide(&item.label));
@@ -319,7 +455,7 @@ impl HudRenderer {
                 (cx - lw as f32 * 0.5).round() as i32,
                 (cy + 3.0).round() as i32,
             ),
-            [148, 163, 184, 235],
+            [INK_MUTED[0], INK_MUTED[1], INK_MUTED[2], 235],
         );
     }
 
@@ -367,7 +503,7 @@ fn pct_color_3(v: f32, hi: f32, mid: f32, c_hi: [u8; 3], c_mid: [u8; 3], c_lo: [
 fn ctx_color_rgb(ctx_color: &str, default_rgb: [u8; 3]) -> [u8; 3] {
     match ctx_color {
         "red" => [248, 113, 113],
-        "yellow" | "amber" => [250, 204, 21],
+        "yellow" | "amber" => [WARN_FG[0], WARN_FG[1], WARN_FG[2]],
         _ => default_rgb,
     }
 }

@@ -71,12 +71,15 @@ function inspectValidRigSymbols(spine, key) {
   const atlasName = files.find((f) => f.toLowerCase().endsWith('.atlas'));
   const skelName =
     files.find((f) => f.toLowerCase().endsWith('.skel')) ||
-    files.find((f) => f.toLowerCase().endsWith('.json') && f.toLowerCase() !== 'meta.json');
+    files.find((f) => f.toLowerCase().endsWith('.json') && f.toLowerCase() !== 'meta.json') ||
+    files.find((f) => !/\.(atlas|png|json|skel|txt|md)$/i.test(f));
   if (!atlasName || !skelName) return null;
 
   const atlasText = fs.readFileSync(path.join(dir, atlasName), 'utf8');
   const skelBytes = fs.readFileSync(path.join(dir, skelName));
-  const isJson = skelName.toLowerCase().endsWith('.json');
+  const isJson =
+    skelName.toLowerCase().endsWith('.json') ||
+    skelBytes.toString('utf8', 0, 32).trimStart().startsWith('{');
   const stubTex = {
     getImage: () => ({ width: 1024, height: 1024 }),
     setFilters: () => {},
@@ -84,6 +87,8 @@ function inspectValidRigSymbols(spine, key) {
     dispose: () => {},
   };
   const atlas = new spine.TextureAtlas(atlasText, () => stubTex);
+  const origFindRegion = atlas.findRegion.bind(atlas);
+  atlas.findRegion = (name) => origFindRegion(name) || (name && origFindRegion(name.trim())) || atlas.regions[0];
   const atlasLoader = new spine.AtlasAttachmentLoader(atlas);
   const loader = isJson
     ? new spine.SkeletonJson(atlasLoader)
@@ -148,7 +153,8 @@ function sanitizeClip(clipName, clip, validSymbols, warnings) {
     bones: {},
   };
   if (validSymbols && !validSymbols.animations.has(out.baseAnim)) {
-    const fallback = Array.from(validSymbols.animations).find((a) => /relax|idle/i.test(a)) || 'Relax';
+    const arr = Array.from(validSymbols.animations);
+    const fallback = arr.find((a) => /relax|idle/i.test(a)) || arr.find((a) => /default|stand/i.test(a)) || arr[0] || 'Relax';
     warnings.push(`${clipName}: baseAnim "${out.baseAnim}" -> fallback "${fallback}"`);
     out.baseAnim = fallback;
   }

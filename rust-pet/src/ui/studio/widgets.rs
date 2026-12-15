@@ -1,16 +1,24 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
 
 use tiny_skia::PixmapMut;
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::HFONT;
+use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::engine::catalog::CatalogVariant;
+use crate::engine::poses::CustomPoseStore;
+use crate::engine::PetPlayer;
 use crate::platform::gfx::{
     blit_rgba_premul_clipped, fill_rr, fill_rr_border, fill_rr_vgrad, stroke_top_rim, RectI,
 };
 
-use super::icons::{draw_icon, IconKind};
-use super::theme::*;
-use super::{HitCmd, HitZone, StudioWindow};
+use crate::ui::icons::{draw_icon, IconKind};
+use crate::ui::theme::{
+    ACCENT_BOT, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN, BG_BTN_HOV,
+    BG_INSET, INK_PRIMARY, INK_SECONDARY, OK_FG, OK_SOFT_BG, TOP_RIM, TOP_RIM_CTA,
+};
+use super::{CatalogArtMode, HitCmd, HitZone, ScrollTarget, ScrollbarHit, StudioWindow, WM_APP_THUMB_READY};
 
 #[derive(Clone, Copy)]
 pub(super) enum BtnTone {
@@ -36,6 +44,52 @@ impl StudioWindow {
 
     pub(super) fn measure(&self, font: HFONT, text: &str) -> (i32, i32) {
         self.tmask.measure(font, text)
+    }
+
+    pub(super) fn draw_scrollbar(
+        &mut self,
+        target: ScrollTarget,
+        area: RectI,
+        scroll: i32,
+        max_scroll: i32,
+        view_h: i32,
+    ) {
+        if max_scroll <= 0 || area.h < 40 {
+            return;
+        }
+        let track = RectI::new(area.x + area.w - 10, area.y + 4, 6, area.h - 8);
+        let total_h = (view_h + max_scroll).max(1) as f32;
+        let thumb_h = ((view_h as f32 / total_h) * track.h as f32).clamp(28.0, track.h as f32);
+        let avail = (track.h as f32 - thumb_h).max(1.0);
+        let frac = (scroll.clamp(0, max_scroll) as f32) / (max_scroll.max(1) as f32);
+        let thumb_y = track.y as f32 + frac * avail;
+        let thumb = RectI::new(
+            track.x - 2,
+            thumb_y.round() as i32,
+            track.w + 4,
+            thumb_h.round() as i32,
+        );
+        let is_drag = self.scroll_drag.is_some_and(|sd| sd.target == target);
+        let hov = thumb.contains(self.hover_pt.0, self.hover_pt.1)
+            || RectI::new(track.x - 4, track.y, track.w + 8, track.h)
+                .contains(self.hover_pt.0, self.hover_pt.1);
+        let thumb_col = if is_drag {
+            ACCENT_TOP
+        } else if hov {
+            ACCENT_SOFT_FG
+        } else {
+            [148, 163, 184, 130]
+        };
+        self.with_pm(|pm| {
+            fill_rr(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), 3.0, BG_INSET);
+            fill_rr(pm, (track.x as f32, thumb_y, track.w as f32, thumb_h), 3.0, thumb_col);
+        });
+        self.scrollbar_tracks.push(ScrollbarHit {
+            target,
+            track,
+            thumb,
+            max_scroll,
+        });
     }
 
     pub(super) fn truncate(&self, font: HFONT, text: &str, max_w: i32) -> String {
@@ -98,14 +152,75 @@ impl StudioWindow {
         );
     }
 
-    pub(super) fn load_thumb_44(&mut self, v: &CatalogVariant) -> Option<Vec<u8>> {
-        if let Some(entry) = self.thumb_cache.get(&v.id) {
+    fn load_model_thumb(&mut self, v: &CatalogVariant, chibi_path: &Path, target: usize) -> Option<Arc<[u8]>> {
+        if chibi_path.is_file() {
+            return decode_scaled_png_rgba_fit(chibi_path, target, false).map(Arc::from);
+        }
+        if let Some(av) = v.avatar_path.as_ref().filter(|p| !is_portrait_png(p)) {
+            return decode_scaled_png_rgba_fit(av, target, false).map(Arc::from);
+        }
+        if v.is_baked {
+            self.enqueue_chibi_thumb(v);
+        }
+        None
+    }
+
+    fn load_portrait_thumb(&mut self, v: &CatalogVariant, chibi_path: &Path, target: usize) -> Option<Arc<[u8]>> {
+        let candidate = v
+            .portrait_path
+            .as_deref()
+            .or_else(|| v.avatar_path.as_deref().filter(|p| is_portrait_png(p)))
+            .or_else(|| chibi_path.is_file().then_some(chibi_path))
+            .or(v.avatar_path.as_deref());
+        if let Some(p) = candidate {
+            return decode_scaled_png_rgba_fit(p, target, true).map(Arc::from);
+        }
+        if v.is_baked {
+            self.enqueue_chibi_thumb(v);
+        }
+        None
+    }
+
+    pub(super) fn load_catalog_thumb(&mut self, v: &CatalogVariant, target: usize) -> Option<Arc<[u8]>> {
+        let mode_tag = match self.cat_art_mode {
+            CatalogArtMode::Model => "m",
+            CatalogArtMode::Portrait => "p",
+        };
+        let key = format!("{}|{}|{}", v.id, mode_tag, target);
+        if let Some(entry) = self.thumb_cache.get(&key) {
             return entry.clone();
         }
-        let path = v.avatar_path.as_ref()?;
-        let loaded = decode_scaled_png_rgba(path, 44);
-        self.thumb_cache.insert(v.id.clone(), loaded.clone());
+
+        let chibi_path = self
+            .rig_data
+            .join("ark-models")
+            .join("thumbs_chibi")
+            .join(format!("{}.png", v.safe_key));
+
+        let loaded = match self.cat_art_mode {
+            CatalogArtMode::Model => self.load_model_thumb(v, &chibi_path, target),
+            CatalogArtMode::Portrait => self.load_portrait_thumb(v, &chibi_path, target),
+        };
+
+        self.thumb_cache.insert(key, loaded.clone());
         loaded
+    }
+
+    fn enqueue_chibi_thumb(&mut self, v: &CatalogVariant) {
+        if !self.pending_chibi.insert(v.id.clone()) {
+            return;
+        }
+        if self.chibi_tx.is_none() && !self.hwnd.is_null() {
+            self.chibi_tx = Some(spawn_chibi_worker(
+                self.cache_root.clone(),
+                self.rig_data.join("ark-models").join("thumbs_chibi"),
+                self.poses_path.clone(),
+                self.hwnd as usize,
+            ));
+        }
+        if let Some(tx) = &self.chibi_tx {
+            let _ = tx.send((v.id.clone(), v.safe_key.clone()));
+        }
     }
 
     pub(super) fn draw_icon_btn(&mut self, r: &RectI, ico: IconKind, col: [u8; 4]) {
@@ -125,14 +240,7 @@ impl StudioWindow {
         });
     }
 
-    pub(super) fn draw_pill_btn(
-        &mut self,
-        r: &RectI,
-        label: &str,
-        tone: BtnTone,
-        ico: Option<IconKind>,
-    ) {
-        let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
+    fn draw_pill_btn_bg(&mut self, r: &RectI, tone: BtnTone, hov: bool) -> [u8; 4] {
         let rect_f = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
         self.with_pm(|pm| match tone {
             BtnTone::PrimaryCta => {
@@ -160,19 +268,23 @@ impl StudioWindow {
                 }
             }
         });
-
-        let fg = match tone {
+        match tone {
             BtnTone::PrimaryCta | BtnTone::AccentOutline => [255, 255, 255, 255],
             BtnTone::SoftActive => ACCENT_SOFT_FG,
             BtnTone::SoftSuccess => OK_FG,
-            BtnTone::Secondary => {
-                if hov {
-                    INK_PRIMARY
-                } else {
-                    INK_SECONDARY
-                }
-            }
-        };
+            BtnTone::Secondary => if hov { INK_PRIMARY } else { INK_SECONDARY },
+        }
+    }
+
+    pub(super) fn draw_pill_btn(
+        &mut self,
+        r: &RectI,
+        label: &str,
+        tone: BtnTone,
+        ico: Option<IconKind>,
+    ) {
+        let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
+        let fg = self.draw_pill_btn_bg(r, tone, hov);
         let ico_gap = if ico.is_some() { 18 } else { 0 };
         let trunc = self.truncate(self.font_small, label, (r.w - ico_gap - 12).max(16));
         let (tw, th) = self.measure(self.font_small, &trunc);
@@ -201,7 +313,13 @@ impl StudioWindow {
     }
 }
 
-fn decode_scaled_png_rgba(path: &Path, target: usize) -> Option<Vec<u8>> {
+struct DecodedImage {
+    w: usize,
+    h: usize,
+    rgba: Vec<u8>,
+}
+
+fn decode_png_rgba(path: &Path) -> Option<DecodedImage> {
     let file = std::fs::File::open(path).ok()?;
     let mut dec = png::Decoder::new(file);
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -212,29 +330,209 @@ fn decode_scaled_png_rgba(path: &Path, target: usize) -> Option<Vec<u8>> {
     if w == 0 || h == 0 {
         return None;
     }
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    match info.color_type {
+        png::ColorType::Rgba => {
+            rgba.extend_from_slice(&buf[..w * h * 4]);
+        }
+        png::ColorType::Rgb => {
+            for px in buf[..w * h * 3].as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        _ => return None,
+    }
+    Some(DecodedImage { w, h, rgba })
+}
+
+/// Distinguishes square bust portraits (`180x180`, opaque bottom edge) from transparent Chibi crops.
+pub(super) fn is_portrait_png(path: &Path) -> bool {
+    let Some(img) = decode_png_rgba(path) else {
+        return false;
+    };
+    if img.w != img.h || img.w < 170 {
+        return false;
+    }
+    let bot_idx = ((img.h - 2) * img.w + (img.w / 2)) * 4 + 3;
+    img.rgba.get(bot_idx).copied().unwrap_or(0) >= 180
+}
+
+fn sample_premul_bilinear(img: &DecodedImage, fx: f32, fy: f32) -> [f32; 4] {
+    let max_x = (img.w - 1) as f32;
+    let max_y = (img.h - 1) as f32;
+    let cx = fx.clamp(0.0, max_x);
+    let cy = fy.clamp(0.0, max_y);
+    let x0 = cx.floor() as usize;
+    let y0 = cy.floor() as usize;
+    let x1 = (x0 + 1).min(img.w - 1);
+    let y1 = (y0 + 1).min(img.h - 1);
+    let tx = cx - x0 as f32;
+    let ty = cy - y0 as f32;
+
+    let read_premul = |x: usize, y: usize| -> [f32; 4] {
+        let i = (y * img.w + x) * 4;
+        let a = img.rgba[i + 3] as f32;
+        let af = a / 255.0;
+        [
+            img.rgba[i] as f32 * af,
+            img.rgba[i + 1] as f32 * af,
+            img.rgba[i + 2] as f32 * af,
+            a,
+        ]
+    };
+
+    let p00 = read_premul(x0, y0);
+    let p10 = read_premul(x1, y0);
+    let p01 = read_premul(x0, y1);
+    let p11 = read_premul(x1, y1);
+    let mut out = [0.0f32; 4];
+    for c in 0..4 {
+        let top = p00[c] + (p10[c] - p00[c]) * tx;
+        let bot = p01[c] + (p11[c] - p01[c]) * tx;
+        out[c] = top + (bot - top) * ty;
+    }
+    out
+}
+
+fn rounded_rect_alpha(x: usize, y: usize, side: usize, radius: f32) -> f32 {
+    let fx = x as f32 + 0.5;
+    let fy = y as f32 + 0.5;
+    let s = side as f32;
+    let cx = fx.clamp(radius, s - radius);
+    let cy = fy.clamp(radius, s - radius);
+    let dx = fx - cx;
+    let dy = fy - cy;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist <= radius - 0.5 {
+        1.0
+    } else if dist >= radius + 0.5 {
+        0.0
+    } else {
+        (radius + 0.5 - dist).clamp(0.0, 1.0)
+    }
+}
+
+fn decode_scaled_png_rgba_fit(path: &Path, target: usize, rounded: bool) -> Option<Vec<u8>> {
+    if target == 0 {
+        return None;
+    }
+    let img = decode_png_rgba(path)?;
+    let scale = (target as f32 / img.w as f32).min(target as f32 / img.h as f32);
+    let dst_w = ((img.w as f32 * scale).round() as usize).clamp(1, target);
+    let dst_h = ((img.h as f32 * scale).round() as usize).clamp(1, target);
+    let ox = (target - dst_w) / 2;
+    let oy = (target - dst_h) / 2;
+    let radius = (target as f32 * 0.16).max(4.0);
+
     let mut out = vec![0u8; target * target * 4];
-    for dy in 0..target {
-        let sy = (dy * h) / target;
-        for dx in 0..target {
-            let sx = (dx * w) / target;
-            let (r, g, b, a) = match info.color_type {
-                png::ColorType::Rgba => {
-                    let i = (sy * w + sx) * 4;
-                    (buf[i], buf[i + 1], buf[i + 2], buf[i + 3])
+    for dy in 0..dst_h {
+        let sy = ((dy as f32 + 0.5) * img.h as f32 / dst_h as f32) - 0.5;
+        let ty = oy + dy;
+        for dx in 0..dst_w {
+            let sx = ((dx as f32 + 0.5) * img.w as f32 / dst_w as f32) - 0.5;
+            let tx = ox + dx;
+            let mut px = sample_premul_bilinear(&img, sx, sy);
+            if rounded {
+                let mask = rounded_rect_alpha(tx, ty, target, radius);
+                for c in &mut px {
+                    *c *= mask;
                 }
-                png::ColorType::Rgb => {
-                    let i = (sy * w + sx) * 3;
-                    (buf[i], buf[i + 1], buf[i + 2], 255)
-                }
-                _ => return None,
-            };
-            let di = (dy * target + dx) * 4;
-            let au = a as u32;
-            out[di] = ((r as u32 * au + 127) / 255) as u8;
-            out[di + 1] = ((g as u32 * au + 127) / 255) as u8;
-            out[di + 2] = ((b as u32 * au + 127) / 255) as u8;
-            out[di + 3] = a;
+            }
+            let di = (ty * target + tx) * 4;
+            out[di] = px[0].round().clamp(0.0, 255.0) as u8;
+            out[di + 1] = px[1].round().clamp(0.0, 255.0) as u8;
+            out[di + 2] = px[2].round().clamp(0.0, 255.0) as u8;
+            out[di + 3] = px[3].round().clamp(0.0, 255.0) as u8;
         }
     }
     Some(out)
+}
+
+fn write_unpremul_rgba_png(path: &Path, w: u32, h: u32, premul: &[u8]) -> bool {
+    let Some(parent) = path.parent() else { return false };
+    let _ = std::fs::create_dir_all(parent);
+    let mut straight = vec![0u8; premul.len()];
+    for (src, dst) in premul.as_chunks::<4>().0.iter().zip(straight.as_chunks_mut::<4>().0.iter_mut()) {
+        let a = src[3];
+        if a == 0 {
+            continue;
+        }
+        if a == 255 {
+            dst.copy_from_slice(src);
+        } else {
+            let au = a as u32;
+            dst[0] = ((src[0] as u32 * 255 + au / 2) / au).min(255) as u8;
+            dst[1] = ((src[1] as u32 * 255 + au / 2) / au).min(255) as u8;
+            dst[2] = ((src[2] as u32 * 255 + au / 2) / au).min(255) as u8;
+            dst[3] = a;
+        }
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let Ok(file) = std::fs::File::create(&tmp) else { return false };
+    let w_buf = std::io::BufWriter::new(file);
+    let mut enc = png::Encoder::new(w_buf, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let ok = enc
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(&straight))
+        .is_ok();
+    if ok {
+        std::fs::rename(&tmp, path).is_ok()
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
+}
+
+fn spawn_chibi_worker(
+    cache_root: PathBuf,
+    chibi_dir: PathBuf,
+    poses_path: PathBuf,
+    notify_hwnd: usize,
+) -> mpsc::Sender<(String, String)> {
+    let (tx, rx) = mpsc::channel::<(String, String)>();
+    std::thread::spawn(move || {
+        let poses = CustomPoseStore::load(&poses_path);
+        let mut rgba = Vec::new();
+        while let Ok((vid, safe_key)) = rx.recv() {
+            let out_path = chibi_dir.join(format!("{safe_key}.png"));
+            if !out_path.is_file() {
+                let mut player = PetPlayer::load_by_id(&vid, &cache_root, &poses);
+                if !matches!(player, PetPlayer::None) {
+                    player.step_and_render_rgba("idle", 0.05, false, 128, 128, &mut rgba);
+                    let _ = write_unpremul_rgba_png(&out_path, 128, 128, &rgba);
+                }
+            }
+            if notify_hwnd != 0 {
+                unsafe {
+                    PostMessageW(notify_hwnd as HWND, WM_APP_THUMB_READY, 0, 0);
+                }
+            }
+        }
+    });
+    tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_scaled_png_rgba_fit_preserves_aspect_ratio() {
+        let path = std::env::temp_dir().join(format!("rust_pet_aspect_{}.png", std::process::id()));
+        // 10x20 tall opaque sprite should fit centered horizontally (x in 5..15) inside 20x20.
+        let straight = vec![255u8; 10 * 20 * 4];
+        let file = std::fs::File::create(&path).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 10, 20);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&straight).unwrap();
+
+        let fitted = decode_scaled_png_rgba_fit(&path, 20, false).unwrap();
+        assert_eq!(fitted.len(), 20 * 20 * 4);
+        assert_eq!(fitted[3], 0); // top-left padding must stay transparent
+        assert_eq!(fitted[(10 * 20 + 10) * 4 + 3], 255); // center must be opaque
+        let _ = std::fs::remove_file(&path);
+    }
 }

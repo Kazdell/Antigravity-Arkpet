@@ -313,6 +313,7 @@ pub fn find_antigravity_exe() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+#[allow(dead_code)]
 pub fn is_antigravity_open() -> bool {
     struct Ctx {
         own_pid: u32,
@@ -739,6 +740,19 @@ pub fn discover_skills(cwd: &str) -> Vec<(String, String)> {
     builtins.extend(rest);
     builtins.truncate(30);
     builtins
+}
+
+/// Open an existing local directory in Windows Explorer without invoking a shell.
+pub fn open_folder_in_explorer(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if !p.exists() {
+        return false;
+    }
+    Command::new("explorer.exe").arg(p).spawn().is_ok()
 }
 
 #[cfg(test)]

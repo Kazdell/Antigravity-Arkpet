@@ -7,6 +7,7 @@ node_modules/
 
 # Rust build, binary & QA artifacts
 rust-pet/target/
+rust-pet/.scannerwork/
 target/
 rust-pet/.qa/
 *.exe
@@ -19,6 +20,7 @@ app/assets/spine/
 rig-data/ark-models/cache/
 rig-data/ark-models/baked/
 rig-data/ark-models/thumbs/
+rig-data/ark-models/thumbs_chibi/
 rig-data/ark-models/avatars/
 rig-data/gemini-chan/
 rig-data/runtime/

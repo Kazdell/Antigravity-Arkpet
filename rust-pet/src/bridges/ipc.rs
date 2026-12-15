@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,6 +6,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use windows_sys::Win32::Foundation::HWND;
@@ -24,6 +25,11 @@ pub enum IpcEvent {
     Command {
         cmd: String,
         args: Value,
+    },
+    BridgeQuery {
+        cmd: String,
+        args: Value,
+        reply_tx: mpsc::Sender<Value>,
     },
 }
 
@@ -289,9 +295,58 @@ fn dispatch_ipc_message(
         "approval_request" => {
             handle_approval_request(stream, msg, event_tx, hwnd_raw, wake_msg);
         }
+        "bridge_list" | "bridge_send" | "bridge_query" => {
+            handle_bridge_query(stream, mtype, msg, event_tx, hwnd_raw, wake_msg);
+        }
         _ => {
             send_ndjson_line(stream, &json!({ "ok": false, "error": "unknown_type" }));
         }
+    }
+}
+
+fn handle_bridge_query(
+    stream: &mut TcpStream,
+    mtype: &str,
+    msg: &Value,
+    event_tx: &mpsc::Sender<IpcEvent>,
+    hwnd_raw: isize,
+    wake_msg: u32,
+) {
+    let cmd = if mtype == "bridge_query" {
+        msg.get("cmd")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    } else {
+        mtype.to_string()
+    };
+    if cmd.is_empty() {
+        send_ndjson_line(stream, &json!({ "ok": false, "error": "Missing bridge cmd" }));
+        return;
+    }
+
+    let args = msg.get("args").cloned().unwrap_or_else(|| msg.clone());
+    let (reply_tx, reply_rx) = mpsc::channel::<Value>();
+    if event_tx
+        .send(IpcEvent::BridgeQuery {
+            cmd,
+            args,
+            reply_tx,
+        })
+        .is_err()
+    {
+        send_ndjson_line(stream, &json!({ "ok": false, "error": "IPC receiver closed." }));
+        return;
+    }
+    wake_window(hwnd_raw, wake_msg);
+
+    match reply_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(resp) => send_ndjson_line(stream, &resp),
+        Err(_) => send_ndjson_line(
+            stream,
+            &json!({ "ok": false, "error": "Bridge query timed out" }),
+        ),
     }
 }
 
@@ -426,14 +481,20 @@ pub fn try_send_existing_instance(rt_dir: &Path, cmd: &str) -> bool {
         return false;
     }
 
-    let mut reader = BufReader::new(stream);
-    let mut resp = String::new();
-    if reader.read_line(&mut resp).is_err() {
-        return false;
+    #[derive(Deserialize)]
+    struct IpcAck {
+        ok: Option<bool>,
     }
-    serde_json::from_str::<Value>(resp.trim())
+
+    let Ok(Some(raw)) = read_bounded_ndjson_line(&mut stream, MAX_NDJSON_LINE_BYTES) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return false;
+    };
+    serde_json::from_str::<IpcAck>(text.trim())
         .ok()
-        .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+        .and_then(|ack| ack.ok)
         .unwrap_or(false)
 }
 
@@ -484,5 +545,44 @@ mod tests {
         let tmp = std::env::temp_dir().join("rust_pet_ipc_missing_test_dir");
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(!try_send_existing_instance(&tmp, "show"));
+    }
+
+    #[test]
+    fn test_dispatch_bridge_list_and_send() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        for (mtype, payload, expected_ok) in [
+            ("bridge_list", json!({ "type": "bridge_list", "limit": 5 }), true),
+            (
+                "bridge_send",
+                json!({ "type": "bridge_send", "title": "Check", "body": "Run tests" }),
+                true,
+            ),
+        ] {
+            let (tx, rx) = mpsc::channel::<IpcEvent>();
+            let mut client = TcpStream::connect(addr).unwrap();
+            let (mut server_stream, _) = listener.accept().unwrap();
+
+            let worker = std::thread::spawn(move || {
+                match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                    IpcEvent::BridgeQuery { cmd, args, reply_tx } => {
+                        assert_eq!(cmd, mtype);
+                        assert_eq!(args["type"], mtype);
+                        let _ = reply_tx.send(json!({ "ok": expected_ok, "cmd": cmd }));
+                    }
+                    _ => panic!("expected BridgeQuery"),
+                }
+            });
+
+            dispatch_ipc_message(&mut server_stream, &payload, 1, &tx, 0, 0);
+            drop(server_stream);
+            worker.join().unwrap();
+
+            let line = read_bounded_ndjson_line(&mut client, 4096).unwrap().unwrap();
+            let resp: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(resp["ok"], expected_ok);
+            assert_eq!(resp["cmd"], mtype);
+        }
     }
 }

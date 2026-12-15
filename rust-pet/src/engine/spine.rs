@@ -60,6 +60,7 @@ pub fn find_rig_files(cache_root: &Path, ark_key: &str) -> Option<(PathBuf, Path
     let rd = std::fs::read_dir(&dir).ok()?;
     let mut atlas: Option<PathBuf> = None;
     let mut skel: Option<PathBuf> = None;
+    let mut extless: Option<PathBuf> = None;
     let mut has_png = false;
     for ent in rd.flatten() {
         let p = ent.path();
@@ -75,10 +76,17 @@ pub fn find_rig_files(cache_root: &Path, ark_key: &str) -> Option<(PathBuf, Path
             skel = Some(p);
         } else if name.ends_with(".png") {
             has_png = true;
+        } else if extless.is_none()
+            && !name.ends_with(".txt")
+            && !name.ends_with(".md")
+            && !name.ends_with(".json")
+            && !name.ends_with(".tmp")
+        {
+            extless = Some(p);
         }
     }
     if has_png {
-        Some((atlas?, skel?))
+        Some((atlas?, skel.or(extless)?))
     } else {
         None
     }
@@ -152,8 +160,11 @@ impl SpinePlayer {
         let count = unsafe { sp38_anim_count(handle) };
         let mut anim_names = Vec::with_capacity(count.max(0) as usize);
         for i in 0..count {
-            let s = unsafe { CStr::from_ptr(sp38_anim_name(handle, i)).to_string_lossy().into_owned() };
-            anim_names.push(s);
+            let ptr = unsafe { sp38_anim_name(handle, i) };
+            if !ptr.is_null() {
+                let s = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+                anim_names.push(s);
+            }
         }
 
         let idle_anim = pick_anim(&anim_names, &["relax", "idle", "default", "stand"], true);
@@ -195,7 +206,7 @@ impl SpinePlayer {
         let ib = player.measure_anim_bounds(&idle_anim);
         player.base_vis_w = ib.2.max(80.0);
         player.base_vis_h = ib.3.max(80.0);
-        player.vis_aspect = (player.base_vis_w / player.base_vis_h).clamp(1.0, 2.2);
+        player.vis_aspect = (player.base_vis_w / player.base_vis_h).clamp(1.28, 2.2);
         let init_vs = player.fit_view_size(ib.2, ib.3, 1.0);
         player.idle_cam = (ib.0 + ib.2 * 0.5, ib.1 + ib.3 * 0.5, init_vs);
         if !idle_anim.is_empty() {
@@ -243,6 +254,22 @@ impl SpinePlayer {
         eff_h.max(eff_w / a).max(80.0) * 1.24
     }
 
+    fn scan_alpha_bbox(probe_buf: &[u8], probe_sz: usize, thresh: u8) -> Option<(usize, usize, usize, usize)> {
+        let (mut px0, mut py0, mut px1, mut py1) = (probe_sz, probe_sz, 0usize, 0usize);
+        for y in 0..probe_sz {
+            let row = &probe_buf[y * probe_sz * 4..(y + 1) * probe_sz * 4];
+            for x in 0..probe_sz {
+                if row[x * 4 + 3] >= thresh {
+                    px0 = px0.min(x);
+                    py0 = py0.min(y);
+                    px1 = px1.max(x);
+                    py1 = py1.max(y);
+                }
+            }
+        }
+        (px1 >= px0 && py1 >= py0).then_some((px0, py0, px1, py1))
+    }
+
     fn probe_visible_bounds_current(&self, probe_buf: &mut Vec<u8>) -> Option<(f32, f32, f32, f32)> {
         let mut b = [0.0f32; 4];
         unsafe { sp38_get_bounds(self.handle, b.as_mut_ptr()) };
@@ -269,22 +296,10 @@ impl SpinePlayer {
                 0,
             );
         }
+        let scale = (PROBE_SZ as f32) / rvs;
+        let half = (PROBE_SZ as f32) * 0.5;
         for thresh in [24u8, 8u8] {
-            let (mut px0, mut py0, mut px1, mut py1) = (PROBE_SZ, PROBE_SZ, 0usize, 0usize);
-            for y in 0..PROBE_SZ {
-                let row = &probe_buf[y * PROBE_SZ * 4..(y + 1) * PROBE_SZ * 4];
-                for x in 0..PROBE_SZ {
-                    if row[x * 4 + 3] >= thresh {
-                        px0 = px0.min(x);
-                        py0 = py0.min(y);
-                        px1 = px1.max(x);
-                        py1 = py1.max(y);
-                    }
-                }
-            }
-            if px1 >= px0 && py1 >= py0 {
-                let scale = (PROBE_SZ as f32) / rvs;
-                let half = (PROBE_SZ as f32) * 0.5;
+            if let Some((px0, py0, px1, py1)) = Self::scan_alpha_bbox(probe_buf, PROBE_SZ, thresh) {
                 let vx0 = rcx + ((px0 as f32) - 0.5 - half) / scale;
                 let vx1 = rcx + ((px1 as f32) + 1.5 - half) / scale;
                 let vy1 = rcy - ((py0 as f32) - 0.5 - half) / scale;
@@ -421,7 +436,7 @@ impl SpinePlayer {
         if let Some(&c) = self.clip_cams.get(&cam_key) {
             return c;
         }
-        let cam = if !is_custom {
+        let mut cam = if !is_custom {
             let (bx, by, bw, bh) = self.measure_anim_bounds(anim);
             let vs = self.fit_view_size(bw, bh, avail_aspect);
             (bx + bw * 0.5, by + bh * 0.5, vs)
@@ -430,6 +445,12 @@ impl SpinePlayer {
         } else {
             self.idle_cam
         };
+        if clip != "idle" {
+            // Keep character body scale consistent with idle so arm/cloak/weapon extensions in grab/fall don't shrink the pet.
+            let base_vs = self.fit_view_size(self.base_vis_w, self.base_vis_h, avail_aspect);
+            let max_vs = if clip == "special" { base_vs * 1.25 } else { base_vs * 1.04 };
+            cam.2 = cam.2.min(max_vs);
+        }
         self.clip_cams.insert(cam_key, cam);
         cam
     }
@@ -613,6 +634,41 @@ mod tests {
             let vis_hm = bm - tm;
             eprintln!("vis_h check: 285_medic2_boc#4={vis_hm}/{h} ({wm}x{h})");
             assert!(vis_hm >= (h * 65 / 100), "285_medic2_boc#4 vis_h={vis_hm}");
+        }
+    }
+
+    #[test]
+    fn test_grab_fall_preserves_idle_scale() {
+        let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
+        let poses_path = Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json");
+        if !cache.exists() || !poses_path.exists() {
+            return;
+        }
+        let poses = CustomPoseStore::load(poses_path);
+        for key in [
+            "1020_reed2_epoque#30",
+            "179_cgbird",
+            "1023_ghost2",
+            "4134_cetsyr_epoque#50",
+        ] {
+            let Ok(mut sp) = SpinePlayer::load(cache, key, &poses) else { continue };
+            let asp = sp.ideal_aspect();
+            let idle_anim = sp.clip_map.get("idle").cloned().unwrap_or_default();
+            let idle_cam = sp.get_camera("idle", &idle_anim, false, asp);
+            for clip in ["grab", "fall"] {
+                if sp.has_clip(clip) {
+                    let is_custom = sp.custom_clips.contains_key(clip);
+                    let anim = if is_custom { String::new() } else { sp.clip_map.get(clip).cloned().unwrap_or_default() };
+                    let c = sp.get_camera(clip, &anim, is_custom, asp);
+                    let ratio = idle_cam.2 / c.2.max(1.0);
+                    assert!(
+                        ratio >= 0.95,
+                        "{key} clip={clip} shrunk to {ratio:.2}x (idle_vs={:.1}, clip_vs={:.1})",
+                        idle_cam.2,
+                        c.2
+                    );
+                }
+            }
         }
     }
 }
