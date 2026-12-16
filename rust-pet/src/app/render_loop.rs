@@ -12,6 +12,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{AppState, TIMER_FRAME, TIMER_SYNC};
+use crate::core::persona::ParticleKind;
 use crate::core::settings::{file_mtime, parse_snapshot_merged};
 use crate::engine::physics::{enumerate_window_barriers, query_screen_metrics, StepCtx};
 use crate::engine::PetPlayer;
@@ -169,30 +170,19 @@ impl AppState {
         }
     }
 
-    pub(crate) fn switch_pet_by_id(&mut self, pet_id: &str, display_name: &str, save_settings: bool) {
+    pub(crate) fn switch_pet_by_id(&mut self, pet_id: &str, _display_name: &str, save_settings: bool) {
         let next = PetPlayer::load_by_id(pet_id, &self.cache_root, &self.poses);
         if matches!(next, PetPlayer::None) {
             return;
         }
         self.player = next;
         self.smooth_vis_bot = 0.0;
+        self.click_streak = 0;
+        self.last_click_at = None;
         self.phys.oneshot_clip = Some("interact");
         self.phys.oneshot_timer = 1.6;
         self.settings.pet_id = pet_id.to_string();
-        let resolved_nice;
-        let nice = if display_name.is_empty() {
-            resolved_nice = self.resolve_pet_display(pet_id);
-            if resolved_nice.is_empty() {
-                self.player.id_label()
-            } else {
-                resolved_nice.as_str()
-            }
-        } else {
-            display_name
-        };
-        let q = self
-            .i18n
-            .pick_quote(&self.settings.language, "bubble.greetSelect", Some(nice));
+        let q = self.pick_pet_quote("greetSelect", 0, None);
         if !q.is_empty() {
             self.local_bubble = Some((q, Instant::now() + std::time::Duration::from_secs_f32(3.0)));
         }
@@ -340,12 +330,13 @@ impl AppState {
         }
     }
 
-    fn trigger_alarm(&mut self, msg: String, until: Instant, add_heart: bool) {
+    fn trigger_alarm(&mut self, msg: String, until: Instant, add_particle: bool) {
         self.local_bubble = Some((msg, until));
         self.phys.oneshot_clip = Some("special");
         self.phys.oneshot_timer = 2.0;
-        if add_heart {
-            self.hearts.push(((self.win_w as f32) * 0.5, 76.0, 1.0));
+        if add_particle {
+            let kind = self.current_persona().particle;
+            self.push_pet_particle((self.win_w as f32) * 0.5, 76.0, kind);
         }
         if self.settings.sound_alert {
             play_subtle_chime();
@@ -362,13 +353,28 @@ impl AppState {
             }
             self.local_bubble = None;
         }
-        if self.antigravity_open && !self.metrics.bubble.is_empty() && self.metrics.source == "hook" {
-            return Some(self.metrics.bubble.clone());
+        if self.antigravity_open && self.metrics.source == "hook" {
+            if !self.metrics.bubble.is_empty() {
+                self.last_hook_phase = self.metrics.phase.clone();
+                return Some(self.metrics.bubble.clone());
+            }
+            if self.metrics.phase != self.last_hook_phase {
+                let ph = self.metrics.phase.clone();
+                self.last_hook_phase = ph.clone();
+                if matches!(ph.as_str(), "thinking" | "editing" | "running" | "done" | "error") {
+                    let q = self.pick_pet_quote(&ph, 0, None);
+                    if !q.is_empty() {
+                        self.local_bubble =
+                            Some((q.clone(), now + std::time::Duration::from_secs_f32(3.8)));
+                        return Some(q);
+                    }
+                }
+            }
         }
         if now >= self.next_ambient_at {
             let secs = 36.0 + self.phys.next_rand_f32() * 34.0;
             self.next_ambient_at = now + std::time::Duration::from_secs_f32(secs);
-            let q = self.i18n.pick_quote(&self.settings.language, "bubble.ambientIdle", None);
+            let q = self.pick_pet_quote("ambientIdle", 0, None);
             if !q.is_empty() {
                 self.local_bubble = Some((q.clone(), now + std::time::Duration::from_secs_f32(4.2)));
                 return Some(q);
@@ -386,7 +392,7 @@ impl AppState {
             return;
         }
         self.grab_quote_shown = true;
-        let q = self.i18n.pick_quote(&self.settings.language, "bubble.grabbed", None);
+        let q = self.pick_pet_quote("grabbed", 0, None);
         if !q.is_empty() {
             self.local_bubble = Some((q, now + std::time::Duration::from_secs_f32(2.6)));
         }
@@ -414,6 +420,7 @@ impl AppState {
             barriers: &self.barriers,
             screen: &self.scr,
             poses: &self.poses,
+            personas: &self.personas,
         });
         for hit in comp_hits {
             self.settings.pet_count += hit.pet_increment;
@@ -421,7 +428,7 @@ impl AppState {
         }
     }
 
-    fn step_physics_and_hearts(&mut self, now: Instant, dt: f32, is_grabbed: bool, foot_off: i32) {
+    fn step_physics_and_particles(&mut self, now: Instant, dt: f32, is_grabbed: bool, foot_off: i32) {
         let cur_cx = self.phys.x.round() as i32 + self.win_w / 2;
         let cur_cy = self.phys.y.round() as i32 + self.win_h / 2;
         if is_grabbed || !self.scr.contains_point(cur_cx, cur_cy) {
@@ -454,17 +461,32 @@ impl AppState {
         if !is_grabbed {
             self.phys.clamp_to_screen(&self.scr, self.win_w, foot_off);
         }
+        if !self.phys.airborne {
+            self.fall_quote_shown = false;
+        } else if !is_grabbed && self.phys.vy > 360.0 && !self.fall_quote_shown {
+            self.fall_quote_shown = true;
+            let q = self.pick_pet_quote("falling", 0, None);
+            if !q.is_empty() {
+                self.local_bubble = Some((q, now + std::time::Duration::from_secs_f32(2.6)));
+            }
+        }
         if self.phys.just_landed_impact >= 220.0 {
-            let q = self.i18n.pick_quote(&self.settings.language, "bubble.landedHard", None);
+            let spec = self.current_persona();
+            let q = self.pick_pet_quote("landedHard", 0, None);
             if !q.is_empty() {
                 self.local_bubble = Some((q, now + std::time::Duration::from_secs_f32(2.8)));
             }
+            self.push_pet_particle(
+                (self.win_w as f32) * 0.5,
+                76.0,
+                ParticleKind::escalated_for(spec.archetype),
+            );
         }
-        for h in &mut self.hearts {
-            h.1 -= 28.0 * dt;
-            h.2 -= 0.9 * dt;
+        for p in &mut self.particles {
+            p.y -= 28.0 * dt;
+            p.alpha -= 0.9 * dt;
         }
-        self.hearts.retain(|h| h.2 > 0.02);
+        self.particles.retain(|p| p.alpha > 0.02);
     }
 
     pub(crate) fn render_and_present(&mut self) {
@@ -480,7 +502,7 @@ impl AppState {
         self.update_grab_bubble(now, is_grabbed);
 
         let foot_off = self.foot_offset();
-        self.step_physics_and_hearts(now, dt, is_grabbed, foot_off);
+        self.step_physics_and_particles(now, dt, is_grabbed, foot_off);
 
         let mut clip = self.phys.active_clip(
             is_grabbed,
@@ -507,7 +529,11 @@ impl AppState {
             &mut self.sprite_rgba,
         );
         let (vis_top, raw_bot) = compute_visible_vbounds(&self.sprite_rgba, sprite_w, sprite_h);
-        let vis_bot = self.smooth_visible_bottom(raw_bot);
+        let vis_bot = if vis_top == 0 && raw_bot == sprite_h && self.smooth_vis_bot > 0.0 {
+            self.smooth_vis_bot.round() as usize
+        } else {
+            self.smooth_visible_bottom(raw_bot)
+        };
 
         let (cw, ch) = (self.win_w as usize, self.win_h as usize);
         self.canvas_rgba.resize(cw * ch * 4, 0);
@@ -535,8 +561,8 @@ impl AppState {
             (sprite_w, sprite_h),
             (sprite_x, sprite_y),
         );
-        if !self.hearts.is_empty() {
-            self.hud.draw_hearts(&mut self.canvas_rgba, cw as u32, ch as u32, &self.hearts);
+        if !self.particles.is_empty() {
+            self.hud.draw_particles(&mut self.canvas_rgba, cw as u32, ch as u32, &self.particles);
         }
 
         self.draw_hud_and_bubble(now, (cw as u32, ch as u32), cx, head_y, foot_off);

@@ -2,6 +2,7 @@ use tiny_skia::{Color, FillRule, Paint, PixmapMut, Transform};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 
+use crate::core::persona::ReactionParticle;
 use crate::platform::gfx::{
     blit_rgba_premul, ellipse, fill_circle, fill_rr, present_layered_surface, stroke_rr,
     DibSurface, GdiTextMask,
@@ -214,9 +215,8 @@ pub struct SlotRenderCtx<'a> {
     pub halo_rgb: Option<(u8, u8, u8)>,
     pub badge_label: &'a str,
     pub swarm_status: &'a str,
-    pub hearts: &'a [(f32, f32, f32)],
+    pub particles: &'a [ReactionParticle],
     pub font_badge: HFONT,
-    pub font_heart: HFONT,
 }
 
 pub fn render_companion_frame(
@@ -266,17 +266,7 @@ pub fn render_companion_frame(
         );
     }
 
-    for &(hx, hy, rem) in ctx.hearts {
-        let a = ((rem / 1.1).clamp(0.0, 1.0) * 255.0).round() as u8;
-        mask.draw_text(
-            canvas_rgba,
-            (cw, ch),
-            ctx.font_heart,
-            "♥",
-            (hx.round() as i32 - 8, hy.round() as i32 - 8),
-            [244, 114, 182, a],
-        );
-    }
+    crate::ui::particles::draw_reaction_particles(canvas_rgba, (cw, ch), ctx.particles);
 
     present_layered_slot(hwnd, surface, canvas_rgba, ctx.win_pos, ctx.win_size);
 }

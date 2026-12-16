@@ -128,6 +128,10 @@ pub(super) fn run_powershell_bounded(
 
     #[cfg(windows)]
     let job_guard = ChildJobGuard::attach(&child);
+    #[cfg(windows)]
+    if job_guard.is_none() {
+        crate::core::record_diagnostic("ws_cmd", "JobObject attach failed");
+    }
 
     let out_pipe = child.stdout.take().map(spawn_bounded_pipe_reader);
     let err_pipe = child.stderr.take().map(spawn_bounded_pipe_reader);

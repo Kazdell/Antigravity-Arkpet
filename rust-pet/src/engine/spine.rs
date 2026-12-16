@@ -197,6 +197,7 @@ pub struct SpinePlayer {
     custom_clips: HashMap<String, CompiledCustomClip>,
     base_vis_w: f32,
     base_vis_h: f32,
+    idle_by: f32,
     vis_aspect: f32,
     idle_cam: (f32, f32, f32),
     clip_cams: HashMap<String, (f32, f32, f32)>,
@@ -246,7 +247,13 @@ impl SpinePlayer {
             }
         }
 
-        let idle_anim = pick_anim(&anim_names, &["relax", "idle", "default", "stand"], true);
+        let mut idle_anim = pick_anim(&anim_names, &["relax", "idle"], true);
+        if idle_anim.is_empty() || !anim_names.iter().any(|n| n.eq_ignore_ascii_case("relax") || n.to_ascii_lowercase().contains("idle")) {
+            let fallback_idle = pick_anim(&anim_names, &["default", "stand"], true);
+            if !fallback_idle.is_empty() {
+                idle_anim = fallback_idle;
+            }
+        }
         let mut clip_map = HashMap::new();
         clip_map.insert("idle".into(), idle_anim.clone());
         clip_map.insert("move".into(), pick_anim(&anim_names, &["move_01", "move", "run", "walk", "relax", "idle"], true));
@@ -286,6 +293,7 @@ impl SpinePlayer {
             custom_clips,
             base_vis_w: 220.0,
             base_vis_h: 220.0,
+            idle_by: 0.0,
             vis_aspect: 1.0,
             idle_cam: (0.0, 110.0, 260.0),
             clip_cams: HashMap::new(),
@@ -295,11 +303,32 @@ impl SpinePlayer {
             custom_elapsed: 0.0,
         };
 
-        let ib = player.measure_anim_bounds(&idle_anim);
+        let mut ib_opt = player.try_measure_anim_bounds(&idle_anim);
+        if ib_opt.is_none() {
+            // Some bosses (e.g., 2119_dyshhj) have an empty primary Idle clip; fall back to first visible pose clip.
+            'alt_search: for alt_pat in ["skill_idle", "a_idle", "idle", "default", "move", "skill_loop", "skill_begin", "attack"] {
+                for alt in &anim_names {
+                    if alt == &idle_anim || !alt.to_ascii_lowercase().contains(alt_pat) {
+                        continue;
+                    }
+                    if let Some(b) = player.try_measure_anim_bounds(alt) {
+                        idle_anim = alt.clone();
+                        player.clip_map.insert("idle".into(), alt.clone());
+                        if let Ok(cs) = CString::new(alt.as_str()) {
+                            player.clip_cstrings.insert(alt.clone(), cs);
+                        }
+                        ib_opt = Some(b);
+                        break 'alt_search;
+                    }
+                }
+            }
+        }
+        let ib = ib_opt.unwrap_or((-110.0, 0.0, 220.0, 220.0));
         player.base_vis_w = ib.2.max(80.0);
         player.base_vis_h = ib.3.max(80.0);
+        player.idle_by = ib.1;
         player.vis_aspect = (player.base_vis_w / player.base_vis_h).clamp(1.28, 2.2);
-        let init_vs = player.fit_view_size(ib.2, ib.3, 1.0);
+        let init_vs = player.fit_view_size(ib.2, ib.3, player.vis_aspect);
         player.idle_cam = (ib.0 + ib.2 * 0.5, ib.1 + ib.3 * 0.5, init_vs);
         if !idle_anim.is_empty() {
             player.clip_cams.insert(format!("{idle_anim}@10"), player.idle_cam);
@@ -402,12 +431,10 @@ impl SpinePlayer {
         Some((b[0], b[1], b[2], b[3]))
     }
 
-    fn measure_anim_bounds(&self, anim_name: &str) -> (f32, f32, f32, f32) {
-        let Ok(c_name) = CString::new(anim_name) else {
-            return (-110.0, 0.0, 220.0, 220.0);
-        };
+    fn try_measure_anim_bounds(&self, anim_name: &str) -> Option<(f32, f32, f32, f32)> {
+        let c_name = CString::new(anim_name).ok()?;
         let raw_dur = unsafe { sp38_anim_duration(self.handle, c_name.as_ptr()) };
-        let dur = if raw_dur > 0.05 { raw_dur.clamp(0.4, 6.0) } else { 1.2 };
+        let dur = if raw_dur > 0.05 { raw_dur.clamp(0.4, 8.0) } else { 1.2 };
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -432,11 +459,13 @@ impl SpinePlayer {
                 max_y = max_y.max(b.1 + b.3);
             }
         }
-        if max_x > min_x && max_y > min_y {
-            (min_x, min_y, (max_x - min_x).max(80.0), (max_y - min_y).max(80.0))
-        } else {
-            (-110.0, 0.0, 220.0, 220.0)
-        }
+        (max_x > min_x && max_y > min_y)
+            .then(|| (min_x, min_y, (max_x - min_x).max(80.0), (max_y - min_y).max(80.0)))
+    }
+
+    fn measure_anim_bounds(&self, anim_name: &str) -> (f32, f32, f32, f32) {
+        self.try_measure_anim_bounds(anim_name)
+            .unwrap_or((-110.0, 0.0, 220.0, 220.0))
     }
 
     fn apply_ik_mixes(&self, spec: &CompiledCustomClip) {
@@ -483,6 +512,35 @@ impl SpinePlayer {
         unsafe { sp38_update_world(self.handle) };
     }
 
+    fn clamp_clip_camera(&self, bounds: (f32, f32, f32, f32), raw_vs: f32, avail_aspect: f32) -> (f32, f32, f32) {
+        let (bx, by, bw, bh) = bounds;
+        let base_vs = self.fit_view_size(self.base_vis_w, self.base_vis_h, avail_aspect);
+        let vs = raw_vs.min(base_vs * 1.05);
+        let mut cx = bx + bw * 0.5;
+        let mut cy = by + bh * 0.5;
+
+        // Keep feet inside the lower viewport and core body near idle_cx when effects/weapons expand beyond max_vs.
+        let usable_h = vs * 0.90;
+        if bh > usable_h {
+            let idle_in_y = self.idle_by >= by - self.base_vis_h && self.idle_by <= by + bh;
+            let anchor_by = if idle_in_y {
+                by.max(self.idle_by - self.base_vis_h * 0.15)
+            } else {
+                by
+            };
+            cy = (anchor_by + vs * 0.45).min(by + bh * 0.5);
+        }
+        let usable_w = vs * avail_aspect.max(1.0) * 0.90;
+        if bw > usable_w && self.idle_cam.0 >= bx && self.idle_cam.0 <= bx + bw {
+            let min_cx = bx + usable_w * 0.5;
+            let max_cx = bx + bw - usable_w * 0.5;
+            if min_cx <= max_cx {
+                cx = self.idle_cam.0.clamp(min_cx, max_cx);
+            }
+        }
+        (cx, cy, vs)
+    }
+
     fn measure_custom_camera(&mut self, spec: &CompiledCustomClip, avail_aspect: f32) -> (f32, f32, f32) {
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
@@ -502,7 +560,7 @@ impl SpinePlayer {
             let bw = (max_x - min_x).max(80.0);
             let bh = (max_y - min_y).max(80.0);
             let vs = self.fit_view_size(bw, bh, avail_aspect);
-            (min_x + bw * 0.5, min_y + bh * 0.5, vs)
+            self.clamp_clip_camera((min_x, min_y, bw, bh), vs, avail_aspect)
         } else {
             self.idle_cam
         }
@@ -515,21 +573,19 @@ impl SpinePlayer {
         if let Some(&c) = self.clip_cams.get(&cam_key) {
             return c;
         }
-        let mut cam = if !is_custom {
-            let (bx, by, bw, bh) = self.measure_anim_bounds(anim);
-            let vs = self.fit_view_size(bw, bh, avail_aspect);
-            (bx + bw * 0.5, by + bh * 0.5, vs)
+        let cam = if !is_custom {
+            let bounds = self.measure_anim_bounds(anim);
+            let vs = self.fit_view_size(bounds.2, bounds.3, avail_aspect);
+            if clip == "idle" {
+                (bounds.0 + bounds.2 * 0.5, bounds.1 + bounds.3 * 0.5, vs)
+            } else {
+                self.clamp_clip_camera(bounds, vs, avail_aspect)
+            }
         } else if let Some(spec) = self.custom_clips.get(clip).cloned() {
             self.measure_custom_camera(&spec, avail_aspect)
         } else {
             self.idle_cam
         };
-        if clip != "idle" {
-            // Keep character body scale consistent with idle so arm/cloak/weapon extensions in grab/fall don't shrink the pet.
-            let base_vs = self.fit_view_size(self.base_vis_w, self.base_vis_h, avail_aspect);
-            let max_vs = if clip == "special" { base_vs * 1.25 } else { base_vs * 1.04 };
-            cam.2 = cam.2.min(max_vs);
-        }
         self.clip_cams.insert(cam_key, cam);
         cam
     }
@@ -746,6 +802,48 @@ mod tests {
                         c.2
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_all_poses_preserve_scale_and_no_bottom_clip() {
+        let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
+        let poses_path = Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json");
+        if !cache.exists() || !poses_path.exists() {
+            return;
+        }
+        let poses = CustomPoseStore::load(poses_path);
+        let h = 175usize;
+        let mut buf = Vec::new();
+        for key in [
+            "4195_radian_game#8",
+            "010_chen_sale#10",
+            "1033_swire2_nlc#1",
+            "1052_kalts2",
+            "2157_shadvr",
+            "4077_palico",
+            "4220_kormr_p3r#1",
+        ] {
+            let Ok(mut sp) = SpinePlayer::load(cache, key, &poses) else { continue };
+            let w = ((h as f32) * sp.ideal_aspect()).round().clamp(h as f32, 348.0) as usize;
+            let asp = (w as f32 / h as f32).max(1.0);
+            let idle_anim = sp.clip_map.get("idle").cloned().unwrap_or_default();
+            let idle_cam = sp.get_camera("idle", &idle_anim, false, asp);
+            for clip in ["move", "sit", "interact", "special", "grab", "fall"] {
+                if !sp.has_clip(clip) {
+                    continue;
+                }
+                let is_custom = sp.custom_clips.contains_key(clip);
+                let anim = if is_custom { String::new() } else { sp.clip_map.get(clip).cloned().unwrap_or_default() };
+                let c = sp.get_camera(clip, &anim, is_custom, asp);
+                let ratio = idle_cam.2 / c.2.max(1.0);
+                assert!(ratio >= 0.94, "{key} [{clip}] shrunk to {ratio:.2}x");
+                sp.step_and_render_rgba(clip, 0.35, false, w, h, &mut buf);
+                let (_, vb) = compute_visible_vbounds(&buf, w, h);
+                let stride = w * 4;
+                let touch_bot = vb >= h && (0..w).any(|x| buf[(h - 1) * stride + x * 4 + 3] >= 48);
+                assert!(!touch_bot, "{key} [{clip}] clipped at bottom");
             }
         }
     }

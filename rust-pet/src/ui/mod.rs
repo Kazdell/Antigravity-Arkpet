@@ -2,6 +2,7 @@ pub mod approval;
 pub mod companions;
 pub mod hud;
 pub mod icons;
+pub mod particles;
 pub mod quick_chat;
 pub mod studio;
 pub mod theme;

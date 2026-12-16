@@ -7,6 +7,7 @@ use super::{lock_mutex, McpState};
 
 pub(super) const MAX_CONCURRENT_CHATS: usize = 5;
 pub(super) const MAX_CMDS_PER_CHAT_PER_MIN: usize = 36;
+pub(super) const MAX_ANON_CMDS_PER_MIN: usize = 12;
 pub(super) const MAX_GLOBAL_CMDS_PER_MIN: usize = 150;
 
 #[derive(Default)]
@@ -92,7 +93,13 @@ impl McpState {
             return Err("Global MCP command limit exceeded (max 150/min across 5 chats)");
         }
         let sid_trimmed = session_id.trim();
-        let bucket_key = if sid_trimmed.is_empty() { "__anon__" } else { sid_trimmed };
+        let is_anon = sid_trimmed.is_empty();
+        let bucket_key = if is_anon { "__anon__" } else { sid_trimmed };
+        let chat_limit = if is_anon {
+            MAX_ANON_CMDS_PER_MIN
+        } else {
+            MAX_CMDS_PER_CHAT_PER_MIN
+        };
         st.prune_tick = st.prune_tick.wrapping_add(1);
         if st.prune_tick.is_multiple_of(64) || st.by_chat.len() > 8 {
             st.by_chat.retain(|_, q| {
@@ -100,11 +107,20 @@ impl McpState {
                 !q.is_empty()
             });
         }
-        if let Some(q) = st.by_chat.get_mut(bucket_key) {
-            Self::prune_queue(q, now);
-            if q.len().saturating_add(count) > MAX_CMDS_PER_CHAT_PER_MIN {
-                return Err("Chat command limit exceeded (max 36/min per chat)");
-            }
+        let cur_len = st
+            .by_chat
+            .get_mut(bucket_key)
+            .map(|q| {
+                Self::prune_queue(q, now);
+                q.len()
+            })
+            .unwrap_or(0);
+        if cur_len.saturating_add(count) > chat_limit {
+            return Err(if is_anon {
+                "Anonymous MCP command limit exceeded (max 12/min)"
+            } else {
+                "Chat command limit exceeded (max 36/min per chat)"
+            });
         }
         let entry = st.by_chat.entry(bucket_key.to_string()).or_default();
         for _ in 0..count {

@@ -630,17 +630,22 @@ pub fn compute_visible_vbounds(rgba: &[u8], w: usize, h: usize) -> (usize, usize
         return (0, h);
     }
     let stride = w * 4;
-    for thresh in [96u8, 28u8] {
+    let find_bounds = |thresh: u8| -> Option<(usize, usize)> {
         let row_hit = |y: usize| -> bool {
             let row = &rgba[y * stride..(y + 1) * stride];
             row.as_chunks::<4>().0.iter().any(|px| px[3] >= thresh)
         };
-        if let Some(top) = (0..h).position(row_hit) {
-            let bot = (top..h).rposition(row_hit).map_or(top + 1, |y| y + 1);
+        let top = (0..h).position(row_hit)?;
+        let bot = (top..h).rposition(row_hit).map_or(top + 1, |y| top + y + 1);
+        Some((top, bot))
+    };
+    if let Some((top, bot)) = find_bounds(96) {
+        // Guard against semi-transparent models (e.g., Ethan camo) where only a tiny badge exceeds alpha=96.
+        if bot - top >= h / 4 {
             return (top, bot);
         }
     }
-    (0, h)
+    find_bounds(24).unwrap_or((0, h))
 }
 
 pub fn present_layered_surface(hwnd: HWND, surface: &DibSurface, pt_dst: POINT) {
@@ -716,5 +721,27 @@ pub fn blit_rgba_premul_clipped(
             let di = dx * 4;
             blend_premul_pixel(&mut drow[di..di + 4], &srow[si..si + 4]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_visible_vbounds;
+
+    #[test]
+    fn test_compute_visible_vbounds_offset_and_translucent() {
+        let (w, h) = (10, 100);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 20..85 {
+            rgba[(y * w + 5) * 4 + 3] = 220;
+        }
+        assert_eq!(compute_visible_vbounds(&rgba, w, h), (20, 85));
+
+        // Translucent body (alpha=48) with one small opaque pin (alpha=200) must not collapse to the pin.
+        let mut camo = vec![0u8; w * h * 4];
+        for y in 18..90 {
+            camo[(y * w + 5) * 4 + 3] = if (60..63).contains(&y) { 200 } else { 48 };
+        }
+        assert_eq!(compute_visible_vbounds(&camo, w, h), (18, 90));
     }
 }

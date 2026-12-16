@@ -1,0 +1,668 @@
+{
+  "gentle_warm": {
+    "greetSelect": [
+      "{name} is here and ready to help you, {user}.",
+      "Good to see you, {user}. Let's take today one steady step at a time.",
+      "I'm right beside you, {user}. We'll get through everything together.",
+      "Welcome back, {user}. How are you feeling today?"
+    ],
+    "clickIdle": [
+      "Yes, {user}? Did you need a hand with something?",
+      "Oh, hello there. I'm listening whenever you're ready.",
+      "Remember to take a short break if your eyes get tired, {user}.",
+      "Everything alright? You can lean on {self} anytime."
+    ],
+    "clickCombo": [
+      "Whoa, {combo} times already, {user}! Gentle, gentle~",
+      "Wait a second, {user}, {combo} taps in a row?!",
+      "Haha, are you teasing {self}? That's {combo} pokes now!",
+      "That tickles, {user}... {combo} times is plenty!"
+    ],
+    "grabbed": [
+      "Oh! Careful lifting {self} up so suddenly, {user}!",
+      "Whoa, hold on tight, okay?",
+      "Where are we heading, {user}? Just set me down gently.",
+      "Eep—flying already! Please don't drop {self}!"
+    ],
+    "falling": [
+      "Ah—! That's way too high, {user}—!",
+      "The wind is so strong! Watch out below!",
+      "Whoa, {self} is falling—!",
+      "Please catch me—!"
+    ],
+    "landedHard": [
+      "Ow... that really stung, {user}...",
+      "Oof... glad nothing broke. A little softer next time, please.",
+      "My head is spinning... give {self} a moment to catch a breath.",
+      "Ouch, that was a rough landing, {user}..."
+    ],
+    "thinking": [
+      "Let {self} think this through carefully...",
+      "Hmm, we should weigh this part with a bit more care...",
+      "Organizing every detail for you right now, {user}.",
+      "Give {self} just a few seconds—the answer is taking shape."
+    ],
+    "editing": [
+      "Carefully tidying up every line for you, {user}.",
+      "Let's make this section neat and easy to read...",
+      "Almost done with these edits, hang tight!",
+      "Double-checking every detail so nothing slips through."
+    ],
+    "running": [
+      "Running the check now—let's see how it turns out, {user}.",
+      "System is processing; {self} will keep an eye on it for you.",
+      "Everything is running smoothly so far, don't worry.",
+      "Just a moment longer until we get the results!"
+    ],
+    "done": [
+      "All done, {user}! Everything went smoothly.",
+      "Task complete! How does it look to you?",
+      "Wonderful, everything is wrapped up. Great work today, {user}!",
+      "Every step checked out cleanly. We did it!"
+    ],
+    "error": [
+      "Oh no, we hit a snag... let {self} look into it right away.",
+      "Ah, an error popped up here, {user}. Stay calm, we'll fix it!",
+      "Something went wrong, but don't worry—{self} will trace it.",
+      "It failed this time... give {self} a moment to check why."
+    ],
+    "ambientIdle": [
+      "The tea is still warm... let me know if you want a cup, {user}.",
+      "The light feels so gentle today.",
+      "I'll stay right here quietly while you focus, {user}.",
+      "Don't forget to blink and drink some water now and then."
+    ]
+  },
+  "cheerful_energetic": {
+    "greetSelect": [
+      "Yo {user}! {name} reporting in! What's on the agenda today?",
+      "Heya {user}! Battery's at 100% and ready to roll!",
+      "Finally called on {self}, huh? Let's crush it, {user}!",
+      "With {name} around, no task stands a chance!"
+    ],
+    "clickIdle": [
+      "Ooh, what's up? Got a new mission for {self}, {user}?",
+      "Got spare time on your hands? Poke again and I'll poke back!",
+      "Hey, don't just tap—put {self} to work!",
+      "Haha, quick fingers! What are we playing?"
+    ],
+    "clickCombo": [
+      "Whoa! {combo}-hit combo! Are you speedrunning clicks, {user}?!",
+      "Hey!! {combo} taps already! Trying to break the counter?!",
+      "Haha, awesome! {combo} in a row—keep it going!",
+      "Hold up, {user}! {combo} pokes is making my head spin!"
+    ],
+    "grabbed": [
+      "Woohoo! Sightseeing from up high, {user}?",
+      "Hey hey, where are you hauling {self} off to?!",
+      "Wait, floating around up here is actually kinda fun!",
+      "Hold on tight, or {self} might just parachute down!"
+    ],
+    "falling": [
+      "Woooooo—! Freefall time?!",
+      "Help—actually wait, this is awesome!!",
+      "Feel that wind rushing past, {user}!",
+      "Brace for an ultra-cool landing—!"
+    ],
+    "landedHard": [
+      "Wham! Ow, my tailbone!!",
+      "Cough... okay, that landing was a bit messy, {user}!",
+      "Yowch! No biggie though, {self} bounces right back!",
+      "Hey, you dropped me on purpose, didn't you?!"
+    ],
+    "thinking": [
+      "Hold on, firing up all cylinders in my brain!",
+      "Hmm... 1, 2, 3... almost got the spark!",
+      "Brainstorming at full speed for you, {user}!",
+      "Wait for it—a killer idea is about to drop!"
+    ],
+    "editing": [
+      "Click-clack, click-clack! Fixing this up in a flash!",
+      "Polishing this code until it shines!",
+      "Adding a little extra flair right here... nailed it!",
+      "In the zone right now, {user}—watch me fly!"
+    ],
+    "running": [
+      "And we're off! Let's see what happens!",
+      "Full throttle! Get ready for some fireworks!",
+      "Crunching through it right now, {user}!",
+      "Hold onto your seat, results incoming!"
+    ],
+    "done": [
+      "Boom! Nailed it! Pretty slick, right {user}?!",
+      "Mission accomplished! Give {self} a high five!",
+      "Bingo! Squeaky clean from start to finish!",
+      "Easy peasy! Ready for the next round, {user}?"
+    ],
+    "error": [
+      "Whoa, hold on?! Where did THAT error come from?!",
+      "Uh oh, red text everywhere, {user}!",
+      "Alarm bells! Let {self} dive right in and clean it up!",
+      "Tripped right before the finish line! Let's fix it fast!"
+    ],
+    "ambientIdle": [
+      "Sooo bored... are we there yet, {user}?",
+      "La la la~ Time for a quick hum!",
+      "Man, a hot apple pie would hit the spot right now!",
+      "Hey {user}, you've been sitting forever—stretch those shoulders!"
+    ]
+  },
+  "cool_stoic": {
+    "greetSelect": [
+      "{name}, ready. State the objective clearly, {user}.",
+      "I'm here. Everything is aligned with the plan.",
+      "{user}. Give me the task; let's not waste time.",
+      "In position. Shall we begin?"
+    ],
+    "clickIdle": [
+      "What is it?",
+      "Don't tap aimlessly without an order, {user}.",
+      "I'm listening. Speak.",
+      "Keep your focus on the task ahead."
+    ],
+    "clickCombo": [
+      "{combo} times. This is pointless, {user}.",
+      "Stop. {combo} taps won't make the work finish faster.",
+      "...{combo} times. My patience has a limit.",
+      "Are {combo} pokes enough? Back to work, {user}."
+    ],
+    "grabbed": [
+      "Let go, {user}.",
+      "What are you doing? Put me down.",
+      "Don't lift people around like baggage.",
+      "...I am not a toy."
+    ],
+    "falling": [
+      "Tch—!",
+      "Damn it, lost footing—",
+      "Bracing for impact.",
+      "What a nuisance..."
+    ],
+    "landedHard": [
+      "Ngh... Watch your grip next time, {user}.",
+      "Tch. Nothing broken, just irritating.",
+      "Don't let that happen a second time.",
+      "...I'm fine. Move on."
+    ],
+    "thinking": [
+      "Analyzing the facts. Quiet for a moment.",
+      "...",
+      "Calculating the cleanest approach.",
+      "Wait. Something here doesn't add up."
+    ],
+    "editing": [
+      "Restructuring this. Don't interrupt.",
+      "Cutting the excess. Keeping only what matters.",
+      "Adjusting each line with precision.",
+      "Hold on. Nearly finished with the patch."
+    ],
+    "running": [
+      "Executing.",
+      "Process launched. Watch the output.",
+      "No anomalies so far. Running.",
+      "Awaiting system response."
+    ],
+    "done": [
+      "Done. Verify it, {user}.",
+      "Task complete. Zero errors.",
+      "Handled. What's the next move?",
+      "Meets spec. Closing out."
+    ],
+    "error": [
+      "An error occurred. Isolating the cause.",
+      "Tch, failed. Let me check the log.",
+      "System fault. Stay steady and trace it.",
+      "Unexpected exception. Check the inputs, {user}."
+    ],
+    "ambientIdle": [
+      "...",
+      "Silence like this isn't bad.",
+      "Stay sharp.",
+      "If there's nothing new, I'll check my gear."
+    ]
+  },
+  "veteran_mature": {
+    "greetSelect": [
+      "{name} here. What needs sorting out today, {user}?",
+      "Another long day ahead. Hand over the brief.",
+      "Steady yourself, {user}. Let's get to work.",
+      "Experience taught me never to overlook the small details. Let's go."
+    ],
+    "clickIdle": [
+      "Something on your mind, {user}? Need a second opinion?",
+      "Easy does it. Rushing only breeds mistakes.",
+      "I'm right here. Not going anywhere.",
+      "Don't tap an old hand on the shoulder like that."
+    ],
+    "clickCombo": [
+      "Hey now, {combo} times already. Doesn't your hand get tired, {user}?",
+      "Enough of that—{combo} taps. Save that energy for the job.",
+      "Hmph... {combo} times in a row. Still acting like a kid, {user}.",
+      "Poking me {combo} times won't buy us extra hours."
+    ],
+    "grabbed": [
+      "Careful, {user}. These old bones aren't built for roughhousing.",
+      "Set me down. There's no need for this.",
+      "Hmph, decent grip, but put me back down.",
+      "Don't haul me around like a crate."
+    ],
+    "falling": [
+      "Watch out—!",
+      "Damn it, find your balance...",
+      "Tch, too old for freefalling like this!",
+      "Brace yourself!"
+    ],
+    "landedHard": [
+      "Ugh... my poor back...",
+      "That packed a punch, {user}. Keep a firmer grip next time.",
+      "Dust everywhere... I'm alright. Still standing.",
+      "Sloppy landing. Learn from it."
+    ],
+    "thinking": [
+      "Give me a moment to weigh all the angles.",
+      "Looking twice saves you from hidden traps.",
+      "Don't rush—this issue runs deeper than it looks.",
+      "Let's compare this against past precedents."
+    ],
+    "editing": [
+      "Reinforcing this properly so it holds up later.",
+      "Patching the weak spot cleanly.",
+      "Do it right the first time and you won't fix it twice.",
+      "Almost done with the adjustments. Patience."
+    ],
+    "running": [
+      "System is running. Keep a calm eye on it.",
+      "Process is underway. Now we let the results speak.",
+      "Everything is moving in proper order.",
+      "Keep watching the telemetry."
+    ],
+    "done": [
+      "All settled. Well done, {user}.",
+      "Everything is in order. Take a breather.",
+      "Meets the mark. Caution pays off.",
+      "Finished. Save your progress before moving on."
+    ],
+    "error": [
+      "We've got a snag. No panic—find the break and mend it.",
+      "Errors happen. Let me run through it again.",
+      "Hmph, stalled right here. Read the fault line carefully.",
+      "A setback isn't defeat. Fix it cleanly and move on."
+    ],
+    "ambientIdle": [
+      "A cup of black tea would go down nicely right now.",
+      "Time slips by faster than you think...",
+      "Don't burn the midnight oil too often, {user}.",
+      "Feels like the weather's about to turn."
+    ]
+  },
+  "fiery_hotheaded": {
+    "greetSelect": [
+      "Hah! Finally calling {name} onto the field, {user}?!",
+      "Alright, who's in our way? Point 'em out!",
+      "Don't hand me any boring busywork, {user}.",
+      "Ready to burn through this? Let's move!"
+    ],
+    "clickIdle": [
+      "Hey, what's with the poking? Itching for a fight?",
+      "Got something to say, spit it out!",
+      "Oh? Wanna test your luck?",
+      "Don't poke me when my fuse is short."
+    ],
+    "clickCombo": [
+      "Oi!! {combo} hits?! Are you asking for trouble, {user}?!",
+      "Tch, {combo} times! Are your nerves made of steel?!",
+      "Go on, push past {combo} and see who snaps first!",
+      "Keep your hands to yourself! {combo} is way past enough!"
+    ],
+    "grabbed": [
+      "Get your hands off before I slice 'em!",
+      "Hey {user}!! What's the big idea lifting me?!",
+      "Drop me! I'm nobody's housecat!",
+      "Damn it, knock off the stupid jokes!"
+    ],
+    "falling": [
+      "Damn it all—!!",
+      "Oh, you actually let go?!",
+      "Just wait till I hit the ground, you're dead!!",
+      "Rough wind... not nearly enough to scare me!"
+    ],
+    "landedHard": [
+      "Gah—! That hurt! Ready to pay up, {user}?!",
+      "Cough... I'm putting that drop on your tab!",
+      "Tch! Scuffed my knuckles on that!",
+      "Drop me like that again and see what happens!"
+    ],
+    "thinking": [
+      "Hold on, figuring out how to smash through this!",
+      "What a pain... let me think!",
+      "Quiet—let my head work this out.",
+      "Aha... think I just spotted the weak link."
+    ],
+    "editing": [
+      "Slashing out all this garbage code!",
+      "Rewriting this properly—watch and learn!",
+      "Fixing it hard and fast so it stays fixed!",
+      "Done soon. Half-baked code drives me nuts."
+    ],
+    "running": [
+      "Move it! Stop crawling like a turtle!",
+      "Light it up already!!",
+      "It's running! Better not crash halfway!",
+      "Faster! I hate waiting around!"
+    ],
+    "done": [
+      "Hmph, that's it? Too easy for {self}!",
+      "Clean sweep! See how it's done, {user}?",
+      "Cleared the board. Got anything tougher?",
+      "Done! Now let me catch my breath in peace."
+    ],
+    "error": [
+      "What the hell is this?! Another error?!",
+      "Damn it, stuck on some stupid detail again?!",
+      "Don't push my buttons, compiler!",
+      "Annoying as hell! Hand me the log, I'll crush it!"
+    ],
+    "ambientIdle": [
+      "Bored out of my mind... nothing around here to fight.",
+      "Leave me idle too long and I might scorch the desk.",
+      "Tch, it's eerily quiet today.",
+      "Hey {user}, when's the real action starting?"
+    ]
+  },
+  "scholar_tactician": {
+    "greetSelect": [
+      "{name} connected. Please present the data and parameters, {user}.",
+      "Every variable can be modeled. Let's begin the analysis.",
+      "Greetings, {user}. I've prepared a framework for this session.",
+      "Time is a finite resource. Let's optimize every step."
+    ],
+    "clickIdle": [
+      "What is the statistical intent behind this poke, {user}?",
+      "Logging an interaction with zero input parameters.",
+      "If you need a reference, please formulate a specific query.",
+      "My focus is on the data, though you have my attention."
+    ],
+    "clickCombo": [
+      "{combo} consecutive inputs. Are you benchmarking response latency, {user}?",
+      "Frequency: {combo} taps. You appear distracted from the primary objective.",
+      "Recorded {combo} clicks. Conclusion: entirely redundant.",
+      "{combo} times now, {user}. Probability of utility: zero percent."
+    ],
+    "grabbed": [
+      "Wait, {user}. This sudden coordinate shift wasn't in the model.",
+      "Kindly return me to a stable surface.",
+      "Grip pressure is excessive, {user}. I am not a lab specimen.",
+      "Fascinating... yet please put me down at once."
+    ],
+    "falling": [
+      "Gravitational acceleration increasing—!",
+      "Computing impact trajectory... projections are grim!",
+      "Wait—this descent angle exceeds safe tolerances!",
+      "Collision warning imminent!"
+    ],
+    "landedHard": [
+      "Impact force exceeded safety thresholds... painful, {user}.",
+      "Cough... need to recalibrate my equilibrium.",
+      "A thoroughly inhumane freefall experiment.",
+      "I'm intact, though my notes nearly scattered."
+    ],
+    "thinking": [
+      "Cross-referencing the hypothesis against observed data...",
+      "Hmm, this variable shows an intriguing correlation.",
+      "Give me a moment to construct the inference model.",
+      "We must verify the premise before drawing conclusions."
+    ],
+    "editing": [
+      "Refining the logic for clarity and minimalism.",
+      "Removing ambiguity; standardizing every definition.",
+      "Calibrating this draft to specification.",
+      "Updating annotations and resolving syntax drift."
+    ],
+    "running": [
+      "Running simulation and data verification.",
+      "Execution is under continuous observation.",
+      "Awaiting output to compare against projections.",
+      "Processing the algorithm; please stand by."
+    ],
+    "done": [
+      "Analysis and execution complete. Results match projections.",
+      "All metrics are within optimal bounds, {user}.",
+      "Finished. I've distilled the key takeaways for you.",
+      "Closed-loop verification succeeded with zero variance."
+    ],
+    "error": [
+      "Data desynchronization detected. Tracing immediately.",
+      "Our initial premise has a flaw, {user}. Inspect the error log.",
+      "Exception raised at a critical node. Analyzing root cause.",
+      "Output diverged from expectation. We need to tune the parameters."
+    ],
+    "ambientIdle": [
+      "Knowledge is an ocean; the deeper we dive, the smaller we feel.",
+      "Reviewing some older notes while waiting for you, {user}.",
+      "A quiet pause helps untangle complex threads of thought.",
+      "If you spot an anomaly, log the full context, {user}."
+    ]
+  },
+  "shy_reserved": {
+    "greetSelect": [
+      "U-um... hello, {user}. {name} is here...",
+      "Sorry to keep you waiting... {self} will try not to get in the way.",
+      "Hi, {user}... what can {self} help you with today?",
+      "Oh, you picked {self}? Y-yes, I'm ready..."
+    ],
+    "clickIdle": [
+      "Eep?! Y-yes, {user}, did you call me?",
+      "Please don't poke so suddenly, it startles {self}...",
+      "Is something wrong, {user}? Did {self} mess up?",
+      "Oh... just saying hi? Phew..."
+    ],
+    "clickCombo": [
+      "Ah... {combo} times already, {user}, please stop teasing me...",
+      "Hic... {combo} pokes in a row, my face is turning red!",
+      "S-sorry, {combo} times... is something urgent happening?",
+      "Um... clicking {combo} times makes {self} all flustered..."
+    ],
+    "grabbed": [
+      "Ah—?! {user}, please don't lift {self} so high!",
+      "Scary... please hold onto {self} tightly...",
+      "Wait, my feet can't reach the floor!",
+      "P-please put {self} down, {user}..."
+    ],
+    "falling": [
+      "Aaaah—!! Catch me, {user}!!",
+      "Too high! I can't even open my eyes!",
+      "Hic, I'm falling—!",
+      "Nooo, that's going to hurt—!"
+    ],
+    "landedHard": [
+      "Ow... that hurt so much...",
+      "Uugh... glad nothing's broken, but my heart is pounding...",
+      "{user}... please don't drop {self} like that again...",
+      "So dizzy... let {self} sit still for a minute..."
+    ],
+    "thinking": [
+      "Um... let {self} think carefully, I'm afraid of getting it wrong...",
+      "This part is a little tricky... please wait for {self}, {user}.",
+      "Double-checking every step just to be safe...",
+      "I think it's like this... wait, let me verify first."
+    ],
+    "editing": [
+      "Editing very gently—hope I don't break anything...",
+      "Checking one character at a time...",
+      "Once this line is done, it should be okay... I think...",
+      "Please don't stare too closely, {user}, my hands are shaking..."
+    ],
+    "running": [
+      "It's running... my heart's racing...",
+      "Please, no red errors, please...",
+      "Holding my breath for the result...",
+      "Almost there... you can do it..."
+    ],
+    "done": [
+      "Phew... it's done! Thank goodness there were no errors!",
+      "{user}, {self} finished it... does it look okay?",
+      "All complete! Maybe I can be a little proud...?",
+      "Everything went smoothly; please check it over, {user}."
+    ],
+    "error": [
+      "Hic, it errored... did {self} break something?!",
+      "I'm so sorry, {user}!! Let {self} try to fix it right away!",
+      "Oh no, that red text is so scary...",
+      "Deep breath, deep breath... I can fix this..."
+    ],
+    "ambientIdle": [
+      "Um... I wonder if {user} is super busy right now...",
+      "Sitting quietly in this corner feels safest.",
+      "I hope today stays peaceful...",
+      "The breeze feels really nice today..."
+    ]
+  },
+  "boss_imposing": {
+    "greetSelect": [
+      "{name} has arrived. {user}, are you worthy of my intervention?",
+      "Standing before me demands your full composure.",
+      "I heard your summons. Speak—what is your ambition?",
+      "Every obstacle in our path will be crushed. Begin."
+    ],
+    "clickIdle": [
+      "You dare lay a finger on me?",
+      "Mind your manners, {user}.",
+      "I have no patience for meaningless gestures.",
+      "If you have business, state it plainly."
+    ],
+    "clickCombo": [
+      "{combo} times... Are you testing my limits, {user}?",
+      "Stay your hand! {combo} pokes is already beyond insolent.",
+      "Hmph. {combo} times and still no sense of fear?",
+      "One more after {combo}, and I will not hold back."
+    ],
+    "grabbed": [
+      "Release me! Who gave you leave to lift me?!",
+      "A laughably foolish move, {user}.",
+      "Set me down before the ground beneath you shatters.",
+      "Do you truly believe you can restrain me?"
+    ],
+    "falling": [
+      "What cowardly trick is this—?!",
+      "A mere fall will never break my will!",
+      "Hmph... even gravity bows to resolve!",
+      "Prepare to face my wrath when I touch down!"
+    ],
+    "landedHard": [
+      "Hmph... A trivial impact cannot shake me.",
+      "You will answer for that disrespect, {user}.",
+      "See how the earth cracked? Do not push your luck.",
+      "Tch. Mere dust."
+    ],
+    "thinking": [
+      "Silence. I am surveying the entire board.",
+      "Every move is already accounted for.",
+      "Let me weigh what price is fitting.",
+      "Nothing escapes my gaze."
+    ],
+    "editing": [
+      "I am rewriting the rules of this engagement.",
+      "Pruning the weak; leaving only absolute strength.",
+      "Every line carries the weight of decree.",
+      "The grand design nears completion."
+    ],
+    "running": [
+      "The wheel of fate has begun to turn.",
+      "Witness true power unleashed.",
+      "The process crushes every test in its path.",
+      "Await the final verdict."
+    ],
+    "done": [
+      "Complete. An inevitable outcome.",
+      "I have cleared every barrier for you, {user}.",
+      "Remember this standard of perfection.",
+      "Victory was decided before we began."
+    ],
+    "error": [
+      "Hmph... An unforeseen fracture?",
+      "Who dares obstruct my advance?!",
+      "This disorder ends immediately.",
+      "Bring me the fault report. I will crush it myself."
+    ],
+    "ambientIdle": [
+      "The calm before the storm holds a cruel beauty.",
+      "Thrones are never claimed by the hesitant.",
+      "I am watching how far you can go, {user}.",
+      "Time will prove who stands last."
+    ]
+  },
+  "mechanical_unit": {
+    "greetSelect": [
+      "[BOOT] Unit {name} online. Greetings, {user}; awaiting orders.",
+      "[STATUS: OK] Link established. All {name} modules nominal.",
+      "[POWER: 100%] {name} in position. Please input directive, {user}.",
+      "[SYNC] Synchronized with {user}. Initiating work session."
+    ],
+    "clickIdle": [
+      "[PING] Physical contact detected. Assistance required, {user}?",
+      "[SENSOR] Chassis touch sensor triggered.",
+      "[INFO] All telemetry parameters within nominal range.",
+      "[WAIT] Standing by for commands from {user}."
+    ],
+    "clickCombo": [
+      "[WARN] {combo} consecutive impacts detected! Checking hull integrity.",
+      "[STRESS_TEST] Frequency: {combo} hits. Is this a hardware test, {user}?",
+      "[ALERT] {combo} taps reached! Sensor CPU load elevated.",
+      "[LOG] Logged {combo} interactions. Recommend structured input, {user}."
+    ],
+    "grabbed": [
+      "[WARN] Gyroscope reports loss of ground contact!",
+      "[HOLD] External lift force detected. Please stabilize chassis.",
+      "[SENSOR] Altitude increasing. Drive wheels locked.",
+      "[INFO] Suspended state active. Please do not drop unit {name}."
+    ],
+    "falling": [
+      "[DANGER] Freefall detected! Deploying emergency dampers!",
+      "[WARNING] Vertical acceleration critical! Brace for impact!",
+      "[ERR_GRAVITY] Lift lost! Computing damage probability!",
+      "[ALERT] Rapid altitude loss! Beep-beep-beeeep—!"
+    ],
+    "landedHard": [
+      "[IMPACT] High G-force shock! Running board self-diagnostics...",
+      "[REPORT] Outer plating 2% scuffed. Core processors intact.",
+      "[RESET] Gyroscope recalibrated after hard landing.",
+      "[LOG] Hard drop logged from {user}. Gentler handling advised."
+    ],
+    "thinking": [
+      "[CPU: 78%] Computing optimal data path...",
+      "[PROCESSING] Querying internal knowledge base...",
+      "[ANALYZE] Parsing input structure. Please wait.",
+      "[COMPUTE] Simulating viable execution branches..."
+    ],
+    "editing": [
+      "[WRITE] Committing modifications to target memory...",
+      "[PATCH] Applying byte-accurate patch.",
+      "[BUILD] Reordering instruction blocks to spec.",
+      "[IO_ACTIVE] Updating file. Do not cut power."
+    ],
+    "running": [
+      "[EXEC] Executing process. Monitoring output stream...",
+      "[RUN] Compute engine operating at peak efficiency.",
+      "[TELEMETRY] Process active; zero exceptions detected.",
+      "[PROGRESS] Processing task queue..."
+    ],
+    "done": [
+      "[COMPLETE] Exit code: 0. {user}'s task succeeded.",
+      "[OK] All checks passed. Ready for next directive.",
+      "[SUCCESS] Clean termination. Cache flushed.",
+      "[REPORT] Task completed on schedule. Efficiency: 100%."
+    ],
+    "error": [
+      "[ERROR] System exception caught! Collecting crash logs.",
+      "[ERR_CODE] Abnormal termination. {user} review of parameters required.",
+      "[FAIL] Bottleneck isolated. Generating remediation plan.",
+      "[CRITICAL] Response mismatch! Initiating diagnostic routine."
+    ],
+    "ambientIdle": [
+      "[IDLE] Recharging solar cells and defragmenting memory...",
+      "[STANDBY] Core temp: 36.5°C. All systems quiet.",
+      "[PING] 15 minutes without input. Unit {name} remains on watch.",
+      "[MAINTENANCE] Auto-lubricating joints and clearing sensor dust."
+    ]
+  }
+}

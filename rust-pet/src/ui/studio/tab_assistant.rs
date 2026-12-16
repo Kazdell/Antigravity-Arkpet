@@ -419,6 +419,26 @@ impl StudioWindow {
             self.draw_text_clipped(self.font_small, &tr, gx, sy, INK_SECONDARY, guide);
             sy += 18;
         }
+        let diags = crate::core::diagnostic_logs();
+        if !diags.is_empty() && sy + 30 <= guide.y + guide.h - 18 {
+            self.draw_text_clipped(
+                self.font_badge,
+                &format!("DIAGNOSTICS ({})", diags.len()),
+                gx,
+                sy + 2,
+                WARN_FG,
+                guide,
+            );
+            sy += 16;
+            for entry in diags.iter().rev().take(5) {
+                if sy + 15 > guide.y + guide.h - 18 {
+                    break;
+                }
+                let tr = self.truncate(self.font_badge, entry, gw);
+                self.draw_text_clipped(self.font_badge, &tr, gx, sy, ERR_FG, guide);
+                sy += 14;
+            }
+        }
         if sy + 16 <= guide.y + guide.h - 4 {
             let max_chats = mcp_st.get("maxConcurrentChats").and_then(|v| v.as_u64()).unwrap_or(5);
             let max_cmds = mcp_st.get("maxCmdsPerChatPerMin").and_then(|v| v.as_u64()).unwrap_or(36);

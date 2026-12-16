@@ -1,12 +1,14 @@
 pub mod approval_queue;
 pub mod assistant;
 pub mod i18n;
+pub mod persona;
 pub mod settings;
 pub mod spine_import;
 pub mod thumb_io;
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,19 +16,54 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static DIAG_SEQ: AtomicU64 = AtomicU64::new(0);
 static DIAG_LOGS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static DIAG_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+static DIAG_FILE_LOCK: Mutex<()> = Mutex::new(());
 const MAX_DIAG_LOGS: usize = 40;
+const MAX_DIAG_LOG_BYTES: u64 = 64 * 1024;
+
+pub fn init_diagnostic_log(path: &Path) {
+    let _ = DIAG_LOG_PATH.set(path.to_path_buf());
+}
+
+pub fn diagnostic_seq() -> u64 {
+    DIAG_SEQ.load(Ordering::Relaxed)
+}
+
+pub(crate) fn append_rotating_log(path: &Path, entry: &str, max_bytes: u64) {
+    let _guard = DIAG_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len().saturating_add(entry.len() as u64 + 1) > max_bytes {
+            let backup = path.with_extension("log.1");
+            let _ = std::fs::remove_file(&backup);
+            let _ = std::fs::rename(path, &backup);
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{entry}");
+    }
+}
 
 pub fn record_diagnostic(area: &str, msg: &str) {
     let logs = DIAG_LOGS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_DIAG_LOGS)));
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let clean: String = msg.trim().chars().take(200).collect();
     let entry = format!("[{secs}] [{area}] {clean}");
-    let mut g = logs.lock().unwrap_or_else(|e| e.into_inner());
-    if g.len() >= MAX_DIAG_LOGS {
-        g.pop_front();
+    {
+        let mut g = logs.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= MAX_DIAG_LOGS {
+            g.pop_front();
+        }
+        g.push_back(entry.clone());
     }
-    g.push_back(entry);
+    DIAG_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Some(path) = DIAG_LOG_PATH.get() {
+        append_rotating_log(path, &entry, MAX_DIAG_LOG_BYTES);
+    }
 }
 
 pub fn diagnostic_logs() -> Vec<String> {
@@ -123,11 +160,29 @@ mod tests {
 
     #[test]
     fn test_diagnostic_ring_buffer_caps_at_max() {
+        let seq_before = diagnostic_seq();
         for i in 0..(MAX_DIAG_LOGS + 10) {
             record_diagnostic("test", &format!("diag_{i}"));
         }
         let logs = diagnostic_logs();
         assert!(logs.len() <= MAX_DIAG_LOGS);
         assert!(logs.last().is_some_and(|s| s.contains("diag_49")));
+        assert!(diagnostic_seq() >= seq_before + (MAX_DIAG_LOGS + 10) as u64);
+    }
+
+    #[test]
+    fn test_diagnostic_log_rotation() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_diag_rot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join("diagnostics.log");
+        let bak_path = dir.join("diagnostics.log.1");
+        for i in 0..8 {
+            append_rotating_log(&log_path, &format!("[1] [t] line_padding_{i}_0123456789abcdef"), 128);
+        }
+        assert!(log_path.exists());
+        assert!(bak_path.exists());
+        let cur_len = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(999);
+        assert!(cur_len <= 128);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

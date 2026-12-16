@@ -38,6 +38,7 @@ use crate::bridges::mcp_server::{McpPetCommand, McpServerHandle};
 use crate::bridges::pet_chat::PetChatEvent;
 use crate::core::assistant::AssistantStore;
 use crate::core::i18n::I18nStore;
+use crate::core::persona::{ParticleKind, PersonaSpec, PersonaStore, ReactionParticle};
 use crate::core::settings::{PetSettings, SnapshotMetrics};
 use crate::engine::catalog::{CatalogVariant, PublicCatalog};
 use crate::engine::physics::{PetPhysics, ScreenMetrics, WindowBarrier};
@@ -58,6 +59,7 @@ pub(crate) struct AppState {
     pub(crate) rt_dir: PathBuf,
     pub(crate) cache_root: PathBuf,
     pub(crate) poses: Arc<CustomPoseStore>,
+    pub(crate) personas: Arc<PersonaStore>,
     pub(crate) i18n: I18nStore,
     pub(crate) hud: HudRenderer,
     pub(crate) assistant: Arc<AssistantStore>,
@@ -107,7 +109,7 @@ pub(crate) struct AppState {
     pub(crate) win_w: i32,
     pub(crate) win_h: i32,
     pub(crate) local_bubble: Option<(String, Instant)>,
-    pub(crate) hearts: Vec<(f32, f32, f32)>,
+    pub(crate) particles: Vec<ReactionParticle>,
     pub(crate) next_ambient_at: Instant,
     pub(crate) dragging: bool,
     pub(crate) drag_moved: bool,
@@ -118,6 +120,10 @@ pub(crate) struct AppState {
     pub(crate) last_cursor_t: Instant,
     pub(crate) last_frame_t: Instant,
     pub(crate) grab_quote_shown: bool,
+    pub(crate) fall_quote_shown: bool,
+    pub(crate) click_streak: u32,
+    pub(crate) last_click_at: Option<Instant>,
+    pub(crate) last_hook_phase: String,
     pub(crate) last_sync_check: Instant,
     pub(crate) last_card_check: Instant,
     pub(crate) focus_until: Option<Instant>,
@@ -132,6 +138,53 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn current_persona(&self) -> PersonaSpec {
+        let (name, series, rarity) = if let Some(entry) = self.find_catalog_entry(&self.settings.pet_id) {
+            (entry.name.as_str(), entry.series.as_str(), entry.rarity)
+        } else {
+            ("", "", 4)
+        };
+        self.personas.resolve(&self.settings.pet_id, name, series, rarity)
+    }
+
+    pub(crate) fn resolve_pet_display_name(&self) -> String {
+        if let Some(entry) = self.find_catalog_entry(&self.settings.pet_id) {
+            if !entry.name.trim().is_empty() {
+                return entry.name.clone();
+            }
+        }
+        if !self.metrics.pet_display_name.trim().is_empty() {
+            return self.metrics.pet_display_name.clone();
+        }
+        let lbl = self.player.id_label();
+        if !lbl.is_empty() {
+            return lbl.to_string();
+        }
+        self.settings
+            .pet_id
+            .strip_prefix("ark:")
+            .unwrap_or(&self.settings.pet_id)
+            .to_string()
+    }
+
+    pub(crate) fn pick_pet_quote(
+        &mut self,
+        event_key: &str,
+        combo: u32,
+        target: Option<&str>,
+    ) -> String {
+        let spec = self.current_persona();
+        let name = self.resolve_pet_display_name();
+        let lang = self.settings.language.as_str();
+        let hero = self.personas.hero_quotes(&self.settings.pet_id, event_key, lang);
+        self.i18n
+            .pick_persona_quote(lang, &spec, event_key, &name, combo, target, hero)
+    }
+
+    pub(crate) fn push_pet_particle(&mut self, x: f32, y: f32, kind: ParticleKind) {
+        self.particles.push(ReactionParticle::new(x, y, 1.0, kind));
+    }
+
     pub(crate) fn broadcast_state_sync(&mut self) {
         self.companions.sync_desired(
             &self.settings,

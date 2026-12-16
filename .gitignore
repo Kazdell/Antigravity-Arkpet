@@ -29,3 +29,6 @@ rig-data/sync_progress.json
 rig-data/sync_all.log
 *.log
 *.tmp
+/general-plan
+/roadmap
+/scratch/

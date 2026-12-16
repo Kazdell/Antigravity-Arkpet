@@ -173,6 +173,7 @@ impl StudioWindow {
         let mut h = DefaultHasher::new();
         self.mcp.is_running().hash(&mut h);
         self.mcp.status_seq().hash(&mut h);
+        crate::core::diagnostic_seq().hash(&mut h);
         self.assistant.oauth_connected_count().hash(&mut h);
         self.assistant.active_workspace_id().hash(&mut h);
         let banner_alive = self

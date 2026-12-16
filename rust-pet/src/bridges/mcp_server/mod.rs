@@ -22,7 +22,10 @@ pub use lifecycle::McpServerHandle;
 #[cfg(test)]
 use oauth::{is_allowed_oauth_redirect_uri, pkce_s256};
 #[cfg(test)]
-use rate_limit::{MAX_CMDS_PER_CHAT_PER_MIN, MAX_CONCURRENT_CHATS, MAX_GLOBAL_CMDS_PER_MIN};
+use rate_limit::{
+    MAX_ANON_CMDS_PER_MIN, MAX_CMDS_PER_CHAT_PER_MIN, MAX_CONCURRENT_CHATS,
+    MAX_GLOBAL_CMDS_PER_MIN,
+};
 use rate_limit::ToolRateLimiter;
 pub use tools::{mcp_tools_schema_ref, McpPetCommand};
 
@@ -411,7 +414,7 @@ mod tests {
         assert!(state_global.check_tool_cmd_rate("chat_0", 1).is_err());
 
         let state_anon = McpState::new_for_test(AssistantStore::load(&dir).into(), mpsc::channel().0);
-        for _ in 0..MAX_CMDS_PER_CHAT_PER_MIN {
+        for _ in 0..MAX_ANON_CMDS_PER_MIN {
             assert!(state_anon.check_tool_cmd_rate("", 1).is_ok());
         }
         assert!(state_anon.check_tool_cmd_rate("   ", 1).is_err());

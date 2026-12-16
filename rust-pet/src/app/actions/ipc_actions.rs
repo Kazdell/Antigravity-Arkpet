@@ -89,13 +89,26 @@ impl AppState {
         if let Some(ph) = v.get("phase").and_then(|x| x.as_str()) {
             self.metrics.phase = ph.to_ascii_lowercase();
         }
-        if let Some(b) = v.get("bubble").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(b) = v.get("bubble").and_then(|x| x.as_str()) {
             self.metrics.bubble = b.to_string();
         }
         if let Some(ac) = v.get("arkClip").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
             self.metrics.ark_clip = ac.to_ascii_lowercase();
         }
         self.metrics.source = "hook".to_string();
+        if self.metrics.phase != self.last_hook_phase {
+            let ph = self.metrics.phase.clone();
+            self.last_hook_phase = ph.clone();
+            if self.metrics.bubble.is_empty()
+                && matches!(ph.as_str(), "thinking" | "editing" | "running" | "done" | "error")
+            {
+                let q = self.pick_pet_quote(&ph, 0, None);
+                if !q.is_empty() {
+                    self.local_bubble =
+                        Some((q, Instant::now() + Duration::from_secs_f32(3.8)));
+                }
+            }
+        }
         self.push_mcp_pet_status();
     }
 

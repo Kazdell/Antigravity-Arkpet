@@ -122,15 +122,34 @@ fn scan_cached_rigs(cache_dir: &Path) -> HashSet<String> {
     ready
 }
 
+fn default_skin_label(lc: &str) -> String {
+    match lc {
+        "en" => "Default".into(),
+        "zh" => "默认服装".into(),
+        _ => "Mặc định".into(),
+    }
+}
+
 fn find_brand_skin_label(raw_name: &str, overrides: &Value, lc: &str) -> Option<String> {
     let brands = overrides.get("skinBrands").and_then(|v| v.as_object())?;
     let target = if lc == "vi" { "vi" } else { "en" };
-    for (zh_k, bobj) in brands {
+    // Longest key first so specific series like "0011/飙" match before "0011".
+    let mut keys: Vec<&String> = brands.keys().collect();
+    keys.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    for zh_k in keys {
         if !raw_name.contains(zh_k.as_str()) {
             continue;
         }
-        if let Some(lbl) = bobj.get(target).or_else(|| bobj.get("en")).and_then(|v| v.as_str()) {
-            return Some(lbl.to_string());
+        if let Some(lbl) = brands[zh_k].get(target).or_else(|| brands[zh_k].get("en")).and_then(|v| v.as_str()) {
+            let suffix = raw_name
+                .split('/')
+                .nth(1)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !lbl.contains(s));
+            return Some(match suffix {
+                Some(s) => format!("{lbl} / {s}"),
+                None => lbl.to_string(),
+            });
         }
     }
     None
@@ -145,11 +164,7 @@ fn resolve_skin_label(
     lc: &str,
 ) -> String {
     if is_default {
-        return match lc {
-            "en" => "Default".into(),
-            "zh" => "默认服装".into(),
-            _ => "Mặc định".into(),
-        };
+        return default_skin_label(lc);
     }
     let raw_name = entry
         .get("skinGroupName")
@@ -161,12 +176,19 @@ fn resolve_skin_label(
         return raw_name.to_string();
     }
     let official_en = ark_i18n
-        .get("skins")
+        .get("skinNames")
+        .or_else(|| ark_i18n.get("skins"))
         .and_then(|s| s.get(key))
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if !official_en.is_empty() {
         return official_en.to_string();
+    }
+    let group_id = entry.get("skinGroupId").and_then(|v| v.as_str()).unwrap_or("");
+    if !group_id.is_empty() {
+        if let Some(gen) = ark_i18n.get("skinGroupEn").and_then(|g| g.get(group_id)).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            return gen.to_string();
+        }
     }
     find_brand_skin_label(raw_name, overrides, lc).unwrap_or_else(|| raw_name.to_string())
 }
@@ -296,7 +318,7 @@ fn process_ark_entry(
     let skin_label = if is_op {
         resolve_skin_label(key, entry, is_default, ctx.ark_i18n, ctx.overrides, ctx.lc)
     } else {
-        key.split_once('_').map(|(_, r)| r.replace('_', " ")).unwrap_or_else(|| key.clone())
+        default_skin_label(ctx.lc)
     };
 
     let rarity = parse_rarity(tags);
@@ -390,15 +412,41 @@ fn collect_custom_models(custom_raw: &Value, ctx: &ArkCatalogCtx<'_>, acc: &mut 
     }
 }
 
-fn finalize_ark_groups(map: HashMap<String, CatalogGroup>) -> Vec<CatalogGroup> {
+fn format_boss_variant_label(lc: &str, idx: usize, ark_key: &str) -> String {
+    if idx == 0 {
+        return default_skin_label(lc);
+    }
+    let form_word = match lc {
+        "en" => "Form",
+        "zh" => "形态",
+        _ => "Dạng",
+    };
+    if ark_key.ends_with("_s") {
+        return format!("{form_word} S");
+    }
+    format!("{form_word} {}", idx + 1)
+}
+
+fn finalize_ark_groups(map: HashMap<String, CatalogGroup>, lc: &str, is_boss: bool, by_id: &mut HashMap<String, CatalogVariant>) -> Vec<CatalogGroup> {
     let mut out: Vec<CatalogGroup> = map.into_values().collect();
     for g in &mut out {
         g.variants.sort_by(|a, b| {
             (!a.is_default)
                 .cmp(&(!b.is_default))
                 .then((!a.is_baked).cmp(&(!b.is_baked)))
+                .then(a.ark_key.cmp(&b.ark_key))
                 .then(a.skin_label.to_ascii_lowercase().cmp(&b.skin_label.to_ascii_lowercase()))
         });
+        if is_boss {
+            for (idx, v) in g.variants.iter_mut().enumerate() {
+                v.is_default = idx == 0;
+                v.skin_label = format_boss_variant_label(lc, idx, &v.ark_key);
+                if let Some(m) = by_id.get_mut(&v.id) {
+                    m.is_default = v.is_default;
+                    m.skin_label = v.skin_label.clone();
+                }
+            }
+        }
         g.any_baked = g.variants.iter().any(|v| v.is_baked);
         g.search_text = g
             .variants
@@ -457,8 +505,8 @@ pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatal
     collect_ark_models(&raw_index, &ctx, &mut acc);
     collect_custom_models(&custom_raw, &ctx, &mut acc);
 
-    let operator_groups = finalize_ark_groups(acc.op_groups);
-    let boss_groups = finalize_ark_groups(acc.boss_groups);
+    let operator_groups = finalize_ark_groups(acc.op_groups, lc, false, &mut acc.by_id);
+    let boss_groups = finalize_ark_groups(acc.boss_groups, lc, true, &mut acc.by_id);
 
     PublicCatalog {
         lang: lc.to_string(),
@@ -597,8 +645,35 @@ mod tests {
         assert_eq!(cat.boss_groups[0].rarity, 6);
         assert_eq!(cat.baked_items.len(), 1);
         assert_eq!(cat.baked_items[0].id, "ark:char_002_amiya");
+        assert_eq!(cat.boss_groups[0].variants[0].skin_label, "Default");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_resolve_skin_names_and_multi_boss_labels() {
+        let i18n = json!({
+            "skinNames": { "002_amiya_winter#1": "Newsgirl" },
+            "skinGroupEn": { "2025#sale#4": "Test Collection/XVIII" }
+        });
+        let ov = json!({
+            "skinBrands": { "时代": { "en": "EPOQUE", "vi": "EPOQUE" } }
+        });
+        assert_eq!(
+            resolve_skin_label("002_amiya_winter#1", &json!({"skinGroupName": "冬季"}), false, &i18n, &ov, "vi"),
+            "Newsgirl"
+        );
+        assert_eq!(
+            resolve_skin_label("391_rosmon_sale#16", &json!({"skinGroupId": "2025#sale#4", "skinGroupName": "忒斯特收藏/XVIII"}), false, &i18n, &ov, "vi"),
+            "Test Collection/XVIII"
+        );
+        assert_eq!(
+            resolve_skin_label("4145_ulpia_epoque#48", &json!({"skinGroupId": "2025#epoque#10", "skinGroupName": "时代/XLVII"}), false, &i18n, &ov, "vi"),
+            "EPOQUE / XLVII"
+        );
+        assert_eq!(format_boss_variant_label("vi", 0, "2128_dysuib"), "Mặc định");
+        assert_eq!(format_boss_variant_label("vi", 1, "1510_frstar2_s"), "Dạng S");
+        assert_eq!(format_boss_variant_label("en", 1, "1591_mutwin_2"), "Form 2");
     }
 
     #[test]

@@ -46,7 +46,8 @@ impl AppState {
             TrayAction::SelectPet(pid, lbl) => self.switch_pet_by_id(&pid, &lbl, true),
             TrayAction::AddRandomCompanion => self.add_companion_pet(None),
             TrayAction::GatherCompanions => {
-                self.companions.gather_near(self.phys.x, self.phys.y, &self.scr);
+                self.companions
+                    .gather_near(self.phys.x, self.phys.y, &self.scr, &self.personas);
             }
             TrayAction::ShuffleSwarmModels => self.shuffle_swarm_and_save(),
             TrayAction::ClearCompanions => self.clear_companion_pets(),
@@ -109,7 +110,8 @@ impl AppState {
                 StudioAction::ToggleFavorite(pid) => self.toggle_favorite(pid),
                 StudioAction::AddCompanion(opt) => self.add_companion_pet(opt),
                 StudioAction::GatherCompanions => {
-                    self.companions.gather_near(self.phys.x, self.phys.y, &self.scr);
+                    self.companions
+                        .gather_near(self.phys.x, self.phys.y, &self.scr, &self.personas);
                 }
                 StudioAction::ShuffleSwarmModels => self.shuffle_swarm_and_save(),
                 StudioAction::RemoveCompanion(pid) => self.remove_companion_pet(&pid),

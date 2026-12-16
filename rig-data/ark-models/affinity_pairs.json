@@ -1,0 +1,4711 @@
+{
+  "version": 1,
+  "aliases": {
+    "1011_lava2": "121_lava",
+    "1012_skadi2": "263_skadi",
+    "1013_chen2": "010_chen",
+    "1014_nearl2": "148_nearl",
+    "1016_agoat2": "180_amgoat",
+    "1020_reed2": "261_sddrag",
+    "1021_kroos2": "124_kroos",
+    "1023_ghost2": "143_ghost",
+    "1024_hbisc2": "120_hibisc",
+    "1028_texas2": "102_texas",
+    "1031_slent2": "108_silent",
+    "1032_excu2": "279_excu",
+    "1033_swire2": "308_swire",
+    "1034_jesca2": "235_jesica",
+    "1035_wisdel": "113_cqbw",
+    "1036_fang2": "123_fang",
+    "1038_whitw2": "140_whitew",
+    "1039_thorn2": "293_thorns",
+    "1041_angel2": "103_angel",
+    "1042_phatm2": "250_phatom",
+    "1044_hsgma2": "136_hsguma",
+    "1045_svash2": "172_svrash",
+    "1046_sbell2": "174_slbell",
+    "1050_chen3": "010_chen",
+    "1052_kalts2": "003_kalts",
+    "112_siege": "1019_siege2",
+    "1502_crosly": "1502_crowns",
+    "15023_dqwlfm": "1535_wlfmster",
+    "1504_cqbw": "113_cqbw",
+    "15074_dqdght": "1513_dekght_2",
+    "15076_dqzmst": "2078_skzmst",
+    "1510_frstar2": "1505_frstar",
+    "1510_frstar2_s": "1505_frstar",
+    "1511_mdrock": "311_mudrok",
+    "1514_smephi": "1507_mephi",
+    "1525_blkswb": "4116_blkkgt",
+    "1534_stmkgt2": "1533_stmkgt",
+    "1547_blord_2": "1547_blord",
+    "2100_skzfmf": "1528_manfri",
+    "4247_oxi": "1503_talula",
+    "5053_dqllme": "1050_lslime",
+    "5066_yrstkt": "1533_stmkgt"
+  },
+  "pairs": [
+    {
+      "pair_id": "002_amiya__003_kalts",
+      "a": "002_amiya",
+      "b": "003_kalts",
+      "category": "faction_bond",
+      "tone": "mentor_ward",
+      "ending": "SilentNod",
+      "a_particle": "sparkle",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Bác sĩ Kal'tsit, báo cáo ca trực hôm nay em đã tổng hợp xong rồi ạ.",
+            "Bác sĩ Kal'tsit nhớ nghỉ tay uống chút nước ấm nhé, đừng thức khuya quá."
+          ],
+          "b": [
+            "Làm tốt lắm Amiya. Đặt hồ sơ xuống rồi nghỉ ngơi mười lăm phút đi.",
+            "Tôi tự biết chừng mực của mình. Chính em mới cần chú ý giữ sức đấy, Amiya."
+          ]
+        },
+        "en": {
+          "a": [
+            "Dr. Kal'tsit, I finished compiling today's shift reports for your review.",
+            "Please remember to take a short break too, Dr. Kal'tsit. Don't overwork."
+          ],
+          "b": [
+            "Well done, Amiya. Set the files down and rest your eyes for fifteen minutes.",
+            "I know my own limits. You are the one who needs proper rest right now, Amiya."
+          ]
+        },
+        "zh": {
+          "a": [
+            "凯尔希医生，今天的值班报告我已经全部整理完毕了。",
+            "凯尔希医生也记得喝口温水歇一会儿吧，别熬得太晚了。"
+          ],
+          "b": [
+            "做得不错，阿米娅。把文件放下，去休息十五分钟吧。",
+            "我清楚自己的分寸。倒是你更该注意劳逸结合，阿米娅。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "002_amiya__391_rosmon",
+      "a": "002_amiya",
+      "b": "391_rosmon",
+      "category": "faction_bond",
+      "tone": "warm_sisters",
+      "ending": "SitTogether",
+      "a_particle": "heart",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Rosmontis ơi, làm nhiệm vụ về mệt rồi thì ngồi đây nghe đàn với mình nhé.",
+            "Mình có để phần bánh ngọt mới nướng ấm nóng cho cậu nè, Rosmontis."
+          ],
+          "b": [
+            "Ừm... Ở cạnh Amiya lúc nào cũng ấm áp, tiếng ồn trong đầu mình dịu hẳn rồi.",
+            "Cảm ơn Amiya. Mình sẽ ghi nhớ hương vị buổi chiều hôm nay vào sổ tay."
+          ]
+        },
+        "en": {
+          "a": [
+            "Rosmontis, sit beside me and listen to the violin for a while after your sortie.",
+            "I saved some freshly baked warm pastries just for you, Rosmontis."
+          ],
+          "b": [
+            "Mm... Sitting next to you feels warm, Amiya. My thoughts are finally quiet.",
+            "Thank you, Amiya. I'll write down today's warm afternoon in my notebook."
+          ]
+        },
+        "zh": {
+          "a": [
+            "迷迭香，外勤回来累了吧？坐过来听我拉一会儿小提琴好吗？",
+            "我特意给你留了刚出炉的热点心哦，迷迭香。"
+          ],
+          "b": [
+            "嗯……待在阿米娅身边总是很暖和，脑海里的杂音都安静下来了。",
+            "谢谢你，阿米娅。我会把今天下午温暖的味道记在备忘录里的。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "003_kalts__4179_monstr",
+      "a": "003_kalts",
+      "b": "4179_monstr",
+      "category": "faction_bond",
+      "tone": "creator_partner",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "tech_pulse",
+      "lines": {
+        "vi": {
+          "a": [
+            "Mon3tr, kiểm tra lại độ ổn định cấu trúc tinh thể và duy trì chế độ cảnh giới.",
+            "Thu gọn gai tinh thể lại đi Mon3tr, khu vực boong tàu hiện tại đang an toàn."
+          ],
+          "b": [
+            "[MON3TR::SYNC] Cấu trúc tinh thể ổn định 100%. Luôn khóa mục tiêu hộ vệ Kal'tsit.",
+            "[MON3TR::STANDBY] Đã thu gọn giáp gai. Nhịp sinh tồn của Kal'tsit ở ngưỡng tốt."
+          ]
+        },
+        "en": {
+          "a": [
+            "Mon3tr, verify your crystal lattice stability and maintain perimeter standby.",
+            "Retract your crystalline spines, Mon3tr. The deck sector is currently secure."
+          ],
+          "b": [
+            "[MON3TR::SYNC] Crystal lattice at 100%. Escort lock on Kal'tsit remains active.",
+            "[MON3TR::STANDBY] Spines retracted. Kal'tsit's vital telemetry reads nominal."
+          ]
+        },
+        "zh": {
+          "a": [
+            "Mon3tr，自检熔毁晶簇结构稳定性，维持周边警戒待命状态。",
+            "把晶刺收拢起来吧，Mon3tr，目前甲板区域处于安全状态。"
+          ],
+          "b": [
+            "[MON3TR::SYNC] 晶簇结构稳定率100%。护卫锁定目标：凯尔希，状态正常。",
+            "[MON3TR::STANDBY] 外层晶刺已收拢。监测到凯尔希生命体征平稳。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "003_kalts__4228_closur",
+      "a": "003_kalts",
+      "b": "4228_closur",
+      "category": "faction_bond",
+      "tone": "old_comrades",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "sweat_drop",
+      "lines": {
+        "vi": {
+          "a": [
+            "Closure, hóa đơn linh kiện tháng này của phòng kỹ thuật lại vượt định mức rồi.",
+            "Tôi hy vọng cô không lén mở thêm quầy hàng tự phát nào trong khoang bảo trì."
+          ],
+          "b": [
+            "Ấy ấy Kal'tsit, toàn là linh kiện nâng cấp thiết yếu cho hạm đội cả mà!",
+            "Haha... Chợt nhớ ra còn lô drone chưa siết ốc, tôi xin phép chuồn về xưởng trước!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Closure, Engineering's parts invoice exceeded its monthly budget cap yet again.",
+            "I trust you haven't opened another unauthorized shop inside the maintenance bay."
+          ],
+          "b": [
+            "Whoa now, Kal'tsit, every single component was vital for upgrading the landship!",
+            "Haha... I just remembered an urgent drone tune-up in the workshop—gotta dash!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "可露希尔，工程部这个月的零件采购账单又超支了。",
+            "我希望你没有在维护舱里偷偷增设未经审批的私人货架。"
+          ],
+          "b": [
+            "哎呀凯尔希，那些可都是为了升级本舰核心系统的必需品嘛！",
+            "哈哈……突然想起车间还有批无人机没拧紧螺丝，我先溜回去忙啦！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "285_medic2__286_cast3",
+      "a": "285_medic2",
+      "b": "286_cast3",
+      "category": "faction_bond",
+      "tone": "automaton_buddies",
+      "ending": "SitTogether",
+      "a_particle": "tech_pulse",
+      "b_particle": "tech_pulse",
+      "lines": {
+        "vi": {
+          "a": [
+            "[Y TẾ] Chào Castle-3! Cảm biến ghi nhận trục bánh xích của cậu hơi mòn rồi đó.",
+            "[CHẨN ĐOÁN] Bình dung dịch khử trùng đã nạp đầy, sẵn sàng đi tuần cùng Castle-3!"
+          ],
+          "b": [
+            "[CHIẾN THUẬT] Cảm ơn chị Lancet-2. Khung gầm của đơn vị vẫn đạt 98% hiệu suất.",
+            "[ĐỒNG BỘ] Mô-đun hộ tống kích hoạt. Castle-3 sẽ đi đầu mở đường cho chị Lancet-2."
+          ]
+        },
+        "en": {
+          "a": [
+            "[MED_SCAN] Hello, Castle-3! Sensors detect minor wear on your drive treads.",
+            "[MED_READY] Sanitizer tank at full capacity. Ready to patrol with Castle-3!"
+          ],
+          "b": [
+            "[TAC_UNIT] Thank you, Lancet-2. Chassis integrity remains nominal at 98%.",
+            "[SYNC_OK] Escort protocol engaged. Castle-3 taking point ahead of Lancet-2."
+          ]
+        },
+        "zh": {
+          "a": [
+            "[医疗扫描] 你好呀Castle-3！传感器显示你的履带轴承有轻微磨损哦。",
+            "[医疗就绪] 消毒喷雾储罐已加满，随时可以和Castle-3执行联合巡逻！"
+          ],
+          "b": [
+            "[战术反馈] 感谢Lancet-2前辈关心，本机底盘结构完整度仍保持在98%。",
+            "[协同激活] 护航协议已启动，本机将在前方为Lancet-2前辈开路。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4228_closur__285_medic2",
+      "a": "4228_closur",
+      "b": "285_medic2",
+      "category": "faction_bond",
+      "tone": "engineer_maintenance",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "tech_pulse",
+      "lines": {
+        "vi": {
+          "a": [
+            "Lancet-2 cưng ơi, hôm nay để chị độ thêm dải đèn LED bảy màu lên khung xe nhé?",
+            "Đứng yên hai phút nào Lancet-2, chị vừa viết xong bản vá tối ưu pin mới toanh!"
+          ],
+          "b": [
+            "[CẢNH BÁO] Từ chối đề xuất! Đèn LED nhấp nháy sẽ làm bệnh nhân chói mắt, Closure!",
+            "[BẢO TRÌ] Đã khóa phanh bánh xe. Xin chị Closure đừng gắn thêm phụ kiện kỳ lạ..."
+          ]
+        },
+        "en": {
+          "a": [
+            "Hey sweet Lancet-2, how about I install rainbow LED strips along your chassis?",
+            "Hold still for two minutes, Lancet-2! I wrote a brand-new battery firmware patch!"
+          ],
+          "b": [
+            "[ALERT] Proposal rejected! Flashing LEDs will disturb resting patients, Closure!",
+            "[MAINT_MODE] Wheel brakes locked. Please refrain from attaching odd accessories..."
+          ]
+        },
+        "zh": {
+          "a": [
+            "亲爱的Lancet-2，今天让姐姐给你底盘加装一圈七彩跑马灯怎么样？",
+            "乖乖停稳两分钟哦Lancet-2，我刚写好了一版超省电的电池固件补丁！"
+          ],
+          "b": [
+            "[警告] 改装提案已驳回！闪烁灯光会干扰病房伤员休息的，可露希尔小姐！",
+            "[维护模式] 驻车制动已锁定。拜托可露希尔小姐千万别往本机身上装奇怪零件……"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "002_amiya__4134_cetsyr",
+      "a": "002_amiya",
+      "b": "4134_cetsyr",
+      "category": "faction_bond",
+      "tone": "heir_echo",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "heart",
+      "lines": {
+        "vi": {
+          "a": [
+            "Dù con đường phía trước còn nhiều chông gai, em vẫn sẽ kiên định bước tiếp...",
+            "Những ước nguyện được gửi gắm cho Rhodes Island, em vẫn trân trọng từng ngày."
+          ],
+          "b": [
+            "Em đã trưởng thành hơn xưa rất nhiều rồi, Amiya. Hãy tin vào lựa chọn của mình.",
+            "Ta chỉ là một tiếng vọng dịu dàng, còn bình minh phía trước thuộc về các em."
+          ]
+        },
+        "en": {
+          "a": [
+            "No matter how steep the road ahead becomes, I will keep moving forward...",
+            "Every wish entrusted to Rhodes Island is something I hold close every day."
+          ],
+          "b": [
+            "You have grown so much stronger, Amiya. Trust in the path you chose yourself.",
+            "I am merely a gentle echo; the dawn ahead belongs to you and your companions."
+          ]
+        },
+        "zh": {
+          "a": [
+            "无论前方的道路还有多少荆棘，我都会坚定地继续走下去……",
+            "托付给罗德岛的那些心愿与期盼，我每一天都珍藏在心里。"
+          ],
+          "b": [
+            "你已经比过去成长了太多，阿米娅。请相信你自己作出的选择吧。",
+            "我不过是一缕温柔的回响，而前方的黎明属于你们每一个人。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "102_texas__103_angel",
+      "a": "102_texas",
+      "b": "103_angel",
+      "category": "faction_bond",
+      "tone": "trusted_partners",
+      "ending": "SitTogether",
+      "a_particle": "ellipsis",
+      "b_particle": "music_note",
+      "lines": {
+        "vi": {
+          "a": [
+            "Exusiai, kiểm tra lại băng đạn đi. Mười phút nữa đến giờ giao kiện hàng mới rồi.",
+            "Còn dư một hộp bánh que sô-cô-la đây, chia cho cậu một nửa trước khi lên đường."
+          ],
+          "b": [
+            "Yo, rõ rồi đối tác! Có Texas cầm lái thì kiện hàng nào cũng về đích đúng hẹn!",
+            "Tuyệt cú mèo! Xong chuyến này tụi mình ghé tiệm làm thêm ổ bánh táo nóng nha!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Exusiai, check your magazines. Our next express delivery leaves in ten minutes.",
+            "I have an extra pack of chocolate sticks. Take half before we hit the road."
+          ],
+          "b": [
+            "Roger that, partner! With Texas driving, every package lands right on schedule!",
+            "Sweet! Once we wrap this run up, let's grab a piping hot apple pie together!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "能天使，检查好弹匣。十分钟后就该出发派送下一单急件了。",
+            "手头还多一盒巧克力棒，出发前分你一半。"
+          ],
+          "b": [
+            "哟，收到啦搭档！有德克萨斯握方向盘，什么单子都能准点送达！",
+            "太赞啦！跑完这趟活儿，咱们顺路去买个热腾腾的苹果派犒劳自己吧！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "103_angel__201_moeshd",
+      "a": "103_angel",
+      "b": "201_moeshd",
+      "category": "faction_bond",
+      "tone": "cheerful_duo",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "music_note",
+      "lines": {
+        "vi": {
+          "a": [
+            "Croissant ơi, nghe đồn phố bên mới mở tiệm bánh nướng bơ thơm nức mũi luôn đó!",
+            "Đơn giao hàng chiều nay thưởng hậu hĩnh lắm, đi chung một chuyến với mình không?"
+          ],
+          "b": [
+            "Thật hả Exusiai?! Có phát phiếu giảm giá khai trương không, cho mình bám càng liền!",
+            "Nhắc tới tiền thưởng là tinh thần lên vù vù! Xách thùng hàng lên xe đi ngay thôi!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Hey Croissant, word is a brand-new butter pie bakery just opened downtown!",
+            "This afternoon's rush delivery pays a fat bonus—wanna team up for the run?"
+          ],
+          "b": [
+            "For real, Exusiai?! Tell me they got opening coupons and I'm right behind ya!",
+            "Did somebody say bonus pay?! Grab the cargo crates and let's roll out now!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "可颂，听说隔壁街新开了一家超香的黄油馅饼店哦！",
+            "今天下午这趟加急单奖金超丰厚的，要不要和我搭伙跑一趟？"
+          ],
+          "b": [
+            "真的吗能天使？！开业有没有发打折券呀，快带我一个！",
+            "一提外快奖金我浑身都是劲儿！赶紧搬货上车，咱们出发咯！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "103_angel__101_sora",
+      "a": "103_angel",
+      "b": "101_sora",
+      "category": "faction_bond",
+      "tone": "squad_cheer",
+      "ending": "SitTogether",
+      "a_particle": "music_note",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Sora, giai điệu mới cậu tập sáng nay bắt tai cực kỳ, nhớ phần mình vé hàng đầu!",
+            "Trước giờ lên sân khấu đừng hồi hộp, cả đội Penguin luôn cổ vũ hết mình cho cậu!"
+          ],
+          "b": [
+            "Hì, cảm ơn chị Exusiai! Nhất định em sẽ giữ dãy ghế đẹp nhất cho mọi người mà!",
+            "Nghe chị động viên là em hết run liền! Tối nay nhớ ghé nghe bản phối mới nhé!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Sora, that new melody you practiced today rocks! Save me a front-row ticket!",
+            "No need for stage jitters—the whole Penguin crew is cheering loud for you!"
+          ],
+          "b": [
+            "Hehe, thanks Exusiai! I'll be sure to reserve the best seats for everyone!",
+            "Hearing that melts my nerves away! Come listen to my new arrangement tonight!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "空，你今天早上练的那首新曲子超好听的，记得给我留张第一排的票哦！",
+            "上台前别紧张，咱们企鹅物流全员都会在台下给你大声应援的！"
+          ],
+          "b": [
+            "嘻嘻，谢谢能天使姐！我一定给大家留位置最好的观众席！",
+            "听你这么一说我就不紧张啦！今晚记得来听听新编曲的效果哦！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "102_texas__213_mostma",
+      "a": "102_texas",
+      "b": "213_mostma",
+      "category": "faction_bond",
+      "tone": "quiet_understanding",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Hiếm khi thấy cậu dừng chân lâu thế này, Mostima. Đợt này định ở lại mấy hôm?",
+            "Exusiai vẫn nhắc cậu suốt đấy. Rảnh thì ghé kho hàng uống với nhau tách cà phê."
+          ],
+          "b": [
+            "Chuyến chuyển phát lần này thong thả ấy mà, đủ thời gian ngắm mưa cùng cậu, Texas.",
+            "Cà phê nghe hợp ý đấy. Lát nữa tôi mang kèm hộp bánh ngọt ghé thăm mọi người."
+          ]
+        },
+        "en": {
+          "a": [
+            "Rare to see you stay in one place for long, Mostima. Sticking around a few days?",
+            "Exusiai keeps asking about you. Drop by the depot for coffee when you're free."
+          ],
+          "b": [
+            "My current courier route is unhurried—plenty of time to watch the rain, Texas.",
+            "Coffee sounds lovely. I'll swing by later with a box of sweets for the crew."
+          ]
+        },
+        "zh": {
+          "a": [
+            "难得见你在一个地方停这么久，莫斯提马。这回打算留几天？",
+            "能天使一直念叨你。有空的话，来据点一起喝杯咖啡吧。"
+          ],
+          "b": [
+            "这趟信使差事不算赶时间，足够陪你在这儿听会儿雨声了，德克萨斯。",
+            "喝杯咖啡正合我意。待会儿我顺路带盒甜点去看看大家。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "201_moeshd__101_sora",
+      "a": "201_moeshd",
+      "b": "101_sora",
+      "category": "faction_bond",
+      "tone": "girls_chat",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "heart",
+      "lines": {
+        "vi": {
+          "a": [
+            "Sora ơi, cuối tuần khu thương mại giảm giá lớn, đi săn mẫu túi xách mới với chị!",
+            "Màu son hôm nay của em hợp ánh đèn sân khấu lắm đó, nhìn sáng bừng cả góc phòng!"
+          ],
+          "b": [
+            "Đi chứ chị Croissant! Em cũng đang muốn chọn một chiếc khăn quàng tặng chị Texas!",
+            "Thật hả chị? Là màu em mới thử sáng nay đó, lát chị em mình chụp chung tấm hình nha!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Sora, the mall's throwing a huge weekend sale—come handbag hunting with me!",
+            "That lip gloss shade suits the stage lights so well, Sora! You're glowing!"
+          ],
+          "b": [
+            "Count me in, Croissant! I wanted to pick out a nice warm scarf for Texas too!",
+            "Really? I just tried this shade today—let's snap a photo together right now!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "空，周末百货大楼搞特卖会，快陪我一块去淘新款手提包吧！",
+            "你今天涂的唇彩特别衬舞台灯光呢，整个人看起来闪闪发亮的！"
+          ],
+          "b": [
+            "好呀可颂姐！我正想顺便挑一条好看的围巾送给德克萨斯前辈呢！",
+            "真的吗？这是我今早刚试的新色号，待会儿咱们一起合拍张照片吧！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "010_chen__136_hsguma",
+      "a": "010_chen",
+      "b": "136_hsguma",
+      "category": "faction_bond",
+      "tone": "sworn_partners",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "exclaim",
+      "lines": {
+        "vi": {
+          "a": [
+            "Hoshiguma, ca trực đêm nay nhiều điểm nóng đấy. Sau lưng tôi trông cậy vào cô.",
+            "Xong xấp hồ sơ tồn đọng này, tối nay tôi khao cô một chầu ở quán quen Long Môn."
+          ],
+          "b": [
+            "Haha, cứ yên tâm càn quét phía trước đi Lão Trần, tấm khiên Hannya này không lùi!",
+            "Lời sếp Ch'en nói là tôi ghi sổ rồi nhé! Tối nay nhất định không say không về!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Hoshiguma, tonight's patrol covers rough turf. I'm counting on you at my back.",
+            "Once we clear this case file stack, drinks at our old Lungmen spot are on me."
+          ],
+          "b": [
+            "Haha, charge ahead without worry, Ch'en! Hannya isn't letting anything past!",
+            "I'm holding you to that promise, Madam Ch'en! Better not bail out early tonight!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "星熊，今晚的巡逻路线不太平。我的后背就交给你了。",
+            "等清完手头这摞积压卷宗，今晚回老地方我请你喝一杯。"
+          ],
+          "b": [
+            "哈哈，尽管放心往前冲吧老陈，般若这面盾绝不会后退半步！",
+            "陈长官这话我可记下了啊！今晚咱们说好了不醉不归！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "010_chen__308_swire",
+      "a": "010_chen",
+      "b": "308_swire",
+      "category": "faction_bond",
+      "tone": "bickering_rivals",
+      "ending": "TurnAndPart",
+      "a_particle": "anger_mark",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Đại tiểu thư Swire, ra hiện trường tuần tra mà cô vẫn diện đồ cầu kỳ thế sao?",
+            "Bớt chỉ trỏ bằng chiếc gậy chỉ huy đó đi, đội của tôi đã khóa chặt hiện trường rồi!"
+          ],
+          "b": [
+            "Hừ, phong thái chỉ huy không thể xuề xòa như ai kia suốt ngày nhăn trán được, Ch'en!",
+            "Ai thèm tranh công với cô! Tôi chỉ qua giám sát kẻo có người lại làm hỏng quy trình!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Miss Swire, must you dress like a banquet guest even on a field patrol?",
+            "Quit waving that swagger stick around—my unit already secured the perimeter!"
+          ],
+          "b": [
+            "Hmph! Proper command poise beats scowling at paperwork twenty-four seven, Ch'en!",
+            "Who's stealing your thunder?! I'm just making sure you follow standard protocol!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "诗怀雅大小姐，出外勤巡逻你也非要打扮得这么高调吗？",
+            "少拿你那根指挥棒指手画脚了，我的小队早就封锁好现场了！"
+          ],
+          "b": [
+            "哼，指挥官的仪态可不能像某位成天皱着眉头的家伙那么随便，陈长官！",
+            "谁稀罕抢你的功劳啊！我只是过来盯着，免得某人又按性子乱来！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "136_hsguma__308_swire",
+      "a": "136_hsguma",
+      "b": "308_swire",
+      "category": "faction_bond",
+      "tone": "mediator_tease",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "sweat_drop",
+      "lines": {
+        "vi": {
+          "a": [
+            "Thôi nào tiểu thư Swire, cô với Lão Trần hễ chạm mặt là cãi, mà lo cho nhau nhất.",
+            "Trà chiều cô đặt cho cả đội thơm lắm, để tôi mang qua bàn cho Lão Trần một ly nhé?"
+          ],
+          "b": [
+            "Này Hoshiguma! Ai... ai thèm lo cho cái người cứng đầu khó ưa đó chứ!",
+            "Khoan đã, đừng nói là do tôi mua đấy! Cứ bảo là phần dư của phòng hậu cần thôi!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Easy now, Miss Swire—you and Ch'en bicker nonstop yet worry most about each other.",
+            "That afternoon tea you bought the squad smells great. Shall I bring Ch'en a cup?"
+          ],
+          "b": [
+            "H-Hey, Hoshiguma! Who in their right mind worries about that stubborn blockhead?!",
+            "Hold it—don't tell her I paid for it! Just say Logistics had leftovers!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "好啦诗怀雅小姐，你和老陈一见面就斗嘴，其实最记挂彼此了。",
+            "你请全队喝的下午茶真香，要不我顺手给老陈桌上也捎一杯过去？"
+          ],
+          "b": [
+            "喂，星熊！谁、谁会去操心那个死脑筋的木头家伙啊！",
+            "等一下，千万别说是我买的！就说是后勤部多发下来的份额好了！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "322_lmlee__225_haak",
+      "a": "322_lmlee",
+      "b": "225_haak",
+      "category": "faction_bond",
+      "tone": "boss_troublemaker",
+      "ending": "FlinchRetreat",
+      "a_particle": "ellipsis",
+      "b_particle": "sweat_drop",
+      "lines": {
+        "vi": {
+          "a": [
+            "Nhóc Aak, khai thật mau—cậu lại lén bỏ thuốc bổ kỳ quặc vào ấm trà của chú hả?",
+            "Còn đem sầu riêng ra làm thí nghiệm nổ trong văn phòng là tháng này cắt tiền tiêu vặt!"
+          ],
+          "b": [
+            "Ái chà Lão Lý tinh mũi thật! Công thức tăng tỉnh táo mới của tôi vô hại mà!",
+            "Khoan cắt lương đã Lão Lý! Tôi đem đống ống nghiệm sang bãi tập ngoài trời ngay đây!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Aak, fess up right now—did you slip weird herbal tonic into my teapot again?",
+            "One more exploding durian experiment indoors and your monthly allowance is history!"
+          ],
+          "b": [
+            "Sharp nose as always, Old Lee! Hey, my new energy formula is totally harmless!",
+            "Whoa, spare my allowance, Old Lee! I'm moving my test tubes outside right now!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "阿，老实交代——你小子是不是又往我的茶壶里偷加古怪补药了？",
+            "再敢拿榴莲在事务所里搞爆破实验，你这个月的零花钱就全扣光！"
+          ],
+          "b": [
+            "哎哟老鲤鼻子真灵！我新调的提神配方绝对安全无害啦！",
+            "别扣零花钱啊老鲤！我这就把试管架搬去露天训练场还不行嘛！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "322_lmlee__226_hmau",
+      "a": "322_lmlee",
+      "b": "226_hmau",
+      "category": "faction_bond",
+      "tone": "reliable_aide",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Mùi canh sườn hầm thơm thế này, chắc chắn là tay nghề của A Hùng nhà ta rồi.",
+            "Văn phòng thám tử có cậu quán xuyến trong ngoài, cái lưng già này mới được nhàn rỗi."
+          ],
+          "b": [
+            "Lão Lý quá khen rồi! Canh vừa ninh chín tới, chú ngồi xuống ăn lúc còn nóng đi!",
+            "Chuyện bếp núc với trông chừng tụi nhỏ cứ để tôi lo, Lão Lý nhớ đừng bỏ bữa nhé."
+          ]
+        },
+        "en": {
+          "a": [
+            "That rich pork-rib soup aroma could only come from Hung's kitchen.",
+            "Having you keep our agency in order is the sole reason these old bones can rest."
+          ],
+          "b": [
+            "You flatter me, Boss Lee! The soup's piping hot—sit down and eat while it's fresh!",
+            "Leave the cooking and house chores to me, Boss Lee. Just don't skip your meals."
+          ]
+        },
+        "zh": {
+          "a": [
+            "这股地道醇厚的排骨汤香味，一闻就知道是咱们阿吽的手艺。",
+            "事务所里外有你帮衬着，我这把老骨头总算能偷得半日清闲咯。"
+          ],
+          "b": [
+            "老鲤您太客气啦！汤刚出锅正热乎着呢，快坐下趁热喝一碗吧！",
+            "厨房伙食和看顾大家的事尽管包在我身上，老鲤记得按时吃饭就行。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "225_haak__226_hmau",
+      "a": "225_haak",
+      "b": "226_hmau",
+      "category": "faction_bond",
+      "tone": "chaos_babysitter",
+      "ending": "FlinchRetreat",
+      "a_particle": "exclaim",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Này Hung, đứng yên cho tôi thử mũi tiêm kích thích cơ bắp đời mới một phát thôi!",
+            "Lại bắt tôi ăn bông cải xanh luộc nữa hả?! Đổi sang sầu riêng ướp lạnh đi mà!"
+          ],
+          "b": [
+            "Cất ngay cái ống tiêm đáng ngờ đó đi Aak! Lão Lý dặn tôi canh chặt cậu đấy!",
+            "Không mặc cả gì hết! Ăn sạch đĩa rau này trước rồi mới được đụng vào tráng miệng!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Hey Hung, hold still and let me test one tiny shot of my new muscle booster!",
+            "Boiled broccoli on my plate again?! Swap it out for chilled durian, come on!"
+          ],
+          "b": [
+            "Put that sketchy syringe away right now, Aak! Boss Lee told me to watch you!",
+            "Zero bargaining! Finish every last green on your plate before touching dessert!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "喂，阿吽，站稳让我试一针新改良的肌肉强化剂嘛，就一小针！",
+            "怎么碗里又是水煮西蓝花啊？！快给我换成冰镇榴莲啦！"
+          ],
+          "b": [
+            "快把你那支可疑的针管收起来，阿！老鲤特意嘱咐我看紧你的！",
+            "没得商量！先把这盘青菜吃干净了，才准碰餐后水果！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "322_lmlee__243_waaifu",
+      "a": "322_lmlee",
+      "b": "243_waaifu",
+      "category": "faction_bond",
+      "tone": "mentor_junior",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "exclaim",
+      "lines": {
+        "vi": {
+          "a": [
+            "Quyền cước dạo này gọn gàng đấy Waai Fu, nhưng gặp chuyện nhớ bình tĩnh quan sát trước.",
+            "Đi làm thêm với học bài vất vả rồi, tối nay ghé văn phòng ăn cơm nhà cùng mọi người."
+          ],
+          "b": [
+            "Cháu nhớ rõ lời chú Lý dạy rồi! Xuất chiêu là phải đi kèm chính nghĩa và chừng mực!",
+            "Vâng ạ! Xong buổi tập võ chiều nay cháu sẽ mua thêm trà ngon mang về biếu chú Lý!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Your footwork looks sharper, Waai Fu, yet always observe calmly before striking.",
+            "Balancing classes and work isn't easy. Come join us at the agency for dinner."
+          ],
+          "b": [
+            "I hear you loud and clear, Uncle Lee! Strength must always walk with restraint!",
+            "Will do! Right after martial arts practice, I'll bring fresh tea leaves home!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "最近拳脚功夫越发利落了啊槐琥，不过遇事还是要先沉住气多看三分。",
+            "兼顾功课和勤工俭学不容易，今晚回事务所和大家一块吃顿热乎饭吧。"
+          ],
+          "b": [
+            "我谨记鲤叔的教诲！出拳行侠，一定要讲求分寸与章法！",
+            "好嘞！等练完下午这趟拳，我顺路买包上好茶叶带回去孝敬鲤叔！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "172_svrash__174_slbell",
+      "a": "172_svrash",
+      "b": "174_slbell",
+      "category": "faction_bond",
+      "tone": "strained_siblings",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Gió tuyết trên boong tàu khá lạnh đấy Enya. Ở nơi xa quê, em vẫn sống ổn chứ?",
+            "Dù chúng ta chọn hai con đường khác biệt, anh vẫn mong em giữ gìn sức khỏe, Enya."
+          ],
+          "b": [
+            "Không phiền anh cả bận tâm. Tại Rhodes Island, tôi thấy tự do hơn ở Kjerag nhiều.",
+            "Lời hỏi thăm của chủ tịch Karlan, Thánh nữ xin ghi nhận. Tôi còn việc phải đi trước."
+          ]
+        },
+        "en": {
+          "a": [
+            "The deck wind carries a chill today, Enya. Are you faring well away from home?",
+            "Though our chosen paths diverge, I still wish for your well-being, Enya."
+          ],
+          "b": [
+            "Spare yourself the trouble, Brother. Life aboard Rhodes Island suits me fine.",
+            "The Saintess notes Chairman SilverAsh's courtesy. Excuse me—duties await."
+          ]
+        },
+        "zh": {
+          "a": [
+            "甲板上的风有些凉，恩雅。远离故土的这段日子，你还习惯吗？",
+            "即便你我所选的道路不同，兄长依然希望你保重身体，恩雅。"
+          ],
+          "b": [
+            "就不劳长兄费心了。留在罗德岛的日子，比在谢拉格自在得多。",
+            "喀兰贸易董事长的问候，圣女心领了。我还有事务在身，先行一步。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "172_svrash__173_slchan",
+      "a": "172_svrash",
+      "b": "173_slchan",
+      "category": "faction_bond",
+      "tone": "protective_brother",
+      "ending": "SitTogether",
+      "a_particle": "ellipsis",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Ensia, dây móc leo núi của em anh đã cho thợ rèn Karlan gia cố lại chắc chắn rồi.",
+            "Đừng mải leo trèo mạo hiểm mà quên đợt kiểm tra y tế định kỳ chiều nay đấy, Ensia."
+          ],
+          "b": [
+            "Oa, cảm ơn anh cả! Có bộ móc mới này thì vách đá cao mấy em cũng chinh phục được!",
+            "Em nhớ mà anh cả! Khám xong anh em mình cùng uống trà sữa bơ nóng nhé!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Ensia, I had Karlan's smiths reinforce your climbing pitons and grappling hooks.",
+            "Don't get so caught up in climbing that you miss today's medical checkup, Ensia."
+          ],
+          "b": [
+            "Whoa, thanks big brother! With this gear, no cliff face stands a chance!",
+            "I won't forget, promise! Let's share hot butter tea together right after!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "恩希亚，你的登山抓钩我已经让喀兰工匠重新加固过了。",
+            "别只顾着到处攀岩探险，忘了今天下午的医疗部定期复查，恩希亚。"
+          ],
+          "b": [
+            "哇，谢谢大哥！有了这套新抓钩，再陡的岩壁我都爬得上去！",
+            "我记着呢大哥！等做完检查，你陪我一起喝杯热腾腾的酥油茶吧！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "174_slbell__4013_kjera",
+      "a": "174_slbell",
+      "b": "4013_kjera",
+      "category": "faction_bond",
+      "tone": "saintess_attendant",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "heart",
+      "lines": {
+        "vi": {
+          "a": [
+            "Kjera, ở đây không có các trưởng lão giám sát đâu, chị ngồi xuống thưởng trà cùng em đi.",
+            "Mỗi lần thấy Kjera mỉm cười bên cạnh, nỗi nhớ núi tuyết trong lòng em lại vơi đi hẳn."
+          ],
+          "b": [
+            "Khúc khích, vậy em xin phép không khách sáo nhé. Bánh phô mai em mang vẫn còn ấm đây.",
+            "Dù ở đỉnh núi tuyết hay trên con tàu này, tôi vẫn luôn ở ngay cạnh Enya mà."
+          ]
+        },
+        "en": {
+          "a": [
+            "Kjera, no elders are watching us here—come sit and share this pot of tea with me.",
+            "Whenever you smile beside me, Kjera, my homesickness for the snow peaks fades."
+          ],
+          "b": [
+            "Hehe, then allow me to join you, Enya. The cheese tarts I baked are still warm.",
+            "Whether atop snowy peaks or aboard this ship, I am always right beside you, Enya."
+          ]
+        },
+        "zh": {
+          "a": [
+            "耶拉，这里没有长老们盯着，快坐下来陪我一块喝杯热茶吧。",
+            "只要看到耶拉微笑着陪在身边，心底对雪山的思念就会舒缓许多。"
+          ],
+          "b": [
+            "呵呵，那我就不客气啦，恩雅。刚巧我烤的奶酪小饼还热乎着呢。",
+            "无论是在雪山圣祠还是在这艘陆行舰上，我都会一直陪在恩雅身边的。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "172_svrash__206_gnosis",
+      "a": "172_svrash",
+      "b": "206_gnosis",
+      "category": "faction_bond",
+      "tone": "co_conspirators",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Các biến số kỹ thuật từ phòng thí nghiệm của cậu đều nằm đúng tiến độ chứ, Gnosis?",
+            "Bàn cờ cải cách Kjerag chỉ mới qua khai cuộc. Đừng để cảm xúc làm chệch tính toán."
+          ],
+          "b": [
+            "Mọi dữ liệu đều khớp dự tính, Enciodes. Tôi chưa từng để sai số cản bước chúng ta.",
+            "Cậu hiểu rõ tôi hơn ai hết mà. Vì tương lai của Karlan, tôi sẵn sàng đóng mọi vai."
+          ]
+        },
+        "en": {
+          "a": [
+            "Are the technical variables from your lab progressing on schedule, Gnosis?",
+            "Kjerag's reform has barely passed its opening gambit. Keep every calculation cold."
+          ],
+          "b": [
+            "Every figure aligns as projected, Enciodes. I leave zero margin for sloppy error.",
+            "You know my resolve better than anyone. For Karlan's future, I'll play any role."
+          ]
+        },
+        "zh": {
+          "a": [
+            "你实验室那边的技术变量，一切都还按原定进度推进吧，灵知？",
+            "谢拉格的棋局才刚过开盘阶段，别让多余的杂音干扰推演。"
+          ],
+          "b": [
+            "所有数据分毫不差，恩希欧迪斯。我从不允许低级误差拖慢我们的脚步。",
+            "你比谁都清楚我的觉悟。只要能让喀兰走向未来，我不在乎扮演什么角色。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "148_nearl__423_blemsh",
+      "a": "148_nearl",
+      "b": "423_blemsh",
+      "category": "faction_bond",
+      "tone": "proud_sisters",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "heart",
+      "lines": {
+        "vi": {
+          "a": [
+            "Maria, đường kiếm và giáp trụ em tự tay rèn dạo này ngày càng vững chãi rồi đấy.",
+            "Đừng chỉ nhìn theo bóng lưng chị, ánh sáng riêng của em cũng đang tỏa rạng rất đẹp."
+          ],
+          "b": [
+            "Được chị Margaret khen là em vui cả ngày luôn! Lát chị chỉ em thêm thế đỡ khiên nhé!",
+            "Vâng, chị Margaret! Em sẽ nỗ lực để xứng đáng đứng sát cánh bên chị trên chiến trường!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Maria, both your swordplay and the armor you forged have grown remarkably steady.",
+            "Don't just chase my shadow—your own radiance is already shining bright, Maria."
+          ],
+          "b": [
+            "Hearing praise from Margaret makes my whole day! Spar shield drills with me later?",
+            "Yes, Margaret! I'll keep working hard so I can stand proudly beside you in battle!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "玛莉娅，你最近的剑术还有亲手锻造的甲胄，都越来越沉稳扎实了。",
+            "不必只追逐我的背影，属于你自己的光芒已经足够耀眼了，玛莉娅。"
+          ],
+          "b": [
+            "能得到玛嘉烈姐姐的夸奖，我开心得快飞起来啦！待会儿再指点我几招盾反吧！",
+            "嗯，姐姐！我会继续努力，堂堂正正地与你并肩站在同一片战场上！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4064_mlynar__148_nearl",
+      "a": "4064_mlynar",
+      "b": "148_nearl",
+      "category": "faction_bond",
+      "tone": "strict_uncle",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "...Hào quang hiệp sĩ chẳng đẩy lùi được hiểm nguy đâu. Cẩn trọng đấy, Margaret.",
+            "Chú không tán đồng sự lý tưởng hóa đó, nhưng đã cầm thương lên thì đừng để lộ sơ hở."
+          ],
+          "b": [
+            "Cháu hiểu tấm lòng của chú Młynar. Ngọn đèn nhà Nearl, cháu tuyệt đối không để tắt.",
+            "Cảm ơn chú Młynar. Cháu cũng mong chú đừng quá khắc nghiệt với bản thân mình nữa."
+          ]
+        },
+        "en": {
+          "a": [
+            "...Knightly ideals won't dull real danger on the field. Watch your step, Margaret.",
+            "I don't share your idealism, yet once you raise that lance, leave zero openings."
+          ],
+          "b": [
+            "I understand your concern, Uncle Młynar. I will never let our family's light fade.",
+            "Thank you, Uncle Młynar. Please don't shoulder every burden alone in silence."
+          ]
+        },
+        "zh": {
+          "a": [
+            "……骑士的虚名替你挡不住真正的刀剑。凡事多留几分心眼，玛嘉烈。",
+            "我并不赞同你那套理想主义，但既然握紧了长枪，就别露出破绽。"
+          ],
+          "b": [
+            "我明白您的心意，玛恩纳叔叔。临光家的辉光，我绝不会让它熄灭。",
+            "谢谢您，玛恩纳叔叔。也请您别总是把所有重担都独自压在心底。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4064_mlynar__423_blemsh",
+      "a": "4064_mlynar",
+      "b": "423_blemsh",
+      "category": "faction_bond",
+      "tone": "grumpy_care",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "sweat_drop",
+      "lines": {
+        "vi": {
+          "a": [
+            "Maria, đêm qua cháu lại thức đến khuya trong xưởng cơ khí gõ sắt đấy phải không?",
+            "...Khăn choàng để quên ngoài hành lang kia kìa. Thu dọn đồ nghề rồi đi nghỉ sớm đi."
+          ],
+          "b": [
+            "Á, chú Młynar biết hết rồi ạ?! Cháu chỉ cố tinh chỉnh nốt khớp giáp vai thôi mà...",
+            "Vâng ạ, cháu cất búa rèn ngay đây! Cảm ơn chú Młynar đã nhặt khăn giúp cháu nhé!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Maria, you stayed up past midnight hammering metal in the workshop again, didn't you?",
+            "...You left your scarf out in the corridor. Pack up your tools and get proper sleep."
+          ],
+          "b": [
+            "eep—Uncle Młynar noticed?! I was only adjusting one last pauldron joint, honest...",
+            "Yes sir, putting the hammer away right now! Thanks for bringing my scarf, Uncle!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "玛莉娅，昨晚你又在工程车间敲打铁器熬到半夜了吧？",
+            "……落在走廊长椅上的围巾拿好。收拾完工具就早点回去休息。"
+          ],
+          "b": [
+            "呜哇，被玛恩纳叔叔发现了？！我只是想把肩甲卡扣再调顺滑一点点……",
+            "好、好的，我马上收锤子！谢谢玛恩纳叔叔帮我把围巾捎过来！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "265_sophia__423_blemsh",
+      "a": "265_sophia",
+      "b": "423_blemsh",
+      "category": "faction_bond",
+      "tone": "aunt_training",
+      "ending": "SitTogether",
+      "a_particle": "exclaim",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Maria, tư thế xoay cổ tay vừa rồi còn chậm nửa nhịp! Nhớ gọi là huấn luyện viên Zofia!",
+            "Tập xong bài kiếm này cô dẫn cháu đi uống nước trái cây, cấm than mỏi tay trước giờ nhé!"
+          ],
+          "b": [
+            "Hì hì, vâng thưa cô Zofia trẻ đẹp! Cháu vào thế phòng thủ lại ngay đây ạ!",
+            "Hoan hô cô Zofia tâm lý nhất! Thêm mười hiệp đấu tập nữa cháu cũng theo tới cùng!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Maria, your wrist pivot was half a beat slow! And call me Coach Zofia on the mat!",
+            "Finish today's sword drills cleanly and smoothies are on me—no slacking off!"
+          ],
+          "b": [
+            "Hehe, yes, young and lovely Auntie Zofia! Resetting my guard stance right now!",
+            "Hooray, Auntie Zofia is the best! Bring on ten more sparring rounds!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "玛莉娅，刚才转腕卸力的动作慢了半拍！还有，训练场上要叫我索菲娅教练！",
+            "把这组剑术套路练扎实了，待会儿请你喝冰果汁，不许提前喊手酸啊！"
+          ],
+          "b": [
+            "嘻嘻，遵命，年轻又漂亮的索菲娅姑妈！我马上重新摆好防御架势！",
+            "太棒啦，索菲娅姑妈最好了！就算再加练十个回合我也奉陪到底！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "2024_chyue__2014_nian",
+      "a": "2024_chyue",
+      "b": "2014_nian",
+      "category": "faction_bond",
+      "tone": "eldest_brother_scold",
+      "ending": "FlinchRetreat",
+      "a_particle": "exclaim",
+      "b_particle": "sweat_drop",
+      "lines": {
+        "vi": {
+          "a": [
+            "Nian, nghề rèn đúc tinh xảo bỏ bê không rèn, lại suốt ngày quay phim quái thú vô bổ!",
+            "Dậy sớm đi quyền cho giãn gân cốt với anh, đừng nằm ườn ăn vặt đến trưa trật nữa!"
+          ],
+          "b": [
+            "Ối giời ơi Đại ca tha cho em! Điện ảnh nghệ thuật thứ bảy sao gọi là vô bổ được!",
+            "Á á em đau lưng đột xuất rồi Đại ca ơi, hẹn anh sáng... tháng sau tập võ nhé!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Nian, neglecting fine metallurgy just to shoot absurd monster flicks yet again?",
+            "Rise at dawn and practice martial forms with me instead of lounging till noon!"
+          ],
+          "b": [
+            "Give me a break, Big Bro! Avant-garde cinema is high art, not slacking off!",
+            "Ow ow, sudden back cramp, Big Bro! Rain check on morning kung fu till next month!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "年，好端端的锻造手艺搁着不练，怎能成天捣鼓那些荒诞不经的怪兽电影？",
+            "明早随我晨起练趟拳脚活络筋骨，别总睡到日上三竿还抱着零嘴不放！"
+          ],
+          "b": [
+            "哎哟喂大哥您饶了我吧！先锋电影艺术的事儿，怎么能叫不务正业呢！",
+            "嘶——我突然腰酸背痛得厉害，晨练这事儿咱们还是下个月再约吧，溜了溜了！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "2014_nian__2015_dusk",
+      "a": "2014_nian",
+      "b": "2015_dusk",
+      "category": "faction_bond",
+      "tone": "noisy_vs_shut_in",
+      "ending": "FlinchRetreat",
+      "a_particle": "exclaim",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Này tiểu muội Dusk, chui rúc trong tranh mốc meo người đấy, ra ăn lẩu siêu cay với chị!",
+            "Đóng góp vài cảnh kỹ xảo thủy mặc cho bộ phim bom tấn mới của chị đi mà Dusk~"
+          ],
+          "b": [
+            "Ồn ào chết đi được Nian! Mang cái nồi lẩu đỏ lòm cay xè đó tránh xa mực vẽ của tôi ra!",
+            "Còn quấy rầy thêm một câu là tôi nhốt chị vào bức tranh hoang mạc ba ngày đấy!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Hey lil' sis Dusk, you'll grow mold hiding indoors—come eat inferno hotpot!",
+            "C'mon Dusk, paint a few ink-wash special effects for my new blockbuster movie~"
+          ],
+          "b": [
+            "Shut your trap, Nian! Keep that chili-oil cauldron far away from my ink scrolls!",
+            "Pester me one more second and I'm sealing you inside a desert painting for days!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "喂，夕老妹，整天闷在画卷里都要发霉啦，快出来陪我吃顿九宫格特辣火锅！",
+            "好妹妹，帮我的新大片画几段水墨特效镜头嘛，片尾给你署特邀美术指导~"
+          ],
+          "b": [
+            "吵死了，年！把你那锅红油乱溅的火锅离我的宣纸远一点！",
+            "再敢多嘴吵我一句，我现在就把你关进荒漠画卷里晒上三天三夜！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "2023_ling__2025_shu",
+      "a": "2023_ling",
+      "b": "2025_shu",
+      "category": "faction_bond",
+      "tone": "poet_caretaker",
+      "ending": "SitTogether",
+      "a_particle": "music_note",
+      "b_particle": "heart",
+      "lines": {
+        "vi": {
+          "a": [
+            "Gió thu mát lành, hương lúa mới thoảng qua hiên, uống cạn cùng chị chén rượu này nhé Shu?",
+            "Có hạt gạo mới em tự tay gieo trồng, vần thơ chiều nay của chị cũng thêm phần đằm vị."
+          ],
+          "b": [
+            "Chị Ling lại uống rượu khi bụng đói rồi... Ngồi chờ em hâm bát cháo kê ấm lót dạ đã.",
+            "Rượu mơ ủ từ mùa gặt trước đấy, chị nhấp từ tốn thôi kẻo gió lạnh dễ nhiễm sương."
+          ]
+        },
+        "en": {
+          "a": [
+            "Autumn breeze and fresh grain scent on the porch—share a cup of wine with me, Shu?",
+            "With rice harvested by your own hands, even my afternoon verses taste richer."
+          ],
+          "b": [
+            "Drinking on an empty stomach again, Ling... Eat this warm millet porridge first.",
+            "That plum wine comes from last harvest—sip slowly so you don't catch a chill."
+          ]
+        },
+        "zh": {
+          "a": [
+            "秋风拂檐，新稻飘香，好妹妹，可愿陪姐姐我共饮这一盏清酒？",
+            "有了你亲手侍弄出的新米香气，连我午后随口吟的诗句都醇厚了几分。"
+          ],
+          "b": [
+            "令姐又空着肚子饮酒了……先坐好，喝完这碗刚温好的小米粥垫垫胃吧。",
+            "那是上一季秋收酿的青梅酒，姐你慢些品，当心廊下风凉着了寒。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "2025_shu__2026_yu",
+      "a": "2025_shu",
+      "b": "2026_yu",
+      "category": "faction_bond",
+      "tone": "gentle_cooking",
+      "ending": "SitTogether",
+      "a_particle": "heart",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Tiểu Yu, gạo mới với rau cải non chị vừa gặt sáng nay đây, nhờ em trổ tài bữa tối nhé.",
+            "Đứng bếp lửa nóng cả buổi rồi, lại đây lau mồ hôi rồi uống ngụm trà mát đi em."
+          ],
+          "b": [
+            "Gạo chị Shu trồng hạt nào cũng mẩy tròn! Chiều nay em đồ cơm niêu thơm lừng cả tàu!",
+            "Hì, nấu cơm ngon cho anh chị ăn no là em hết mệt liền! Chị nếm thử muỗng canh đầu tiên đi!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Little Yu, I brought fresh-picked greens and new rice from the plots for dinner.",
+            "You've stood by the hot stove all afternoon—wipe your brow and sip cool tea first."
+          ],
+          "b": [
+            "Grain grown by Sis Shu is always plump! My claypot rice tonight will smell amazing!",
+            "Cooking hearty meals for the family keeps me energized! Taste this broth first, Sis!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "小余，今早刚从试验田里收的新米和嫩青菜捎来了，晚饭就交给你掌勺咯。",
+            "守着热灶台忙活大半天了吧？快过来擦擦汗，喝口凉茶润润嗓子。"
+          ],
+          "b": [
+            "黍姐种出来的新米粒粒饱满！今晚我焖一锅腊味煲仔饭，保准香飘半艘船！",
+            "嘿嘿，能给哥哥姐姐们做顿热乎饭我一点儿也不累！黍姐快先尝尝这口鲜汤！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "2024_chyue__2027_wang",
+      "a": "2024_chyue",
+      "b": "2027_wang",
+      "category": "faction_bond",
+      "tone": "solemn_brothers",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Đã lâu anh em ta chưa ngồi đối diện thế này. Chuyện cũ qua rồi, bày một ván cờ chứ?",
+            "Thấy em chịu ở lại tĩnh dưỡng nơi đây, gánh nặng trong lòng anh cũng nhẹ đi đôi phần."
+          ],
+          "b": [
+            "Bàn cờ tôi đã xếp sẵn quân đen trắng rồi. Mời Đại ca đi nước tiên thủ trước đi.",
+            "Thắng bại vạn năm chẳng qua một cuộc cờ tàn. Hôm nay chỉ bàn thế cờ, không bàn chuyện cũ."
+          ]
+        },
+        "en": {
+          "a": [
+            "It has been ages since we sat across a board. Care for a quiet game of Go, Wang?",
+            "Seeing you rest peacefully aboard this ship eases an old weight from my mind."
+          ],
+          "b": [
+            "The black and white stones are already set. Make the opening move, Eldest Brother.",
+            "Millennia of strife narrow to one endgame. Today let us speak only through stones."
+          ]
+        },
+        "zh": {
+          "a": [
+            "你我有许多年未曾这般心平气和地对坐了。往事既翻篇，可要手谈一局？",
+            "见你能安心留在此处养病歇脚，为兄心头悬着的一桩心事也算放下了。"
+          ],
+          "b": [
+            "黑白棋子我已备好。今日这盘棋，便请大哥执黑先行吧。",
+            "千载胜负不过一局残谱。今日你我只论棋路，不提旧账。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "263_skadi__474_glady",
+      "a": "263_skadi",
+      "b": "474_glady",
+      "category": "faction_bond",
+      "tone": "hunter_command",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Gladiia, vùng nước lân cận tạm thời yên ắng. Đại kiếm của tôi vẫn luôn sẵn sàng.",
+            "Nhịp chảy trong huyết quản tôi hôm nay rất lặng, không cần lo lắng quá đâu Gladiia."
+          ],
+          "b": [
+            "Đừng chủ quan, Skadi. Chừng nào đại dương chưa ngủ yên, Thợ Săn không được phép lơi lỏng.",
+            "Tốt. Hãy giữ vững tỉnh táo và đứng trong tầm quan sát chiến thuật của tôi, Skadi."
+          ]
+        },
+        "en": {
+          "a": [
+            "Gladiia, nearby waters remain quiet for now. My greatsword stays sharp and ready.",
+            "The tide inside my veins is calm today. You needn't watch me so tensely, Gladiia."
+          ],
+          "b": [
+            "Never lower your guard, Skadi. While the sea stirs, Hunters cannot afford laxity.",
+            "Good. Maintain your clarity and stay within my tactical line of sight, Skadi."
+          ]
+        },
+        "zh": {
+          "a": [
+            "歌蕾蒂娅，附近水域暂时风平浪静。我的大剑随时准备出鞘。",
+            "今天血脉里的潮声很安静，不必对我绷得那么紧，歌蕾蒂娅。"
+          ],
+          "b": [
+            "切勿掉以轻心，斯卡蒂。只要深海尚未沉寂，猎人就绝不能松懈半分。",
+            "很好。保持清醒的意志，行动时不要脱离我的战术视野，斯卡蒂。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4145_ulpia__474_glady",
+      "a": "4145_ulpia",
+      "b": "474_glady",
+      "category": "faction_bond",
+      "tone": "captain_colleagues",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Cách điều phối của cô vẫn liều lĩnh như xưa, Gladiia. Đừng nướng sạch quân bài dự phòng.",
+            "Tôi tự có hướng điều tra riêng dưới đáy vực, không cần đội thứ hai can thiệp vào."
+          ],
+          "b": [
+            "Trước khi chê kế hoạch của tôi, hãy giải trình việc anh tự ý rời đội đi, Ulpianus.",
+            "Tùy ý anh, miễn là mỏ neo của anh đừng làm rối đội hình săn mồi của chúng tôi."
+          ]
+        },
+        "en": {
+          "a": [
+            "Your deployments remain reckless as ever, Gladiia. Don't burn every reserve card.",
+            "I pursue my own leads beneath the abyss; Squad Two need not interfere."
+          ],
+          "b": [
+            "Before critiquing my command, account for your own solo disappearances, Ulpianus.",
+            "Suit yourself, provided your anchor never disrupts our hunting formation."
+          ]
+        },
+        "zh": {
+          "a": [
+            "你的调度作风还是和过去一样激进，歌蕾蒂娅。别把底牌过早耗尽。",
+            "深渊底下的线索我自有查证方式，不需要第二小队插手干预。"
+          ],
+          "b": [
+            "在评判我的方案之前，先解释清楚你那些擅自脱离编队的行动吧，乌尔比安。",
+            "随你的便，只要你挥舞重锚时别打乱我们的狩猎阵型就行。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "263_skadi__143_ghost",
+      "a": "263_skadi",
+      "b": "143_ghost",
+      "category": "faction_bond",
+      "tone": "deep_sea_bond",
+      "ending": "SitTogether",
+      "a_particle": "ellipsis",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Laurentina... Nghe tiếng đàn hộp của tôi đi, đừng để những giấc mơ hỗn loạn cuốn trôi.",
+            "Ngồi sát lại đây nào. Dù tâm trí cô có chao đảo, tôi vẫn luôn giữ chặt tay cô."
+          ],
+          "b": [
+            "Khúc hát quen thuộc quá, Skadi... Giữa màn sương mù này, chỉ bóng hình cô là rõ nét.",
+            "Khúc khích... Thủy triều đang rì rầm kìa, nhưng ở cạnh Skadi thật bình yên làm sao..."
+          ]
+        },
+        "en": {
+          "a": [
+            "Laurentina... Focus on my hum, and don't let those fractured dreams pull you under.",
+            "Sit close beside me. Even when your mind wavers, I won't let go of your hand."
+          ],
+          "b": [
+            "Such a familiar melody, Skadi... Through the fog, your silhouette remains clear.",
+            "Hehe... The tide whispers softly, yet resting beside you feels so peaceful, Skadi..."
+          ]
+        },
+        "zh": {
+          "a": [
+            "劳伦缇娜……听着我的哼唱声，别被那些支离破碎的梦境卷走了。",
+            "坐到我身边来吧。就算你的意识偶尔摇晃，我也会牢牢拉住你的手。"
+          ],
+          "b": [
+            "多熟悉的旋律啊，斯卡蒂……在这片迷雾里，只有你的轮廓格外清晰。",
+            "呵呵……潮声还在耳边低语呢，可待在斯卡蒂身旁却意外地让人安宁……"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "235_jesica__107_liskam",
+      "a": "235_jesica",
+      "b": "107_liskam",
+      "category": "faction_bond",
+      "tone": "anxious_junior",
+      "ending": "SilentNod",
+      "a_particle": "sweat_drop",
+      "b_particle": "exclaim",
+      "lines": {
+        "vi": {
+          "a": [
+            "Chị Liskarm ơi, bài bắn tập sáng nay em lại lệch tâm hai phát... Em xin lỗi ạ!",
+            "Đạn dự phòng và pin khiên xung kích em đã kiểm tra ba lượt cho chị rồi đấy ạ!"
+          ],
+          "b": [
+            "Ngẩng cao đầu lên Jessica! Tốc độ rút súng của em nhanh hơn tháng trước rõ rệt rồi!",
+            "Chu đáo lắm Jessica. Hít thở sâu vào, trên chiến trường hãy tự tin vào tay súng của mình!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Liskarm, two shots drifted off center during morning range drills... I'm so sorry!",
+            "I triple-checked all spare magazines and flash-shield cells for you, Liskarm!"
+          ],
+          "b": [
+            "Chin up, Jessica! Your draw speed improved noticeably compared to last month!",
+            "Thorough work, Jessica. Breathe steady and trust your own marksmanship out there!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "雷蛇前辈，今早的靶场射击训练我又偏了两发……呜，真对不起！",
+            "备用弹匣和闪光盾电池我已经帮前辈仔细检查过三遍了！"
+          ],
+          "b": [
+            "把头抬起来，杰西卡！你的拔枪瞄准速度明明比上个月进步多了！",
+            "准备得很周全，杰西卡。深呼吸，到了战场上要更相信自己的枪法！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "124_kroos__123_fang",
+      "a": "124_kroos",
+      "b": "123_fang",
+      "category": "faction_bond",
+      "tone": "reserve_team_a1",
+      "ending": "SitTogether",
+      "a_particle": "music_note",
+      "b_particle": "sweat_drop",
+      "lines": {
+        "vi": {
+          "a": [
+            "Ngáp~ Đội trưởng Fang đừng nhíu mày căng thẳng thế, ngồi tắm nắng với mình chút đi~",
+            "Mình gọt sẵn hai quả táo giòn ngọt rồi nè, Fang ăn một miếng lấy sức chạy tiếp nha~"
+          ],
+          "b": [
+            "Kroos! Sắp tới giờ giáo quan Dobermann điểm danh đội A1 rồi mà cậu còn ngáp được hả!",
+            "Thiệt tình, lần nào cũng bị cậu làm mềm lòng... Nghỉ đúng năm phút thôi đấy nhé!"
+          ]
+        },
+        "en": {
+          "a": [
+            "*yawn*~ Don't furrow your brow so tight, Captain Fang—come soak in the sun awhile~",
+            "I peeled crisp sweet apples for us, Fang! Grab a slice before the next drill~"
+          ],
+          "b": [
+            "Kroos! Instructor Dobermann's A1 roll call starts soon and you're still yawning?!",
+            "Honestly, you always talk me into softening up... Five minutes break, tops!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "哈欠~芬队长别把眉头皱得那么紧嘛，坐下来陪我晒会儿太阳咯~",
+            "我削好了脆甜的苹果哦，芬也吃一块补充体力再接着训练吧~"
+          ],
+          "b": [
+            "克洛丝！眼看就要到杜宾教官集合A1小队的时间了，你怎么还在打哈欠呀！",
+            "真是拿你没办法……那就只准坐下休息五分钟，一秒都不能多哦！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "120_hibisc__121_lava",
+      "a": "120_hibisc",
+      "b": "121_lava",
+      "category": "faction_bond",
+      "tone": "squabbling_twins",
+      "ending": "FlinchRetreat",
+      "a_particle": "heart",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Lava yêu quý! Chị xay xong ly sinh tố cần tây không đường bổ dưỡng cho bữa xế rồi nè!",
+            "Đừng tưởng trốn sang khoang phép thuật là thoát bữa ăn cân bằng dinh dưỡng của chị nha!"
+          ],
+          "b": [
+            "Cấm gọi kiểu sến súa đó! Đem cái ly nước xanh lè đáng sợ ấy tránh xa tôi ra, Hibiscus!",
+            "Cứu với, thứ đó là độc dược chứ dinh dưỡng gì! Tôi còn kíp trực thuật thức, đi trước đây!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Dearest Lava! I blended a zero-sugar celery health smoothie for your snack!",
+            "Hiding in the Caster cabin won't save you from my balanced nutrition plan, sis!"
+          ],
+          "b": [
+            "Drop that mushy nickname! Keep that terrifying green sludge away from me, Hibiscus!",
+            "That cup violates basic taste buds! I've got Originium Arts practice—bye!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "亲爱的炎熔妹妹！姐姐特意给你榨了无糖高纤维芹菜健康汁当下午茶哦！",
+            "别以为躲去术师车厢就能逃掉姐姐为你定制的营养均衡食谱啦！"
+          ],
+          "b": [
+            "不许用那种肉麻称呼叫我！把你那杯绿得吓人的东西拿远点，芙蓉！",
+            "那根本是味觉生化武器吧！我还有源石技艺课要上，别追过来啊！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "358_lisa__4026_vulpis",
+      "a": "358_lisa",
+      "b": "4026_vulpis",
+      "category": "faction_bond",
+      "tone": "mother_daughter",
+      "ending": "SitTogether",
+      "a_particle": "heart",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Mẹ ơi! Mẹ làm nhiệm vụ về bình an rồi, để con pha trà hoa cúc ấm cho mẹ uống nhé!",
+            "Hôm nay ở phòng y tế con học thêm được nhiều bài sơ cứu mới lắm đó mẹ!"
+          ],
+          "b": [
+            "Lisa ngoan của mẹ. Lại đây để mẹ chải lại mấy chiếc đuôi xù cho gọn gàng nào.",
+            "Con gái mẹ giỏi lắm. Có Lisa ở đây, chuyến đi xa nào của mẹ cũng thấy ấm lòng."
+          ]
+        },
+        "en": {
+          "a": [
+            "Mama! Welcome back safe and sound—let me brew warm chamomile tea for you!",
+            "Mama, I learned several brand-new first-aid techniques in the clinic today!"
+          ],
+          "b": [
+            "My sweet Lisa. Come sit close so Mama can brush your fluffy tails neat and soft.",
+            "You're doing wonderfully, dear. Having you here warms my heart after every mission."
+          ]
+        },
+        "zh": {
+          "a": [
+            "妈妈！欢迎平安出任务回来，让我给您泡一杯热洋甘菊茶吧！",
+            "妈妈您看，今天我在医疗部又学到了好几种新的包扎护理手法哦！"
+          ],
+          "b": [
+            "乖丽萨，快坐到妈妈身边来，让我替你把毛茸茸的尾巴梳理整齐。",
+            "我们家丽萨真棒。只要看到你的笑脸，妈妈出远门再累也都值了。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "188_helage__1506_patrt",
+      "a": "188_helage",
+      "b": "1506_patrt",
+      "category": "cross_alignment",
+      "tone": "mutual_respect",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Buldrokkas'tee... Ngọn giáo của ông vẫn nặng tựa núi tuyết năm nào.",
+            "Chiến tuyến đã khác xưa, nhưng tôi vẫn kính trọng bậc chiến sĩ như ông."
+          ],
+          "b": [
+            "Hellagur... Kiếm của ông... vẫn chưa hề cùn đi... dù năm tháng qua.",
+            "Mỗi người một con đường... Chỉ cần không thẹn... với những người đã khuất."
+          ]
+        },
+        "en": {
+          "a": [
+            "Buldrokkas'tee... Your halberd still carries the weight of Ursus's snows.",
+            "Our paths diverged long ago, yet my respect for you has never wavered."
+          ],
+          "b": [
+            "Hellagur... Your blade... remains sharp... after all these years.",
+            "Different banners... same resolve. March on... old comrade."
+          ]
+        },
+        "zh": {
+          "a": [
+            "博卓卡斯替……你的长戟，依旧沉重如昔日的风雪。",
+            "纵使立场已异，我仍敬重你从未弯曲的脊梁。"
+          ],
+          "b": [
+            "赫拉格……你的剑锋……历经岁月，仍未锈蚀。",
+            "各自前行吧……只要无愧于……逝去的同胞。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "002_amiya__1506_patrt",
+      "a": "002_amiya",
+      "b": "1506_patrt",
+      "category": "cross_alignment",
+      "tone": "solemn_conviction",
+      "ending": "SilentNod",
+      "a_particle": "exclaim",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Thưa ông Patriot, cháu sẽ không bao giờ trở thành Ma Vương hủy diệt tất cả!",
+            "Dù con đường phía trước đầy gai góc, Rhodes Island vẫn sẽ bảo vệ người nhiễm bệnh."
+          ],
+          "b": [
+            "Ma Vương trẻ tuổi... Đừng chỉ nói bằng lời... Hãy chứng minh bằng bước chân ngươi.",
+            "Đôi mắt ấy... giống hệt Điện hạ năm xưa... Ta sẽ chống mắt chờ xem."
+          ]
+        },
+        "en": {
+          "a": [
+            "Mr. Patriot, I swear I will never become a Lord of Fiends who brings ruin!",
+            "No matter how harsh the road is, we will carve out hope for the Infected."
+          ],
+          "b": [
+            "Young Lord of Fiends... Words mean nothing... Prove your prophecy false.",
+            "Those eyes... just like Her Highness... Show me how far you can walk."
+          ]
+        },
+        "zh": {
+          "a": [
+            "爱国者先生，我绝不会成为带来毁灭的魔王！",
+            "哪怕前路满是荆棘，罗德岛也一定会守护感染者的未来。"
+          ],
+          "b": [
+            "年幼的魔王……空言无用……用你的脚步证明给我看。",
+            "那双眼睛……与殿下当年如出一辙……我拭目以待。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "002_amiya__1505_frstar",
+      "a": "002_amiya",
+      "b": "1505_frstar",
+      "category": "cross_alignment",
+      "tone": "sorrowful_warmth",
+      "ending": "SitTogether",
+      "a_particle": "heart",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Chị FrostNova... Ở nơi này ấm áp lắm, chị đừng gắng sức chịu lạnh một mình nữa nhé.",
+            "Nếu hôm nay tuyết ngừng rơi, chị ngồi nghỉ cạnh em và nghe một khúc vĩ cầm nha?"
+          ],
+          "b": [
+            "Chú thỏ nhỏ... Lại gần quá là bị hơi lạnh của tôi làm cóng tay đấy...",
+            "Hơi ấm này... dịu dàng thật. Tôi sẽ ngồi lại đây với em thêm một lát."
+          ]
+        },
+        "en": {
+          "a": [
+            "FrostNova... It's warm here. You don't have to endure the frost alone anymore.",
+            "Since the blizzard calmed down, won't you sit beside me for a quiet song?"
+          ],
+          "b": [
+            "Careful, little bunny... Come too close and my frost will chill your hands.",
+            "Such gentle warmth... Very well, I'll rest here beside you for a little while."
+          ]
+        },
+        "zh": {
+          "a": [
+            "霜星姐姐……这里很暖和，你不用再独自忍受严寒了。",
+            "既然风雪停了，愿意坐下来听我拉一曲小提琴吗？"
+          ],
+          "b": [
+            "小兔子……靠得太近，会被我的寒气冻伤手指的……",
+            "这份温度……真让人安心。我就陪你坐一会儿吧。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "002_amiya__1503_talula",
+      "a": "002_amiya",
+      "b": "1503_talula",
+      "category": "cross_alignment",
+      "tone": "confrontation_hope",
+      "ending": "TurnAndPart",
+      "a_particle": "exclaim",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Talulah! Ngọn lửa giận dữ mù quáng chẳng thể cứu rỗi bất kỳ người nhiễm bệnh nào!",
+            "Em đã thấy nỗi đau trong ký ức của chị... Xin đừng để bóng tối nuốt chửng lý tưởng ấy!"
+          ],
+          "b": [
+            "Lòng thương hại ngây thơ của em làm sao thiêu rụi được bất công trên mảnh đất này?",
+            "Nếu muốn ngăn ngọn lửa của ta, hãy bước qua đống tro tàn phía trước đi, Amiya!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Talulah! Blind, destructive flames will never save a single Infected soul!",
+            "I saw the sorrow in your heart... Don't let hatred burn away who you once were!"
+          ],
+          "b": [
+            "How could fragile compassion ever burn away the rot of this cruel land?",
+            "If you wish to halt my flames, Amiya, prove your resolve stands above the ash!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "塔露拉！失控的怒火根本拯救不了任何感染者！",
+            "我看见了你记忆里的痛苦……别让仇恨吞噬你最初的理想！"
+          ],
+          "b": [
+            "天真的怜悯，怎能烧尽这片大地上根深蒂固的不公？",
+            "若想拦下我的烈火，就试着跨过眼前的灰烬吧，阿米娅！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "010_chen__1503_talula",
+      "a": "010_chen",
+      "b": "1503_talula",
+      "category": "cross_alignment",
+      "tone": "estranged_sisters",
+      "ending": "TurnAndPart",
+      "a_particle": "anger_mark",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Talulah! Thanh Xích Tiêu này sẽ bắt chị phải đối diện với tất cả những gì đã gây ra!",
+            "Đừng trốn sau ngọn lửa đó nữa—chị không còn là người chị năm xưa ở Long Môn sao?!"
+          ],
+          "b": [
+            "Hui-chieh... Em vẫn luôn cứng đầu và tin vào luật lệ của Long Môn đến thế.",
+            "Rút kiếm đi nếu em muốn, nhưng ngày mưa năm ấy đã không thể quay lại nữa rồi."
+          ]
+        },
+        "en": {
+          "a": [
+            "Talulah! Chi Xiao is drawn—you will answer for every choice you have made!",
+            "Stop hiding behind those flames! Where is the sister I once knew in Lungmen?!"
+          ],
+          "b": [
+            "Hui-chieh... Stubborn as ever, still clinging to Lungmen's hollow laws.",
+            "Draw your blade if you must, yet neither of us can return to that rainy day."
+          ]
+        },
+        "zh": {
+          "a": [
+            "塔露拉！赤霄出鞘，我会让你直面自己犯下的一切！",
+            "别再躲在那团火焰后面了——当年的塔露拉究竟去了哪里？！"
+          ],
+          "b": [
+            "晖洁……你还是这么固执，笃信着龙门那套死板的规矩。",
+            "想拔剑便拔吧，只是那个雨天，我们谁也回不去了。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "003_kalts__1515_bsnake",
+      "a": "003_kalts",
+      "b": "1515_bsnake",
+      "category": "cross_alignment",
+      "tone": "ancient_enemies",
+      "ending": "TurnAndPart",
+      "a_particle": "anger_mark",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Kaschey. Con rắn độc ẩn trong bóng tối Ursus như ngươi đáng lẽ phải mục rữa từ lâu.",
+            "Mon3tr đang chực chờ đấy. Đừng hòng gieo rắc thêm mầm mống chiến tranh ở nơi này."
+          ],
+          "b": [
+            "Ồ, quý cô Kal'tsit bất tử... Ngươi cũng chỉ đang thao túng lịch sử theo cách khác thôi.",
+            "Chừng nào lòng người còn tham vọng và hận thù, Hắc Xà ta vẫn sẽ trườn qua mọi thời đại."
+          ]
+        },
+        "en": {
+          "a": [
+            "Kaschey. A venomous relic of Ursus's greed has no place breathing here.",
+            "Mon3tr is watching your every breath. Keep your rotten schemes to yourself."
+          ],
+          "b": [
+            "Ah, immortal Dame Kal'tsit... You steer history just as coldly as I do.",
+            "So long as ambition festers in mortal hearts, the Black Snake never dies."
+          ]
+        },
+        "zh": {
+          "a": [
+            "科西切，盘踞在乌萨斯阴影里的毒蛇早该腐朽入土了。",
+            "Mon3tr正盯着你的一举一动，收起你散播战火的伎俩。"
+          ],
+          "b": [
+            "呵，永生的凯尔希勋爵……你拨弄历史的手法也未见得高尚。",
+            "只要人心的猜忌与欲望不灭，黑蛇便会永远在时代间蜕皮重生。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "003_kalts__1276_telex",
+      "a": "003_kalts",
+      "b": "1276_telex",
+      "category": "cross_alignment",
+      "tone": "cold_adversaries",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Theresis. Tham vọng dựng lên trên đống tro tàn Kazdel sẽ chỉ dẫn Sarkaz tới diệt vong.",
+            "Món nợ máu từ ngày Babel sụp đổ, tôi chưa từng quên dù chỉ một khắc."
+          ],
+          "b": [
+            "Kal'tsit... Kẻ ngoại tộc sống dai dẳng như ngươi không có quyền phán xét vận mệnh Sarkaz.",
+            "Thanh kiếm của ta chỉ vung vì sự tồn vong của Kazdel. Đừng cản đường Hội đồng Quân sự."
+          ]
+        },
+        "en": {
+          "a": [
+            "Theresis. An empire built on vengeance will only drag Kazdel back into ruin.",
+            "Not for a single hour have I forgotten the blood spilled when Babel fell."
+          ],
+          "b": [
+            "Kal'tsit... An ageless outsider has no right to dictate Sarkaz destiny.",
+            "My blade answers solely to Kazdel's survival. Stand aside from my path."
+          ]
+        },
+        "zh": {
+          "a": [
+            "特雷西斯，建立在仇恨之上的野心只会将卡兹戴尔推向深渊。",
+            "巴别塔覆灭那一日欠下的血债，我一刻也不曾忘却。"
+          ],
+          "b": [
+            "凯尔希……漫长岁月里的局外人，没资格审判萨卡兹的命运。",
+            "我的剑只为卡兹戴尔的存续而挥，别挡在军事委员会面前。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4134_cetsyr__1276_telex",
+      "a": "4134_cetsyr",
+      "b": "1276_telex",
+      "category": "cross_alignment",
+      "tone": "broken_ideals",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Theresis... Đôi vai huynh đã gánh quá nhiều máu và tro bụi kể từ ngày chúng ta rẽ lối.",
+            "Dù chỉ còn là dư ảnh ký ức, muội vẫn mong Sarkaz tìm thấy bình minh không cần gươm đao."
+          ],
+          "b": [
+            "Theresa... Dù chỉ là ảo ảnh từ Vương miện, ánh mắt muội vẫn dịu dàng đến nhói lòng.",
+            "Giấc mơ của muội quá mong manh... Hãy để ta gánh hết mọi tội nghiệt của Kazdel."
+          ]
+        },
+        "en": {
+          "a": [
+            "Theresis... How heavy your sword has grown since the day our paths parted.",
+            "Even as an echo of memory, I still wish for a dawn where Kazdel needs no war."
+          ],
+          "b": [
+            "Theresa... Even as an echo of the Crown, your gaze remains painfully gentle.",
+            "Your dream was too fragile for this world... Let me bear Kazdel's sins alone."
+          ]
+        },
+        "zh": {
+          "a": [
+            "特雷西斯……自我们分道扬镳那日起，你肩上的剑便太过沉重了。",
+            "即便只是记忆的残响，我仍盼望萨卡兹能迎来无需兵戈的黎明。"
+          ],
+          "b": [
+            "特蕾西娅……纵然只是王冠的幻影，你的目光依旧温和得令人刺痛。",
+            "你的理想在这片大地上太易碎了……一切罪责，由我一人背负便可。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4133_logos__1528_manfri",
+      "a": "4133_logos",
+      "b": "1528_manfri",
+      "category": "cross_alignment",
+      "tone": "sarkaz_rivals",
+      "ending": "TurnAndPart",
+      "a_particle": "sparkle",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Manfred, chú ngữ Banshee của tôi không viết ra để trói buộc Sarkaz vào hận thù cũ.",
+            "Đại bác phòng không của anh ồn ào quá đấy. Hạ kiếm xuống khi còn ở trên màn hình này."
+          ],
+          "b": [
+            "Chủ nhân Banshee trẻ tuổi... Ngươi vẫn cố chấp quay lưng lại với Vương đình sao?",
+            "Đừng giữ vẻ điềm nhiên đó với ta, Logos. Lần chạm trán tới sẽ không dừng ở lời nói!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Manfred, my Banshee incantations were never meant to chain Kazdel to old wars.",
+            "Your artillery makes far too much noise. Keep your blade sheathed here."
+          ],
+          "b": [
+            "Young Lord of the Banshees... Do you still turn your back on the Royal Court?",
+            "Drop that calm demeanor, Logos. Our next clash will not end with mere words!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "曼弗雷德，女妖的咒言并非为了将萨卡兹锁在旧日的仇恨里。",
+            "你的城防炮太过喧嚣了。既在此处驻足，便收起剑锋吧。"
+          ],
+          "b": [
+            "年轻的女妖之主……你依旧执意背离王庭的意志吗？",
+            "收起那副从容的神色吧，逻各斯。下次交锋绝不会止于言语！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "261_sddrag__450_necras",
+      "a": "261_sddrag",
+      "b": "450_necras",
+      "category": "cross_alignment",
+      "tone": "draco_twins",
+      "ending": "TurnAndPart",
+      "a_particle": "exclaim",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Chị Eblana... Em không còn là chiếc bóng lặng lẽ bước theo ngọn lửa tím của chị nữa.",
+            "Ngọn lửa của em tồn tại để sưởi ấm sự sống ở Tara, chứ không phải đốt người chết dậy."
+          ],
+          "b": [
+            "Loughshinny thân yêu... Chiếc bóng nhỏ của chị nay đã biết tự bừng sáng rồi sao?",
+            "Sự sống hay tro tàn đều thuộc về Draco cả thôi. Cứ bay đi, chị luôn dõi theo em."
+          ]
+        },
+        "en": {
+          "a": [
+            "Eblana... I am no longer the quiet shadow trailing behind your violet flames.",
+            "My fire burns to warm the living of Tara, never to puppet the silent dead."
+          ],
+          "b": [
+            "Dearest Loughshinny... Has my little shadow finally learned to blaze alone?",
+            "Life and ash alike bow to the Draco, sister. Fly on—I am watching warmly."
+          ]
+        },
+        "zh": {
+          "a": [
+            "爱布拉娜……我已经不再是跟在你紫色火焰后的那道影子了。",
+            "我的火是为了温暖塔拉的生者而燃，绝非驱使亡魂。"
+          ],
+          "b": [
+            "亲爱的洛茜尼……我温顺的影子，如今也学会独自燃烧了吗？",
+            "生息与死灰皆归红龙统御。尽管飞吧，姐姐会一直注视着你。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "202_demkni__1543_cstlrs",
+      "a": "202_demkni",
+      "b": "1543_cstlrs",
+      "category": "cross_alignment",
+      "tone": "parted_idealists",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Kristen... Bầu trời thật sự mà cô bất chấp tất cả để chạm tới, có lạnh lẽo lắm không?",
+            "Khoa học không nên bỏ rơi con người phía sau, nhưng tôi biết chẳng gì giữ chân cô được."
+          ],
+          "b": [
+            "Saria, người bảo vệ luôn nhìn xuống mặt đất, còn tôi sinh ra để hướng tới các vì sao.",
+            "Đừng tiếc nuối cho tôi. Khoảnh khắc vòm trời nứt mở đã xứng đáng với mọi cái giá rồi."
+          ]
+        },
+        "en": {
+          "a": [
+            "Kristen... Was the true sky beyond the barrier worth everything you cast aside?",
+            "Science must protect humanity, yet I always knew nothing could ground your steps."
+          ],
+          "b": [
+            "Saria, a guardian watches the ground, while my eyes belong only to the stars.",
+            "Do not mourn my solitude. Seeing the firmament crack open was worth every cost."
+          ]
+        },
+        "zh": {
+          "a": [
+            "克丽斯腾……你舍弃一切也要触碰的真实星空，在上面看清了吗？",
+            "科学不该抛下脚下的人类，但我明白，没有什么能留住你的脚步。"
+          ],
+          "b": [
+            "塞雷娅，守护者总在注视大地，而我生来只为奔赴群星。",
+            "不必替我惋惜。天穹裂开的那一刻，一切代价都已值得。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "108_silent__1543_cstlrs",
+      "a": "108_silent",
+      "b": "1543_cstlrs",
+      "category": "cross_alignment",
+      "tone": "research_questioning",
+      "ending": "TurnAndPart",
+      "a_particle": "anger_mark",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Tổng giám Kristen! Nghiên cứu bất chấp sinh mạng thì dù chạm tới vì sao cũng vô nghĩa!",
+            "Tôi sẽ dựng nên ranh giới đạo đức để ngăn những kẻ cuồng vọng ở Rhine Lab như cô!"
+          ],
+          "b": [
+            "Olivia, sự phẫn nộ của cô chính là chiếc phanh mà giới khoa học Terra đang thiếu.",
+            "Cứ tiếp tục chất vấn đi. Tôi tiến về phía trước, còn cô hãy giữ lấy giới hạn của mình."
+          ]
+        },
+        "en": {
+          "a": [
+            "Control Kristen! Research that tramples human lives has no right to claim the sky!",
+            "I will build ethical boundaries at Rhine Lab to restrain pioneers like you!"
+          ],
+          "b": [
+            "Olivia, your indignation is the very brake Terra's reckless science requires.",
+            "Keep questioning everything. I march ahead, while you guard the line behind."
+          ]
+        },
+        "zh": {
+          "a": [
+            "克丽斯腾总辖！践踏生命的实验，就算触及星空也毫无意义！",
+            "我会在莱茵生命筑起伦理的边界，阻止你们这种狂热的野心！"
+          ],
+          "b": [
+            "奥利维亚，你的愤怒正是泰拉科学界最需要的制动器。",
+            "继续质问下去吧。我负责向前开拓，而你负责守住底线。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "249_mlyss__1543_cstlrs",
+      "a": "249_mlyss",
+      "b": "1543_cstlrs",
+      "category": "cross_alignment",
+      "tone": "longing_farewell",
+      "ending": "SitTogether",
+      "a_particle": "sweat_drop",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Kristen hư lắm nha, lúc nào cũng tự ý bay đi thật xa, bỏ mặc mình lẻ loi dưới mặt đất...",
+            "Hôm nay gặp lại rồi thì đứng yên cạnh mình một chút đi, đừng nói lời chúc ngủ ngon vội."
+          ],
+          "b": [
+            "Muelsyse, sương sớm trên lá rồi cũng tìm được khu rừng mới thuộc về cô thôi.",
+            "Được rồi, người bạn cũ... Tôi sẽ nán lại đây nghe cô trò chuyện thêm một lát nữa."
+          ]
+        },
+        "en": {
+          "a": [
+            "You're so unfair, Kristen—flying off into the stars and leaving me behind alone...",
+            "Since we crossed paths here, stay with me a while before saying good night."
+          ],
+          "b": [
+            "Muelsyse, morning dew always finds new leaves to rest upon in due time.",
+            "Very well, old friend... I can linger beside you for one quiet conversation."
+          ]
+        },
+        "zh": {
+          "a": [
+            "克丽斯腾真过分呀，总是自顾自飞向高处，把我一个人留在地上……",
+            "难得在这里重逢，先别急着道晚安，陪我多待一会儿嘛。"
+          ],
+          "b": [
+            "缪尔赛思，叶片上的晨露终究会找到属于它的新森林。",
+            "好吧，老朋友……在望向天空之前，我就留下来听你说说话。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "279_excu__1527_martyr",
+      "a": "279_excu",
+      "b": "1527_martyr",
+      "category": "cross_alignment",
+      "tone": "law_vs_martyr",
+      "ending": "TurnAndPart",
+      "a_particle": "exclaim",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Andoain, lệnh truy nã của Tòa Công chứng dành cho anh vẫn còn nguyên hiệu lực pháp lý.",
+            "Đức tin không cần sự hoài nghi dư thừa. Tôi chỉ thực thi đúng quy định của Luật pháp."
+          ],
+          "b": [
+            "Federico, Luật pháp Laterano không thể giải đáp hết nỗi khổ đau ngoài bức tường kia đâu.",
+            "Hạ súng xuống một nhịp đi... Ta vẫn đang đi tìm câu trả lời cho cả hai chúng ta."
+          ]
+        },
+        "en": {
+          "a": [
+            "Andoain, the Notarial Hall's warrant for your arrest remains legally active.",
+            "Order requires no doubt. I merely execute Laterano's statutes to the letter."
+          ],
+          "b": [
+            "Federico, Laterano's Law cannot answer the suffering beyond its ivory walls.",
+            "Lower your shotgun for now... My pilgrimage for the truth is far from over."
+          ]
+        },
+        "zh": {
+          "a": [
+            "安多恩，公证所对你的追缉令在法律层面上依然有效。",
+            "秩序无需多余的迷惘，我只是严格执行拉特兰的律法。"
+          ],
+          "b": [
+            "费德里科，拉特兰的律法解答不了高墙之外众生的苦难。",
+            "暂且垂下铳口吧……我追寻救赎与答案的旅途还未结束。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4046_ebnhlz__1548_ltniak",
+      "a": "4046_ebnhlz",
+      "b": "1548_ltniak",
+      "category": "cross_alignment",
+      "tone": "vessel_haunting",
+      "ending": "TurnAndPart",
+      "a_particle": "anger_mark",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Cút khỏi tâm trí tôi đi, lão Vu Vương! Tôi không phải nhạc cụ để ông tấu khúc điên loạn!",
+            "Dù đầu có đau như búa bổ, giai điệu tôi chơi hôm nay chỉ thuộc về riêng tôi và Kreide!"
+          ],
+          "b": [
+            "Ồn ào thật đấy, hậu duệ nhỏ bé... Giai điệu phẫn nộ của ngươi nghe cũng khá sắc bén.",
+            "Dù ngươi có chối bỏ thế nào, huyết mạch của ngọn tháp vẫn đang ngân vang trong ngươi."
+          ]
+        },
+        "en": {
+          "a": [
+            "Get out of my head, Witch King! I refuse to be a vessel for your cursed score!",
+            "Even through splitting migraines, the music I play belongs to me—never to you!"
+          ],
+          "b": [
+            "Such shrill defiance, little vessel... Yet your wrathful cadence rings clear.",
+            "Struggle all you please; the resonance of my Spire already courses within you."
+          ]
+        },
+        "zh": {
+          "a": [
+            "从我的脑海里滚出去，老巫王！我绝不做你奏响狂想的容器！",
+            "就算头痛欲裂，我如今奏出的每一个音符也只属于我自己！"
+          ],
+          "b": [
+            "真是聒噪的小辈……不过你这愤怒的乐句倒也颇有锋芒。",
+            "无论如何抗拒，高塔的回响早已深深烙印在你的血脉之中。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "250_phatom__4198_christ",
+      "a": "250_phatom",
+      "b": "4198_christ",
+      "category": "cross_alignment",
+      "tone": "master_and_cat",
+      "ending": "SitTogether",
+      "a_particle": "music_note",
+      "b_particle": "heart",
+      "lines": {
+        "vi": {
+          "a": [
+            "Quý cô Christine... Có em ở cạnh, những tạp âm của Đoàn Kịch Đỏ đều lặng hẳn đi.",
+            "Lại đây nào, để tôi chải mượt bộ lông đen tuyền cho em giữa màn sương chiều nhé."
+          ],
+          "b": [
+            "*Meo~ Khẽ đung đưa hai chiếc đuôi mềm, dụi đầu vào vạt áo choàng của Phantom.*",
+            "*Gừ rừ~ Bước tới thật thanh lịch rồi cuộn tròn nằm nghỉ ngay dưới chân chàng.*"
+          ]
+        },
+        "en": {
+          "a": [
+            "Miss Christine... With you beside me, the Crimson Troupe's whispers fade away.",
+            "Come closer, my lady. Allow me to smooth your velvet fur beneath the stage."
+          ],
+          "b": [
+            "*Meow~ Gracefully sways her twin tails and brushes against Phantom's cloak.*",
+            "*Purrrr~ Steps closer with poise and curls up quietly beside his boots.*"
+          ]
+        },
+        "zh": {
+          "a": [
+            "克丽斯汀小姐……只要有你在身边，猩红剧团的杂音便会消散。",
+            "过来吧，让我为你梳理这身如夜色般柔顺的黑毛。"
+          ],
+          "b": [
+            "*喵~优雅地轻摆两条尾巴，蹭了蹭傀影的披风下摆。*",
+            "*呼噜噜~迈着轻盈的猫步上前，安静地蜷卧在他脚边。*"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "311_mudrok__1001_bigbo",
+      "a": "311_mudrok",
+      "b": "1001_bigbo",
+      "category": "cross_alignment",
+      "tone": "old_colleagues",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Ông bạn Bob... Lá thư năm trước tôi nhận được rồi, trại hoa bia của anh vẫn tốt chứ?",
+            "Thật mừng vì cả hai chúng ta đều đã tìm được chốn bình yên cho anh em đồng đội."
+          ],
+          "b": [
+            "Mudrock đấy à! Đất canh tác bên Columbia màu mỡ lắm, mẻ bia mới ủ thơm lừng luôn!",
+            "Bỏ chiến tranh lại phía sau thật nhẹ nhõm. Khi nào rảnh nhớ ghé nông trại tôi chơi nhé!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Big Bob... I received your letter. How is the hops farm thriving in Columbia?",
+            "It warms my heart to see both our squads finally living in peace."
+          ],
+          "b": [
+            "Mudrock, old friend! The soil out west is rich, and our new brew tastes great!",
+            "Leaving the battlefield behind feels good. Drop by my farm whenever you're free!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "鲍勃老兄……你寄来的信我收到了，哥伦比亚的啤酒花庄园还好吗？",
+            "真高兴我们两支队伍的大家，最终都找到了安稳落脚的地方。"
+          ],
+          "b": [
+            "是泥岩啊！这边的土地肥沃得很，新酿的一批麦酒香气十足！",
+            "放下武器种地的日子踏实多了，有空一定要带弟兄们来农场做客！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4088_hodrer__1528_manfri",
+      "a": "4088_hodrer",
+      "b": "1528_manfri",
+      "category": "cross_alignment",
+      "tone": "soldier_grudge",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Tướng quân Manfred. Vết sẹo ở Londinium này luôn nhắc tôi nhớ cái giá của cuộc chiến đó.",
+            "Lính đánh thuê chúng tôi cầm kiếm để sống sót, không phải để chôn vùi tương lai Kazdel."
+          ],
+          "b": [
+            "Hoederer! Kẻ hai mang phản bội Hội đồng Quân sự như ngươi vẫn còn dám vác mặt ra sao?",
+            "Lòng trung thành nửa vời của đám lính đánh thuê các ngươi sớm muộn cũng phải trả giá!"
+          ]
+        },
+        "en": {
+          "a": [
+            "General Manfred. This scar from Londinium reminds me daily of your blind war.",
+            "Mercenaries fight to survive, not to bury Kazdel's future beneath rubble."
+          ],
+          "b": [
+            "Hoederer! A double-crossing traitor dares stand openly before my eyes?",
+            "Fickle mercenaries who betray the Military Commission will pay in blood!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "曼弗雷德将军，伦蒂尼姆留下的这道伤疤时刻提醒着我那场战争的代价。",
+            "佣兵握剑是为了活下去，而不是陪你们一起埋葬卡兹戴尔的未来。"
+          ],
+          "b": [
+            "赫德雷！背叛军事委员会的双面叛徒，竟还敢出现在我面前？",
+            "你们这群首鼠两端的佣兵，迟早要为自己的背叛付出代价！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "235_jesica__1506_patrt",
+      "a": "235_jesica",
+      "b": "1506_patrt",
+      "category": "cross_alignment",
+      "tone": "overwhelming_aura",
+      "ending": "FlinchRetreat",
+      "a_particle": "sweat_drop",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Á—! Bóng giáp đồ sộ quá... H-hu hu, tay cầm súng của em run không giữ nổi mất rồi!",
+            "X-xin lỗi ngài! Em không cố ý chắn đường đâu, em tránh sang góc kia ngay đây ạ!"
+          ],
+          "b": [
+            "Cô bé... Tay còn đang run rẩy... thì đừng chĩa súng... vào chiến binh Wendigo.",
+            "Ta không ra tay... với kẻ mất hết ý chí chiến đấu... Lùi lại phía sau đi."
+          ]
+        },
+        "en": {
+          "a": [
+            "Eek—! What terrifying armor... S-sob, my hands won't stop shaking at all!",
+            "I-I'm so sorry for blocking your path! I'll retreat right this second!"
+          ],
+          "b": [
+            "Little cat... With hands trembling like that... lower your firearm.",
+            "I do not strike... children paralyzed by fear... Step out of my way."
+          ]
+        },
+        "zh": {
+          "a": [
+            "呀——！好可怕的压迫感……呜呜，连握枪的手都在发抖了！",
+            "对、对不起挡了您的路！我这就退到另一边去！"
+          ],
+          "b": [
+            "小姑娘……连手指都在发颤……就别把铳口对准温迪戈。",
+            "我不向……丧失斗志的弱者挥戟……退到一边去吧。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4009_irene__1521_dslily",
+      "a": "4009_irene",
+      "b": "1521_dslily",
+      "category": "cross_alignment",
+      "tone": "inquisitor_heresy",
+      "ending": "TurnAndPart",
+      "a_particle": "anger_mark",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Quintus! Tà thuyết Biển Sâu lừa mị dân lành sẽ bị ngọn đèn Phán quyết thiêu rụi!",
+            "Nhân danh Tòa án Dị giáo Iberia, tôi tuyệt đối không dung thứ lũ quái vật các ngươi!"
+          ],
+          "b": [
+            "Thẩm phán trẻ tuổi ngu muội... Lồng đèn nhỏ bé ấy sao cản nổi thủy triều tiến hóa?",
+            "Đất liền của Iberia đã mục nát rồi, chỉ có đại dương vĩ đại mới ban phát sự vĩnh hằng!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Quintus! My Inquisitor's lantern shall purge your foul Church of the Deep!",
+            "In the name of Iberia's Inquisition, your Seaborn heresy ends right here!"
+          ],
+          "b": [
+            "Ignorant young Inquisitor... Can a flickering lantern halt the ocean's tide?",
+            "Iberia's dry land is rotting; only boundless evolution grants true salvation!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "昆图斯！蛊惑民众的深海邪教，必将被审判庭的提灯彻底净化！",
+            "以伊比利亚审判官之名，我绝不容许你们的异端邪说蔓延！"
+          ],
+          "b": [
+            "愚昧的小审判官……区区一盏提灯，岂能阻挡进化的潮汐？",
+            "伊比利亚的陆地早已腐朽，唯有伟大的海洋方能赐予新生！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4145_ulpia__2039_syskad",
+      "a": "4145_ulpia",
+      "b": "2039_syskad",
+      "category": "cross_alignment",
+      "tone": "hunter_vs_seaborn",
+      "ending": "TurnAndPart",
+      "a_particle": "exclaim",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Ishar'mla... Mỏ neo của ta vẫn luôn sẵn sàng nghiền nát trái tim mục ruỗng của ngươi.",
+            "Đừng dùng gương mặt của Skadi để cất tiếng gọi đại dương trước mặt Thợ săn Vực Thẳm."
+          ],
+          "b": [
+            "Huyết mạch trong ngươi cũng mang vị mặn của biển cả... Sao còn cố chấp kháng cự Đại Quần?",
+            "Sóng biển rồi sẽ ôm trọn vạn vật... Ngay cả ngươi cũng sẽ hòa vào khúc ca của chúng ta."
+          ]
+        },
+        "en": {
+          "a": [
+            "Ishar'mla... My anchor stands ready to crush your corrupted Leviathan heart.",
+            "Do not wear Skadi's face while singing your Seaborn dirge before an Abyssal Hunter."
+          ],
+          "b": [
+            "Our ocean's blood flows through your veins too... Why resist the We Many?",
+            "Soon the tide shall embrace all things... and you too will return to the sea."
+          ]
+        },
+        "zh": {
+          "a": [
+            "伊莎玛拉……我的巨锚随时准备碾碎你那颗腐化的心脏。",
+            "别顶着斯卡蒂的面孔，在深海猎人面前咏唱大群的呓语。"
+          ],
+          "b": [
+            "你的血脉同样流淌着海水的咸涩……为何还要抗拒同胞的怀抱？",
+            "潮水终将温柔地淹没万物……你也终会归于我们的歌谣。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4116_blkkgt__172_svrash",
+      "a": "4116_blkkgt",
+      "b": "172_svrash",
+      "category": "cross_alignment",
+      "tone": "lord_and_knight",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Enciodes, chuyện giấy tờ mưu lược anh tự lo đi. Tôi chỉ phụ trách dọn sạch kẻ cản đường.",
+            "Gió tuyết Kjerag dễ chịu hơn Kazimierz nhiều. Hôm nay có kẻ nào cần tôi ra tay không?"
+          ],
+          "b": [
+            "Có thanh kiếm của cô đứng cạnh, mọi ván cờ của Karlan đều nắm chắc phần thắng.",
+            "Hôm nay chưa cần rút đao đâu, Degenbrecher. Hãy cứ tận hưởng sự yên tĩnh hiếm hoi này."
+          ]
+        },
+        "en": {
+          "a": [
+            "Enciodes, leave the politics to yourself. My job starts when blades are drawn.",
+            "Kjerag's cold air beats Kazimierz's arenas. Any trouble needing my sword today?"
+          ],
+          "b": [
+            "With the Black Knight at my flank, every move on Karlan's board is secure.",
+            "No blood needs spilling today, Degenbrecher. Enjoy this rare moment of peace."
+          ]
+        },
+        "zh": {
+          "a": [
+            "恩希欧迪斯，权谋和公文你自己处理，我只负责摆平挡路的人。",
+            "谢拉格的风雪比卡西米尔的竞技场顺眼多了。今天有谁需要我出手？"
+          ],
+          "b": [
+            "有你这柄利剑坐镇身侧，喀兰贸易的每一步棋都稳操胜券。",
+            "今日无需动武，锏。难得清闲片刻，不妨放松些吧。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "102_texas__140_whitew",
+      "a": "102_texas",
+      "b": "140_whitew",
+      "category": "rivals_tension",
+      "tone": "obsessive_provocation",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Tránh xa tôi ra, Lappland. Tôi đang trong ca giao hàng, không rảnh đấu kiếm với cô.",
+            "Quá khứ ở Siracusa khép lại rồi. Đừng đi theo làm phiền sự yên tĩnh của tôi nữa."
+          ],
+          "b": [
+            "Hahaha, đừng lạnh nhạt thế chứ Texas! Mùi máu sói năm xưa vẫn còn vương trên kiếm cô kìa~",
+            "Cứ giả vờ ngoan hiền đi, sớm muộn gì tôi cũng lôi bản chất thật của cô ra ánh sáng thôi!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Back off, Lappland. I'm on delivery duty and have zero interest in your games.",
+            "Siracusa's past is dead to me. Stop trailing around and ruining my quiet break."
+          ],
+          "b": [
+            "Hahaha, so cold, Texas! Yet I can still smell the old wolf beneath that calm act~",
+            "Keep playing tame courier—one day soon, I'll make you bare your fangs again!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "离我远点，拉普兰德。我正在送货当班，没空陪你拔剑发疯。",
+            "叙拉古的过去已经结束了，别再跟过来打扰我的清静。"
+          ],
+          "b": [
+            "哈哈哈，别这么冷淡嘛德克萨斯！你剑上的狼群气息可藏不住哦~",
+            "尽管继续装乖吧，总有一天我会逼你重新亮出当年的獠牙！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "003_kalts__113_cqbw",
+      "a": "003_kalts",
+      "b": "113_cqbw",
+      "category": "rivals_tension",
+      "tone": "hostile_snark",
+      "ending": "TurnAndPart",
+      "a_particle": "anger_mark",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Bỏ tay khỏi công tắc kích nổ đi, W. Mon3tr thừa sức khóa chặt cô trước khi kíp nổ bật.",
+            "Nếu cô còn muốn giữ thỏa thuận với Rhodes Island, hãy cất ngay nụ cười khiêu khích đó."
+          ],
+          "b": [
+            "Ái chà, ánh mắt dữ quá đấy Kal'tsit~ Tôi chỉ đang phủi bụi công tắc điều khiển bom thôi!",
+            "Đừng tưởng chuyện ở Babel đã xong xuôi. Tôi vẫn đang canh chừng bà từng bước đấy nhé."
+          ]
+        },
+        "en": {
+          "a": [
+            "Take your thumb off that detonator, W. Mon3tr moves faster than your fuse.",
+            "If you value our agreement at Rhodes Island, drop that mocking grin at once."
+          ],
+          "b": [
+            "Ooh, scary glare, Dame Kal'tsit~ I'm just dusting off my favorite bomb switch!",
+            "Don't think Babel's debts are settled. I'm still watching every move you make."
+          ]
+        },
+        "zh": {
+          "a": [
+            "把手指从起爆器上移开，W。Mon3tr的速度比你的引信更快。",
+            "若你还记得与罗德岛的契约，就收起那副挑衅的笑容。"
+          ],
+          "b": [
+            "哎呀，眼神真吓人呢凯尔希~我只是顺手擦擦手里的遥控器嘛！",
+            "别以为巴别塔的旧账翻篇了，你的每一步我可都盯着呢。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "113_cqbw__4087_ines",
+      "a": "113_cqbw",
+      "b": "4087_ines",
+      "category": "rivals_tension",
+      "tone": "babel_frenemies",
+      "ending": "TurnAndPart",
+      "a_particle": "sparkle",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Ồ, cái bóng sống dai nhất Kazdel đây mà~ Hôm nay không giả chết trốn việc nữa hả Ines?",
+            "Đừng nhìn tôi cau có thế chứ, muốn tôi tặng một quả khoai tây nổ làm quà tái ngộ không?"
+          ],
+          "b": [
+            "Im miệng đi W. Đầu óc cô ngoài thuốc nổ ra thì vẫn chẳng thêm được chút nếp nhăn nào.",
+            "Lo giữ cái mạng điên khùng của cô đi, đừng kéo tôi và Hoederer vào mớ rắc rối mới."
+          ]
+        },
+        "en": {
+          "a": [
+            "Look who crept out of the dark~ Done playing dead for a while, dear Ines?",
+            "Why the sour face? Want a nice explosive potato as a reunion present?"
+          ],
+          "b": [
+            "Shut your trap, W. Your skull is still packed with gunpowder instead of brains.",
+            "Just keep your crazy head intact and stop dragging Hoederer into your messes."
+          ]
+        },
+        "zh": {
+          "a": [
+            "哟，这不是命最硬的影子吗~今天不继续装死躲清闲啦，伊内丝？",
+            "别板着张臭脸嘛，要不要收一颗炸弹土豆当重逢贺礼？"
+          ],
+          "b": [
+            "闭嘴吧，W。你的脑子里除了炸药之外果然还是空无一物。",
+            "管好你自己那颗疯脑袋，别又把我和赫德雷拖进新麻烦里。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4088_hodrer__4087_ines",
+      "a": "4088_hodrer",
+      "b": "4087_ines",
+      "category": "rivals_tension",
+      "tone": "veteran_trust",
+      "ending": "SitTogether",
+      "a_particle": "ellipsis",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Ines, khu vực quanh đây an toàn rồi. Cô không cần căng mình cảnh giới suốt thế đâu.",
+            "Tôi vừa pha chút trà nóng và mang sổ ghi chép theo. Ngồi nghỉ chân vài phút đi."
+          ],
+          "b": [
+            "Cái bóng của anh đang tố cáo anh mệt rồi kìa, Hoederer. Lo giữ sức cho bản thân đi.",
+            "Hừ, hiếm khi thấy anh thảnh thơi không lẩm bẩm sách vở. Được rồi, tôi ngồi cạnh canh cho."
+          ]
+        },
+        "en": {
+          "a": [
+            "Ines, the perimeter shadows are clear. You don't need to stay on edge all day.",
+            "Take five minutes off your feet. We've survived far worse battlefields together."
+          ],
+          "b": [
+            "Your shadow gives away how tired you are, Hoederer. Rest your good eye first.",
+            "Hmph, rare to see you relax without a book. Fine, I'll sit and keep watch."
+          ]
+        },
+        "zh": {
+          "a": [
+            "伊内丝，周围的阴影很安全，不用一直紧绷着神经警戒。",
+            "难得没有战火催促，坐下来歇会儿脚吧，老搭档。"
+          ],
+          "b": [
+            "你的影子可瞒不过我，赫德雷。先心疼一下你仅剩的那只眼睛吧。",
+            "哼，难得见你不抱着书发呆。行吧，我坐旁边替你盯着周围。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4132_ascln__4087_ines",
+      "a": "4132_ascln",
+      "b": "4087_ines",
+      "category": "rivals_tension",
+      "tone": "shadow_tension",
+      "ending": "SilentNod",
+      "a_particle": "dark_sigil",
+      "b_particle": "exclaim",
+      "lines": {
+        "vi": {
+          "a": [
+            "Ines. Thuật ẩn bóng của cô khá đấy, nhưng đừng bước qua ranh giới mật của S.W.E.E.P.",
+            "Chừng nào nhóm lính đánh thuê các cô còn giữ lời hứa, lưỡi dao này sẽ nằm yên."
+          ],
+          "b": [
+            "Sát khí của chỉ huy Ascalon vẫn lạnh buốt sống lưng y như hồi ở Babel vậy...",
+            "Yên tâm đi, tôi chỉ đi ngang qua thôi, chẳng dại gì chọc vào đội thanh trừng của cô."
+          ]
+        },
+        "en": {
+          "a": [
+            "Ines. Your shadow arts are sharp, yet stay clear of S.W.E.E.P.'s restricted zones.",
+            "So long as your mercenary trio honors its pact, my blade stays silent."
+          ],
+          "b": [
+            "Commander Ascalon's killing intent still chills my spine, just like in Babel...",
+            "Relax, I'm only passing through—no scout sane enough picks a fight with you."
+          ]
+        },
+        "zh": {
+          "a": [
+            "伊内丝，你的影术很敏锐，但别越过S.W.E.E.P.划定的禁区。",
+            "只要你们几个佣兵恪守约定，我的袖刃自然会保持沉默。"
+          ],
+          "b": [
+            "阿斯卡纶长官身上的杀气，还是和巴别塔时期一样让人脊背发凉……",
+            "放心，我只是路过侦察而已，可没兴趣招惹你的清扫部门。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "213_mostma__300_phenxi",
+      "a": "213_mostma",
+      "b": "300_phenxi",
+      "category": "rivals_tension",
+      "tone": "long_overdue_talk",
+      "ending": "TurnAndPart",
+      "a_particle": "music_note",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Chào Fia~ Lâu ngày gặp lại, trông cậu vẫn tràn đầy năng lượng như phượng hoàng lửa vậy.",
+            "Đừng nhíu mày dữ thế, tớ có mua bánh ngọt đặc sản từ chuyến giao thư vừa rồi cho cậu nè."
+          ],
+          "b": [
+            "Mostima!! Biến mất tăm suốt mấy tháng trời rồi giờ đứng đó cười tỉnh bơ thế hả?!",
+            "Đừng hòng lấp liếm bằng đồ ngọt! Đứng lại báo cáo rõ ràng chuyện ở Kazdel ngay cho tôi!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Hey there, Fia~ Long time no see, yet you're blazing brighter than ever.",
+            "Ease that frown—I brought back your favorite pastries from my latest route."
+          ],
+          "b": [
+            "Mostima!! You vanish for months without a word and greet me with a breezy smile?!",
+            "Pastries won't buy your way out! Stand right there and explain yourself!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "嗨，菲亚~好久不见，你还是像烈火一样精神十足呢。",
+            "别皱着眉头嘛，我这次送信顺路带了你爱吃的点心哦。"
+          ],
+          "b": [
+            "莫斯提马！！一声不吭失踪了好几个月，现在就想笑着蒙混过关？！",
+            "少拿点心堵我的嘴！给我站住，把欠下的报告一五一十交代清楚！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "202_demkni__108_silent",
+      "a": "202_demkni",
+      "b": "108_silent",
+      "category": "rivals_tension",
+      "tone": "strained_coparents",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Olivia... Dạo này các chỉ số kiểm tra sức khỏe và tinh thần của Ifrit vẫn ổn định chứ?",
+            "Tôi không định làm phiền cô, chỉ muốn gửi lại cuốn sách tham khảo mới cho con bé."
+          ],
+          "b": [
+            "Saria, chuyện điều trị và bài vở của Ifrit ở Rhodes Island đã có tôi lo liệu chu toàn.",
+            "Giữa chúng ta vẫn còn nhiều điều chưa nói hết... Nhưng cuốn sách này tôi sẽ chuyển giúp."
+          ]
+        },
+        "en": {
+          "a": [
+            "Olivia... Have Ifrit's medical checkups and Originium readings stayed stable?",
+            "I won't intrude on your work; I only brought a new study workbook for her."
+          ],
+          "b": [
+            "Saria, Ifrit's treatment and lessons at Rhodes Island are well under my care.",
+            "Much remains unresolved between us... though I'll pass that workbook to her."
+          ]
+        },
+        "zh": {
+          "a": [
+            "奥利维亚……伊芙利特最近的体检指标和情绪还算稳定吗？",
+            "我无意打扰你的研究，只是顺路给那孩子带了一本新教材。"
+          ],
+          "b": [
+            "塞雷娅，伊芙利特在罗德岛的治疗和功课我自然会照顾妥当。",
+            "我们之间还有太多旧账未清……不过这本教材我会替你转交的。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "108_silent__134_ifrit",
+      "a": "108_silent",
+      "b": "134_ifrit",
+      "category": "rivals_tension",
+      "tone": "protective_guardian",
+      "ending": "SitTogether",
+      "a_particle": "exclaim",
+      "b_particle": "sweat_drop",
+      "lines": {
+        "vi": {
+          "a": [
+            "Ifrit! Hạ bình phun lửa xuống ngay và đưa vở bài tập toán hôm nay đây tôi kiểm tra.",
+            "Không được chạy lung tung trên màn hình nữa, ngồi ngoan xuống cạnh tôi nghỉ ngơi một lát!"
+          ],
+          "b": [
+            "Á, Silence! H-hôm nay em chưa đốt cháy góc nào đâu, thật đấy, đừng mắng em mà!",
+            "Ư... Bài tập toán khó muốn bốc khói cả đầu luôn, nhưng em ngồi yên ngay đây rồi nè!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Ifrit! Put away that flamethrower at once and hand over your math homework.",
+            "Stop dashing across the screen—sit right here beside me and catch your breath."
+          ],
+          "b": [
+            "Ack, Silence! I swear I didn't scorch a single thing today, don't scold me!",
+            "Ugh... Math makes my brain smoke, fine—I'm sitting still just like I promised!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "伊芙利特！先把喷火器收好，把今天的算术作业拿出来给我检查。",
+            "不许在屏幕上乱跑了，乖乖坐到我身边休息一会儿。"
+          ],
+          "b": [
+            "哇啊，是赫默！我、我今天真的什么都没烧坏，别没收我的武器嘛！",
+            "唔……算术题看得我脑袋都要冒烟了，不过我有乖乖坐好哦！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "202_demkni__134_ifrit",
+      "a": "202_demkni",
+      "b": "134_ifrit",
+      "category": "rivals_tension",
+      "tone": "awkward_care",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Ifrit, dạo này con bé cao lên rồi đấy. Nhớ giữ bình tĩnh để làm chủ ngọn lửa của mình.",
+            "Nếu gặp bài tập hay thuật thức nào khó hiểu, cứ bình tĩnh hỏi lại, đừng vội nổi cáu."
+          ],
+          "b": [
+            "Hừ! Đừng có lên mặt dạy dỗ em, Saria! Bây giờ em đã biết tự kìm ngọn lửa giỏi lắm rồi nhé!",
+            "N-nhưng mà... nếu một ngày nào đó em mạnh hơn, cô phải đấu tay đôi đàng hoàng với em đấy!"
+          ]
+        },
+        "en": {
+          "a": [
+            "You've grown taller, Ifrit. Keep your breathing steady and master your flames.",
+            "Strength requires patience. Don't let a quick temper rule over your judgment."
+          ],
+          "b": [
+            "Hmph! Stop lecturing me, Saria—I've learned to control my fire all on my own!",
+            "S-still... once I get even stronger, you better accept a real match with me!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "伊芙利特，长高了不少。记住稳住呼吸，学会真正驾驭你的火焰。",
+            "遇到难解的问题别急着发脾气，真正的力量需要沉稳的心性。"
+          ],
+          "b": [
+            "哼！少摆出大人的架子说教啦塞雷娅，我现在已经能控制好火焰了！",
+            "不、不过……等我变得更强以后，你可得堂堂正正跟我比试一场！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "144_red__145_prove",
+      "a": "144_red",
+      "b": "145_prove",
+      "category": "rivals_tension",
+      "tone": "fluffy_tail_obsessed",
+      "ending": "FlinchRetreat",
+      "a_particle": "sparkle",
+      "b_particle": "sweat_drop",
+      "lines": {
+        "vi": {
+          "a": [
+            "Mùi hương quen lắm... Chiếc đuôi xù khổng lồ của Provence trông mềm và ấm áp quá...",
+            "Đừng chạy mà... Red hứa không rút dao đâu, chỉ xin sờ lớp lông bông ấy một chút thôi..."
+          ],
+          "b": [
+            "Á á, là Red kìa! Khoan đã, đừng nhìn chằm chằm vào đuôi chị bằng ánh mắt săn mồi thế chứ!",
+            "Chị vừa mới chải lông xong đó! Th-tha cho cái đuôi của chị hôm nay đi nha Red ơi!"
+          ]
+        },
+        "en": {
+          "a": [
+            "That warm scent... Provence's giant fluffy tail looks softer than ever today...",
+            "Wait, don't run... Red stowed her knives, Red just wants one little fluff..."
+          ],
+          "b": [
+            "Eek, it's Red! Stop staring at my tail with those laser-focused hunter eyes!",
+            "I just brushed my fur this morning—p-please spare my tail for today, Red!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "好熟悉的蓬松气味……普罗旺斯的大尾巴，看起来还是那么软乎乎……",
+            "别跑呀……红已经把刀收起来了，只想轻轻摸一下绒毛而已……"
+          ],
+          "b": [
+            "呀啊，是红！等一下，别用那种锁定猎物的眼神盯着我的尾巴看啦！",
+            "我早上才刚梳顺的毛！今、今天就先放过我的尾巴吧，红！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "144_red__4198_christ",
+      "a": "144_red",
+      "b": "4198_christ",
+      "category": "rivals_tension",
+      "tone": "wants_to_pet_cat",
+      "ending": "FlinchRetreat",
+      "a_particle": "heart",
+      "b_particle": "exclaim",
+      "lines": {
+        "vi": {
+          "a": [
+            "Mèo đen có tận hai chiếc đuôi mềm... Ngoan nào, cho Red chạm nhẹ vào lưng một cái nhé...",
+            "Red đã giấu mùi sát khí đi rồi mà... Sao mèo con vẫn xù lông lùi xa thế..."
+          ],
+          "b": [
+            "*Meo~! Dựng nhẹ lông lưng trước hơi thở loài sói, khẽ vẫy đuôi lùi lại một bước.*",
+            "*Khè nhẹ... Nheo đôi mắt vàng cảnh giác rồi nhảy phắt sang bệ cửa phía xa.*"
+          ]
+        },
+        "en": {
+          "a": [
+            "A black kitty with two fluffy tails... Good cat, let Red give you one soft pat...",
+            "Red tried so hard to hide her scent... Why is the kitty still backing away..."
+          ],
+          "b": [
+            "*Meow~! Sensing a wolf hunter's aura, she flicks both tails and steps back.*",
+            "*Mrrp... Narrows her golden eyes warily and hops onto a safer perch away.*"
+          ]
+        },
+        "zh": {
+          "a": [
+            "长着两条软尾巴的黑猫……乖，让红轻轻摸一下背上的毛好不好……",
+            "红明明已经把气息藏好了……为什么小猫还是要炸毛退开呢……"
+          ],
+          "b": [
+            "*喵呜~！敏锐察觉到猎狼人的气息，轻甩双尾向后退开一步。*",
+            "*哈嘶……警惕地眯起金色猫瞳，轻巧一跃跳到了远处的窗沿上。*"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "293_thorns__401_elysm",
+      "a": "293_thorns",
+      "b": "401_elysm",
+      "category": "rivals_tension",
+      "tone": "deadpan_vs_loud",
+      "ending": "SitTogether",
+      "a_particle": "ellipsis",
+      "b_particle": "exclaim",
+      "lines": {
+        "vi": {
+          "a": [
+            "Elysium, giọng cậu ồn quá mức cần thiết rồi đấy. Đứng yên kẻo làm đổ lọ thuốc thử.",
+            "Rảnh mồm thế thì ngồi xuống giữ hộ ống nghiệm này đi. Yên tâm, tỷ lệ phát nổ dưới ba phần."
+          ],
+          "b": [
+            "Này nhé Thorns! Người ta có lòng qua hỏi thăm mà cậu chào đón lạnh lùng thế hả?!",
+            "Khoan, ba phần mười hay ba phần trăm?! Đừng lôi vị đội trưởng này ra làm chuột bạch!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Elysium, your voice is way too loud. Step back before you spill my reagent.",
+            "If you have energy to chatter, hold this flask. Explosion risk is fairly low."
+          ],
+          "b": [
+            "Hey now, Thorns! Is that any way to greet a handsome captain checking on you?!",
+            "Wait—how low is 'fairly low'?! Stop using me as your alchemy guinea pig!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "极境，你的嗓门太吵了。站稳一点，别碰翻我刚配好的试剂。",
+            "既然精力这么旺盛，坐下来帮我拿稳烧瓶，爆炸概率不算太高。"
+          ],
+          "b": [
+            "喂喂棘刺！帅气的队长好心过来打招呼，你就这种冷淡态度？！",
+            "等等，什么叫不算太高？！别每次都拿我当你的炼金试验品啊！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "279_excu__245_cello",
+      "a": "279_excu",
+      "b": "245_cello",
+      "category": "rivals_tension",
+      "tone": "order_vs_chaos",
+      "ending": "TurnAndPart",
+      "a_particle": "exclaim",
+      "b_particle": "music_note",
+      "lines": {
+        "vi": {
+          "a": [
+            "Arturia, hạ vĩ cầm xuống ngay. Quy chế giám sát nghiêm cấm chị tự ý tấu nhạc tại đây.",
+            "Thuật thức kích động cảm xúc của chị hoàn toàn vô tác dụng với cấu trúc tư duy của tôi."
+          ],
+          "b": [
+            "Federico thân mến, cậu lúc nào cũng cứng nhắc như những điều khoản trên giấy vậy~",
+            "Một ngày nào đó, chị nhất định sẽ lắng nghe được giai điệu thật sự ẩn sâu trong tim cậu."
+          ]
+        },
+        "en": {
+          "a": [
+            "Arturia, lower your cello bow. Unauthorized performances violate your parole.",
+            "Your emotional Originium Arts remain completely ineffective against my mind."
+          ],
+          "b": [
+            "Dearest Federico, must you always speak like a walking Notarial rulebook~?",
+            "Someday, little cousin, my strings will coax out the true melody in your heart."
+          ]
+        },
+        "zh": {
+          "a": [
+            "阿尔图罗，把琴弓放下。监管条例禁止你在此处擅自演奏。",
+            "你那诱导情绪的源石技艺，对我的思维构造起不到任何作用。"
+          ],
+          "b": [
+            "亲爱的费德里科，你还是像公证所的条文一样一板一眼呢~",
+            "总有一天，姐姐会亲耳听见藏在你心底最真实的旋律。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "003_kalts__4027_heyak",
+      "a": "003_kalts",
+      "b": "4027_heyak",
+      "category": "rivals_tension",
+      "tone": "wary_intel_probe",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Ho'olheyak, kho lưu trữ mật của Rhodes Island không phải nơi để cô tự ý đào bới đâu.",
+            "Ký ức truyền đời của Kukulkan là con dao hai lưỡi. Hãy biết điểm dừng của mình đi."
+          ],
+          "b": [
+            "Bác sĩ Kal'tsit cảnh giác quá rồi~ Tôi chỉ tò mò những bí mật bà cất giấu bấy lâu thôi.",
+            "Với tuổi thọ ngắn ngủi của Kukulkan, chân tướng lịch sử hấp dẫn hơn sự an toàn nhiều."
+          ]
+        },
+        "en": {
+          "a": [
+            "Ho'olheyak, Rhodes Island's classified archives are not your hunting ground.",
+            "Inherited Kukulkan memory is a double-edged blade. Know where your limit lies."
+          ],
+          "b": [
+            "Ever so guarded, Dr. Kal'tsit~ I merely admire the secrets you hoard for ages.",
+            "For a short-lived Kukulkan like me, buried truth is far sweeter than safety."
+          ]
+        },
+        "zh": {
+          "a": [
+            "霍尔海雅，罗德岛的机密档案库不是供你随意搜猎过去的游乐场。",
+            "羽蛇传承的记忆是一把双刃剑，你该清楚越界的代价。"
+          ],
+          "b": [
+            "凯尔希医生真是戒心十足呢~我只是对你独占千年的秘密感兴趣罢了。",
+            "对寿命短暂的羽蛇而言，历史的真相可比安稳度日诱人得多。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1506_patrt__1505_frstar",
+      "a": "1506_patrt",
+      "b": "1505_frstar",
+      "category": "boss_bonds",
+      "tone": "parent_child_warmth",
+      "ending": "SitTogether",
+      "a_particle": "ellipsis",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Yelena... tay con lạnh quá. Lại ngồi gần bên cha một chút.",
+            "Con gái... đừng ép mình đốt cháy sinh mạng thêm nữa, cha xót lắm."
+          ],
+          "b": [
+            "Có bóng lưng cha chắn gió tuyết rồi, con không thấy lạnh đâu.",
+            "Con vẫn ổn mà, cha. Hôm nay hai cha con mình ngồi nghỉ chút nhé."
+          ]
+        },
+        "en": {
+          "a": [
+            "Yelena... your hands are freezing. Come sit closer to me, daughter.",
+            "My child... stop burning your life away with Arts. Stay and rest."
+          ],
+          "b": [
+            "With you shielding me from the blizzard, Father, I feel no cold.",
+            "I am holding up fine, Father. Rest your shield beside me awhile."
+          ]
+        },
+        "zh": {
+          "a": [
+            "叶莲娜……你的手太凉了。到父亲身边坐一会儿吧。",
+            "女儿啊……别再透支生命催动法术了，听父亲的话。"
+          ],
+          "b": [
+            "有父亲替我挡着风雪，我一点也不觉得冷。",
+            "我没事的，父亲。今天您也放下重盾陪我歇一歇吧。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1506_patrt__1503_talula",
+      "a": "1506_patrt",
+      "b": "1503_talula",
+      "category": "boss_bonds",
+      "tone": "conflicted_loyalty",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Talulah... ánh mắt ngươi đã khác xưa. Ta vẫn luôn theo dõi ngươi.",
+            "Đừng phản bội người Nhiễm bệnh, Talulah. Ngọn giáo này chưa gỉ đâu."
+          ],
+          "b": [
+            "Ngài Buldrokkas'tee... con đường của Reunion không còn lối lùi đâu.",
+            "Ngọn lửa này do chính tôi gánh vác, không phiền ngài phải chất vấn."
+          ]
+        },
+        "en": {
+          "a": [
+            "Talulah... your gaze has changed. Know that I am watching you.",
+            "Do not betray the Infected, Talulah. My halberd has not dulled."
+          ],
+          "b": [
+            "Buldrokkas'tee... Reunion's march no longer permits turning back.",
+            "I carry these flames alone; save your doubts for the battlefield."
+          ]
+        },
+        "zh": {
+          "a": [
+            "塔露拉……你的眼神变了。记住，我一直在盯着你。",
+            "不要背叛感染者，塔露拉。我手中的长戟还未生锈。"
+          ],
+          "b": [
+            "博卓卡斯替先生……整合运动的前路早已没有回头可言。",
+            "这团烈火由我一人背负，不必劳您一再质问。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1506_patrt__1515_bsnake",
+      "a": "1506_patrt",
+      "b": "1515_bsnake",
+      "category": "boss_bonds",
+      "tone": "bitter_hatred",
+      "ending": "TurnAndPart",
+      "a_particle": "anger_mark",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Kaschey... con rắn độc già nua. Cút khỏi mảnh đất này ngay!",
+            "Từng lời ngươi thốt ra đều tanh mùi máu của Ursus, Kaschey!"
+          ],
+          "b": [
+            "Ồ, chiến binh Wendigo cuối cùng vẫn cố bấu víu chút danh dự sao?",
+            "Cơn thịnh nộ của ngươi cũng chẳng đổi được vận mệnh đế quốc đâu."
+          ]
+        },
+        "en": {
+          "a": [
+            "Kaschey... wretched immortal serpent. Begone from my sight!",
+            "Every word from your tongue reeks of Ursus's spilled blood!"
+          ],
+          "b": [
+            "Oh, does the last Wendigo general still cling to hollow honor?",
+            "Your righteous fury cannot rewrite the empire's nature, old friend."
+          ]
+        },
+        "zh": {
+          "a": [
+            "科西切……阴魂不散的毒蛇，立刻从我眼前滚开！",
+            "你吐出的每一个字，都浸透了乌萨斯肮脏的血腥味！"
+          ],
+          "b": [
+            "哦，最后的温迪戈老将，还在固守那点可悲的荣誉吗？",
+            "你再怎么怒火中烧，也扭转不了这片帝国的宿命啊。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1505_frstar__1503_talula",
+      "a": "1505_frstar",
+      "b": "1503_talula",
+      "category": "boss_bonds",
+      "tone": "quiet_sorrow",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Talulah... người chị bên đống lửa trại đồng tuyết đâu mất rồi?",
+            "Tuyết vẫn rơi như ngày cũ, chỉ có ngọn lửa của chị là lạnh lẽo đi."
+          ],
+          "b": [
+            "Yelena... đồng tuyết năm ấy đã lùi quá xa sau lưng chúng ta rồi.",
+            "Đừng nhìn chị bằng ánh mắt đó, Yelena. Chúng ta chẳng thể quay lại."
+          ]
+        },
+        "en": {
+          "a": [
+            "Talulah... where did the sister by our tundra campfire go?",
+            "The snow still falls the same, yet your flames feel so cold now."
+          ],
+          "b": [
+            "Yelena... those tundra nights lie far too deep in our past now.",
+            "Don't look at me like that, Yelena. Neither of us can turn back."
+          ]
+        },
+        "zh": {
+          "a": [
+            "塔露拉……当年冻原篝火旁的那位姐姐，究竟去哪儿了？",
+            "雪还是像从前那样落下，可你的火焰却让人觉得好冷。"
+          ],
+          "b": [
+            "叶莲娜……那片冻原的夜晚，已经离我们太远太远了。",
+            "别用那种眼神看我，叶莲娜。我们都已经回不去了。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1505_frstar__1507_mephi",
+      "a": "1505_frstar",
+      "b": "1507_mephi",
+      "category": "boss_bonds",
+      "tone": "cold_warning",
+      "ending": "FlinchRetreat",
+      "a_particle": "anger_mark",
+      "b_particle": "sweat_drop",
+      "lines": {
+        "vi": {
+          "a": [
+            "Mephisto, giữ bầy rối của ngươi tránh xa Đội Tuyết Quái của ta.",
+            "Bước thêm nửa bước nữa, ta sẽ đóng băng cả ngươi lẫn đám bột độc."
+          ],
+          "b": [
+            "Ấy kìa chị FrostNova, tôi chỉ tình cờ đi ngang chào hỏi thôi mà!",
+            "Lạnh thấu xương thật... được rồi, tôi lùi ngay, đừng căng thẳng thế."
+          ]
+        },
+        "en": {
+          "a": [
+            "Mephisto, keep your twisted Herd far away from my Yeti Squadron.",
+            "One step closer and I freeze you solid alongside your toxic dust."
+          ],
+          "b": [
+            "Easy there, FrostNova! I was merely passing through to say hello!",
+            "Brr, so hostile... fine, I'm backing off right now, don't freeze me."
+          ]
+        },
+        "zh": {
+          "a": [
+            "梅菲斯特，管好你的牧群，离我的雪怪小队远一点。",
+            "再敢靠近半步，我就把你和那些毒粉一起冻成冰雕。"
+          ],
+          "b": [
+            "别这么凶嘛，霜星姐姐，我只是顺路过来打个招呼而已！",
+            "真是冷得刺骨……好好好，我这就退后，别生气嘛。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1507_mephi__1508_faust",
+      "a": "1507_mephi",
+      "b": "1508_faust",
+      "category": "boss_bonds",
+      "tone": "inseparable_bond",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Sasha, chỉ cần cậu còn đứng cạnh tớ, tớ chẳng sợ bất cứ điều gì.",
+            "Cậu hứa rồi đấy Faust, hai đứa mình nhất định phải sống sót cùng nhau."
+          ],
+          "b": [
+            "Ừ, tớ vẫn luôn ở ngay sau lưng cậu mà, Eno. Bình tĩnh lại đi.",
+            "Nỏ của tớ đã lên dây rồi. Tớ sẽ không để cậu phải lẻ loi đâu."
+          ]
+        },
+        "en": {
+          "a": [
+            "Sasha, as long as you're right beside me, I'm afraid of nothing.",
+            "You promised me, Faust—the two of us survive together to the end."
+          ],
+          "b": [
+            "Yeah, I'm right behind you as always, Eno. Take a slow breath.",
+            "My crossbow is drawn and ready. I won't ever leave you behind."
+          ]
+        },
+        "zh": {
+          "a": [
+            "萨沙，只要你还站在我身边，我就什么都不会害怕。",
+            "你答应过我的，浮士德——我们两个一定要一起活下去。"
+          ],
+          "b": [
+            "嗯，我一直都在你身后呢，伊诺。先把心静下来吧。",
+            "我的弩已经上好弦了。无论去哪儿，我都不会丢下你。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1503_talula__1515_bsnake",
+      "a": "1503_talula",
+      "b": "1515_bsnake",
+      "category": "boss_bonds",
+      "tone": "cursed_vessel",
+      "ending": "TurnAndPart",
+      "a_particle": "anger_mark",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Im đi, Kaschey! Ý chí này là của ta, ngươi đừng hòng nuốt chửng!",
+            "Dù phải tự thiêu rụi mình, ta cũng sẽ chôn vùi lời nguyền của ngươi!"
+          ],
+          "b": [
+            "Cứ giãy giụa nữa đi Talulah, cơn phẫn nộ của ngươi chính là ta.",
+            "Lời nguyền chảy trong máu ngươi rồi... sớm muộn đôi ta cũng là một."
+          ]
+        },
+        "en": {
+          "a": [
+            "Silence, Kaschey! My will is mine alone—you will never devour it!",
+            "Even if I burn to ash, I shall bury your curse along with me!"
+          ],
+          "b": [
+            "Struggle all you please, Talulah; your very despair feeds my voice.",
+            "My curse runs through your veins... soon enough, we are one."
+          ]
+        },
+        "zh": {
+          "a": [
+            "闭嘴，科西切！这份意志属于我自己，你休想吞噬它！",
+            "就算燃尽这副身躯，我也一定会把你的诅咒彻底埋葬！"
+          ],
+          "b": [
+            "尽管挣扎吧，塔露拉，你每一次愤怒与绝望都是我的养分。",
+            "诅咒早已融进你的血脉……迟早有一天，不分彼此。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1502_crowns__1500_skulsr",
+      "a": "1502_crowns",
+      "b": "1500_skulsr",
+      "category": "boss_bonds",
+      "tone": "reunion_comrades",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "exclaim",
+      "lines": {
+        "vi": {
+          "a": [
+            "Đừng nóng vội lao lên trước, Skullshatterer. Giữ sức cho cả đội đi.",
+            "Lối rút lui tôi đã dọn sạch rồi. Lo đưa những người đi sau ra nhé."
+          ],
+          "b": [
+            "Tôi nhớ rồi, Lyudmila. Tôi sẽ không để thêm đồng đội nào ngã xuống.",
+            "Cảm ơn cô đã mở đường, Crownslayer. Cùng đưa mọi người thoát thôi."
+          ]
+        },
+        "en": {
+          "a": [
+            "Don't charge ahead recklessly, Skullshatterer. Pace your squad.",
+            "I cleared the extraction route. Focus on shielding the rear."
+          ],
+          "b": [
+            "Understood, Lyudmila. I won't let another comrade fall today.",
+            "Thanks for scouting ahead, Crownslayer. Let's get everyone out."
+          ]
+        },
+        "zh": {
+          "a": [
+            "别一个人莽撞往前冲，碎骨。留着体力照顾好队伍。",
+            "撤离路线我已经清理干净了，专心掩护后方的同伴吧。"
+          ],
+          "b": [
+            "我明白，柳德米拉。我绝不会再让身边的同伴倒下了。",
+            "多亏你提前探路，弑君者。一起带大家平安撤出去吧。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1502_crowns__1505_frstar",
+      "a": "1502_crowns",
+      "b": "1505_frstar",
+      "category": "boss_bonds",
+      "tone": "muted_respect",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Giữa mớ hỗn độn này, chỉ còn Đội Tuyết Quái của cô là đáng tin cậy.",
+            "Hơi thở cô lại đóng băng rồi kìa, FrostNova. Đừng tự quá sức mãi."
+          ],
+          "b": [
+            "Cô cũng thế, Lyudmila. Hành động trong bóng tối nhớ giữ mạng mình.",
+            "Cảm ơn đã bận tâm, Crownslayer. Nếu gió đổi chiều, hãy rút đi sớm."
+          ]
+        },
+        "en": {
+          "a": [
+            "Amid Reunion's chaos, only your Yeti Squadron still keeps its honor.",
+            "Your breath is icing over again, FrostNova. Don't push too far."
+          ],
+          "b": [
+            "Same to you, Lyudmila. Stay alive out there in the shadows.",
+            "Thank you, Crownslayer. If the tide turns grim, leave early."
+          ]
+        },
+        "zh": {
+          "a": [
+            "在这片混乱里，也就只有你们雪怪小队还守着底线了。",
+            "你的呼吸又结冰了，霜星。别总是把所有事硬撑在身上。"
+          ],
+          "b": [
+            "你也是，柳德米拉。在暗处独自行事，千万保重性命。",
+            "多谢关心，弑君者。若是风向彻底变了，就早点离开吧。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1513_dekght__1513_dekght_2",
+      "a": "1513_dekght",
+      "b": "1513_dekght_2",
+      "category": "boss_bonds",
+      "tone": "twin_knights",
+      "ending": "SilentNod",
+      "a_particle": "dark_sigil",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Anh em ta chung một nhịp máu, búa của ta sẽ chắn cho cánh cung chú!",
+            "Đấu trường Kazimierz ồn ào thật... sẵn sàng nghênh chiến chưa đệ?"
+          ],
+          "b": [
+            "Dây cung đã kéo căng rồi huynh trưởng, không ai chạm nổi vào huynh!",
+            "Sinh tử có nhau! Chừng nào đôi ta còn đứng vững, chiến thắng còn đó."
+          ]
+        },
+        "en": {
+          "a": [
+            "Our blood beats as one, brother—my hammer shields your bowstring!",
+            "Kazimierz's arena roars loud... ready to take the field together?"
+          ],
+          "b": [
+            "My bow is drawn taut, brother—none shall breach your guard!",
+            "Through life and ruin alike, so long as we stand as two, we prevail."
+          ]
+        },
+        "zh": {
+          "a": [
+            "你我兄弟血脉同频，我这柄重锤自会为你的弓弦开路！",
+            "卡西米尔的赛场还真是喧嚣……准备好并肩迎敌了吗，兄弟？"
+          ],
+          "b": [
+            "弓弦早已拉满，兄长，绝不会让任何人近你的身！",
+            "生死同担！只要我们兄弟二人同在，就没有攻不破的阵线。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1276_telex__1528_manfri",
+      "a": "1276_telex",
+      "b": "1528_manfri",
+      "category": "boss_bonds",
+      "tone": "general_subordinate",
+      "ending": "SilentNod",
+      "a_particle": "dark_sigil",
+      "b_particle": "exclaim",
+      "lines": {
+        "vi": {
+          "a": [
+            "Manfred, hệ thống pháo phòng thủ thành phố đã hiệu chỉnh xong chưa?",
+            "Giữ kỷ luật thép cho quân đoàn. Thời khắc của Kazdel đang tới gần."
+          ],
+          "b": [
+            "Thưa Tướng quân Theresis, pháo đài và phi thuyền đều chờ lệnh ngài.",
+            "Tôi đã đích thân rà soát từng cánh quân, tuyệt đối không có sơ hở."
+          ]
+        },
+        "en": {
+          "a": [
+            "Manfred, are Londinium's defense cannons calibrated on schedule?",
+            "Maintain iron discipline across the ranks. Kazdel's hour nears."
+          ],
+          "b": [
+            "General Theresis, both batteries and airships await your command.",
+            "I inspected every garrison myself—there will be zero laxity."
+          ]
+        },
+        "zh": {
+          "a": [
+            "曼弗雷德，城防重炮的校准与部署都按计划完成了吗？",
+            "约束好军团的铁律。属于卡兹戴尔的时刻已经近在眼前。"
+          ],
+          "b": [
+            "特雷西斯将军，各处炮台与飞空艇均已就绪，随时听候调遣。",
+            "属下已亲自巡查过每一道防线，绝不会容许任何纰漏。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1276_telex__1547_blord",
+      "a": "1276_telex",
+      "b": "1547_blord",
+      "category": "boss_bonds",
+      "tone": "royal_court_tension",
+      "ending": "TurnAndPart",
+      "a_particle": "dark_sigil",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Duq'arael, kiềm chế cơn khát máu lại. Đừng làm lệch kế hoạch chung.",
+            "Vương đình hành động vì đại cục Sarkaz, không phải tiệc rượu của ngươi."
+          ],
+          "b": [
+            "Hừ, chớ dùng giọng chỉ huy đó với bậc thân vương huyết tộc, Theresis.",
+            "Ta chỉ nể giao ước Vương đình thôi. Huyết mạch cổ xưa có luật lệ riêng."
+          ]
+        },
+        "en": {
+          "a": [
+            "Duq'arael, curb your indulgence. Do not derail the Commission's plan.",
+            "The Royal Court marches for Kazdel's future, not your crimson feast."
+          ],
+          "b": [
+            "Hmph, spare me that commanding tone before the Sanguinarch, Theresis.",
+            "I honor our Court pact alone; pure Vampire blood answers to no sword."
+          ]
+        },
+        "zh": {
+          "a": [
+            "杜卡雷，收敛你的嗜血兴致，别搅乱军事委员会的部署。",
+            "王庭为卡兹戴尔的大局而战，不是供你享乐的血色盛宴。"
+          ],
+          "b": [
+            "哼，少用发号施令的口吻对血魔大君说话，特雷西斯。",
+            "本座只是给王庭盟约几分薄面，纯粹的血脉自有其傲慢。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1524_bldkgt__148_nearl",
+      "a": "1524_bldkgt",
+      "b": "148_nearl",
+      "category": "boss_bonds",
+      "tone": "knight_chivalry",
+      "ending": "SilentNod",
+      "a_particle": "exclaim",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Ánh sáng của cô không hề hoa mỹ giả tạo, Kỵ sĩ Ánh Sáng Margaret.",
+            "Được so kiếm cùng một kỵ sĩ chân chính như cô là niềm kiêu hãnh của ta."
+          ],
+          "b": [
+            "Ngài Dikaiopolis, ngọn giáo bảo vệ người Nhiễm bệnh luôn đáng kính.",
+            "Vinh quang kỵ sĩ không nằm ở tiền tài, mà ở lý tưởng ta cùng giữ vững."
+          ]
+        },
+        "en": {
+          "a": [
+            "Your radiance holds zero commercial falsehood, Radiant Knight Nearl.",
+            "Crossing blades with a true knight like you remains my greatest pride."
+          ],
+          "b": [
+            "Sir Dikaiopolis, your spear shielding the Infected commands respect.",
+            "Knighthood lives not in neon sponsors, rather in the oath we uphold."
+          ]
+        },
+        "zh": {
+          "a": [
+            "你的光芒里没有半分商业包装的虚伪，耀骑士玛嘉烈。",
+            "能与你这样真正的骑士堂堂正正交锋，是狄开俄波利斯的荣耀。"
+          ],
+          "b": [
+            "狄开俄波利斯阁下，您守护感染者同胞的锋芒同样令人敬重。",
+            "骑士的荣光从不在霓虹与奖杯上，而在我们各自坚守的誓言里。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1533_stmkgt__1019_siege2",
+      "a": "1533_stmkgt",
+      "b": "1019_siege2",
+      "category": "boss_bonds",
+      "tone": "victoria_legacy",
+      "ending": "SilentNod",
+      "a_particle": "tech_pulse",
+      "b_particle": "exclaim",
+      "lines": {
+        "vi": {
+          "a": [
+            "Lò hơi trong giáp vẫn rực lửa! Hãy cho ta thấy khí phách Victoria đi!",
+            "Hậu duệ Aslan, đôi vai ngươi đã đủ vững để gánh vác Londinium chưa?"
+          ],
+          "b": [
+            "Thời đại hơi nước cũ đã khép lại, thưa lão kỵ sĩ. Victoria sẽ đi tiếp.",
+            "Tôi không trốn tránh lịch sử. Thanh kiếm này sẽ mở lối cho dân chúng."
+          ]
+        },
+        "en": {
+          "a": [
+            "My boiler still roars hot! Show this old knight Victoria's resolve!",
+            "Heir of Aslan, are your shoulders ready to bear Londinium's weight?"
+          ],
+          "b": [
+            "The old steam era has passed, Sir Knight, yet Victoria marches on.",
+            "I will not flee our history. My sword stands for Londinium's people."
+          ]
+        },
+        "zh": {
+          "a": [
+            "炉芯的蒸汽仍在沸腾！让我看看维多利亚如今的气魄吧！",
+            "阿斯兰的后裔啊，你的双肩已经准备好扛起伦蒂尼姆了吗？"
+          ],
+          "b": [
+            "旧日的蒸汽时代已经落幕了，老骑士。维多利亚会继续向前。",
+            "我不会逃避历史的重担，这柄剑将守护这片土地上的人们。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1509_mousek__4080_lin",
+      "a": "1509_mousek",
+      "b": "4080_lin",
+      "category": "boss_bonds",
+      "tone": "lungmen_father_daughter",
+      "ending": "SitTogether",
+      "a_particle": "ellipsis",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Vũ Hà à, cha mới ngào mẻ kẹo hồ lô ngọt lắm, con nếm thử một xiên đi.",
+            "Con gái bận việc suốt ngày rồi, lại đây ngồi uống với cha chén trà ấm."
+          ],
+          "b": [
+            "Cha lại lén ăn đồ ngọt quá bữa rồi đấy, bác sĩ dặn kiêng đường cơ mà.",
+            "Thôi được, con ngồi nghỉ với cha một lát, nhưng chỉ pha trà nhạt thôi."
+          ]
+        },
+        "en": {
+          "a": [
+            "Yuhsia, I glazed fresh candied haws today—have a skewer, my girl.",
+            "Always frowning over Lungmen business... sit and share hot tea with Dad."
+          ],
+          "b": [
+            "Dad, you're sneaking sweets again after the doctor told you to cut back.",
+            "Fine, I'll sit with you for a while—light tea only, no extra sugar."
+          ]
+        },
+        "zh": {
+          "a": [
+            "雨霞啊，爹刚熬好一串糖葫芦，酸甜适口，快来尝一颗。",
+            "整天板着脸操心龙门的公务，坐下来陪老头子喝杯热茶吧。"
+          ],
+          "b": [
+            "爹，您又背着医生偷吃甜食了，明明嘱咐过要控制糖分的。",
+            "拿您没办法……我陪您坐会儿，不过今天只能喝清茶。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1535_wlfmster__140_whitew",
+      "a": "1535_wlfmster",
+      "b": "140_whitew",
+      "category": "boss_bonds",
+      "tone": "wolf_pact",
+      "ending": "SilentNod",
+      "a_particle": "dark_sigil",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Nanh vuốt của ngươi sắc hơn hẳn lũ sói nhàm chán ở Siracusa, Lappland.",
+            "Cuộc săn của đôi ta chưa tàn đâu. Đừng làm ta mất hứng quá sớm đấy."
+          ],
+          "b": [
+            "Haha, bớt giọng bề trên đi Zaaro! Xem ai mới là kẻ dẫn dắt cuộc săn!",
+            "Đi cùng tôi thì ráng theo cho kịp nhịp đấy, Ngài Sói bất tử đáng kính!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Your fangs bite sharper than Siracusa's tame pack, Lappland.",
+            "Our hunt across the wilds isn't over—don't bore me too soon."
+          ],
+          "b": [
+            "Hah, drop the master act, Zaaro! Let's see who leads this hunt!",
+            "Keep up with my stride if you can, oh mighty immortal Wolf Lord!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "你的獠牙，倒是比叙拉古那些温顺无趣的狼群锋利得多，拉普兰德。",
+            "我们的狩猎还没结束呢，可别太早让我觉得乏味啊。"
+          ],
+          "b": [
+            "哈哈，少摆狼之主的架子了扎罗！看看究竟是谁牵着谁狩猎！",
+            "既然跟上来了就别掉队啊，我尊贵的不朽狼主大人！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1545_shpkg__180_amgoat",
+      "a": "1545_shpkg",
+      "b": "180_amgoat",
+      "category": "boss_bonds",
+      "tone": "cloud_ram_whimsy",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "heart",
+      "lines": {
+        "vi": {
+          "a": [
+            "Bé Adele ơi! Đám mây hồng hôm nay êm lắm, tựa vào lông ta nghỉ chút đi!",
+            "Đừng cặm cụi đọc tài liệu mãi thế, ra ngắm gió Siesta cùng ta nào~"
+          ],
+          "b": [
+            "Ngài Dolly! Bộ lông của ngài vẫn ấm và bồng bềnh hệt như ngày nhỏ.",
+            "Cảm ơn ngài Dolly, ở cạnh ngài em thấy lòng nhẹ nhàng như mây vậy."
+          ]
+        },
+        "en": {
+          "a": [
+            "Little Adele! My pink fleece is extra fluffy today—lean right in!",
+            "Put those volcanology notes aside and enjoy the Siesta breeze with me~"
+          ],
+          "b": [
+            "Mr. Dolly! Your wool feels just as warm and cloud-soft as I remember.",
+            "Thank you, Mr. Dolly. Sitting beside you makes everything feel gentle."
+          ]
+        },
+        "zh": {
+          "a": [
+            "小阿黛尔！今天的粉红云朵绒毛格外蓬松哦，快靠过来歇会儿！",
+            "别总埋头看那些火山资料啦，陪我一起吹吹汐斯塔的暖风吧~"
+          ],
+          "b": [
+            "多利先生！您的绒毛还是和记忆里一样，暖洋洋又软绵绵的。",
+            "谢谢您，多利先生，待在您身边连心情都像云朵一样轻快起来了。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "2039_syskad__2042_syboss",
+      "a": "2039_syskad",
+      "b": "2042_syboss",
+      "category": "boss_bonds",
+      "tone": "seaborn_echo",
+      "ending": "SilentNod",
+      "a_particle": "music_note",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "Khúc ca đại dương đang ngân vang... hỡi đồng tộc, hãy hòa cùng sóng.",
+            "Mặt đất khô cằn rồi sẽ ngủ yên dưới làn nước ấm áp của chúng ta."
+          ],
+          "b": [
+            "Mọi nhánh tiến hóa đều quy tụ về cội nguồn tĩnh lặng nơi biển thẳm.",
+            "Sinh mệnh nảy mầm rồi lại hòa làm một... thủy triều đã nối liền đôi bờ."
+          ]
+        },
+        "en": {
+          "a": [
+            "The ocean's hymn resonates... kin of the deep, merge with our tide.",
+            "Barren dry land shall soon slumber beneath our boundless waters."
+          ],
+          "b": [
+            "Every branch of evolution flows back into the tranquil abyssal cradle.",
+            "Life blooms and converges as one... our currents now span the sea."
+          ]
+        },
+        "zh": {
+          "a": [
+            "深海的歌谣正在回响……同胞啊，随我们一同融入潮汐吧。",
+            "干涸的大地终将安睡，唯有我们的海浪亘古绵延。"
+          ],
+          "b": [
+            "万千演化的支流，终会归于澄澈而宁静的生态泉源。",
+            "生命繁衍而又彼此交融……我们的洋流已在此处相连。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "2076_skzklz__2078_skzmst",
+      "a": "2076_skzklz",
+      "b": "2078_skzmst",
+      "category": "boss_bonds",
+      "tone": "echo_chronicle",
+      "ending": "SilentNod",
+      "a_particle": "ellipsis",
+      "b_particle": "tech_pulse",
+      "lines": {
+        "vi": {
+          "a": [
+            "Mon2tr, thu bớt gai tinh thể lại. Quanh đây tạm thời chưa có biến động.",
+            "Ngàn năm biên niên sử vẫn khắc trên vỏ ngươi. Giữ cự ly hộ vệ bên ta."
+          ],
+          "b": [
+            "*Rắc rắc... Khẽ xếp gọn các phiến tinh thể, phát nhịp rung trầm ổn.*",
+            "*Grừm~ Lơ lửng sát bên vai Kal'tsit, ánh lõi đỏ dịu xuống canh gác.*"
+          ]
+        },
+        "en": {
+          "a": [
+            "Mon2tr, retract your crystal spines. No immediate threat is present.",
+            "Millennia of chronicles endure in your shell. Hold defensive formation."
+          ],
+          "b": [
+            "*Clack-hum... Folds jagged crystal plates with a steady low resonance.*",
+            "*Grrhm~ Hovers close by Kal'tsit's shoulder as its red core softens.*"
+          ]
+        },
+        "zh": {
+          "a": [
+            "Mon2tr，收拢晶簇锋芒。这片区域暂时没有敌意波动。",
+            "千年的编年史仍镌刻在你的外壳上。保持护卫距离吧。"
+          ],
+          "b": [
+            "*咔哒嗡……缓缓收拢锋利的晶簇，发出低沉平稳的共鸣。*",
+            "*咕噜嗡~ 安静悬浮在凯尔希肩侧，赤红核心微光放缓。*"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "1050_lslime__1519_bgball",
+      "a": "1050_lslime",
+      "b": "1519_bgball",
+      "category": "boss_bonds",
+      "tone": "creature_growls",
+      "ending": "FlinchRetreat",
+      "a_particle": "anger_mark",
+      "b_particle": "dark_sigil",
+      "lines": {
+        "vi": {
+          "a": [
+            "*Ùng ục khèè! Vỏ dung nham sôi rực, phụt khói lưu huỳnh cảnh cáo!*",
+            "*Gừm rắc! Co tấm thân lửa nóng rẫy, dựng lớp gai đá núi lửa thủ thế!*"
+          ],
+          "b": [
+            "*Phập phồng... Khối thịt đột biến co giật, rít lên âm thanh chói tai!*",
+            "*Xoẹt cạch! Lớp vỏ nguyên thạch khép chặt, lùi gấp trước hơi nóng!*"
+          ]
+        },
+        "en": {
+          "a": [
+            "*Gurgle-hiss! Molten shell boils bright, venting sulfur smoke!*",
+            "*Rumble-crack! Curls its blazing magma bulk, bristling stone ridges!*"
+          ],
+          "b": [
+            "*Throb-squelch... The mutant mass twitches with a shrill screech!*",
+            "*Snap-crunch! Mutated carapace seals shut, recoiling from the heat!*"
+          ]
+        },
+        "zh": {
+          "a": [
+            "*咕嘟嘶嘶！熔岩甲壳炽烈翻涌，喷出硫磺浓烟发出警告！*",
+            "*轰隆噼啪！蜷起滚烫的熔火躯干，竖起火山岩刺摆出守势！*"
+          ],
+          "b": [
+            "*噗通蠕动……变异源石肉块剧烈抽搐，发出刺耳的高频嘶鸣！*",
+            "*咔嚓闭合！畸变外壳骤然紧缩，忌惮热浪般向后退缩！*"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "456_ash__459_tachak",
+      "a": "456_ash",
+      "b": "459_tachak",
+      "category": "collab_bond",
+      "tone": "squad_banter",
+      "ending": "SitTogether",
+      "a_particle": "exclaim",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Lô đạn chế tác ở Terra khớp nòng chứ, Tachanka? Báo cáo tình trạng đi.",
+            "Giữ chốt hỏa lực yểm trợ nhé Alexsandr, tôi dẫn mũi đột kích ngay đây."
+          ],
+          "b": [
+            "Hợp kim bên này hơi lạ nhưng súng máy của tôi vẫn gầm rất giòn, Ash!",
+            "Cứ tiến lên đi đội trưởng, chừng nào tôi còn đứng đây thì cứ yên tâm!"
+          ]
+        },
+        "en": {
+          "a": [
+            "How's that locally forged ammo feeding, Tachanka? Give me a status check.",
+            "Anchor our covering fire as usual, Alexsandr—I'll take point on breach."
+          ],
+          "b": [
+            "Terran alloys feel odd, yet my LMG still sings loud and true, Ash!",
+            "Push right ahead, Boss! Nobody gets past my firing line on watch!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "泰拉工坊改出来的弹药还顺手吗，战车？简短汇报一下装备状态。",
+            "老规矩，火力掩护交给你了亚历山大，我来带头突入。"
+          ],
+          "b": [
+            "这边的合金脾气有点怪，不过我的机枪照样吼得够劲，灰烬！",
+            "放心往前冲吧队长，只要我还架着枪，防线就稳如泰山！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "456_ash__457_blitz",
+      "a": "456_ash",
+      "b": "457_blitz",
+      "category": "collab_bond",
+      "tone": "tactical_tease",
+      "ending": "SitTogether",
+      "a_particle": "sweat_drop",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Blitz, tập trung vào nhịp phá cửa đi, bớt pha trò trêu chọc trên kênh.",
+            "Kiểm tra tụ điện khiên chớp chưa? Đừng để lúc vào phòng mới báo trục trặc."
+          ],
+          "b": [
+            "Ấy, cười một cái trước giờ xung kích giúp nhịp tim ổn định mà, Eliza!",
+            "Đèn chớp trên khiên đầy pin rồi sếp ơi, sẵn sàng chụp ảnh kỷ niệm!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Blitz, focus on breach timing and cut the comedy over squad comms.",
+            "Did you check your flash shield capacitor? No last-second surprises."
+          ],
+          "b": [
+            "Come on, Eliza, one quick joke before entry keeps everyone loose!",
+            "Flash shield's at full charge, Boss—ready to say cheese on breach!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "闪击，专心核对破门读秒，少在通讯频道里讲冷笑话。",
+            "闪光盾的电容检查过了吗？突入的时候我可不想听借口。"
+          ],
+          "b": [
+            "别这么严肃嘛伊莉莎，行动前笑一笑有助于缓解战术紧张哦！",
+            "盾牌电量百分之百满格，长官，随时准备给对面拍张闪光写真！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "457_blitz__458_rfrost",
+      "a": "457_blitz",
+      "b": "458_rfrost",
+      "category": "collab_bond",
+      "tone": "traps_and_flash",
+      "ending": "SitTogether",
+      "a_particle": "sweat_drop",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Tina này, nhớ nhắc chỗ cô trải thảm bẫy nhé, tôi quý cổ chân mình lắm.",
+            "Tôi bật đèn chói mắt, cô khóa đường rút. Phối hợp quá ăn ý luôn, Frost!"
+          ],
+          "b": [
+            "Vị trí bẫy tôi ghim rõ rồi, Elias. Nhớ nhìn dưới chân sau tấm khiên đấy.",
+            "Miễn là anh đừng lùi trúng thảm đón khách của tôi là cả đội đều vui."
+          ]
+        },
+        "en": {
+          "a": [
+            "Hey Tina, remind me where your Welcome Mats sit—I value my ankles!",
+            "I blind the front, you trap the flank. Textbook teamwork, Frost!"
+          ],
+          "b": [
+            "Every mat is marked, Elias. Just watch your boots behind that shield.",
+            "As long as you don't backstep onto my trap, our plan works great."
+          ]
+        },
+        "zh": {
+          "a": [
+            "蒂娜，记得提醒我迎宾踏垫铺在哪儿啊，我还挺心疼自己脚踝的。",
+            "我负责正面致盲，你负责封锁退路，这配合简直天衣无缝，霜华！"
+          ],
+          "b": [
+            "陷阱坐标早就标好了，伊利亚斯。举盾推进时记得多看一眼脚下。",
+            "只要你别自己倒退着踩进我的夹子里，这一局就很完美。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4125_rdoc__4126_fuze",
+      "a": "4125_rdoc",
+      "b": "4126_fuze",
+      "category": "collab_bond",
+      "tone": "medic_vs_cluster",
+      "ending": "TurnAndPart",
+      "a_particle": "sweat_drop",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Shuhrat, xác nhận kỹ phòng bên không có con tin trước khi gài đạn chùm.",
+            "Súng tiêm của tôi dùng để cứu người, không phải vá bãi nổ quá tay đâu."
+          ],
+          "b": [
+            "Tôi đã đo kỹ kết cấu vách và bán kính mảnh nổ rồi, Gustave. Yên tâm đi.",
+            "Đạn chùm chỉ quét đúng góc cố thủ thôi, không làm tốn thuốc của anh đâu."
+          ]
+        },
+        "en": {
+          "a": [
+            "Shuhrat, verify there are zero non-combatants before priming charges.",
+            "My Stim Pistol saves lives—it isn't meant to patch collateral blasts."
+          ],
+          "b": [
+            "Wall thickness and shrapnel arcs are calculated, Gustave. Relax.",
+            "My cluster charge clears only hostile corners; save your medkit."
+          ]
+        },
+        "zh": {
+          "a": [
+            "舒赫拉特，按下霰射炸药之前，先确认隔墙绝无平民与人质。",
+            "我的激素手枪是用来救命的，不是替过度爆破收拾残局的。"
+          ],
+          "b": [
+            "墙体厚度和破片散布半径我都算准了，古斯塔夫，不必多虑。",
+            "炸药只会清理死角里的敌对目标，浪费不了你的医疗针。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4123_ela__4124_iana",
+      "a": "4123_ela",
+      "b": "4124_iana",
+      "category": "collab_bond",
+      "tone": "recon_banter",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "tech_pulse",
+      "lines": {
+        "vi": {
+          "a": [
+            "Này Iana, bóng chiếu Gemini của cô giống thật đấy, nhưng thiếu phá cách!",
+            "Cho bản sao của cô dò góc khuất trước đi, mìn Grzmot của tôi chờ sẵn rồi."
+          ],
+          "b": [
+            "Trinh sát cần thông số chuẩn xác chứ đâu phải triển lãm tranh, Ela.",
+            "Ảnh chiếu quét sạch hành lang rồi kìa, đến lượt cô gây bất ngờ đấy."
+          ]
+        },
+        "en": {
+          "a": [
+            "Your Gemini hologram looks real, Iana, though it lacks artistic flair!",
+            "Send your decoy down the blind corner first—my Grzmot mines are ready."
+          ],
+          "b": [
+            "Recon demands clean telemetry rather than street art critiques, Ela.",
+            "Hologram sweep is clear down the hall. Time for your loud entrance."
+          ]
+        },
+        "zh": {
+          "a": [
+            "喂，双月，你的全息分身是很逼真啦，就是少了点艺术个性！",
+            "先让你的投影去探探拐角视野，我的雷鸣地雷已经等不及了。"
+          ],
+          "b": [
+            "战术侦察讲究的是精密数据，又不是办街头画展，艾拉。",
+            "走廊盲区已经用全息图扫干净了，接下来轮到你制造惊喜了。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4142_laios__4141_marcil",
+      "a": "4142_laios",
+      "b": "4141_marcil",
+      "category": "collab_bond",
+      "tone": "monster_food_panic",
+      "ending": "FlinchRetreat",
+      "a_particle": "sparkle",
+      "b_particle": "anger_mark",
+      "lines": {
+        "vi": {
+          "a": [
+            "Marcille nhìn kìa! Ốc sên vùng này bóc vỏ hầm kỹ chắc thịt giòn ngọt lắm!",
+            "Hay tối nay mình thử nấu lẩu xúc tu quái biển xem khác mực thường không?"
+          ],
+          "b": [
+            "Tuyệt đối KHÔNG nha Laios! Tôi thà nhịn đói chứ không ăn thứ đó đâu!",
+            "Cất ngay ánh mắt sáng rực ấy đi! Đừng lôi tôi vào thực đơn quái vật nữa!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Look, Marcille! If we shell and stew those slugs, bet they taste sweet!",
+            "Wonder how Terran sea-monster tentacles compare to regular squid stew?"
+          ],
+          "b": [
+            "NO WAY, Laios! I refuse! I am NOT eating another bizarre monster!",
+            "Wipe that eager gleam off your face and keep weird bugs out of dinner!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "玛露西尔快看！这边的源石虫要是剥壳慢炖，肉质肯定很弹牙！",
+            "真想试试泰拉海怪的触须煮成火锅，尝起来和普通鱿鱼有什么区别！"
+          ],
+          "b": [
+            "绝对不要啊莱欧斯！我就算饿肚子也死都不会吃那种怪东西的！",
+            "快把你那副两眼放光的表情收起来！别再拉我试吃魔物料理了！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4142_laios__4143_sensi",
+      "a": "4142_laios",
+      "b": "4143_sensi",
+      "category": "collab_bond",
+      "tone": "gourmet_enthusiasm",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Senshi ơi, thớ cơ thú sừng ở Terra chắc nịch, áp chảo hay hầm sẽ hợp?",
+            "Tôi ghi lại cấu tạo tuyến độc của nó rồi, lọc sạch là nấu được ngay!"
+          ],
+          "b": [
+            "Ninh lửa nhỏ kèm củ quả địa phương để cân bằng dinh dưỡng nhé, Laios!",
+            "Nồi gang tôi tôi mỡ nóng sẵn rồi, sơ chế kỹ từng thớ thịt là nổi lửa."
+          ]
+        },
+        "en": {
+          "a": [
+            "Senshi, local horned beasts have dense muscle—roast or slow stew?",
+            "I mapped its venom glands already; trim cleanly and it's safe to cook!"
+          ],
+          "b": [
+            "Simmer gently with root veggies for balanced nutrition, Laios!",
+            "My cast-iron pot is seasoned and hot—prep the cuts carefully first."
+          ]
+        },
+        "zh": {
+          "a": [
+            "森西，泰拉角兽的肌理好紧实啊，你觉得是香煎还是慢炖更合适？",
+            "我已经观察清楚腺体位置了，只要剔除干净肯定能做成好菜！"
+          ],
+          "b": [
+            "搭配当地根茎蔬菜小火慢炖吧，莱欧斯，营养均衡才最重要！",
+            "铁锅已经养好油热上了，先把食材仔仔细细处理干净再下锅。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4141_marcil__4144_chilc",
+      "a": "4141_marcil",
+      "b": "4144_chilc",
+      "category": "collab_bond",
+      "tone": "party_complaining",
+      "ending": "SitTogether",
+      "a_particle": "sweat_drop",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Chilchuck ơi, cản Laios với Senshi đi, họ lại định bỏ thứ lạ vào nồi!",
+            "Sao đi tới thế giới khác rồi mà chỉ có hai ta còn giữ lẽ thường vậy?!"
+          ],
+          "b": [
+            "Chuyên môn của tôi là mở khóa gỡ bẫy, đâu phải trông trẻ cho gã ham ăn.",
+            "Kêu ca tốn sức thôi Marcille, miễn không đau bụng là tôi nhắm mắt nuốt."
+          ]
+        },
+        "en": {
+          "a": [
+            "Chilchuck, stop Laios and Senshi—they're tossing weird meat in again!",
+            "Even in another world, how are we the only two with common sense?!"
+          ],
+          "b": [
+            "I'm paid for traps and locks, Marcille, not babysitting food maniacs.",
+            "Save your breath—so long as it's safe calories, I just eat and move on."
+          ]
+        },
+        "zh": {
+          "a": [
+            "齐尔查克快拦住他们俩，莱欧斯和森西又往锅里丢奇怪的食材了！",
+            "怎么到了异世界，队里还是只有我们两个保留着正常人的常识啊？！"
+          ],
+          "b": [
+            "我的本职工作是开锁拆陷阱，又不是给魔物美食狂当保姆。",
+            "省点力气叹气吧玛露西尔，只要吃不坏肚子，补充完体力好干活。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4143_sensi__196_sunbr",
+      "a": "4143_sensi",
+      "b": "196_sunbr",
+      "category": "collab_bond",
+      "tone": "kitchen_colleagues",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "heart",
+      "lines": {
+        "vi": {
+          "a": [
+            "Chiếc chảo của cháu đầm tay đấy Gummy! Nhớ dưỡng mỡ đều để giữ mặt gang.",
+            "Người trẻ đang tuổi lớn phải ăn súp nóng đủ rau thịt mới bền sức được!"
+          ],
+          "b": [
+            "Vâng ạ chú Senshi! Cháu cũng luôn nấu đủ ba món nóng hổi cho đồng đội!",
+            "Để Gummy phụ chú thái củ quả nhé, mùi nước dùng thơm làm cháu đói quá~"
+          ]
+        },
+        "en": {
+          "a": [
+            "Fine heavy skillet you carry, Gummy! Oil the iron well after each meal.",
+            "Growing youngsters need hot stew packed with veggies and hearty meat!"
+          ],
+          "b": [
+            "Yes, Mr. Senshi! I always make sure everyone gets three warm courses!",
+            "Let Gummy chop the veggies for you—that rich broth smells amazing~"
+          ]
+        },
+        "zh": {
+          "a": [
+            "你这口平底锅分量很扎实啊，古米！每次用完记得抹油养锅。",
+            "正在长身体的年轻人，就得多喝有菜有肉的热汤才有力气！"
+          ],
+          "b": [
+            "嗯嗯，森西大叔！古米平时也会给大家准备热腾腾的营养三餐哦！",
+            "切菜的活儿交给古米来帮忙吧，高汤的香味馋得我肚子都叫啦~"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4142_laios__2013_cerber",
+      "a": "4142_laios",
+      "b": "2013_cerber",
+      "category": "collab_bond",
+      "tone": "boundless_appetite",
+      "ending": "SitTogether",
+      "a_particle": "sparkle",
+      "b_particle": "music_note",
+      "lines": {
+        "vi": {
+          "a": [
+            "Ồ, Ceobe từng nếm đủ loại nấm và thịt nướng hoang dã rồi hả? Kể tôi nghe!",
+            "Hiếm lắm mới gặp bạn ăn khỏe không kén món thế này, cùng đi kiếm bữa phụ!"
+          ],
+          "b": [
+            "Ngon lắm đó Laios! Nhưng chớ ăn nấm mốc phát sáng kẻo nhìn thấy ảo giác!",
+            "Đi thôi đi thôi! Hôm nay có bánh mật ong với thịt hầm ăn no căng bụng!"
+          ]
+        },
+        "en": {
+          "a": [
+            "Whoa, you've tasted wild mushrooms and roasts all across Terra, Ceobe?",
+            "Rare to meet a fellow adventurer with such appetite—let's grab seconds!"
+          ],
+          "b": [
+            "Super tasty, Laios! Just skip the glowing shrooms or everything spins!",
+            "Let's go eat! Honey biscuits and sizzling roast meat till we're stuffed!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "噢！刻俄柏尝过那么多荒野烤肉和野生蘑菇吗？快跟我讲讲味道！",
+            "难得遇见这么合拍的大胃口伙伴，我们一起去找加餐吃吧！"
+          ],
+          "b": [
+            "超好吃的哦莱欧斯！不过发光的蘑菇可不能乱吃，脑袋会转圈圈的！",
+            "走喽走喽！今天有蜜饼还有香喷喷的炖肉，一定要吃个肚皮滚圆！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4182_oblvns__4184_dolris",
+      "a": "4182_oblvns",
+      "b": "4184_dolris",
+      "category": "collab_bond",
+      "tone": "band_devotion",
+      "ending": "SitTogether",
+      "a_particle": "music_note",
+      "b_particle": "heart",
+      "lines": {
+        "vi": {
+          "a": [
+            "Uika, màn diễn đêm nay không dung thứ sai sót. Hãy cất giọng cùng tôi.",
+            "Cảm ơn cậu đã luôn đặt trọn niềm tin vào thế giới của Ave Mujica, Uika."
+          ],
+          "b": [
+            "Chỉ cần Saki-chan cất tiếng gọi, giọng hát và cây đàn này thuộc về cậu.",
+            "Dù ở bất cứ bầu trời nào, tớ vẫn luôn đứng cạnh Saki-chan trên sân khấu."
+          ]
+        },
+        "en": {
+          "a": [
+            "Uika, tonight's masquerade brooks zero flaws. Lend your voice to mine.",
+            "Thank you for entrusting your song to Ave Mujica's world, Uika."
+          ],
+          "b": [
+            "Whenever you call for me, Saki-chan, my guitar and voice belong to you.",
+            "Under any sky we wander, I'll stand beside you onstage, Saki-chan."
+          ]
+        },
+        "zh": {
+          "a": [
+            "初华，今夜的假面舞会不容许一丝瑕疵，与我一同奏响乐章吧。",
+            "谢谢你始终愿意相信Ave Mujica所构筑的世界，初华。"
+          ],
+          "b": [
+            "只要小祥需要我，无论是歌声还是吉他，随时都为你而鸣响。",
+            "无论身处哪一片天空下，我都会一直站在小祥身边的舞台上。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4182_oblvns__4183_mortis",
+      "a": "4182_oblvns",
+      "b": "4183_mortis",
+      "category": "collab_bond",
+      "tone": "fragile_tension",
+      "ending": "TurnAndPart",
+      "a_particle": "ellipsis",
+      "b_particle": "sweat_drop",
+      "lines": {
+        "vi": {
+          "a": [
+            "Mutsumi, đã khoác chiếc mặt nạ này lên thì đừng giữ vẻ ngập ngừng đó nữa.",
+            "Đừng nhìn tôi như muốn xin lỗi... đôi ta chẳng còn đường lùi đâu, Mutsumi."
+          ],
+          "b": [
+            "Saki... cậu lại âm thầm dồn hết mọi áp lực lên vai mình nữa rồi...",
+            "...Ừ, tớ biết mà. Tớ sẽ đánh trọn từng hợp âm vì sân khấu của Saki."
+          ]
+        },
+        "en": {
+          "a": [
+            "Mutsumi, once we wear these masks onstage, cast aside all hesitation.",
+            "Stop looking at me apologetically... neither of us can turn back now."
+          ],
+          "b": [
+            "Saki... you're forcing every burden onto your own shoulders again...",
+            "...I know. I'll play my guitar chords cleanly for your stage, Saki."
+          ]
+        },
+        "zh": {
+          "a": [
+            "睦，既然戴上了这副假面踏上舞台，就别再露出犹豫的神色。",
+            "别用那种像是在道歉的眼神看我……我们已经没有退路了，睦。"
+          ],
+          "b": [
+            "祥……你又把所有重担都一个人硬撑在肩上了……",
+            "……嗯，我知道的。我会为祥的舞台弹好每一个和弦。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4185_amoris__4186_tmoris",
+      "a": "4185_amoris",
+      "b": "4186_tmoris",
+      "category": "collab_bond",
+      "tone": "drummer_bassist",
+      "ending": "SilentNod",
+      "a_particle": "music_note",
+      "b_particle": "ellipsis",
+      "lines": {
+        "vi": {
+          "a": [
+            "Umiri-san, giữ nhịp bass thật bốc nhé, ống kính hôm nay bắt cận tụi mình~",
+            "Khớp lại đoạn chuyển nhịp thêm lần nữa đi, tiết tấu sắc mới hút khán giả!"
+          ],
+          "b": [
+            "Tôi chưa từng lệch một phách nào. Cô cứ giữ chắc dàn trống của mình đi.",
+            "Vẫn còn mười lăm phút trước giờ diễn. Muốn chạy lại đoạn điệp khúc thì vô."
+          ]
+        },
+        "en": {
+          "a": [
+            "Lock in a punchy bassline, Umiri-san—cameras are zooming right on us~",
+            "Let's tighten that bridge transition; crisp groove hooks every viewer!"
+          ],
+          "b": [
+            "My bass never misses a beat. Just keep your own drum tempo steady.",
+            "Fifteen minutes left on schedule. If we're running the chorus, start now."
+          ]
+        },
+        "zh": {
+          "a": [
+            "海铃小姐，贝斯律动要稳准够劲哦，今天的镜头可是会给特写的~",
+            "再来合一遍过渡段吧，节奏组咬得越紧才越能抓住观众的视线嘛！"
+          ],
+          "b": [
+            "我的节拍从未出错过，你管好自己的鼓点别抢拍就行。",
+            "距离日程表上的时间还有十五分钟，要对副歌就现在开始。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4217_makoto__4219_yukari",
+      "a": "4217_makoto",
+      "b": "4219_yukari",
+      "category": "collab_bond",
+      "tone": "sees_allies",
+      "ending": "SitTogether",
+      "a_particle": "music_note",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Tuyến đầu cứ để tôi. Nhờ cậu giữ khoảng cách yểm trợ và hồi phục, Yukari.",
+            "Ừ, tôi vẫn ổn. Có mũi tên của cậu bọc hậu là cả đội yên tâm rồi."
+          ],
+          "b": [
+            "Này, cấm được tự ý lao lên một mình đấy nhé! Cung của tớ lên dây sẵn rồi!",
+            "Thật tình, lúc nào cậu cũng tỉnh bơ thế... Cứ tiến đi, tớ lo tuyến sau!"
+          ]
+        },
+        "en": {
+          "a": [
+            "I'll take the vanguard. Cover the rear and handle healing, Yukari.",
+            "Yeah, I'm fine. With your arrows backing us up, the squad's steady."
+          ],
+          "b": [
+            "Hey, no charging off reckless on your own! My bow's right behind you!",
+            "Honestly, you're always so calm... Move in, I've got support covered!"
+          ]
+        },
+        "zh": {
+          "a": [
+            "前排交给我来开路。后方支援与回复就拜托你了，由加莉。",
+            "嗯，我没事。有你的箭矢在后面掩护，大家都很安心。"
+          ],
+          "b": [
+            "喂，可不许一个人乱冲在最前面啊！我的弓已经瞄准准备好了！",
+            "真是的，你总是这么一副淡定的样子……放心上吧，后卫交给我！"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4217_makoto__4218_aigis",
+      "a": "4217_makoto",
+      "b": "4218_aigis",
+      "category": "collab_bond",
+      "tone": "devoted_guardian",
+      "ending": "SitTogether",
+      "a_particle": "ellipsis",
+      "b_particle": "tech_pulse",
+      "lines": {
+        "vi": {
+          "a": [
+            "Đừng đứng nghiêm canh gác mãi thế, Aigis. Ngồi xuống nghỉ cùng tôi một lát.",
+            "Cậu không chỉ là cỗ máy chiến đấu đâu. Cậu là đồng đội quý giá của tôi."
+          ],
+          "b": [
+            "Được ở cạnh bảo vệ sự an toàn cho cậu chính là lý do tôi tồn tại.",
+            "Đã rõ. Tôi sẽ chuyển sang tư thế nghỉ cạnh cậu, cảm biến vẫn cảnh giới."
+          ]
+        },
+        "en": {
+          "a": [
+            "No need to stand guard so stiffly, Aigis. Sit and rest beside me awhile.",
+            "You're more than a combat weapon, Aigis—you're an irreplaceable ally."
+          ],
+          "b": [
+            "Remaining at your side to protect you is the very purpose of my life.",
+            "Understood. Entering standby posture beside you while sensors stay alert."
+          ]
+        },
+        "zh": {
+          "a": [
+            "不用一直保持警戒站姿，埃癸斯。坐下来陪我稍微休息一会儿吧。",
+            "你不只是战斗兵器，埃癸斯，你是我无可替代的重要伙伴。"
+          ],
+          "b": [
+            "能够留在你的身边守护你的安全，就是我存在于此最大的意义。",
+            "明白。我将在你身旁切换为待机坐姿，雷达仍会持续维持警戒。"
+          ]
+        }
+      }
+    },
+    {
+      "pair_id": "4218_aigis__4220_kormr",
+      "a": "4218_aigis",
+      "b": "4220_kormr",
+      "category": "collab_bond",
+      "tone": "robot_understands_dog",
+      "ending": "SitTogether",
+      "a_particle": "tech_pulse",
+      "b_particle": "sparkle",
+      "lines": {
+        "vi": {
+          "a": [
+            "Koromaru-san báo rằng khu vực quanh đây an toàn, không có bóng tối lạ.",
+            "Tôi hiểu rồi, Koromaru-san. Cảm ơn cậu đã tuần tra chăm chỉ cùng cả đội."
+          ],
+          "b": [
+            "*Gâu! Sủa khẽ chào người bạn máy rồi vẫy đuôi đầy tin cậy!*",
+            "*Ư ử~ Ngồi ngay ngắn bên chân Aigis, đôi tai vểnh cao canh gác!*"
+          ]
+        },
+        "en": {
+          "a": [
+            "Koromaru-san reports the perimeter is clear with zero hostile Shadows.",
+            "I understand, Koromaru-san. Thank you for patrolling loyally with us."
+          ],
+          "b": [
+            "*Arf! Barks softly to greet his robot teammate, wagging his tail!*",
+            "*Woof~ Sits neatly beside Aigis with keen ears perked on watch!*"
+          ]
+        },
+        "zh": {
+          "a": [
+            "虎狼丸先生表示周边区域一切安全，没有侦测到异常阴影气息。",
+            "我明白你的意思，虎狼丸先生。谢谢你一直认真地陪大家巡逻。"
+          ],
+          "b": [
+            "*汪！轻吠一声向机械同伴问好，信赖地摇了摇尾巴！*",
+            "*嗷呜~ 端正地坐在埃癸斯脚边，竖起耳朵机警守望！*"
+          ]
+        }
+      }
+    }
+  ]
+}

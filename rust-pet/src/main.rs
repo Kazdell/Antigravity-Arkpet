@@ -38,6 +38,7 @@ use bridges::mcp_server::McpServerHandle;
 use bridges::pet_chat::PetChatEvent;
 use core::assistant::AssistantStore;
 use core::i18n::{find_app_root, I18nStore};
+use core::persona::{ParticleKind, PersonaStore};
 use core::settings::{load_settings, runtime_dir, PetSettings, SnapshotMetrics};
 use engine::catalog::{load_catalog, CatalogVariant};
 use engine::physics::{enumerate_window_barriers, query_screen_metrics, PetPhysics, ScreenMetrics};
@@ -231,17 +232,40 @@ unsafe fn handle_mouse_drag(hwnd: HWND, app_ptr: *mut AppState, msg: u32) {
             }
             app.settings.pet_count += 1;
             app.pet_count_dirty = true;
-            app.phys.oneshot_clip = Some(if app.phys.next_rand_f32() < 0.7 {
-                "interact"
+            let now = Instant::now();
+            if app
+                .last_click_at
+                .is_some_and(|t| now.duration_since(t).as_secs_f32() <= 3.5)
+            {
+                app.click_streak = app.click_streak.saturating_add(1);
             } else {
-                "special"
-            });
-            app.phys.oneshot_timer = 1.8;
+                app.click_streak = 1;
+            }
+            app.last_click_at = Some(now);
+            let spec = app.current_persona();
             let hx = (app.win_w as f32) * 0.5 + (app.phys.next_rand_f32() - 0.5) * 32.0;
-            app.hearts.push((hx, 76.0, 1.0));
-            let q = app.i18n.pick_quote(&app.settings.language, "bubble.pat", None);
+            let (q, kind, clip) = if app.click_streak >= 4 {
+                let q = app.pick_pet_quote("clickCombo", app.click_streak, None);
+                let clip = if app.player.has_clip("attack") && app.phys.next_rand_f32() < 0.5 {
+                    "attack"
+                } else {
+                    "special"
+                };
+                (q, ParticleKind::escalated_for(spec.archetype), clip)
+            } else {
+                let q = app.pick_pet_quote("clickIdle", app.click_streak, None);
+                let clip = if app.phys.next_rand_f32() < 0.7 {
+                    "interact"
+                } else {
+                    "special"
+                };
+                (q, spec.particle, clip)
+            };
+            app.phys.oneshot_clip = Some(clip);
+            app.phys.oneshot_timer = 1.8;
+            app.push_pet_particle(hx, 76.0, kind);
             if !q.is_empty() {
-                app.local_bubble = Some((q, Instant::now() + std::time::Duration::from_secs_f32(2.6)));
+                app.local_bubble = Some((q, now + std::time::Duration::from_secs_f32(2.6)));
             }
         }
         _ => {}
@@ -379,6 +403,7 @@ fn main() {
     let rig_data = find_rig_data_root();
     let app_root = find_app_root(&rig_data);
     let rt_dir = runtime_dir(&rig_data);
+    crate::core::init_diagnostic_log(&rt_dir.join("diagnostics.log"));
     let panic_log = rt_dir.join("rust-pet-panic.log");
     std::panic::set_hook(Box::new(move |info| {
         let _ = std::fs::write(&panic_log, format!("{info}\n"));
@@ -393,6 +418,7 @@ fn main() {
 
     let settings = load_settings(&rt_dir);
     let poses = Arc::new(CustomPoseStore::load(&poses_path));
+    let personas = Arc::new(PersonaStore::load(&rig_data));
     let i18n = I18nStore::load(&app_root);
     let hud = HudRenderer::new();
     let assistant = Arc::new(AssistantStore::load(&rt_dir));
@@ -457,6 +483,7 @@ fn main() {
             rt_dir: rt_dir.clone(),
             cache_root: cache_root.clone(),
             poses: Arc::clone(&poses),
+            personas,
             i18n,
             hud,
             assistant: Arc::clone(&assistant),
@@ -514,7 +541,7 @@ fn main() {
             win_w,
             win_h,
             local_bubble: None,
-            hearts: Vec::new(),
+            particles: Vec::new(),
             next_ambient_at: now + std::time::Duration::from_secs(24),
             dragging: false,
             drag_moved: false,
@@ -525,6 +552,10 @@ fn main() {
             last_cursor_t: now,
             last_frame_t: now,
             grab_quote_shown: false,
+            fall_quote_shown: false,
+            click_streak: 0,
+            last_click_at: None,
+            last_hook_phase: String::new(),
             last_sync_check: now - std::time::Duration::from_secs(5),
             last_card_check: now,
             focus_until: None,

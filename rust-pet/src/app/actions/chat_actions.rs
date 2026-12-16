@@ -190,17 +190,8 @@ impl AppState {
     }
 
     fn send_pet_chat_prompt(&mut self, prompt: String) {
-        let pet_name = if !self.metrics.pet_display_name.trim().is_empty() {
-            self.metrics.pet_display_name.clone()
-        } else if let Some(entry) = self.find_catalog_entry(&self.settings.pet_id) {
-            entry.name.clone()
-        } else {
-            self.settings
-                .pet_id
-                .strip_prefix("ark:")
-                .unwrap_or(&self.settings.pet_id)
-                .to_string()
-        };
+        let pet_name = self.resolve_pet_display_name();
+        let persona = Some(self.current_persona());
         let pinned_notes: Vec<String> = self
             .assistant
             .list_notes(12)
@@ -211,7 +202,14 @@ impl AppState {
             .collect();
         let history = self.quick_chat.pet_history_turns();
         match spawn_pet_chat(
-            PetChatRequest { rt_dir: self.rt_dir.clone(), pet_name, pinned_notes, history, prompt },
+            PetChatRequest {
+                rt_dir: self.rt_dir.clone(),
+                pet_name,
+                persona,
+                pinned_notes,
+                history,
+                prompt,
+            },
             self.pet_chat_tx.clone(),
             self.hwnd as isize,
             WM_AGY_EVENT,

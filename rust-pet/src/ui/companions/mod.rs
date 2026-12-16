@@ -8,6 +8,7 @@ use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 
+use crate::core::persona::{PersonaStore, ReactionParticle};
 use crate::core::settings::{PetSettings, SnapshotMetrics};
 use crate::engine::catalog::CatalogVariant as CatalogEntry;
 use crate::engine::physics::{query_screen_metrics, ScreenMetrics, StepCtx, WindowBarrier};
@@ -118,6 +119,7 @@ pub struct CompanionStepCtx<'a> {
     pub barriers: &'a [WindowBarrier],
     pub screen: &'a ScreenMetrics,
     pub poses: &'a CustomPoseStore,
+    pub personas: &'a PersonaStore,
 }
 
 pub struct CompanionManager {
@@ -126,7 +128,6 @@ pub struct CompanionManager {
     slots: Vec<CompanionSlot>,
     scratch: GdiTextMask,
     font_badge: HFONT,
-    font_heart: HFONT,
     spawn_seq: usize,
     anchor_scr: ScreenMetrics,
     topmost_tick: u32,
@@ -141,7 +142,6 @@ struct SlotStepEnv<'a> {
     force_topmost: bool,
     rig_cache: &'a Path,
     font_badge: HFONT,
-    font_heart: HFONT,
 }
 
 impl CompanionManager {
@@ -152,7 +152,6 @@ impl CompanionManager {
             slots: Vec::new(),
             scratch: GdiTextMask::new(220, 32),
             font_badge: make_font(11, true),
-            font_heart: make_font(16, true),
             spawn_seq: 0,
             anchor_scr: query_screen_metrics(1200, 600, true),
             topmost_tick: 0,
@@ -255,7 +254,7 @@ impl CompanionManager {
         ) {
             return;
         }
-        slot.drain_input(interactions);
+        slot.drain_input(ctx.personas, interactions);
 
         let is_swarm_working = slot.is_swarm_working();
         let lock_roam = is_swarm_working && ctx.settings.swarm_stand_still_when_working;
@@ -290,7 +289,6 @@ impl CompanionManager {
             &slot_scr,
             scratch,
             env.font_badge,
-            env.font_heart,
         );
     }
 
@@ -315,7 +313,6 @@ impl CompanionManager {
             force_topmost,
             rig_cache: &self.rig_cache,
             font_badge: self.font_badge,
-            font_heart: self.font_heart,
         };
 
         for slot in &mut self.slots {
@@ -324,7 +321,13 @@ impl CompanionManager {
         interactions
     }
 
-    pub fn gather_near(&mut self, main_x: f32, main_y: f32, scr: &ScreenMetrics) {
+    pub fn gather_near(
+        &mut self,
+        main_x: f32,
+        main_y: f32,
+        scr: &ScreenMetrics,
+        personas: &PersonaStore,
+    ) {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             let tier = (i / 2) as f32;
             let dist = 96.0 + tier * 90.0;
@@ -342,9 +345,14 @@ impl CompanionManager {
             slot.phys.facing_left = sign > 0.0;
             slot.phys.oneshot_clip = Some("interact");
             slot.phys.oneshot_timer = 1.4;
+            let spec = personas.resolve(&slot.pet_id, "", "", 4);
             let jitter = (slot.phys.next_rand_f32() - 0.5) * 20.0;
-            slot.hearts
-                .push(((slot.win_w as f32) * 0.5 + jitter, 38.0, 1.1));
+            slot.particles.push(ReactionParticle::new(
+                (slot.win_w as f32) * 0.5 + jitter,
+                38.0,
+                1.0,
+                spec.particle,
+            ));
         }
     }
 
@@ -432,10 +440,8 @@ impl Drop for CompanionManager {
     fn drop(&mut self) {
         self.destroy_all();
         unsafe {
-            for f in [self.font_badge, self.font_heart] {
-                if !f.is_null() {
-                    DeleteObject(f as _);
-                }
+            if !self.font_badge.is_null() {
+                DeleteObject(self.font_badge as _);
             }
         }
     }

@@ -1,13 +1,14 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, PixmapMut, Stroke, Transform};
+use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Stroke, Transform};
 use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 
+use crate::core::persona::ReactionParticle;
 use crate::core::settings::{PetSettings, SnapshotMetrics};
 use crate::platform::gfx::{
-    arc, blit_rgba_premul, circle, ellipse, fill_circle, fill_rr, fill_rr_border, make_font,
-    stroke_rr, to_wide, GdiTextMask,
+    arc, blit_rgba_premul, circle, ellipse, fill_circle, fill_rr_border, make_font, to_wide,
+    GdiTextMask, KAPPA,
 };
 use crate::ui::theme::{ACCENT_RING, BG_CARD, INK_MUTED, INK_PRIMARY, INK_SECONDARY, WARN_FG};
 
@@ -57,7 +58,6 @@ pub struct HudRenderer {
     font_strip: HFONT,
     font_ring_val: HFONT,
     font_ring_lbl: HFONT,
-    font_heart: HFONT,
     cached_fp: Option<u64>,
     cached_w: u32,
     cached_h: u32,
@@ -79,7 +79,6 @@ impl Drop for HudRenderer {
                 self.font_strip,
                 self.font_ring_val,
                 self.font_ring_lbl,
-                self.font_heart,
             ] {
                 if !f.is_null() {
                     DeleteObject(f as _);
@@ -97,7 +96,6 @@ impl HudRenderer {
             font_strip: make_font(11, true),
             font_ring_val: make_font(13, true),
             font_ring_lbl: make_font(9, true),
-            font_heart: make_font(16, true),
             cached_fp: None,
             cached_w: 0,
             cached_h: 0,
@@ -155,13 +153,31 @@ impl HudRenderer {
             self.draw_bottom_rings(buf, cw, ch, ctx.metrics, ctx.settings, (ctx.foot_off + 36) as f32);
             return;
         }
-        let min_pill_y = if ctx.bubble.is_some() { 38.0 } else { 4.0 };
+        let bubble_lines = ctx
+            .bubble
+            .map(|txt| {
+                let max_line_w = (cw as i32 - 12).max(120) - 24;
+                wrap_bubble_lines(&self.mask, self.font_bubble, txt.trim(), max_line_w).len()
+            })
+            .unwrap_or(0);
+        let min_pill_y = if bubble_lines >= 2 {
+            60.0
+        } else if bubble_lines == 1 {
+            38.0
+        } else {
+            4.0
+        };
         let pill_y = (ctx.head_y - 24.0).max(min_pill_y);
         if ctx.show_metrics {
             self.draw_top_mini_strip(buf, cw, ch, ctx.metrics, ctx.settings, pill_y);
         }
         if let Some(txt) = ctx.bubble {
-            let bub_bottom = if ctx.show_metrics { (pill_y - 4.0).max(30.0) } else { ctx.head_y - 2.0 };
+            let min_bub_bottom = if bubble_lines >= 2 { 56.0 } else { 30.0 };
+            let bub_bottom = if ctx.show_metrics {
+                (pill_y - 4.0).max(min_bub_bottom)
+            } else {
+                ctx.head_y - 2.0
+            };
             self.draw_speech_bubble(buf, cw, ch, txt, ctx.cx, bub_bottom);
         }
     }
@@ -209,42 +225,112 @@ impl HudRenderer {
         }
         let max_box_w = (w as i32 - 12).max(120);
         let pad_x = 12;
-        let display = self.mask.truncate(self.font_bubble, trimmed, max_box_w - pad_x * 2);
-        let (tw, th) = self.mask.measure_wide(self.font_bubble, &to_wide(&display));
-        let bw = (tw + pad_x * 2).clamp(64, max_box_w) as f32;
-        let bh = (th + 12).max(26) as f32;
-        let bx = (anchor_x - bw * 0.5).clamp(6.0, (w as f32 - bw - 6.0).max(6.0));
-        let by = (bottom_y - bh - 6.0).max(4.0);
+        let max_line_w = max_box_w - pad_x * 2;
+        let lines = wrap_bubble_lines(&self.mask, self.font_bubble, trimmed, max_line_w);
+        if lines.is_empty() {
+            return;
+        }
 
-        let bubble_bg = [BG_CARD[0], BG_CARD[1], BG_CARD[2], 226];
+        let mut max_lw = 0i32;
+        let mut line_h = 0i32;
+        let mut line_widths = Vec::with_capacity(lines.len());
+        for line in &lines {
+            let (lw, lh) = self.mask.measure_wide(self.font_bubble, &to_wide(line));
+            max_lw = max_lw.max(lw);
+            line_h = line_h.max(lh);
+            line_widths.push(lw);
+        }
+        let line_gap = 2i32;
+        let total_text_h = if lines.len() >= 2 {
+            line_h * 2 + line_gap
+        } else {
+            line_h
+        };
+
+        let bw = (max_lw + pad_x * 2).clamp(64, max_box_w) as f32;
+        let bh = (total_text_h + 12).max(26) as f32;
+        let bx = (anchor_x - bw * 0.5).clamp(6.0, (w as f32 - bw - 6.0).max(6.0));
+        let tail_h = 6.0f32;
+        let max_by = (h as f32 - bh - tail_h - 4.0).max(4.0);
+        let by = (bottom_y - bh - tail_h).clamp(4.0, max_by);
+
+        let bubble_bg = [BG_CARD[0], BG_CARD[1], BG_CARD[2], 232];
         if let Some(mut pm) = PixmapMut::from_bytes(rgba, w, h) {
-            fill_rr(&mut pm, (bx, by, bw, bh), 12.0, bubble_bg);
-            stroke_rr(&mut pm, (bx, by, bw, bh), 12.0, 1.1, ACCENT_RING);
+            let r = 12.0f32.min(bw * 0.5).min(bh * 0.5);
+            let k = r * KAPPA;
+            let tail_half = 5.5f32;
+            let tip_min = bx + r + tail_half + 1.0;
+            let tip_max = bx + bw - r - tail_half - 1.0;
+            let tip_x = if tip_min <= tip_max {
+                anchor_x.clamp(tip_min, tip_max)
+            } else {
+                bx + bw * 0.5
+            };
+            let tail_y = by + bh + tail_h;
 
             let mut pb = PathBuilder::new();
-            let tip_x = anchor_x.clamp(bx + 16.0, bx + bw - 16.0);
-            pb.move_to(tip_x - 5.0, by + bh - 0.5);
-            pb.line_to(tip_x + 5.0, by + bh - 0.5);
-            pb.line_to(tip_x, by + bh + 5.5);
+            pb.move_to(bx + r, by);
+            pb.line_to(bx + bw - r, by);
+            pb.cubic_to(bx + bw - r + k, by, bx + bw, by + r - k, bx + bw, by + r);
+            pb.line_to(bx + bw, by + bh - r);
+            pb.cubic_to(
+                bx + bw,
+                by + bh - r + k,
+                bx + bw - r + k,
+                by + bh,
+                bx + bw - r,
+                by + bh,
+            );
+            pb.line_to(tip_x + tail_half, by + bh);
+            pb.line_to(tip_x, tail_y);
+            pb.line_to(tip_x - tail_half, by + bh);
+            pb.line_to(bx + r, by + bh);
+            pb.cubic_to(bx + r - k, by + bh, bx, by + bh - r + k, bx, by + bh - r);
+            pb.line_to(bx, by + r);
+            pb.cubic_to(bx, by + r - k, bx + r - k, by, bx + r, by);
             pb.close();
-            if let Some(tri) = pb.finish() {
+
+            if let Some(path) = pb.finish() {
                 let mut fill = Paint::default();
-                fill.set_color(Color::from_rgba8(bubble_bg[0], bubble_bg[1], bubble_bg[2], bubble_bg[3]));
+                fill.set_color(Color::from_rgba8(
+                    bubble_bg[0],
+                    bubble_bg[1],
+                    bubble_bg[2],
+                    bubble_bg[3],
+                ));
                 fill.anti_alias = true;
-                pm.fill_path(&tri, &fill, FillRule::Winding, Transform::identity(), None);
+                pm.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+
+                let mut border = Paint::default();
+                border.set_color(Color::from_rgba8(
+                    ACCENT_RING[0],
+                    ACCENT_RING[1],
+                    ACCENT_RING[2],
+                    ACCENT_RING[3],
+                ));
+                border.anti_alias = true;
+                let st = Stroke {
+                    width: 1.1,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                };
+                pm.stroke_path(&path, &border, &st, Transform::identity(), None);
             }
         }
 
-        let tx = (bx + (bw - tw as f32) * 0.5).round() as i32;
-        let ty = (by + (bh - th as f32) * 0.5).round() as i32;
-        self.mask.draw_text(
-            rgba,
-            (w as usize, h as usize),
-            self.font_bubble,
-            &display,
-            (tx, ty),
-            INK_PRIMARY,
-        );
+        let start_y = by + (bh - total_text_h as f32) * 0.5;
+        for (idx, (line, &lw)) in lines.iter().zip(line_widths.iter()).enumerate() {
+            let tx = (bx + (bw - lw as f32) * 0.5).round() as i32;
+            let ty = (start_y + (idx as f32) * (line_h + line_gap) as f32).round() as i32;
+            self.mask.draw_text(
+                rgba,
+                (w as usize, h as usize),
+                self.font_bubble,
+                line,
+                (tx, ty),
+                INK_PRIMARY,
+            );
+        }
     }
 
     pub fn draw_top_mini_strip(
@@ -438,23 +524,84 @@ impl HudRenderer {
         );
     }
 
-    pub fn draw_hearts(&mut self, rgba: &mut [u8], w: u32, h: u32, hearts: &[(f32, f32, f32)]) {
-        let f = self.font_heart;
-        for &(hx, hy, alpha) in hearts {
-            if alpha <= 0.02 {
-                continue;
+    pub fn draw_particles(&self, rgba: &mut [u8], w: u32, h: u32, particles: &[ReactionParticle]) {
+        crate::ui::particles::draw_reaction_particles(rgba, (w as usize, h as usize), particles);
+    }
+}
+
+pub fn wrap_bubble_lines(
+    mask: &GdiTextMask,
+    font: HFONT,
+    text: &str,
+    max_line_w: i32,
+) -> Vec<String> {
+    wrap_bubble_lines_measured(
+        text,
+        max_line_w,
+        |s| mask.measure_wide(font, &to_wide(s)).0,
+        |s, mw| mask.truncate(font, s, mw),
+    )
+}
+
+fn wrap_bubble_lines_measured<M, T>(
+    text: &str,
+    max_line_w: i32,
+    mut measure_w: M,
+    mut truncate: T,
+) -> Vec<String>
+where
+    M: FnMut(&str) -> i32,
+    T: FnMut(&str, i32) -> String,
+{
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let joined = words.join(" ");
+    if measure_w(&joined) <= max_line_w {
+        return vec![joined];
+    }
+    if words.len() == 1 {
+        return vec![truncate(&joined, max_line_w)];
+    }
+
+    let mut best_balanced: Option<(usize, i32, String, String)> = None;
+    let mut longest_fit_idx: Option<usize> = None;
+
+    for i in 1..words.len() {
+        let l1 = words[..i].join(" ");
+        let w1 = measure_w(&l1);
+        if w1 > max_line_w {
+            break;
+        }
+        longest_fit_idx = Some(i);
+        let l2 = words[i..].join(" ");
+        let w2 = measure_w(&l2);
+        if w2 <= max_line_w {
+            let diff = (w1 - w2).abs();
+            let replace = match &best_balanced {
+                Some((_, best_diff, _, _)) => diff < *best_diff,
+                None => true,
+            };
+            if replace {
+                best_balanced = Some((i, diff, l1, l2));
             }
-            let a = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
-            self.mask.draw_text(
-                rgba,
-                (w as usize, h as usize),
-                f,
-                "♥",
-                ((hx - 6.0) as i32, (hy - 12.0) as i32),
-                [244, 114, 182, a],
-            );
         }
     }
+
+    if let Some((_, _, l1, l2)) = best_balanced {
+        return vec![l1, l2];
+    }
+
+    if let Some(idx) = longest_fit_idx {
+        let l1 = words[..idx].join(" ");
+        let l2 = truncate(&words[idx..].join(" "), max_line_w);
+        return vec![l1, l2];
+    }
+
+    let l1 = truncate(words[0], max_line_w);
+    let l2 = truncate(&words[1..].join(" "), max_line_w);
+    vec![l1, l2]
 }
 
 struct RightMetricRow {
@@ -648,5 +795,34 @@ mod tests {
         metrics2.quota_pct = Some(79.0);
         let ctx_q = HudRenderCtx { metrics: &metrics2, ..ctx1 };
         assert_ne!(fp1, compute_hud_cache_fp(&ctx_q));
+    }
+
+    #[test]
+    fn test_wrap_bubble_lines_balanced_and_truncated() {
+        let measure = |s: &str| (s.chars().count() as i32) * 8;
+        let trunc = |s: &str, mw: i32| {
+            let max_chars = ((mw / 8) - 3).max(1) as usize;
+            let taken: String = s.chars().take(max_chars).collect();
+            format!("{taken}...")
+        };
+
+        assert!(wrap_bubble_lines_measured("   ", 120, measure, trunc).is_empty());
+
+        let short = wrap_bubble_lines_measured("Hello Doctor", 120, measure, trunc);
+        assert_eq!(short, vec!["Hello Doctor"]);
+
+        // 4 words -> balanced 2+2 instead of 3+1
+        let balanced = wrap_bubble_lines_measured("one two three four", 96, measure, trunc);
+        assert_eq!(balanced, vec!["one two", "three four"]);
+
+        // Overflow on line 2 truncates with "..."
+        let overflow = wrap_bubble_lines_measured(
+            "alpha beta gamma delta epsilon zeta eta",
+            96,
+            measure,
+            trunc,
+        );
+        assert_eq!(overflow.len(), 2);
+        assert!(overflow[1].ends_with("..."));
     }
 }

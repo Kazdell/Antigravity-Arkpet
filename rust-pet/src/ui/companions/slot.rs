@@ -16,6 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::render::{render_companion_frame, status_rgb, CachedBadge, SlotRenderCtx};
 use super::CompanionInteraction;
+use crate::core::persona::{ParticleKind, PersonaStore, ReactionParticle};
 use crate::core::settings::PetSettings;
 use crate::engine::physics::{PetPhysics, ScreenMetrics};
 use crate::engine::poses::CustomPoseStore;
@@ -215,7 +216,9 @@ pub(super) struct CompanionSlot {
     pub pet_h: i32,
     pub win_w: i32,
     pub win_h: i32,
-    pub hearts: Vec<(f32, f32, f32)>,
+    pub particles: Vec<ReactionParticle>,
+    pub click_streak: u32,
+    pub last_click_at: Option<Instant>,
     pub visible_now: bool,
     pub topmost_now: bool,
     pub ghost_now: bool,
@@ -268,7 +271,8 @@ impl CompanionSlot {
             surface: DibSurface::new(ww, wh),
             canvas_rgba: vec![0u8; (ww as usize) * (wh as usize) * 4],
             sprite_rgba: Vec::new(), pet_size: ps, pet_h: ph, win_w: ww, win_h: wh,
-            hearts: Vec::new(), visible_now: false, topmost_now: false, ghost_now: false,
+            particles: Vec::new(), click_streak: 0, last_click_at: None,
+            visible_now: false, topmost_now: false, ghost_now: false,
             cached_badge: None, cached_scr: scr, scr_tick: 0,
         }
     }
@@ -383,7 +387,11 @@ impl CompanionSlot {
         true
     }
 
-    pub(super) fn drain_input(&mut self, interactions: &mut Vec<CompanionInteraction>) {
+    pub(super) fn drain_input(
+        &mut self,
+        personas: &PersonaStore,
+        interactions: &mut Vec<CompanionInteraction>,
+    ) {
         if self.input.has_moved_pos {
             (self.phys.x, self.phys.y) = (self.input.win_x as f32, self.input.win_y as f32);
             self.input.has_moved_pos = false;
@@ -398,11 +406,38 @@ impl CompanionSlot {
                     self.phys.airborne,
                 ) = (rx as f32, ry as f32, vx, vy, true);
             } else {
-                self.phys.oneshot_clip = Some("interact");
+                let now = Instant::now();
+                let within_window = self
+                    .last_click_at
+                    .is_some_and(|t| now.duration_since(t).as_secs_f32() <= 3.5);
+                self.click_streak = if within_window {
+                    self.click_streak.saturating_add(1)
+                } else {
+                    1
+                };
+                self.last_click_at = Some(now);
+                let spec = personas.resolve(&self.pet_id, "", "", 4);
+                let (clip, kind) = if self.click_streak >= 4 {
+                    let clip = if self.player.has_clip("special") {
+                        "special"
+                    } else if self.player.has_clip("attack") {
+                        "attack"
+                    } else {
+                        "interact"
+                    };
+                    (clip, ParticleKind::escalated_for(spec.archetype))
+                } else {
+                    ("interact", spec.particle)
+                };
+                self.phys.oneshot_clip = Some(clip);
                 self.phys.oneshot_timer = 1.6;
                 let jitter = (self.phys.next_rand_f32() - 0.5) * 24.0;
-                self.hearts
-                    .push(((self.win_w as f32) * 0.5 + jitter, 38.0, 1.1));
+                self.particles.push(ReactionParticle::new(
+                    (self.win_w as f32) * 0.5 + jitter,
+                    38.0,
+                    1.0,
+                    kind,
+                ));
             }
         }
         if self.input.pending_clicks > 0 {
@@ -457,13 +492,12 @@ impl CompanionSlot {
         scr: &ScreenMetrics,
         mask: &mut GdiTextMask,
         font_badge: HFONT,
-        font_heart: HFONT,
     ) {
-        for h in &mut self.hearts {
-            h.1 -= 42.0 * dt;
-            h.2 -= dt;
+        for p in &mut self.particles {
+            p.y -= 42.0 * dt;
+            p.alpha -= dt * 0.9;
         }
-        self.hearts.retain(|h| h.2 > 0.0);
+        self.particles.retain(|p| p.alpha > 0.02);
 
         let clip = self.select_animation_clip(
             settings.static_idle,
@@ -507,9 +541,8 @@ impl CompanionSlot {
             halo_rgb,
             badge_label,
             swarm_status: &self.swarm_status,
-            hearts: &self.hearts,
+            particles: &self.particles,
             font_badge,
-            font_heart,
         };
         render_companion_frame(
             self.hwnd,

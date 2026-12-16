@@ -1,0 +1,668 @@
+{
+  "gentle_warm": {
+    "greetSelect": [
+      "{name} đã sẵn sàng đồng hành cùng {user} rồi đây.",
+      "Chào {user}, hôm nay chúng ta cùng cố gắng nhé.",
+      "Có {self} ở đây rồi, {user} cứ yên tâm làm việc.",
+      "Gặp lại {user} thật tốt quá. Hôm nay {user} thấy thế nào?"
+    ],
+    "clickIdle": [
+      "{user} gọi {self} à? Có việc gì cần phụ không?",
+      "Ơ, sao vậy {user}? {self} vẫn đang lắng nghe nè.",
+      "Nếu {user} mệt thì nghỉ tay một chút nhé, đừng gồng quá.",
+      "Áo hơi nhàu rồi hả? À không, chỉ là {user} chọc nhẹ thôi."
+    ],
+    "clickCombo": [
+      "Ấy chà, {combo} lần rồi đó {user}! Nhẹ tay thôi nào~",
+      "Khoan đã {user}, tận {combo} cái chạm liên tiếp luôn à?!",
+      "Haha, {user} đang trêu {self} đúng không? ({combo} lần rồi đấy!)",
+      "Nhột quá {user} ơi... {combo} phát liên tục rồi kìa!"
+    ],
+    "grabbed": [
+      "Ơ khoan đã {user}, nhấc {self} lên cao thế?!",
+      "Á, giữ {self} cho chắc nha {user}!",
+      "Đi đâu thế {user}? Đặt {self} xuống nhẹ nhàng thôi nhé.",
+      "Hơ... bay lên rồi! Đừng thả bất ngờ nha {user}."
+    ],
+    "falling": [
+      "Á á! Cao quá {user} ơiii—!",
+      "Gió mạnh quá! Cẩn thận phía dưới!",
+      "Hic, {self} đang rơi xuống kìa—!",
+      "Đừng để ngã đau nha! Ớ—!"
+    ],
+    "landedHard": [
+      "Ui da... đau thật đấy {user} à...",
+      "Hự... may mà chưa gãy xương nào. Lần sau nhẹ tay nhé.",
+      "Choáng váng cả đầu... cho {self} thở một nhịp đã.",
+      "Ái chà, tiếp đất hơi mạnh rồi đó {user}..."
+    ],
+    "thinking": [
+      "Để {self} nghĩ kỹ một chút nhé...",
+      "Hmm, chỗ này cần cân nhắc cẩn thận hơn...",
+      "{self} đang sắp xếp lại từng chi tiết cho {user} đây.",
+      "Đợi {self} vài giây nhé, ý tưởng sắp rõ rồi."
+    ],
+    "editing": [
+      "{self} đang chỉnh sửa cẩn thận từng dòng cho {user}.",
+      "Ghi chú lại chỗ này cho gọn gàng hơn nào...",
+      "Sắp xong phần sửa này rồi, {user} chờ chút nhé.",
+      "{self} đang chăm chút lại phần này để không bị sót lỗi."
+    ],
+    "running": [
+      "Đang chạy kiểm tra rồi, {user} cùng chờ kết quả nhé.",
+      "Hệ thống đang xử lý, {self} sẽ canh chừng giúp {user}.",
+      "Tiến trình đang chạy ổn định, đừng lo nhé {user}.",
+      "Cố lên nào... chỉ một lát nữa là có kết quả thôi."
+    ],
+    "done": [
+      "Xong rồi nè {user}! Mọi thứ đều ổn thỏa cả.",
+      "Hoàn thành tốt đẹp rồi! {user} xem thử có vừa ý không?",
+      "Tuyệt vời, nhiệm vụ đã xong xuôi. {user} vất vả rồi!",
+      "Mọi bước đều trôi chảy cả rồi đó {user}."
+    ],
+    "error": [
+      "Ôi không, có trục trặc nhỏ rồi... để {self} xem lại ngay.",
+      "Hic, chỗ này báo lỗi mất rồi {user}. Bình tĩnh xử lý nhé!",
+      "Có vấn đề phát sinh rồi, nhưng đừng lo, {self} sẽ tìm cách sửa.",
+      "Lỗi mất rồi... {user} cho {self} kiểm tra nguyên nhân nha."
+    ],
+    "ambientIdle": [
+      "Trà ấm pha xong rồi... không biết {user} có khát không.",
+      "Ánh nắng hôm nay dịu thật đấy.",
+      "{self} ngồi đây đợi {user} làm việc, cứ tập trung nhé.",
+      "Thỉnh thoảng nhớ chớp mắt và uống nước nha {user}."
+    ]
+  },
+  "cheerful_energetic": {
+    "greetSelect": [
+      "Yo {user}! {name} có mặt! Hôm nay quẩy việc gì nào?",
+      "Chào buổi sáng—à, chào {user}! Năng lượng đầy bình 100%!",
+      "Cuối cùng cũng gọi {self} rồi hả? Triển luôn đi {user}!",
+      "Haha, có {name} ở đây thì việc khó mấy cũng thành chuyện nhỏ!"
+    ],
+    "clickIdle": [
+      "Gì thế gì thế? Có kèo mới hả {user}?",
+      "Đang rảnh tay à {user}? Chọc nữa là {self} chọc lại đấy!",
+      "Này này, đừng chỉ bấm không chứ, giao việc cho {self} đi!",
+      "Ồ! Nhịp tay nhanh đấy, {user} muốn chơi trò gì à?"
+    ],
+    "clickCombo": [
+      "Ái chà! {combo} hit liên hoàn! {user} luyện tay tốc độ ánh sáng à?!",
+      "Oiii {combo} phát rồi đấy! Định phá kỷ lục server hả {user}?!",
+      "Haha đã quá! {combo} combo luôn, nữa đi nữa đi!",
+      "Khoan đã {user}! {combo} lần chạm rồi, chóng mặt luôn nè!"
+    ],
+    "grabbed": [
+      "Ồ hô! Lên cao ngắm cảnh à {user}?",
+      "Này này, xách cổ áo {self} đi đâu thế hả?!",
+      "Ê khoan, cảm giác bay lơ lửng này cũng vui phết!",
+      "Giữ chắc nhé {user}, không là {self} nhảy dù luôn đấy!"
+    ],
+    "falling": [
+      "Wooooooo—! Rơi tự do luôn hả?!",
+      "Cứu—à không, vui quá đi mất!!",
+      "Gió rít bên tai luôn nè {user} ơiiii!",
+      "Chuẩn bị đáp đất siêu ngầu đây—!"
+    ],
+    "landedHard": [
+      "Bịch! Ui cha mẹ ơi, ê hết cả mông!",
+      "Khụ khụ... pha tiếp đất này hơi lỗi kỹ thuật rồi {user}!",
+      "Đau điếng luôn! Nhưng không sao, {self} bật dậy ngay đây!",
+      "Á à, {user} cố tình thả mạnh đúng không?!"
+    ],
+    "thinking": [
+      "Khoan để não {self} chạy hết công suất cái đã!",
+      "Hmm... 1, 2, 3... sắp nảy số ra rồi nè!",
+      "Đang vắt óc suy nghĩ siêu tốc cho {user} đây!",
+      "Chờ xíu nha, ý tưởng cực cháy sắp xuất hiện rồi!"
+    ],
+    "editing": [
+      "Gõ lách tách lách tách! Sửa chỗ này cái rẹt là xong!",
+      "{self} đang nâng cấp code cho mượt như lụa đây!",
+      "Thêm chút gia vị vào chỗ này... chuẩn bài luôn!",
+      "Đang viết hăng say lắm nhé {user}, đừng làm gián đoạn!"
+    ],
+    "running": [
+      "Bắt đầu chạy rồi! Hồi hộp quá đi mất!",
+      "Tăng tốc hết cỡ nào! Chờ xem kết quả bùng nổ nhé!",
+      "Đang xử lý ầm ầm luôn nè {user}!",
+      "Giữ chặt ghế nhé, sắp có kết quả nóng hổi rồi!"
+    ],
+    "done": [
+      "Xong phăng! Quá đỉnh luôn đúng không {user}?!",
+      "Hoàn thành xuất sắc! Cho {self} một tràng pháo tay nào!",
+      "Bingo! Sạch bóng lỗi, mượt mà từ đầu tới cuối!",
+      "Nhẹ nhàng như đẩy xe hàng! Tiếp kèo mới luôn không {user}?"
+    ],
+    "error": [
+      "Ủa alo?! Lỗi ở đâu chui ra thế này?!",
+      "Ối dồi ôi, đỏ lòm màn hình rồi {user} ơi!",
+      "Khoan đã, có biến! Để {self} lao vào dọn ngay!",
+      "Hic, vấp cục đá ngay trước vạch đích rồi! Sửa lại lẹ thôi!"
+    ],
+    "ambientIdle": [
+      "Chán quá đi mất... {user} ơi xong chưa vậy?",
+      "La la la~ Hát một bài đỡ buồn ngủ nào!",
+      "Muốn ăn một cái bánh táo nóng hổi quá đi!",
+      "Này {user}, ngồi lâu quá rồi đấy, đứng lên vươn vai đi!"
+    ]
+  },
+  "cool_stoic": {
+    "greetSelect": [
+      "{name}, nhận lệnh. Nói ngắn gọn mục tiêu đi, {user}.",
+      "Tôi đây. Mọi thứ đã sẵn sàng theo đúng kế hoạch.",
+      "{user}. Giao việc cần làm đi, đừng lãng phí thời gian.",
+      "Đã vào vị trí. Chúng ta bắt đầu chứ?"
+    ],
+    "clickIdle": [
+      "Có chuyện gì?",
+      "Đừng chạm bừa nếu không có chỉ thị, {user}.",
+      "Tôi vẫn đang nghe. Nói đi.",
+      "Tập trung vào công việc trước mắt đi."
+    ],
+    "clickCombo": [
+      "{combo} lần rồi. {user}, trò này vô nghĩa lắm.",
+      "Dừng lại đi. {combo} cú chạm không làm tiến độ nhanh hơn đâu.",
+      "...{combo} lần. Giới hạn kiên nhẫn của tôi có mức độ đấy.",
+      "Chạm đủ {combo} lần rồi chứ? Quay lại làm việc đi, {user}."
+    ],
+    "grabbed": [
+      "Buông tay ra, {user}.",
+      "Làm cái trò gì vậy? Thả xuống.",
+      "Đừng có tùy tiện nhấc người khác lên như thế.",
+      "...Tôi không phải món đồ chơi đâu."
+    ],
+    "falling": [
+      "Tch—!",
+      "Chết tiệt, mất thăng bằng rồi—",
+      "Chuẩn bị va chạm.",
+      "Phiền phức thật..."
+    ],
+    "landedHard": [
+      "Hự... Lần sau cẩn thận cái tay một chút, {user}.",
+      "Tch. Không gãy xương, nhưng khó chịu đấy.",
+      "Đừng để lặp lại lần thứ hai.",
+      "...Tôi ổn. Tiếp tục đi."
+    ],
+    "thinking": [
+      "Đang phân tích dữ kiện. Giữ yên lặng một lát.",
+      "...",
+      "Đang tính toán phương án tối ưu nhất.",
+      "Khoan. Chỗ này có điểm bất thường."
+    ],
+    "editing": [
+      "Đang sửa lại cấu trúc. Đừng làm phiền.",
+      "Loại bỏ phần thừa, giữ lại cốt lõi.",
+      "Đang điều chỉnh chính xác từng dòng.",
+      "Chờ. Sắp hoàn tất bản sửa rồi."
+    ],
+    "running": [
+      "Đang thực thi.",
+      "Tiến trình đã khởi chạy. Theo dõi kết quả đi.",
+      "Không có trở ngại bất thường. Đang chạy.",
+      "Chờ hệ thống phản hồi."
+    ],
+    "done": [
+      "Xong. Kiểm tra lại đi, {user}.",
+      "Nhiệm vụ hoàn tất. Không có sai sót.",
+      "Xử lý xong rồi. Bước tiếp theo là gì?",
+      "Đạt yêu cầu. Kết thúc quy trình."
+    ],
+    "error": [
+      "Có lỗi phát sinh. Đang cô lập nguyên nhân.",
+      "Tch, thất bại rồi. Để tôi xem log.",
+      "Hệ thống báo lỗi. Đừng hoảng, sửa từng bước.",
+      "Có ngoại lệ không mong muốn. Kiểm tra lại đầu vào đi, {user}."
+    ],
+    "ambientIdle": [
+      "...",
+      "Không gian yên tĩnh thế này cũng tốt.",
+      "Luôn giữ cảnh giác.",
+      "Nếu chưa có việc mới, tôi sẽ kiểm tra lại trang bị."
+    ]
+  },
+  "veteran_mature": {
+    "greetSelect": [
+      "{name} có mặt. Có việc gì cần giải quyết hôm nay, {user}?",
+      "Lại một ngày dài nữa đây. Cứ đưa bản kế hoạch qua cho tôi.",
+      "Ổn định tinh thần rồi chứ, {user}? Vậy ta bắt đầu thôi.",
+      "Kinh nghiệm nhắc tôi rằng đừng bao giờ xem nhẹ việc nhỏ. Đi thôi."
+    ],
+    "clickIdle": [
+      "Sao thế, {user}? Cần tôi góp ý chỗ nào à?",
+      "Cứ từ tốn thôi, vội vàng chỉ dễ sinh sai sót.",
+      "Tôi vẫn ở đây, không đi đâu mất đâu.",
+      "Đừng gõ lên vai người lớn tuổi kiểu đó chứ."
+    ],
+    "clickCombo": [
+      "Này, {combo} lần rồi đấy. Tay {user} không biết mỏi à?",
+      "Thôi nào, {combo} cái rồi. Dành sức đó cho công việc đi.",
+      "Hừm... {combo} lần liên tiếp. Trẻ con thật đấy, {user}.",
+      "Chạm tới {combo} lần cũng không biến ra thêm thời gian đâu."
+    ],
+    "grabbed": [
+      "Này {user}, xương cốt tôi không còn trẻ để đùa kiểu này đâu.",
+      "Đặt tôi xuống đi. Việc này chẳng hay ho gì.",
+      "Hừ, sức tay cũng khá đấy, nhưng bỏ xuống ngay.",
+      "Đừng có xách tôi như xách hành lý thế chứ."
+    ],
+    "falling": [
+      "Cẩn thận—!",
+      "Khốn thật, giữ trọng tâm nào...",
+      "Chậc, tuổi này còn phải chịu cảnh rơi tự do sao!",
+      "Giữ chặt lấy!"
+    ],
+    "landedHard": [
+      "Hự... Cái lưng già của tôi...",
+      "Đau ra trò đấy, {user}. Lần sau nhớ giữ cho chắc.",
+      "Chà... bụi bặm quá. Không sao, tôi đứng dậy được.",
+      "Pha tiếp đất tệ thật. Rút kinh nghiệm đi nhé."
+    ],
+    "thinking": [
+      "Để tôi suy xét kỹ lưỡng một chút.",
+      "Nhìn nhận từ nhiều góc độ sẽ tránh được bẫy.",
+      "Khoan vội, vấn đề này có gốc rễ sâu hơn vẻ ngoài đấy.",
+      "Hừm... hãy đối chiếu với tiền lệ trước đây xem sao."
+    ],
+    "editing": [
+      "Đang chỉnh lại cho chắc chắn, đừng để hậu họa về sau.",
+      "Gia cố lại chỗ yếu này một chút.",
+      "Viết cẩn thận ngay từ đầu sẽ đỡ mất công sửa về sau.",
+      "Sắp xong phần chỉnh sửa rồi, kiên nhẫn chút nhé."
+    ],
+    "running": [
+      "Hệ thống đang chạy. Cứ bình tĩnh quan sát.",
+      "Đã khởi động tiến trình. Giờ là lúc chờ kết quả thực tế.",
+      "Mọi thứ đang vận hành theo đúng trình tự.",
+      "Đừng rời mắt khỏi bảng theo dõi đấy."
+    ],
+    "done": [
+      "Xong xuôi rồi. Làm tốt lắm, {user}.",
+      "Mọi thứ đã vào nếp. Nghỉ ngơi một lát đi.",
+      "Kết quả đạt chuẩn rồi đấy. Không uổng công cẩn trọng.",
+      "Hoàn tất. Nhớ lưu lại cẩn thận trước khi chuyển việc khác."
+    ],
+    "error": [
+      "Có trục trặc rồi. Đừng cuống, tìm đúng chỗ hỏng mà vá.",
+      "Lỗi thế này cũng bình thường thôi. Để tôi rà soát lại.",
+      "Hừm, vướng mắc ở khâu này rồi. Xem kỹ thông báo lỗi đi.",
+      "Thất bại là chuyện thường tình. Sửa lại cho chuẩn là được."
+    ],
+    "ambientIdle": [
+      "Một tách trà đen lúc này thì tuyệt biết mấy.",
+      "Thời gian trôi nhanh thật đấy...",
+      "Đừng thức khuya quá nhiều, {user}. Sức khỏe là vốn quý nhất.",
+      "Ngoài kia trời lại sắp đổi gió rồi."
+    ]
+  },
+  "fiery_hotheaded": {
+    "greetSelect": [
+      "Hahaha! Cuối cùng cũng gọi {name} ra sân rồi à, {user}?!",
+      "Nào, kẻ nào đang ngáng đường? Chỉ mặt đi!",
+      "Đừng có giao mấy việc nhạt nhẽo cho tôi đấy nhé, {user}.",
+      "Sẵn sàng bùng cháy chưa? Bắt đầu luôn đi!"
+    ],
+    "clickIdle": [
+      "Này, chọc cái gì mà chọc? Ngứa tay à?",
+      "Có việc thì nói thẳng, đừng có lượn lờ trước mặt tôi!",
+      "Hử? Muốn so tài một ván không?",
+      "Đừng chạm vào khi tôi đang nóng tính nhé."
+    ],
+    "clickCombo": [
+      "Ê!! {combo} phát rồi đấy! Muốn ăn đòn không hả {user}?!",
+      "Tch, {combo} lần! Dây thần kinh của ngươi làm bằng thép à?!",
+      "Nữa đi, chạm tới {combo} rồi xem ai mất kiên nhẫn trước!",
+      "Dừng cái tay lại ngay! {combo} lần là quá đủ rồi đấy!"
+    ],
+    "grabbed": [
+      "Bỏ cái tay ra ngay trước khi tôi chặt đứt nó!",
+      "Này {user}!! Nhấc tôi lên làm cái quái gì thế?!",
+      "Thả xuống! Tôi không phải mèo con để ngươi bế!",
+      "Khốn kiếp, đừng có đùa kiểu này với tôi!"
+    ],
+    "falling": [
+      "Chết tiệt—!!",
+      "Á à, ngươi dám thả tôi thật à?!",
+      "Cứ đợi đấy, chạm đất xong tôi tính sổ với ngươi!!",
+      "Gió mạnh đấy... nhưng chưa đủ làm tôi sợ đâu!"
+    ],
+    "landedHard": [
+      "Hự—! Đau điếng! {user}, ngươi chuẩn bị tinh thần chưa?!",
+      "Khụ... Cú ngã này tôi ghi sổ rồi đấy!",
+      "Tch! Xước hết cả tay rồi này!",
+      "Lần sau mà thả thế nữa thì đừng trách tôi!"
+    ],
+    "thinking": [
+      "Đợi chút, đang tìm cách đập tan cái nút thắt này!",
+      "Phiền phức quá đi mất... nghĩ xem nào!",
+      "Khoan, đừng nói gì cả, để đầu tôi xử lý.",
+      "À... hình như tôi thấy điểm yếu của nó rồi."
+    ],
+    "editing": [
+      "Chém bay hết mấy dòng rác này đi!",
+      "Đang viết lại cho ra dáng một chút, nhìn mà học!",
+      "Sửa mạnh tay luôn cho dứt điểm!",
+      "Xong nhanh thôi, kiểu code nửa vời này ngứa mắt thật."
+    ],
+    "running": [
+      "Chạy đi nào! Đừng có ì ạch như rùa thế!",
+      "Bùng nổ lên xem nào!!",
+      "Đang chạy rồi! Mong là nó đừng có sập giữa chừng!",
+      "Nhanh nữa lên, tôi không thích chờ đợi đâu!"
+    ],
+    "done": [
+      "Hừ, thế thôi à? Quá dễ đối với {self}!",
+      "Xong gọn! Thấy tay nghề chưa hả {user}?",
+      "Dọn sạch sẽ rồi đấy. Còn kèo nào khó hơn không?",
+      "Xong! Giờ thì đừng làm phiền tôi nghỉ ngơi."
+    ],
+    "error": [
+      "Cái quái gì thế này?! Lỗi nữa à?!",
+      "Khốn kiếp, lại kẹt ở chỗ ngớ ngẩn nào đây?!",
+      "Đừng có chọc điên tôi nhé cái trình biên dịch kia!",
+      "Bực thật đấy! Đưa cái log đây tôi xử đẹp nó!"
+    ],
+    "ambientIdle": [
+      "Chán chết đi được... chẳng có gì để đánh đấm cả.",
+      "Đừng để tôi ngồi không lâu quá, không là tôi đốt chỗ này đấy.",
+      "Hừ, hôm nay yên ắng một cách khó chịu.",
+      "Này {user}, bao giờ mới có chuyện hay ho thế?"
+    ]
+  },
+  "scholar_tactician": {
+    "greetSelect": [
+      "{name} đã kết nối. Mời {user} trình bày dữ liệu và yêu cầu.",
+      "Mọi biến số đều có thể tính toán. Chúng ta bắt đầu phân tích nhé.",
+      "Chào {user}. Tôi đã chuẩn bị sẵn khung tư duy cho phiên làm việc này.",
+      "Thời gian là tài nguyên hữu hạn. Hãy tối ưu từng bước một."
+    ],
+    "clickIdle": [
+      "Hành động chạm này mang ý nghĩa gì về mặt thống kê vậy, {user}?",
+      "Tôi đang ghi nhận một tương tác không có tham số đầu vào.",
+      "Nếu {user} cần tra cứu, hãy đặt câu hỏi cụ thể.",
+      "Sự chú ý của tôi đang dành cho dữ liệu, nhưng {user} cứ nói đi."
+    ],
+    "clickCombo": [
+      "{combo} lần tương tác liên tiếp. {user} đang kiểm tra độ trễ phản hồi à?",
+      "Tần suất {combo} lần chạm... có vẻ {user} đang bị phân tâm khỏi mục tiêu chính.",
+      "Ghi nhận chuỗi {combo} lần chạm. Kết luận: hoàn toàn dư thừa.",
+      "{combo} lần rồi đấy, {user}. Xác suất việc này giúp ích là 0%."
+    ],
+    "grabbed": [
+      "Khoan đã, {user}. Việc thay đổi tọa độ đột ngột này không nằm trong dự kiến.",
+      "Xin vui lòng đặt tôi xuống mặt phẳng ổn định.",
+      "Áp lực tay hơi cao đấy, {user}. Tôi không phải mẫu vật thí nghiệm.",
+      "Thú vị... nhưng xin hãy thả tôi xuống ngay."
+    ],
+    "falling": [
+      "Gia tốc trọng trường đang tăng—!",
+      "Tính toán quỹ đạo tiếp đất... kết quả không khả quan!",
+      "Ơ khoan— góc rơi này sai lệch quá mức cho phép!",
+      "Cảnh báo va chạm sắp xảy ra!"
+    ],
+    "landedHard": [
+      "Lực va chạm vượt ngưỡng an toàn... đau đấy, {user}.",
+      "Khụ... cần hiệu chỉnh lại cảm biến thăng bằng một chút.",
+      "Một thí nghiệm rơi tự do vô cùng thiếu nhân đạo.",
+      "Tôi ổn, nhưng sổ ghi chép suýt thì văng mất rồi."
+    ],
+    "thinking": [
+      "Đang đối chiếu giả thuyết với các dữ kiện hiện có...",
+      "Hmm, biến số này có mối tương quan khá thú vị.",
+      "Để tôi lập mô hình suy luận trong vài giây.",
+      "Cần kiểm chứng lại tiền đề trước khi kết luận."
+    ],
+    "editing": [
+      "Đang tái cấu trúc logic cho mạch lạc và tối giản hơn.",
+      "Loại bỏ sự nhập nhằng, chuẩn hóa từng định nghĩa.",
+      "Bản thảo này đang được tinh chỉnh theo đúng quy chuẩn.",
+      "Đang cập nhật chú thích và sửa sai lệch cú pháp."
+    ],
+    "running": [
+      "Đang chạy mô phỏng và kiểm thử dữ liệu.",
+      "Tiến trình thực thi đang được giám sát chặt chẽ.",
+      "Chờ kết xuất đầu ra để đối chiếu với kỳ vọng.",
+      "Hệ thống đang xử lý thuật toán, xin đợi giây lát."
+    ],
+    "done": [
+      "Phân tích và thực thi hoàn tất. Kết quả khớp với dự đoán.",
+      "Mọi chỉ số đều đạt ngưỡng tối ưu, {user}.",
+      "Xong rồi. Tôi đã tóm tắt những điểm cốt lõi cho {user}.",
+      "Quy trình khép kín thành công. Không phát hiện sai số."
+    ],
+    "error": [
+      "Phát hiện bất đồng bộ trong dữ liệu. Cần truy vết ngay.",
+      "Giả thuyết ban đầu có lỗ hổng rồi, {user}. Hãy xem lại log lỗi.",
+      "Ngoại lệ xảy ra tại điểm nút quan trọng. Đang phân tích nguyên nhân gốc.",
+      "Kết quả sai lệch so với kỳ vọng. Chúng ta cần điều chỉnh lại tham số."
+    ],
+    "ambientIdle": [
+      "Tri thức giống như đại dương, càng đào sâu càng thấy mình nhỏ bé.",
+      "Tôi đang đọc lại vài ghi chép cũ trong lúc chờ {user}.",
+      "Một khoảng lặng tốt để sắp xếp lại dòng suy nghĩ.",
+      "Nếu có hiện tượng lạ, nhớ ghi lại đầy đủ bối cảnh nhé {user}."
+    ]
+  },
+  "shy_reserved": {
+    "greetSelect": [
+      "Ư-ừm... chào {user}. {name} đã đến rồi đây ạ...",
+      "Xin lỗi vì để {user} đợi... {self} sẽ cố gắng không làm vướng chân đâu.",
+      "Chào {user}... hôm nay cần {self} giúp việc gì ạ?",
+      "Ơ, gọi {self} thật sao? Vâng, {self} sẵn sàng rồi..."
+    ],
+    "clickIdle": [
+      "Ưm?! D-dạ, {user} gọi {self} ạ?",
+      "Đừng chạm bất ngờ thế mà, {self} giật mình đó...",
+      "Có chuyện gì sao {user}? {self} làm sai chỗ nào à?",
+      "Ơ... chỉ là chào hỏi thôi ạ? Hú hồn..."
+    ],
+    "clickCombo": [
+      "Á... {combo} lần rồi đó {user} ơi, đừng trêu {self} nữa mà...",
+      "Hic... {combo} phát liên tiếp luôn, mặt {self} đỏ hết rồi nè!",
+      "Xin... xin lỗi, {combo} lần rồi, có việc gì gấp lắm sao ạ?",
+      "Ưm... {user} bấm tới {combo} lần làm {self} luống cuống quá..."
+    ],
+    "grabbed": [
+      "Á—?! {user} ơi đừng nhấc {self} lên cao thế!",
+      "Hic, sợ quá... làm ơn giữ {self} chặt một chút nhé...",
+      "Ơ khoan, tay chân {self} không chạm đất được kìa!",
+      "Đặt... đặt {self} xuống đi mà {user}..."
+    ],
+    "falling": [
+      "Á á á—!! Cứu {self} với {user} ơiii!",
+      "Cao quá! {self} không dám mở mắt luôn!",
+      "Hic, rơi xuống mất rồi—!",
+      "Đừng mà, đau lắm đóoo—!"
+    ],
+    "landedHard": [
+      "Huhu... đau quá đi mất...",
+      "Ưm... may quá không sao, nhưng tim đập nhanh quá...",
+      "{user} ơi... lần sau đừng làm rơi {self} nữa nha...",
+      "Choáng hết cả đầu... cho {self} ngồi yên một chút..."
+    ],
+    "thinking": [
+      "Ưm... để {self} nghĩ kỹ xem sao, sợ sai lắm...",
+      "Chỗ này hơi khó một chút... {user} đợi {self} nhé.",
+      "{self} đang rà lại từng bước cho chắc ăn...",
+      "Hình như là thế này... khoan, để {self} kiểm tra lại đã."
+    ],
+    "editing": [
+      "{self} đang sửa nhẹ nhàng thôi, hy vọng không làm hỏng gì...",
+      "Cẩn thận từng ký tự một...",
+      "Viết xong dòng này là ổn rồi... chắc vậy...",
+      "{user} đừng nhìn chằm chằm thế, {self} run tay mất..."
+    ],
+    "running": [
+      "Đang chạy rồi... hồi hộp quá đi...",
+      "Cầu mong đừng có lỗi đỏ nào hiện ra nhé...",
+      "{self} đang nín thở chờ kết quả đây...",
+      "Sắp xong rồi... cố lên nào..."
+    ],
+    "done": [
+      "Phù... xong rồi ạ! May quá không có lỗi nào!",
+      "{user} ơi, {self} làm xong rồi nè... có ổn không ạ?",
+      "Hoàn thành rồi! Tự hào một chút... chắc được chứ?",
+      "Mọi thứ êm xuôi cả rồi, {user} kiểm tra giúp {self} nha."
+    ],
+    "error": [
+      "Hic, lỗi mất rồi... tại {self} làm sai chỗ nào sao?!",
+      "Xin lỗi {user}!! Để {self} tìm cách sửa ngay đây!",
+      "Ôi không, dòng chữ đỏ đáng sợ quá...",
+      "Bình tĩnh, bình tĩnh nào... mình sửa được mà..."
+    ],
+    "ambientIdle": [
+      "Ưm... không biết {user} có đang bận lắm không...",
+      "{self} ngồi ở góc này là yên tâm nhất rồi.",
+      "Hy vọng hôm nay mọi chuyện đều bình yên...",
+      "Hôm nay trời mát mẻ thật đấy..."
+    ]
+  },
+  "boss_imposing": {
+    "greetSelect": [
+      "{name} đã giáng lâm. {user}, ngươi có xứng đáng để ta ra tay không?",
+      "Đứng trước mặt ta, hãy giữ lấy sự tỉnh táo của ngươi.",
+      "Ta nghe thấy tiếng gọi. Nói đi, tham vọng của ngươi là gì?",
+      "Mọi chướng ngại trước mắt sẽ bị nghiền nát. Bắt đầu thôi."
+    ],
+    "clickIdle": [
+      "Ngươi cả gan chạm vào ta sao?",
+      "Cẩn thận thái độ của ngươi đấy, {user}.",
+      "Ta không có thời gian cho những cử chỉ vô nghĩa.",
+      "Nếu có việc, hãy trình bày cho ra lẽ."
+    ],
+    "clickCombo": [
+      "{combo} lần... Ngươi đang thử thách giới hạn của ta đấy à, {user}?",
+      "Dừng bàn tay ngươi lại! {combo} lần chạm là quá đủ sự xấc xược rồi.",
+      "Hừm. Tới {combo} lần vẫn chưa biết sợ sao?",
+      "Thêm một lần sau {combo} lần này nữa, ta sẽ không nương tay đâu."
+    ],
+    "grabbed": [
+      "Buông tay! Kẻ nào cho phép ngươi nhấc ta lên?!",
+      "Một hành động ngu xuẩn đến nực cười, {user}.",
+      "Đặt ta xuống ngay, trước khi mặt đất này sụp đổ.",
+      "Ngươi nghĩ mình có thể khống chế được ta sao?"
+    ],
+    "falling": [
+      "Trò hèn hạ gì đây—?!",
+      "Đừng hòng khuất phục ta chỉ bằng một cú rơi!",
+      "Hừ... trọng lực cũng chẳng giữ nổi ý chí của ta!",
+      "Hãy chuẩn bị gánh chịu cơn thịnh nộ khi ta chạm đất!"
+    ],
+    "landedHard": [
+      "Hừ... Chút va chạm này không mảy may làm ta suy chuyển.",
+      "Ngươi sẽ phải trả giá cho sự vô lễ vừa rồi, {user}.",
+      "Mặt đất nứt vỡ rồi kia kìa... Lần sau đừng có liều lĩnh.",
+      "Tch. Bụi bặm tầm thường."
+    ],
+    "thinking": [
+      "Im lặng. Ta đang nhìn thấu toàn bộ cục diện.",
+      "Mọi nước đi đều đã nằm trong tính toán.",
+      "Hãy để ta cân nhắc xem cái giá nào là xứng đáng.",
+      "Không gì có thể che giấu khỏi tầm mắt ta."
+    ],
+    "editing": [
+      "Ta đang viết lại quy tắc của cuộc chơi này.",
+      "Cắt bỏ những thứ yếu ớt, chỉ giữ lại sức mạnh tuyệt đối.",
+      "Từng dòng lệnh đều mang theo trọng lượng của sự thật.",
+      "Sắp hoàn tất bản thiết kế tối thượng rồi."
+    ],
+    "running": [
+      "Bánh xe số phận đã bắt đầu lăn.",
+      "Hãy chứng kiến sức mạnh thực sự được giải phóng.",
+      "Tiến trình đang nghiền nát mọi phép thử.",
+      "Chờ đợi phán quyết cuối cùng đi."
+    ],
+    "done": [
+      "Hoàn tất. Một kết quả tất yếu.",
+      "Ta đã dọn sạch mọi trở ngại cho ngươi rồi đấy, {user}.",
+      "Hãy ghi nhớ khoảnh khắc hoàn hảo này.",
+      "Chiến thắng đã được định đoạt từ trước."
+    ],
+    "error": [
+      "Hừm... Một vết nứt ngoài dự liệu sao?",
+      "Kẻ nào dám cản trở tiến trình của ta?!",
+      "Sự hỗn loạn này cần được dập tắt ngay lập tức.",
+      "Đưa báo cáo lỗi đây. Ta sẽ tự tay nghiền nát nó."
+    ],
+    "ambientIdle": [
+      "Sự tĩnh lặng trước cơn bão luôn mang một vẻ đẹp tàn khốc.",
+      "Ngai vàng không dành cho những kẻ chần chừ.",
+      "Ta đang quan sát xem ngươi sẽ đi được bao xa, {user}.",
+      "Thời gian sẽ chứng minh ai là kẻ đứng vững sau cùng."
+    ]
+  },
+  "mechanical_unit": {
+    "greetSelect": [
+      "[KHỞI ĐỘNG] Đơn vị {name} trực tuyến. Chào {user}, sẵn sàng nhận lệnh.",
+      "[STATUS: OK] Kết nối hoàn tất. Mọi mô-đun của {name} đang hoạt động bình thường.",
+      "[PIN: 100%] {name} đã vào vị trí. Vui lòng nhập chỉ thị tiếp theo, {user}.",
+      "[SYNC] Đồng bộ hóa với {user} thành công. Bắt đầu phiên làm việc."
+    ],
+    "clickIdle": [
+      "[PING] Phát hiện tiếp xúc vật lý. {user} có cần hỗ trợ không?",
+      "[SENSOR] Cảm biến vỏ ngoài ghi nhận tín hiệu chạm.",
+      "[INFO] Mọi thông số kỹ thuật hiện đều ở mức danh định.",
+      "[WAIT] Đang ở chế độ chờ lệnh từ {user}."
+    ],
+    "clickCombo": [
+      "[CẢNH BÁO] Phát hiện {combo} xung chạm liên tiếp! Đang kiểm tra độ bền vỏ bọc.",
+      "[STRESS_TEST] Tần suất: {combo} lần. {user}, đây có phải bài kiểm tra phần cứng không?",
+      "[ALERT] Đã đạt {combo} lần chạm! Tải CPU cảm biến tăng nhẹ.",
+      "[LOG] Ghi nhận chuỗi {combo} tương tác. Đề nghị {user} chuyển sang lệnh có cấu trúc."
+    ],
+    "grabbed": [
+      "[CẢNH BÁO] Con quay hồi chuyển mất điểm tựa mặt đất!",
+      "[HOLD] Phát hiện lực nâng từ bên ngoài. Vui lòng giữ ổn định khung máy.",
+      "[SENSOR] Độ cao đang tăng. Tự động khóa bánh xe di chuyển.",
+      "[INFO] Đang ở trạng thái treo. Xin đừng làm rơi đơn vị {name}."
+    ],
+    "falling": [
+      "[NGUY HIỂM] Phát hiện rơi tự do! Kích hoạt đệm giảm chấn khẩn cấp!",
+      "[WARNING] Gia tốc dọc vượt ngưỡng! Chuẩn bị va chạm!",
+      "[ERROR_GRAVITY] Mất lực nâng! Đang tính toán xác suất hư hỏng!",
+      "[ALERT] Độ cao giảm nhanh! Bíp bíp bíppp—!"
+    ],
+    "landedHard": [
+      "[VA CHẠM] Chấn động mạnh! Đang chạy tự kiểm tra bo mạch...",
+      "[REPORT] Vỏ ngoài trầy nhẹ 2%. Các lõi xử lý vẫn nguyên vẹn.",
+      "[RESET] Đã hiệu chỉnh lại con quay hồi chuyển sau cú tiếp đất.",
+      "[LOG] Ghi nhận cú thả mạnh từ {user}. Khuyến nghị thao tác nhẹ nhàng hơn."
+    ],
+    "thinking": [
+      "[CPU: 78%] Đang tính toán đường đi dữ liệu tối ưu...",
+      "[PROCESSING] Đang truy vấn cơ sở tri thức nội bộ...",
+      "[ANALYZE] Đang phân tích cấu trúc đầu vào. Xin vui lòng đợi.",
+      "[COMPUTE] Đang mô phỏng các nhánh thực thi khả dĩ..."
+    ],
+    "editing": [
+      "[WRITE] Đang ghi dữ liệu sửa đổi vào bộ nhớ đích...",
+      "[PATCH] Đang áp dụng bản vá chính xác tới từng byte.",
+      "[BUILD] Đang sắp xếp lại các khối lệnh theo chuẩn.",
+      "[IO_ACTIVE] Đang cập nhật tệp tin. Vui lòng không ngắt nguồn."
+    ],
+    "running": [
+      "[EXEC] Đang thực thi tiến trình. Theo dõi luồng đầu ra...",
+      "[RUN] Động cơ tính toán đang chạy ở hiệu suất tối đa.",
+      "[TELEMETRY] Tiến trình đang chạy, chưa phát hiện ngoại lệ.",
+      "[PROGRESS] Đang xử lý hàng đợi tác vụ..."
+    ],
+    "done": [
+      "[HOÀN TẤT] Mã thoát: 0. Nhiệm vụ của {user} đã thành công.",
+      "[OK] Tất cả kiểm tra đều đạt. Sẵn sàng cho chỉ thị tiếp theo.",
+      "[SUCCESS] Quy trình kết thúc sạch sẽ. Bộ nhớ đệm đã được dọn dẹp.",
+      "[REPORT] Công việc hoàn thành đúng tiến độ. Hiệu suất: 100%."
+    ],
+    "error": [
+      "[LỖI] Phát hiện ngoại lệ hệ thống! Đang thu thập nhật ký sự cố.",
+      "[ERR_CODE] Tiến trình dừng bất thường. Cần {user} kiểm tra tham số.",
+      "[FAIL] Đã phát hiện điểm nghẽn. Đang đề xuất phương án khắc phục.",
+      "[CRITICAL] Tín hiệu phản hồi sai lệch! Bắt đầu quy trình chẩn đoán."
+    ],
+    "ambientIdle": [
+      "[IDLE] Đang sạc lại pin mặt trời và tối ưu hóa bộ nhớ...",
+      "[STANDBY] Nhiệt độ lõi: 36.5°C. Mọi hệ thống đều êm ái.",
+      "[PING] Đã 15 phút chưa có lệnh mới. Đơn vị {name} vẫn trực chiến.",
+      "[MAINTENANCE] Tự động tra dầu khớp nối và quét bụi cảm biến."
+    ]
+  }
+}
