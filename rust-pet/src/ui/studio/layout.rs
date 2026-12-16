@@ -3,6 +3,7 @@
 use taffy::prelude::*;
 
 use crate::platform::gfx::RectI;
+use crate::ui::theme::DpiScale;
 
 use super::{HEADER_H, SIDEBAR_W};
 
@@ -57,7 +58,8 @@ pub struct AssistantLayout {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompanionsLayout {
     pub action_row: RectI,
-    pub slots: [RectI; 3],
+    pub slots: [RectI; 5],
+    pub slot_count: usize,
     pub swarm_card: RectI,
 }
 
@@ -73,7 +75,7 @@ pub struct WorkspacesLayout {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StudioLayoutCache {
-    key: Option<(i32, i32, bool)>,
+    key: Option<(i32, i32, bool, u32, usize)>,
     pub shell: ShellLayout,
     pub catalog: CatalogLayout,
     pub assistant: AssistantLayout,
@@ -82,54 +84,71 @@ pub struct StudioLayoutCache {
 }
 
 impl StudioLayoutCache {
-    /// Returns cached Flexbox layouts for `(win_w, win_h, showcase_mode)`,
-    /// recomputing Taffy trees only when window size or catalog showcase mode changes.
-    pub fn resolve(&mut self, win_w: i32, win_h: i32, showcase_mode: bool) -> Self {
-        let next_key = (win_w, win_h, showcase_mode);
+    /// Returns cached Flexbox layouts for `(win_w, win_h, showcase_mode, scale, comp_max)`,
+    /// recomputing Taffy trees only when window size, DPI scale, showcase mode, or companion cap changes.
+    pub fn resolve(
+        &mut self,
+        win_w: i32,
+        win_h: i32,
+        showcase_mode: bool,
+        scale: DpiScale,
+        comp_max: usize,
+    ) -> Self {
+        let comp_max = comp_max.clamp(1, 5);
+        let scale_bits = scale.0.to_bits();
+        let next_key = (win_w, win_h, showcase_mode, scale_bits, comp_max);
         if self.key == Some(next_key) {
             return *self;
         }
-        let size_changed = self.key.is_none_or(|(w, h, _)| w != win_w || h != win_h);
-        if size_changed {
-            self.shell = compute_shell(win_w, win_h);
-            self.assistant = compute_assistant(self.shell.content);
-            self.companions = compute_companions(self.shell.content);
-            self.workspaces = compute_workspaces(self.shell.content);
+        let size_or_scale_changed =
+            self.key.is_none_or(|(w, h, _, s, _)| w != win_w || h != win_h || s != scale_bits);
+        let comp_changed = self.key.is_none_or(|(_, _, _, _, c)| c != comp_max);
+        if size_or_scale_changed {
+            self.shell = compute_shell(win_w, win_h, scale);
+            self.assistant = compute_assistant(self.shell.content, scale);
+            self.workspaces = compute_workspaces(self.shell.content, scale);
         }
-        self.catalog = compute_catalog(self.shell.content, showcase_mode);
+        if size_or_scale_changed || comp_changed {
+            self.companions = compute_companions(self.shell.content, scale, comp_max);
+        }
+        self.catalog = compute_catalog(self.shell.content, showcase_mode, scale);
         self.key = Some(next_key);
         *self
     }
 }
 
-fn try_compute_shell(win_w: i32, win_h: i32) -> Option<ShellLayout> {
+fn try_compute_shell(win_w: i32, win_h: i32, scale: DpiScale) -> Option<ShellLayout> {
     let mut t: TaffyTree<()> = TaffyTree::new();
+    let sidebar_w = scale.dp(SIDEBAR_W) as f32;
+    let header_h = scale.dp(HEADER_H) as f32;
+    let btn_w = scale.dp(30) as f32;
+    let btn_h = scale.dp(28) as f32;
     let sidebar_n = t.new_leaf(Style {
-        size: Size { width: length(SIDEBAR_W as f32), height: percent(1.0) },
+        size: Size { width: length(sidebar_w), height: percent(1.0) },
         flex_shrink: 0.0,
         ..Default::default()
     }).ok()?;
 
     let hdr_spacer = t.new_leaf(Style { flex_grow: 1.0, ..Default::default() }).ok()?;
     let min_n = t.new_leaf(Style {
-        size: Size { width: length(30.0), height: length(28.0) },
+        size: Size { width: length(btn_w), height: length(btn_h) },
         ..Default::default()
     }).ok()?;
     let max_n = t.new_leaf(Style {
-        size: Size { width: length(30.0), height: length(28.0) },
+        size: Size { width: length(btn_w), height: length(btn_h) },
         ..Default::default()
     }).ok()?;
     let cls_n = t.new_leaf(Style {
-        size: Size { width: length(30.0), height: length(28.0) },
+        size: Size { width: length(btn_w), height: length(btn_h) },
         ..Default::default()
     }).ok()?;
     let header_n = t.new_with_children(
         Style {
-            size: Size { width: percent(1.0), height: length(HEADER_H as f32) },
+            size: Size { width: percent(1.0), height: length(header_h) },
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::CENTER,
-            padding: Rect { left: length(20.0), right: length(14.0), top: length(0.0), bottom: length(0.0) },
-            gap: Size { width: length(4.0), height: length(0.0) },
+            padding: Rect { left: length(scale.dp(20) as f32), right: length(scale.dp(14) as f32), top: length(0.0), bottom: length(0.0) },
+            gap: Size { width: length(scale.dp(4) as f32), height: length(0.0) },
             flex_shrink: 0.0,
             ..Default::default()
         },
@@ -176,27 +195,28 @@ fn try_compute_shell(win_w: i32, win_h: i32) -> Option<ShellLayout> {
     })
 }
 
-pub fn compute_shell(win_w: i32, win_h: i32) -> ShellLayout {
-    try_compute_shell(win_w, win_h).unwrap_or_default()
+pub fn compute_shell(win_w: i32, win_h: i32, scale: DpiScale) -> ShellLayout {
+    try_compute_shell(win_w, win_h, scale).unwrap_or_default()
 }
 
-fn try_compute_catalog(c: RectI, showcase_mode: bool) -> Option<CatalogLayout> {
+fn try_compute_catalog(c: RectI, showcase_mode: bool, scale: DpiScale) -> Option<CatalogLayout> {
     let mut t: TaffyTree<()> = TaffyTree::new();
+    let bar_h = scale.dp(34) as f32;
     let search_n = t.new_leaf(Style {
         flex_grow: 1.0,
-        size: Size { width: auto(), height: length(34.0) },
+        size: Size { width: auto(), height: length(bar_h) },
         ..Default::default()
     }).ok()?;
     let import_n = t.new_leaf(Style {
-        size: Size { width: length(146.0), height: length(34.0) },
+        size: Size { width: length(scale.dp(146) as f32), height: length(bar_h) },
         flex_shrink: 0.0,
         ..Default::default()
     }).ok()?;
     let topbar = t.new_with_children(
         Style {
             flex_direction: FlexDirection::Row,
-            size: Size { width: percent(1.0), height: length(34.0) },
-            gap: Size { width: length(10.0), height: length(0.0) },
+            size: Size { width: percent(1.0), height: length(bar_h) },
+            gap: Size { width: length(scale.dp(10) as f32), height: length(0.0) },
             flex_shrink: 0.0,
             ..Default::default()
         },
@@ -204,7 +224,7 @@ fn try_compute_catalog(c: RectI, showcase_mode: bool) -> Option<CatalogLayout> {
     ).ok()?;
 
     let filters_n = t.new_leaf(Style {
-        size: Size { width: percent(1.0), height: length(94.0) },
+        size: Size { width: percent(1.0), height: length(scale.dp(66) as f32) },
         flex_shrink: 0.0,
         ..Default::default()
     }).ok()?;
@@ -219,16 +239,16 @@ fn try_compute_catalog(c: RectI, showcase_mode: bool) -> Option<CatalogLayout> {
             flex_direction: FlexDirection::Column,
             flex_grow: 1.0,
             size: Size { width: auto(), height: percent(1.0) },
-            gap: Size { width: length(0.0), height: length(10.0) },
+            gap: Size { width: length(0.0), height: length(scale.dp(8) as f32) },
             ..Default::default()
         },
         &[topbar, filters_n, grid_n],
     ).ok()?;
 
     let insp_w = if showcase_mode {
-        (c.w as f32 * 0.48).clamp(400.0, 640.0)
+        (c.w as f32 * 0.48).clamp(scale.dpf(400.0), scale.dpf(640.0))
     } else {
-        (c.w as f32 * 0.30).clamp(296.0, 440.0)
+        (c.w as f32 * 0.30).clamp(scale.dpf(296.0), scale.dpf(440.0))
     };
     let insp_n = t.new_leaf(Style {
         size: Size { width: length(insp_w), height: percent(1.0) },
@@ -240,8 +260,13 @@ fn try_compute_catalog(c: RectI, showcase_mode: bool) -> Option<CatalogLayout> {
         Style {
             flex_direction: FlexDirection::Row,
             size: Size { width: length(c.w as f32), height: length(c.h as f32) },
-            padding: Rect { left: length(18.0), right: length(16.0), top: length(12.0), bottom: length(14.0) },
-            gap: Size { width: length(14.0), height: length(0.0) },
+            padding: Rect {
+                left: length(scale.dp(18) as f32),
+                right: length(scale.dp(16) as f32),
+                top: length(scale.dp(12) as f32),
+                bottom: length(scale.dp(14) as f32),
+            },
+            gap: Size { width: length(scale.dp(14) as f32), height: length(0.0) },
             ..Default::default()
         },
         &[left_col, insp_n],
@@ -254,7 +279,12 @@ fn try_compute_catalog(c: RectI, showcase_mode: bool) -> Option<CatalogLayout> {
     let (lx, ly) = (ox + lc_l.location.x, oy + lc_l.location.y);
 
     let search_box = rect_of(&t, search_n, lx + tb_l.location.x, ly + tb_l.location.y);
-    let search_edit = RectI::new(search_box.x + 34, search_box.y + 7, (search_box.w - 44).max(40), 20);
+    let search_edit = RectI::new(
+        search_box.x + scale.dp(34),
+        search_box.y + scale.dp(7),
+        (search_box.w - scale.dp(44)).max(40),
+        scale.dp(20),
+    );
 
     Some(CatalogLayout {
         search_box,
@@ -266,39 +296,41 @@ fn try_compute_catalog(c: RectI, showcase_mode: bool) -> Option<CatalogLayout> {
     })
 }
 
-pub fn compute_catalog(c: RectI, showcase_mode: bool) -> CatalogLayout {
-    try_compute_catalog(c, showcase_mode).unwrap_or_default()
+pub fn compute_catalog(c: RectI, showcase_mode: bool, scale: DpiScale) -> CatalogLayout {
+    try_compute_catalog(c, showcase_mode, scale).unwrap_or_default()
 }
 
-fn try_compute_assistant(c: RectI) -> Option<AssistantLayout> {
+fn try_compute_assistant(c: RectI, scale: DpiScale) -> Option<AssistantLayout> {
     let mut t: TaffyTree<()> = TaffyTree::new();
+    let row_h = scale.dp(32) as f32;
+    let card_h = scale.dp(76) as f32;
 
-    let g_in = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(32.0) }, ..Default::default() }).ok()?;
-    let g_s = t.new_leaf(Style { size: Size { width: length(142.0), height: length(32.0) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
-    let g_o = t.new_leaf(Style { size: Size { width: length(124.0), height: length(32.0) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
+    let g_in = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(row_h) }, ..Default::default() }).ok()?;
+    let g_s = t.new_leaf(Style { size: Size { width: length(scale.dp(142) as f32), height: length(row_h) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
+    let g_o = t.new_leaf(Style { size: Size { width: length(scale.dp(124) as f32), height: length(row_h) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
     let g_card = t.new_with_children(
         Style {
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::FLEX_END,
-            size: Size { width: percent(1.0), height: length(76.0) },
-            padding: Rect { left: length(14.0), right: length(14.0), top: length(12.0), bottom: length(12.0) },
-            gap: Size { width: length(8.0), height: length(0.0) },
+            size: Size { width: percent(1.0), height: length(card_h) },
+            padding: Rect { left: length(scale.dp(14) as f32), right: length(scale.dp(14) as f32), top: length(scale.dp(12) as f32), bottom: length(scale.dp(12) as f32) },
+            gap: Size { width: length(scale.dp(8) as f32), height: length(0.0) },
             flex_shrink: 0.0,
             ..Default::default()
         },
         &[g_in, g_s, g_o],
     ).ok()?;
 
-    let n_in = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(32.0) }, ..Default::default() }).ok()?;
-    let n_a = t.new_leaf(Style { size: Size { width: length(134.0), height: length(32.0) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
-    let r_a = t.new_leaf(Style { size: Size { width: length(144.0), height: length(32.0) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
+    let n_in = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(row_h) }, ..Default::default() }).ok()?;
+    let n_a = t.new_leaf(Style { size: Size { width: length(scale.dp(134) as f32), height: length(row_h) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
+    let r_a = t.new_leaf(Style { size: Size { width: length(scale.dp(144) as f32), height: length(row_h) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
     let n_card = t.new_with_children(
         Style {
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::FLEX_END,
-            size: Size { width: percent(1.0), height: length(76.0) },
-            padding: Rect { left: length(14.0), right: length(14.0), top: length(12.0), bottom: length(12.0) },
-            gap: Size { width: length(8.0), height: length(0.0) },
+            size: Size { width: percent(1.0), height: length(card_h) },
+            padding: Rect { left: length(scale.dp(14) as f32), right: length(scale.dp(14) as f32), top: length(scale.dp(12) as f32), bottom: length(scale.dp(12) as f32) },
+            gap: Size { width: length(scale.dp(8) as f32), height: length(0.0) },
             flex_shrink: 0.0,
             ..Default::default()
         },
@@ -312,7 +344,7 @@ fn try_compute_assistant(c: RectI) -> Option<AssistantLayout> {
             flex_direction: FlexDirection::Row,
             flex_grow: 1.0,
             size: Size { width: percent(1.0), height: auto() },
-            gap: Size { width: length(14.0), height: length(0.0) },
+            gap: Size { width: length(scale.dp(14) as f32), height: length(0.0) },
             ..Default::default()
         },
         &[col_l, col_r],
@@ -322,8 +354,8 @@ fn try_compute_assistant(c: RectI) -> Option<AssistantLayout> {
         Style {
             flex_direction: FlexDirection::Column,
             size: Size { width: length(c.w as f32), height: length(c.h as f32) },
-            padding: Rect { left: length(18.0), right: length(18.0), top: length(12.0), bottom: length(16.0) },
-            gap: Size { width: length(0.0), height: length(12.0) },
+            padding: Rect { left: length(scale.dp(18) as f32), right: length(scale.dp(18) as f32), top: length(scale.dp(12) as f32), bottom: length(scale.dp(16) as f32) },
+            gap: Size { width: length(0.0), height: length(scale.dp(12) as f32) },
             ..Default::default()
         },
         &[g_card, n_card, cols],
@@ -341,12 +373,12 @@ fn try_compute_assistant(c: RectI) -> Option<AssistantLayout> {
     Some(AssistantLayout {
         gemini_card: rect_of(&t, g_card, ox, oy),
         gemini_box,
-        gemini_edit: RectI::new(gemini_box.x + 10, gemini_box.y + 6, (gemini_box.w - 20).max(40), 20),
+        gemini_edit: RectI::new(gemini_box.x + scale.dp(10), gemini_box.y + scale.dp(6), (gemini_box.w - scale.dp(20)).max(40), scale.dp(20)),
         gemini_send: rect_of(&t, g_s, ox + gc_l.location.x, oy + gc_l.location.y),
         gemini_open: rect_of(&t, g_o, ox + gc_l.location.x, oy + gc_l.location.y),
         note_card: rect_of(&t, n_card, ox, oy),
         note_box,
-        note_edit: RectI::new(note_box.x + 10, note_box.y + 6, (note_box.w - 20).max(40), 20),
+        note_edit: RectI::new(note_box.x + scale.dp(10), note_box.y + scale.dp(6), (note_box.w - scale.dp(20)).max(40), scale.dp(20)),
         note_add: rect_of(&t, n_a, ox + nc_l.location.x, oy + nc_l.location.y),
         rem_add: rect_of(&t, r_a, ox + nc_l.location.x, oy + nc_l.location.y),
         col_left: rect_of(&t, col_l, ox + cs_l.location.x, oy + cs_l.location.y),
@@ -354,64 +386,123 @@ fn try_compute_assistant(c: RectI) -> Option<AssistantLayout> {
     })
 }
 
-pub fn compute_assistant(c: RectI) -> AssistantLayout {
-    try_compute_assistant(c).unwrap_or_default()
+pub fn compute_assistant(c: RectI, scale: DpiScale) -> AssistantLayout {
+    try_compute_assistant(c, scale).unwrap_or_default()
 }
 
-fn try_compute_companions(c: RectI) -> Option<CompanionsLayout> {
+fn try_compute_companions(c: RectI, scale: DpiScale, comp_max: usize) -> Option<CompanionsLayout> {
+    let slot_count = comp_max.clamp(1, 5);
     let mut t: TaffyTree<()> = TaffyTree::new();
-    let act_n = t.new_leaf(Style { size: Size { width: percent(1.0), height: length(56.0) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
-    let s0 = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(132.0) }, ..Default::default() }).ok()?;
-    let s1 = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(132.0) }, ..Default::default() }).ok()?;
-    let s2 = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(132.0) }, ..Default::default() }).ok()?;
-    let slots_row = t.new_with_children(
+    let two_rows = slot_count > 3;
+    let slot_h = if two_rows { scale.dp(86) } else { scale.dp(118) } as f32;
+    let row_gap = scale.dp(8) as f32;
+    let col_gap = scale.dp(10) as f32;
+
+    let act_n = t.new_leaf(Style { size: Size { width: percent(1.0), height: length(scale.dp(54) as f32) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
+    let row1_n = slot_count.min(3);
+    let mut row1_nodes = Vec::with_capacity(row1_n);
+    for _ in 0..row1_n {
+        row1_nodes.push(t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(slot_h) }, ..Default::default() }).ok()?);
+    }
+    let slots_row1 = t.new_with_children(
         Style {
             flex_direction: FlexDirection::Row,
-            size: Size { width: percent(1.0), height: length(132.0) },
-            gap: Size { width: length(12.0), height: length(0.0) },
+            size: Size { width: percent(1.0), height: length(slot_h) },
+            gap: Size { width: length(col_gap), height: length(0.0) },
             flex_shrink: 0.0,
             ..Default::default()
         },
-        &[s0, s1, s2],
+        &row1_nodes,
     ).ok()?;
-    let sw_n = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: percent(1.0), height: auto() }, min_size: Size { width: auto(), height: length(200.0) }, ..Default::default() }).ok()?;
+
+    let mut row2_nodes = Vec::new();
+    let slots_row2 = if two_rows {
+        let row2_n = slot_count - 3;
+        for _ in 0..row2_n {
+            row2_nodes.push(t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(slot_h) }, ..Default::default() }).ok()?);
+        }
+        Some(t.new_with_children(
+            Style {
+                flex_direction: FlexDirection::Row,
+                size: Size { width: percent(1.0), height: length(slot_h) },
+                gap: Size { width: length(col_gap), height: length(0.0) },
+                flex_shrink: 0.0,
+                ..Default::default()
+            },
+            &row2_nodes,
+        ).ok()?)
+    } else {
+        None
+    };
+
+    let slots_block = if let Some(r2) = slots_row2 {
+        t.new_with_children(
+            Style {
+                flex_direction: FlexDirection::Column,
+                size: Size { width: percent(1.0), height: length(slot_h * 2.0 + row_gap) },
+                gap: Size { width: length(0.0), height: length(row_gap) },
+                flex_shrink: 0.0,
+                ..Default::default()
+            },
+            &[slots_row1, r2],
+        ).ok()?
+    } else {
+        slots_row1
+    };
+
+    let sw_n = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: percent(1.0), height: auto() }, min_size: Size { width: auto(), height: length(scale.dp(200) as f32) }, ..Default::default() }).ok()?;
     let root = t.new_with_children(
         Style {
             flex_direction: FlexDirection::Column,
             size: Size { width: length(c.w as f32), height: length(c.h as f32) },
-            padding: Rect { left: length(20.0), right: length(20.0), top: length(14.0), bottom: length(16.0) },
-            gap: Size { width: length(0.0), height: length(14.0) },
+            padding: Rect { left: length(scale.dp(20) as f32), right: length(scale.dp(20) as f32), top: length(scale.dp(10) as f32), bottom: length(scale.dp(12) as f32) },
+            gap: Size { width: length(0.0), height: length(scale.dp(10) as f32) },
             ..Default::default()
         },
-        &[act_n, slots_row, sw_n],
+        &[act_n, slots_block, sw_n],
     ).ok()?;
     t.compute_layout(root, Size::MAX_CONTENT).ok()?;
     let (ox, oy) = (c.x as f32, c.y as f32);
-    let sr_l = t.layout(slots_row).ok()?;
+    let sb_l = t.layout(slots_block).ok()?;
+    let r1_l = if slots_row2.is_some() { t.layout(slots_row1).ok()? } else { sb_l };
+    let r1_ox = ox + if slots_row2.is_some() { sb_l.location.x + r1_l.location.x } else { sb_l.location.x };
+    let r1_oy = oy + if slots_row2.is_some() { sb_l.location.y + r1_l.location.y } else { sb_l.location.y };
+
+    let mut slots = [RectI::default(); 5];
+    for (idx, n) in row1_nodes.iter().enumerate() {
+        slots[idx] = rect_of(&t, *n, r1_ox, r1_oy);
+    }
+    if let Some(r2) = slots_row2 {
+        let r2_l = t.layout(r2).ok()?;
+        let r2_ox = ox + sb_l.location.x + r2_l.location.x;
+        let r2_oy = oy + sb_l.location.y + r2_l.location.y;
+        for (idx, n) in row2_nodes.iter().enumerate() {
+            slots[3 + idx] = rect_of(&t, *n, r2_ox, r2_oy);
+        }
+    }
+
     Some(CompanionsLayout {
         action_row: rect_of(&t, act_n, ox, oy),
-        slots: [
-            rect_of(&t, s0, ox + sr_l.location.x, oy + sr_l.location.y),
-            rect_of(&t, s1, ox + sr_l.location.x, oy + sr_l.location.y),
-            rect_of(&t, s2, ox + sr_l.location.x, oy + sr_l.location.y),
-        ],
+        slots,
+        slot_count,
         swarm_card: rect_of(&t, sw_n, ox, oy),
     })
 }
 
-pub fn compute_companions(c: RectI) -> CompanionsLayout {
-    try_compute_companions(c).unwrap_or_default()
+pub fn compute_companions(c: RectI, scale: DpiScale, comp_max: usize) -> CompanionsLayout {
+    try_compute_companions(c, scale, comp_max).unwrap_or_default()
 }
 
-fn try_compute_workspaces(c: RectI) -> Option<WorkspacesLayout> {
+fn try_compute_workspaces(c: RectI, scale: DpiScale) -> Option<WorkspacesLayout> {
     let mut t: TaffyTree<()> = TaffyTree::new();
+    let item_h = scale.dp(30) as f32;
     let name_n = t.new_leaf(Style {
-        size: Size { width: percent(1.0), height: length(30.0) },
+        size: Size { width: percent(1.0), height: length(item_h) },
         flex_shrink: 0.0,
         ..Default::default()
     }).ok()?;
     let create_n = t.new_leaf(Style {
-        size: Size { width: percent(1.0), height: length(30.0) },
+        size: Size { width: percent(1.0), height: length(item_h) },
         flex_shrink: 0.0,
         ..Default::default()
     }).ok()?;
@@ -423,9 +514,9 @@ fn try_compute_workspaces(c: RectI) -> Option<WorkspacesLayout> {
     let left_n = t.new_with_children(
         Style {
             flex_direction: FlexDirection::Column,
-            size: Size { width: length(270.0), height: percent(1.0) },
-            padding: Rect { left: length(12.0), right: length(12.0), top: length(40.0), bottom: length(12.0) },
-            gap: Size { width: length(0.0), height: length(8.0) },
+            size: Size { width: length(scale.dp(270) as f32), height: percent(1.0) },
+            padding: Rect { left: length(scale.dp(12) as f32), right: length(scale.dp(12) as f32), top: length(scale.dp(40) as f32), bottom: length(scale.dp(12) as f32) },
+            gap: Size { width: length(0.0), height: length(scale.dp(8) as f32) },
             flex_shrink: 0.0,
             ..Default::default()
         },
@@ -440,8 +531,8 @@ fn try_compute_workspaces(c: RectI) -> Option<WorkspacesLayout> {
         Style {
             flex_direction: FlexDirection::Row,
             size: Size { width: length(c.w as f32), height: length(c.h as f32) },
-            padding: Rect { left: length(18.0), right: length(18.0), top: length(12.0), bottom: length(16.0) },
-            gap: Size { width: length(14.0), height: length(0.0) },
+            padding: Rect { left: length(scale.dp(18) as f32), right: length(scale.dp(18) as f32), top: length(scale.dp(12) as f32), bottom: length(scale.dp(16) as f32) },
+            gap: Size { width: length(scale.dp(14) as f32), height: length(0.0) },
             ..Default::default()
         },
         &[left_n, right_n],
@@ -456,15 +547,15 @@ fn try_compute_workspaces(c: RectI) -> Option<WorkspacesLayout> {
     Some(WorkspacesLayout {
         left_col: rect_of(&t, left_n, ox, oy),
         name_box,
-        name_edit: RectI::new(name_box.x + 10, name_box.y + 5, (name_box.w - 20).max(40), 20),
+        name_edit: RectI::new(name_box.x + scale.dp(10), name_box.y + scale.dp(5), (name_box.w - scale.dp(20)).max(40), scale.dp(20)),
         create_btn: rect_of(&t, create_n, lx, ly),
         list_area: rect_of(&t, list_n, lx, ly),
         right_col: rect_of(&t, right_n, ox, oy),
     })
 }
 
-pub fn compute_workspaces(c: RectI) -> WorkspacesLayout {
-    try_compute_workspaces(c).unwrap_or_default()
+pub fn compute_workspaces(c: RectI, scale: DpiScale) -> WorkspacesLayout {
+    try_compute_workspaces(c, scale).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -474,19 +565,25 @@ mod tests {
     #[test]
     fn test_studio_layout_cache_and_bounds() {
         let mut cache = StudioLayoutCache::default();
-        let small = cache.resolve(80, 80, false);
+        let small = cache.resolve(80, 80, false, DpiScale::DEFAULT, 3);
         assert_eq!(small.shell.sidebar.w, SIDEBAR_W);
         assert!(small.catalog.search_edit.w >= 40);
 
-        let full = cache.resolve(1280, 800, false);
+        let full = cache.resolve(1280, 800, false, DpiScale::DEFAULT, 5);
         assert!(full.shell.content.w > 800);
         assert!(full.catalog.inspector.w >= 296);
+        assert_eq!(full.catalog.filters_bar.h, 66);
         assert!(full.assistant.col_left.w > 0);
         assert!(full.workspaces.right_col.w > 0);
-        assert_eq!(full.companions.slots.len(), 3);
+        assert_eq!(full.companions.slot_count, 5);
+        assert!(full.companions.slots[4].w > 0);
 
-        let showcase = cache.resolve(1280, 800, true);
+        let showcase = cache.resolve(1280, 800, true, DpiScale::DEFAULT, 5);
         assert!(showcase.catalog.inspector.w > full.catalog.inspector.w);
         assert_eq!(showcase.shell, full.shell);
+
+        let scaled = cache.resolve(1920, 1200, false, DpiScale(1.5), 3);
+        assert_eq!(scaled.shell.sidebar.w, DpiScale(1.5).dp(SIDEBAR_W));
+        assert_eq!(scaled.catalog.filters_bar.h, DpiScale(1.5).dp(66));
     }
 }

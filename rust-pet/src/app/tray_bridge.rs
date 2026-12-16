@@ -120,6 +120,24 @@ pub(crate) fn add_tray_icon(
     }
 }
 
+pub(crate) fn compute_dnd_remaining_min(
+    meeting_dnd_until: Option<Option<std::time::Instant>>,
+    now: std::time::Instant,
+) -> Option<u32> {
+    match meeting_dnd_until {
+        None => None,
+        Some(None) => Some(0),
+        Some(Some(deadline)) => {
+            let rem = deadline.saturating_duration_since(now);
+            if rem.is_zero() {
+                None
+            } else {
+                Some(rem.as_secs().div_ceil(60).max(1) as u32)
+            }
+        }
+    }
+}
+
 impl AppState {
     pub(crate) fn push_mcp_pet_status(&mut self) {
         use std::collections::hash_map::DefaultHasher;
@@ -219,13 +237,18 @@ impl AppState {
 
     fn format_tray_tip(&self) -> String {
         let name = self.resolve_pet_display(&self.settings.pet_id);
+        let dnd_suffix = match compute_dnd_remaining_min(self.meeting_dnd_until, std::time::Instant::now()) {
+            Some(0) => " · Meeting DND".to_string(),
+            Some(m) => format!(" · DND {m}m"),
+            None => String::new(),
+        };
         if !self.antigravity_open {
-            return format!("Antigravity Pet · {name} (Offline)");
+            return format!("Antigravity Pet · {name} (Offline){dnd_suffix}");
         }
         if let Some(q) = self.metrics.quota_pct {
-            return format!("{name} (Online) · {} {:.0}%", self.metrics.quota_label, q);
+            return format!("{name} (Online) · {} {:.0}%{dnd_suffix}", self.metrics.quota_label, q);
         }
-        format!("Antigravity Pet · {name} (Online)")
+        format!("Antigravity Pet · {name} (Online){dnd_suffix}")
     }
 
     fn apply_tray_tip(&mut self, tip_str: &str) {
@@ -312,6 +335,10 @@ impl AppState {
             metrics_line: parts.join(" · "),
             hotkey: self.settings.global_hotkey.clone(),
             focus_active: self.focus_until.is_some(),
+            dnd_remaining_min: compute_dnd_remaining_min(
+                self.meeting_dnd_until,
+                std::time::Instant::now(),
+            ),
             all_models_count: self.all_models.len(),
             current_is_favorite,
             favorites,
@@ -335,5 +362,41 @@ impl AppState {
     pub(crate) fn show_context_menu(&mut self) {
         let snap = self.build_tray_snapshot();
         self.tray_menu.open_at_cursor(snap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::compute_dnd_remaining_min;
+    use crate::ui::tray_menu::render_tray_icon_rgba;
+
+    #[test]
+    fn test_compute_dnd_remaining_min() {
+        let now = Instant::now();
+        assert_eq!(compute_dnd_remaining_min(None, now), None);
+        assert_eq!(compute_dnd_remaining_min(Some(None), now), Some(0));
+        assert_eq!(
+            compute_dnd_remaining_min(Some(Some(now + Duration::from_secs(1))), now),
+            Some(1)
+        );
+        assert_eq!(
+            compute_dnd_remaining_min(Some(Some(now + Duration::from_secs(1800))), now),
+            Some(30)
+        );
+        assert_eq!(
+            compute_dnd_remaining_min(Some(Some(now - Duration::from_secs(5))), now),
+            None
+        );
+    }
+
+    #[test]
+    fn test_tray_icon_rgba_dimensions_and_online_dot() {
+        let offline = render_tray_icon_rgba(&[], 0, false);
+        assert_eq!(offline.len(), 32 * 32 * 4);
+        let online = render_tray_icon_rgba(&[], 0, true);
+        assert_eq!(online.len(), 32 * 32 * 4);
+        assert_ne!(offline, online);
     }
 }

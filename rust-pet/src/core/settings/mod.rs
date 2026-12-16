@@ -88,6 +88,8 @@ pub struct PetSettings {
     #[serde(default)]
     pub favorite_pets: Vec<String>,
     #[serde(default)]
+    pub recent_pets: Vec<String>,
+    #[serde(default)]
     pub companion_pets: Vec<String>,
     #[serde(default)]
     pub swarm_pet_models: Vec<String>,
@@ -103,6 +105,8 @@ pub struct PetSettings {
     pub swarm_sync_main_phase: bool,
     #[serde(default = "default_swarm_max")]
     pub swarm_max_companions: i32,
+    #[serde(default = "default_social_frequency")]
+    pub social_frequency: String,
     #[serde(default)]
     pub quick_chat_x: Option<i32>,
     #[serde(default)]
@@ -119,6 +123,23 @@ fn default_approval_mode() -> String { "auto".into() }
 fn default_currency() -> String { "USD".into() }
 fn default_hud_style() -> String { "top".into() }
 fn default_swarm_max() -> i32 { 3 }
+fn default_social_frequency() -> String { "balanced".into() }
+
+#[allow(dead_code)]
+pub fn clamp_desktop_size(px: i32) -> i32 {
+    px.clamp(96, 240)
+}
+
+#[allow(dead_code)]
+pub fn push_recent_pet(list: &mut Vec<String>, pet_id: &str) {
+    let trimmed = pet_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    list.retain(|id| id != trimmed);
+    list.insert(0, trimmed.to_string());
+    list.truncate(6);
+}
 
 impl Default for PetSettings {
     fn default() -> Self {
@@ -159,6 +180,7 @@ impl Default for PetSettings {
             pet_waiting_alert: true,
             currency: default_currency(),
             favorite_pets: Vec::new(),
+            recent_pets: Vec::new(),
             companion_pets: Vec::new(),
             swarm_pet_models: Vec::new(),
             swarm_companions: true,
@@ -167,6 +189,7 @@ impl Default for PetSettings {
             swarm_show_badges: true,
             swarm_sync_main_phase: true,
             swarm_max_companions: default_swarm_max(),
+            social_frequency: default_social_frequency(),
             quick_chat_x: None,
             quick_chat_y: None,
         }
@@ -318,5 +341,43 @@ mod tests {
         assert_eq!(m.usage_today.turns, 1031);
         assert_eq!(m.usage_today.top_models.len(), 1);
         assert_eq!(m.quota_buckets.len(), 1);
+    }
+
+    #[test]
+    fn test_clamp_desktop_size() {
+        assert_eq!(clamp_desktop_size(40), 96);
+        assert_eq!(clamp_desktop_size(96), 96);
+        assert_eq!(clamp_desktop_size(152), 152);
+        assert_eq!(clamp_desktop_size(240), 240);
+        assert_eq!(clamp_desktop_size(500), 240);
+    }
+
+    #[test]
+    fn test_push_recent_pet_dedup_and_cap() {
+        let mut list = Vec::new();
+        push_recent_pet(&mut list, "");
+        push_recent_pet(&mut list, "   ");
+        assert!(list.is_empty());
+
+        for id in ["p1", "p2", "p3", "p4", "p5", "p6", "p7"] {
+            push_recent_pet(&mut list, id);
+        }
+        assert_eq!(list, vec!["p7", "p6", "p5", "p4", "p3", "p2"]);
+
+        push_recent_pet(&mut list, "p4");
+        assert_eq!(list, vec!["p4", "p7", "p6", "p5", "p3", "p2"]);
+    }
+
+    #[test]
+    fn test_recent_pets_serde_backwards_compat() {
+        let old: PetSettings = serde_json::from_str("{}").unwrap();
+        assert!(old.recent_pets.is_empty());
+
+        let with_recent: PetSettings =
+            serde_json::from_str(r#"{"recentPets":["ark:002_amiya","ark:003_kalts"]}"#).unwrap();
+        assert_eq!(with_recent.recent_pets, vec!["ark:002_amiya", "ark:003_kalts"]);
+
+        let json = serde_json::to_value(&with_recent).unwrap();
+        assert_eq!(json["recentPets"], serde_json::json!(["ark:002_amiya", "ark:003_kalts"]));
     }
 }

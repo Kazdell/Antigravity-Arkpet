@@ -11,7 +11,7 @@ use tiny_http::Request;
 use crate::core::assistant::{constant_time_eq_str, now_epoch_f64, random_urlsafe_token};
 
 use super::{
-    extract_hostname, get_header, mcp_tools_schema_ref, public_origin, read_bounded_body_from_reader,
+    extract_hostname, get_header, mcp_tools_schema, public_origin, read_bounded_body_from_reader,
     send_json, send_oauth_redirect, send_response, McpState,
 };
 
@@ -222,9 +222,10 @@ pub(super) fn render_oauth_consent_html(
         })
         .collect();
 
-    let tools = mcp_tools_schema_ref();
-    let tools_html: String = tools
-        .as_array()
+    let tools = mcp_tools_schema(state.store.is_compact_mcp_tools());
+    let tools_arr = tools.as_array();
+    let tools_count = tools_arr.map(|a| a.len()).unwrap_or(0);
+    let tools_html: String = tools_arr
         .map(|arr| {
             arr.iter()
                 .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -251,7 +252,7 @@ pub(super) fn render_oauth_consent_html(
         .actions{{display:flex;gap:10px;margin-top:18px;}}button{{flex:1;border:none;border-radius:10px;padding:11px 14px;font-size:13.5px;font-weight:600;cursor:pointer;}}\
         .btn-ok{{background:#3b82f6;color:#fff;}}.btn-deny{{background:#202b47;color:#c8d5f2;}}</style></head>\
         <body><div class=\"card\"><h1>Authorize Pet MCP</h1>\
-        <p class=\"sub\">Application <strong>{}</strong> requests access to 9 safe Desktop Pet tools.</p>{}\
+        <p class=\"sub\">Application <strong>{}</strong> requests access to {} Desktop Pet &amp; Workspace tools.</p>{}\
         <div class=\"meta\"><div><strong>Client:</strong> {}</div><div><strong>MCP Server:</strong> {}/mcp</div><div><strong>Scope:</strong> {}</div></div>\
         <div class=\"chips\">{}</div>\
         <form method=\"POST\" action=\"/oauth/authorize\">{}\
@@ -261,6 +262,7 @@ pub(super) fn render_oauth_consent_html(
         <div class=\"actions\"><button class=\"btn-deny\" type=\"submit\" name=\"decision\" value=\"deny\" formnovalidate>Deny</button>\
         <button class=\"btn-ok\" type=\"submit\" name=\"decision\" value=\"approve\">Approve</button></div></form></div></body></html>",
         html_escape(host_disp),
+        tools_count,
         err_block,
         html_escape(&client_disp),
         html_escape(origin),

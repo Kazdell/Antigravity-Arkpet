@@ -1,19 +1,29 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::OnceLock;
 
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LinearGradient, Paint, Path, PathBuilder, PixmapMut,
     Point, RadialGradient, SpreadMode, Stroke, Transform,
 };
-use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    GetTextExtentPoint32W, SelectObject, SetBkMode, SetTextColor, TextOutW, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_SWISS, FW_BOLD,
-    FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, TRANSPARENT,
+    EnumFontFamiliesExW, GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, TextOutW, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, FF_MODERN, FF_SWISS, FIXED_PITCH, FW_BOLD, FW_NORMAL, HBITMAP, HDC, HFONT,
+    HGDIOBJ, LOGFONTW, OUT_TT_PRECIS, TEXTMETRICW, TRANSPARENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+
+use crate::ui::theme::{DpiScale, FOCUS_RING};
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    #[allow(dead_code)]
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+}
 
 pub const KAPPA: f32 = 0.552_284_8;
 
@@ -169,8 +179,113 @@ impl Drop for DibSurface {
     }
 }
 
-pub fn make_font(px: i32, bold: bool) -> HFONT {
-    let face = wide_null("Segoe UI");
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontRole {
+    Display,
+    Text,
+    Mono,
+}
+
+struct FontFaces {
+    display: Vec<u16>,
+    text: Vec<u16>,
+    mono: Vec<u16>,
+}
+
+#[derive(Default)]
+struct FontProbe {
+    has_var_display: bool,
+    has_semibold: bool,
+    has_var_text: bool,
+    has_cascadia_mono: bool,
+    has_consolas: bool,
+}
+
+unsafe extern "system" fn enum_font_proc(
+    lpelfe: *const LOGFONTW,
+    _lpntme: *const TEXTMETRICW,
+    _font_type: u32,
+    lparam: LPARAM,
+) -> i32 {
+    if lpelfe.is_null() || lparam == 0 {
+        return 1;
+    }
+    let lf = &*lpelfe;
+    let probe = &mut *(lparam as *mut FontProbe);
+    let len = lf
+        .lfFaceName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(lf.lfFaceName.len());
+    let name = String::from_utf16_lossy(&lf.lfFaceName[..len]);
+    if name.eq_ignore_ascii_case("Segoe UI Variable Display") {
+        probe.has_var_display = true;
+    } else if name.eq_ignore_ascii_case("Segoe UI Semibold") {
+        probe.has_semibold = true;
+    } else if name.eq_ignore_ascii_case("Segoe UI Variable Text") {
+        probe.has_var_text = true;
+    } else if name.eq_ignore_ascii_case("Cascadia Mono") {
+        probe.has_cascadia_mono = true;
+    } else if name.eq_ignore_ascii_case("Consolas") {
+        probe.has_consolas = true;
+    }
+    1
+}
+
+fn resolved_font_faces() -> &'static FontFaces {
+    static FACES: OnceLock<FontFaces> = OnceLock::new();
+    FACES.get_or_init(|| {
+        let mut probe = FontProbe::default();
+        unsafe {
+            let hdc = GetDC(std::ptr::null_mut());
+            if !hdc.is_null() {
+                let mut lf: LOGFONTW = std::mem::zeroed();
+                lf.lfCharSet = DEFAULT_CHARSET;
+                EnumFontFamiliesExW(
+                    hdc,
+                    &lf,
+                    Some(enum_font_proc),
+                    &mut probe as *mut FontProbe as LPARAM,
+                    0,
+                );
+                ReleaseDC(std::ptr::null_mut(), hdc);
+            }
+        }
+        let display = if probe.has_var_display {
+            "Segoe UI Variable Display"
+        } else if probe.has_semibold {
+            "Segoe UI Semibold"
+        } else {
+            "Segoe UI"
+        };
+        let text = if probe.has_var_text {
+            "Segoe UI Variable Text"
+        } else {
+            "Segoe UI"
+        };
+        let mono = if probe.has_cascadia_mono {
+            "Cascadia Mono"
+        } else if probe.has_consolas {
+            "Consolas"
+        } else {
+            "Courier New"
+        };
+        FontFaces {
+            display: wide_null(display),
+            text: wide_null(text),
+            mono: wide_null(mono),
+        }
+    })
+}
+
+pub fn make_role_font(role: FontRole, px: i32, bold: bool) -> HFONT {
+    let faces = resolved_font_faces();
+    let (face, pitch_and_family) = match role {
+        FontRole::Display => (&faces.display, (DEFAULT_PITCH | FF_SWISS) as u32),
+        FontRole::Text => (&faces.text, (DEFAULT_PITCH | FF_SWISS) as u32),
+        FontRole::Mono => (&faces.mono, (FIXED_PITCH | FF_MODERN) as u32),
+    };
     unsafe {
         CreateFontW(
             -px,
@@ -185,10 +300,23 @@ pub fn make_font(px: i32, bold: bool) -> HFONT {
             OUT_TT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
             CLEARTYPE_QUALITY as u32,
-            (DEFAULT_PITCH | FF_SWISS) as u32,
+            pitch_and_family,
             face.as_ptr(),
         )
     }
+}
+
+pub fn make_font(px: i32, bold: bool) -> HFONT {
+    make_role_font(FontRole::Text, px, bold)
+}
+
+#[allow(dead_code)]
+pub fn window_dpi_scale(hwnd: HWND) -> DpiScale {
+    if hwnd.is_null() {
+        return DpiScale::DEFAULT;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    DpiScale::from_dpi(dpi)
 }
 
 /// Reusable white-on-black GDI text mask for crisp Unicode/Vietnamese anti-aliased rendering.
@@ -477,6 +605,11 @@ pub fn stroke_rr(pm: &mut PixmapMut, rect: (f32, f32, f32, f32), r: f32, width: 
     }
 }
 
+#[allow(dead_code)]
+pub fn stroke_focus_ring(pm: &mut PixmapMut, rect: (f32, f32, f32, f32), radius: f32, scale: DpiScale) {
+    stroke_rr(pm, rect, radius, scale.dpf(1.5), FOCUS_RING);
+}
+
 pub fn fill_rr_border(pm: &mut PixmapMut, rect: (f32, f32, f32, f32), r: f32, bg: [u8; 4], brd: [u8; 4]) {
     fill_rr(pm, rect, r, bg);
     stroke_rr(pm, rect, r, 1.0, brd);
@@ -726,7 +859,18 @@ pub fn blit_rgba_premul_clipped(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_visible_vbounds;
+    use super::{compute_visible_vbounds, stroke_focus_ring, window_dpi_scale};
+    use crate::ui::theme::DpiScale;
+    use tiny_skia::Pixmap;
+
+    #[test]
+    fn test_window_dpi_scale_null_and_focus_ring() {
+        assert_eq!(window_dpi_scale(std::ptr::null_mut()), DpiScale::DEFAULT);
+        let mut pm = Pixmap::new(32, 32).unwrap();
+        let mut mut_pm = pm.as_mut();
+        stroke_focus_ring(&mut mut_pm, (4.0, 4.0, 24.0, 24.0), 4.0, DpiScale(1.5));
+        assert!(pm.data().as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+    }
 
     #[test]
     fn test_compute_visible_vbounds_offset_and_translucent() {

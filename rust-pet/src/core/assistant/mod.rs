@@ -177,7 +177,7 @@ fn default_state() -> Value {
             "urlKeyEnabled": false, "tunnelProvider": "tailscale",
             "passcodeHash": "", "allowedOrigins": default_allowed_origins(),
             "oauthClientId": "antigravity-pet-mcp", "oauthClients": {}, "oauthTokens": [],
-            "mcpSessions": {}
+            "mcpSessions": {}, "mcpCompactTools": false
         }
     })
 }
@@ -304,6 +304,10 @@ impl AssistantStore {
             mcp.insert("mcpSessions".into(), json!({}));
             changed = true;
         }
+        if !mcp.get("mcpCompactTools").is_some_and(|v| v.is_boolean()) {
+            mcp.insert("mcpCompactTools".into(), Value::Bool(false));
+            changed = true;
+        }
         if !mcp.get("allowedOrigins").is_some_and(|v| v.is_array()) {
             mcp.insert("allowedOrigins".into(), json!(default_allowed_origins()));
             changed = true;
@@ -352,12 +356,24 @@ impl AssistantStore {
             "passcodeConfigured": passcode_configured, "allowedOrigins": allowed_origins,
             "oauthClientId": mcp.get("oauthClientId").and_then(|v| v.as_str()).unwrap_or("antigravity-pet-mcp"),
             "oauthConnectedCount": active_oauth,
+            "mcpCompactTools": mcp.get("mcpCompactTools").and_then(|v| v.as_bool()).unwrap_or(false),
         })
+    }
+
+    pub fn is_compact_mcp_tools(&self) -> bool {
+        self.lock_inner()
+            .mcp_obj()
+            .get("mcpCompactTools")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     }
 
     fn apply_mcp_config_patch(mcp: &mut Map<String, Value>, patch: &Value) {
         if let Some(enabled) = patch.get("enabled").and_then(|v| v.as_bool()) {
             mcp.insert("enabled".into(), Value::Bool(enabled));
+        }
+        if let Some(compact) = patch.get("mcpCompactTools").and_then(|v| v.as_bool()) {
+            mcp.insert("mcpCompactTools".into(), Value::Bool(compact));
         }
         if let Some(port) = patch.get("port").and_then(|v| v.as_u64()).filter(|p| (1024..=65535).contains(p)) {
             mcp.insert("port".into(), json!(port));

@@ -2,22 +2,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongW, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    GetCursorPos, GetWindowLongW, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
     HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
     SW_SHOWNOACTIVATE, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use crate::app::{AppState, TIMER_FRAME, TIMER_SYNC};
 use crate::core::persona::ParticleKind;
-use crate::core::settings::{file_mtime, parse_snapshot_merged};
+use crate::core::settings::{
+    clamp_desktop_size, file_mtime, parse_snapshot_merged, patch_settings_atomic, push_recent_pet,
+};
+use crate::core::social_director::{apply_social_directive, SocialActorSnapshot};
 use crate::engine::physics::{enumerate_window_barriers, query_screen_metrics, StepCtx};
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{
-    blit_rgba_premul, compute_visible_vbounds, present_layered_surface, DibSurface,
+    blit_rgba_premul, compute_visible_vbounds, present_layered_surface, window_dpi_scale,
+    DibSurface,
 };
 use crate::platform::sys::{is_antigravity_running, is_fullscreen_app_active, play_subtle_chime};
 use crate::ui::companions::CompanionStepCtx;
@@ -43,7 +47,7 @@ fn cached_antigravity_running() -> bool {
 
 impl AppState {
     pub(crate) fn compute_layout(pet_size: i32, hud_style: &str) -> (i32, i32, i32, i32) {
-        let ps = pet_size.clamp(116, 200);
+        let ps = clamp_desktop_size(pet_size);
         let ph = ((ps as f32) * (208.0 / 192.0)).round() as i32;
         let ww = (ps + 188).max(348);
         let wh = if hud_style == "rings" { ph + 166 } else { ph + 114 };
@@ -87,9 +91,15 @@ impl AppState {
     }
 
     pub(crate) fn sync_timer_cadence(&mut self) {
-        let visible = self.user_visible && !self.hidden_by_fullscreen;
-        let want_frame: u32 = if visible { 16 } else { 250 };
-        let want_sync: u32 = if visible { 500 } else { 1500 };
+        let (want_frame, want_sync) = if self.is_meeting_dnd() {
+            (1000u32, 1000u32)
+        } else {
+            let visible = self.user_visible && !self.hidden_by_fullscreen;
+            (
+                if visible { 16 } else { 250 },
+                if visible { 500 } else { 1500 },
+            )
+        };
         if self.frame_timer_ms != want_frame {
             self.frame_timer_ms = want_frame;
             unsafe {
@@ -148,13 +158,7 @@ impl AppState {
         self.companions.sync_topmost(self.settings.always_on_top);
     }
 
-    fn sync_ghost_clickthrough(&mut self) {
-        let want = if self.settings.ghost_mode {
-            let alt_down = unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
-            !alt_down
-        } else {
-            false
-        };
+    fn apply_ghost_clickthrough(&mut self, want: bool) {
         if want == self.ghost_clickthrough {
             return;
         }
@@ -170,6 +174,17 @@ impl AppState {
         }
     }
 
+    fn sync_ghost_clickthrough(&mut self) -> bool {
+        let alt_down = if self.settings.ghost_mode {
+            unsafe { GetAsyncKeyState(VK_MENU as i32) < 0 }
+        } else {
+            false
+        };
+        let want = self.settings.ghost_mode && !alt_down;
+        self.apply_ghost_clickthrough(want);
+        alt_down
+    }
+
     pub(crate) fn switch_pet_by_id(&mut self, pet_id: &str, _display_name: &str, save_settings: bool) {
         let next = PetPlayer::load_by_id(pet_id, &self.cache_root, &self.poses);
         if matches!(next, PetPlayer::None) {
@@ -182,12 +197,19 @@ impl AppState {
         self.phys.oneshot_clip = Some("interact");
         self.phys.oneshot_timer = 1.6;
         self.settings.pet_id = pet_id.to_string();
+        push_recent_pet(&mut self.settings.recent_pets, pet_id);
         let q = self.pick_pet_quote("greetSelect", 0, None);
         if !q.is_empty() {
             self.local_bubble = Some((q, Instant::now() + std::time::Duration::from_secs_f32(3.0)));
         }
         if save_settings {
-            self.patch_setting("petId", Value::from(pet_id));
+            let mut patch = Map::new();
+            patch.insert("petId".into(), Value::from(pet_id));
+            patch.insert(
+                "recentPets".into(),
+                serde_json::to_value(&self.settings.recent_pets).unwrap_or(Value::Array(vec![])),
+            );
+            patch_settings_atomic(&self.rt_dir, patch);
         }
         self.sync_studio_shared();
         self.refresh_tray_badge(true);
@@ -281,6 +303,7 @@ impl AppState {
         if !fs {
             self.apply_topmost();
         }
+        self.step_companions(0.0);
         self.sync_timer_cadence();
     }
 
@@ -338,7 +361,7 @@ impl AppState {
             let kind = self.current_persona().particle;
             self.push_pet_particle((self.win_w as f32) * 0.5, 76.0, kind);
         }
-        if self.settings.sound_alert {
+        if self.settings.sound_alert && !self.is_meeting_dnd() {
             play_subtle_chime();
         }
     }
@@ -370,6 +393,9 @@ impl AppState {
                     }
                 }
             }
+        }
+        if let Some(ref sb) = self.social_main_bubble {
+            return Some(sb.clone());
         }
         if now >= self.next_ambient_at {
             let secs = 36.0 + self.phys.next_rand_f32() * 34.0;
@@ -411,10 +437,138 @@ impl AppState {
         present_layered_surface(self.hwnd, &self.surface, pt_dst);
     }
 
-    fn step_companions(&mut self, dt: f32) {
+    fn build_main_social_snapshot(&self) -> SocialActorSnapshot {
+        let (series, rarity) = self
+            .find_catalog_entry(&self.settings.pet_id)
+            .map_or((String::new(), 4), |e| (e.series.clone(), e.rarity));
+        let (work_left, work_right) = self
+            .phys
+            .standing_bar
+            .map_or((self.scr.work_left, self.scr.work_right), |b| (b.left, b.right));
+        let foot_y = if let Some(b) = self.phys.standing_bar {
+            b.top as f32
+        } else if !self.phys.airborne {
+            self.scr.work_bottom as f32
+        } else {
+            self.phys.y + (self.foot_offset() as f32)
+        };
+        SocialActorSnapshot {
+            actor_id: "main".to_string(),
+            pet_id: self.settings.pet_id.clone(),
+            display_name: self.resolve_pet_display_name(),
+            series,
+            rarity,
+            persona: self.current_persona(),
+            center_x: self.phys.x + (self.win_w as f32) * 0.5,
+            foot_y,
+            standing_hwnd: self.phys.standing_hwnd,
+            work_left,
+            work_right,
+            is_grabbed: self.dragging && self.drag_moved,
+            airborne: self.phys.airborne,
+            is_busy: self.approval_card.is_open()
+                || self.quick_chat.is_visible()
+                || self.tray_menu.is_open(),
+            just_landed: self.phys.just_landed,
+        }
+    }
+
+    fn collect_all_social_actors(&self) -> Vec<SocialActorSnapshot> {
+        let mut actors = Vec::new();
+        if self.user_visible && !self.hidden_by_fullscreen && !self.is_meeting_dnd() {
+            actors.push(self.build_main_social_snapshot());
+        }
+        actors.extend(
+            self.companions
+                .collect_social_snapshots(&self.catalog_entries, &self.personas),
+        );
+        actors
+    }
+
+    pub(crate) fn trigger_squad_encounter(&mut self) {
+        let actors = self.collect_all_social_actors();
+        let _ = self.social.trigger_squad_encounter(
+            &actors,
+            "main",
+            &self.affinity,
+            &self.settings.language,
+        );
+    }
+
+    pub(crate) fn trigger_pair_encounter(&mut self, id_a: &str, id_b: &str) {
+        let actors = self.collect_all_social_actors();
+        let _ = self.social.trigger_pair_encounter(
+            id_a,
+            id_b,
+            &actors,
+            &self.affinity,
+            &self.settings.language,
+        );
+    }
+
+    pub(crate) fn trigger_circle_encounter(&mut self, ids: [String; 3]) {
+        let actors = self.collect_all_social_actors();
+        let _ = self.social.trigger_circle_encounter(
+            [&ids[0], &ids[1], &ids[2]],
+            &actors,
+            &self.affinity,
+            &self.settings.language,
+        );
+    }
+
+    fn step_social_director(&mut self, dt: f32, ghost_dim: bool) {
+        let visible = self.user_visible && !self.hidden_by_fullscreen && !self.is_meeting_dnd();
+        let quiet_mode =
+            self.approval_card.is_open() || self.quick_chat.is_visible() || self.is_meeting_dnd();
+        let os_idle_secs = crate::platform::sys::os_idle_secs();
+        let actors = self.collect_all_social_actors();
+        let mut dirs = self.social.step(
+            dt,
+            &actors,
+            &self.affinity,
+            &self.settings.language,
+            quiet_mode,
+            os_idle_secs,
+            self.settings.living_idle,
+            &self.settings.social_frequency,
+        );
+        if let Some(dir) = dirs.remove("main") {
+            let is_grabbed = self.dragging && self.drag_moved;
+            if !is_grabbed {
+                let prev_locked = self
+                    .social_main_dir
+                    .as_ref()
+                    .is_some_and(|d| d.hold_roam || d.target_x.is_some() || d.clip_override.is_some());
+                let steer_dt = if prev_locked { dt } else { 0.0 };
+                apply_social_directive(
+                    &mut self.phys,
+                    &mut self.particles,
+                    &dir,
+                    self.win_w,
+                    steer_dt,
+                    &self.scr,
+                    76.0,
+                );
+            }
+            self.social_main_bubble = dir.bubble_text.clone();
+            self.social_main_dir = Some(dir);
+        } else {
+            self.social_main_dir = None;
+            self.social_main_bubble = None;
+        }
+        self.companions.apply_social_directives(
+            &dirs,
+            dt,
+            visible,
+            &self.settings,
+            ghost_dim,
+        );
+    }
+
+    pub(crate) fn step_companions(&mut self, dt: f32) {
         let comp_hits = self.companions.step_and_draw(&CompanionStepCtx {
             dt,
-            visible: self.user_visible && !self.hidden_by_fullscreen,
+            visible: self.user_visible && !self.hidden_by_fullscreen && !self.is_meeting_dnd(),
             allow_topmost_assert: !self.in_menu && !self.tray_menu.is_open(),
             settings: &self.settings,
             barriers: &self.barriers,
@@ -444,6 +598,10 @@ impl AppState {
         if hold_still {
             self.phys.pause_walk();
         }
+        let social_locks_roam = self
+            .social_main_dir
+            .as_ref()
+            .is_some_and(|d| d.hold_roam || d.target_x.is_some() || d.clip_override.is_some());
         let step_ctx = StepCtx {
             dt,
             win_w: self.win_w,
@@ -452,7 +610,7 @@ impl AppState {
             floor_win_y,
             scr: &self.scr,
             barriers: &self.barriers,
-            free_roam: self.settings.free_roam && !hold_still,
+            free_roam: self.settings.free_roam && !hold_still && !social_locks_roam,
             window_physics: self.settings.window_physics,
             is_grabbed,
             phase,
@@ -489,20 +647,98 @@ impl AppState {
         self.particles.retain(|p| p.alpha > 0.02);
     }
 
+    pub(crate) fn sync_meeting_dnd(&mut self) {
+        if let Some(Some(deadline)) = self.meeting_dnd_until {
+            if Instant::now() >= deadline {
+                self.meeting_dnd_until = None;
+                if self.user_visible && !self.hidden_by_fullscreen {
+                    unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                    self.apply_topmost();
+                }
+                self.step_companions(0.0);
+                self.sync_timer_cadence();
+                self.sync_studio_shared();
+                if self.tray_menu.is_open() {
+                    let snap = self.build_tray_snapshot();
+                    self.tray_menu.refresh_if_open(snap);
+                }
+            }
+        }
+    }
+
+    fn update_hover_dock(&mut self, now: Instant, alt_down: bool, is_grabbed: bool, foot_off: i32) {
+        let can_dock = self.settings.show_hover_dock
+            && !is_grabbed
+            && !self.dragging
+            && !self.tray_menu.is_open()
+            && (!self.settings.ghost_mode || alt_down);
+        if !can_dock {
+            self.hover_dwell_start = None;
+            self.hover_leave_start = None;
+            self.hover_dock.hide();
+            return;
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut pt) };
+        let wx = self.phys.x.round() as i32;
+        let wy = self.phys.y.round() as i32;
+        let pet_left = wx + (self.win_w - self.pet_size) / 2;
+        let pet_right = pet_left + self.pet_size;
+        let pet_top = wy + foot_off - self.pet_h;
+        let pet_bot = wy + foot_off;
+        let on_pet = pt.x >= pet_left && pt.x <= pet_right && pt.y >= pet_top && pt.y <= pet_bot;
+        let on_dock = self.hover_dock.is_visible() && self.hover_dock.contains_cursor(pt);
+
+        if on_pet || on_dock {
+            self.hover_leave_start = None;
+            let should_show = self.hover_dock.is_visible()
+                || (on_pet
+                    && ((self.settings.ghost_mode && alt_down)
+                        || now
+                            .duration_since(*self.hover_dwell_start.get_or_insert(now))
+                            .as_millis()
+                            >= 320));
+            if should_show {
+                self.hover_dock.show_at(
+                    wx + self.win_w / 2,
+                    pet_top,
+                    pet_bot,
+                    &self.scr,
+                    self.settings.ghost_mode,
+                    !self.settings.favorite_pets.is_empty(),
+                );
+            }
+        } else {
+            self.hover_dwell_start = None;
+            if self.hover_dock.is_visible() {
+                let leave_start = *self.hover_leave_start.get_or_insert(now);
+                if now.duration_since(leave_start).as_millis() >= 220 {
+                    self.hover_dock.hide();
+                    self.hover_leave_start = None;
+                }
+            }
+        }
+    }
+
     pub(crate) fn render_and_present(&mut self) {
-        if !self.user_visible || self.hidden_by_fullscreen {
+        self.sync_meeting_dnd();
+        if self.is_meeting_dnd() || !self.user_visible || self.hidden_by_fullscreen {
             return;
         }
         let now = Instant::now();
         let dt = (now - self.last_frame_t).as_secs_f32().clamp(0.005, 0.05);
         self.last_frame_t = now;
-        self.sync_ghost_clickthrough();
+        let ghost_alt_active = self.sync_ghost_clickthrough();
 
         let is_grabbed = self.dragging && self.drag_moved;
         self.update_grab_bubble(now, is_grabbed);
 
         let foot_off = self.foot_offset();
         self.step_physics_and_particles(now, dt, is_grabbed, foot_off);
+        self.step_companions(dt);
+        let ghost_dim = self.settings.ghost_mode && !ghost_alt_active;
+        self.step_social_director(dt, ghost_dim);
+        self.update_hover_dock(now, ghost_alt_active, is_grabbed, foot_off);
 
         let mut clip = self.phys.active_clip(
             is_grabbed,
@@ -565,7 +801,19 @@ impl AppState {
             self.hud.draw_particles(&mut self.canvas_rgba, cw as u32, ch as u32, &self.particles);
         }
 
-        self.draw_hud_and_bubble(now, (cw as u32, ch as u32), cx, head_y, foot_off);
+        self.draw_hud_and_bubble(
+            now,
+            (cw as u32, ch as u32),
+            cx,
+            head_y,
+            foot_off,
+            ghost_alt_active,
+        );
+        if self.settings.ghost_mode && !ghost_alt_active {
+            for ch in self.canvas_rgba.iter_mut() {
+                *ch = ((*ch as u32 * 209) >> 8) as u8;
+            }
+        }
         self.surface.present_rgba(&self.canvas_rgba);
 
         let pt_dst = POINT {
@@ -573,7 +821,6 @@ impl AppState {
             y: self.phys.y.round() as i32,
         };
         self.present_layered_window(pt_dst);
-        self.step_companions(dt);
     }
 
     fn draw_hud_and_bubble(
@@ -583,9 +830,11 @@ impl AppState {
         cx: f32,
         head_y: f32,
         foot_off: i32,
+        ghost_alt_ring: bool,
     ) {
         let bubble = self.current_bubble_text(now);
         let show_metrics = self.metrics_visible() && self.settings.desktop_hud_style != "off";
+        let scale = window_dpi_scale(self.hwnd);
         let ctx = HudRenderCtx {
             csize,
             cx,
@@ -594,6 +843,8 @@ impl AppState {
             pet_size: self.pet_size,
             standing_on_bar: self.phys.standing_bar.is_some(),
             show_metrics,
+            scale,
+            ghost_alt_ring,
             bubble: bubble.as_deref(),
             metrics: &self.metrics,
             settings: &self.settings,

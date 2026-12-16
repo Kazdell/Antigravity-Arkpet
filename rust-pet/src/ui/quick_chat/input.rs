@@ -4,8 +4,8 @@ use windows_sys::Win32::UI::Controls::EM_SETSEL;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, PostMessageW,
-    SendMessageW, SetWindowTextW, GWLP_USERDATA, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_USER,
-    WNDPROC,
+    SendMessageW, SetWindowTextW, GWLP_USERDATA, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_SETFOCUS, WM_USER, WNDPROC,
 };
 
 use crate::platform::gfx::wide_null;
@@ -21,6 +21,7 @@ pub(super) const WM_APP_EDIT_ESC: u32 = WM_USER + 102;
 pub(super) const WM_APP_EDIT_TAB: u32 = WM_USER + 103;
 pub(super) const WM_APP_EDIT_NAV: u32 = WM_USER + 104;
 pub(super) const WM_APP_EDIT_CHANGED: u32 = WM_USER + 105;
+pub(super) const WM_APP_EDIT_FOCUS: u32 = WM_USER + 106;
 
 pub(super) struct EditSubclassState {
     pub orig_proc: WNDPROC,
@@ -96,6 +97,14 @@ pub(super) unsafe extern "system" fn edit_subclass_proc(
     match msg {
         WM_KEYDOWN if handle_edit_keydown(st, wparam as u32) => 0,
         WM_CHAR => handle_edit_char(st, hwnd, msg, wparam, lparam),
+        WM_SETFOCUS => {
+            PostMessageW(st.parent_hwnd, WM_APP_EDIT_FOCUS, 1, 0);
+            call_orig_wnd_proc(st.orig_proc, hwnd, msg, wparam, lparam)
+        }
+        WM_KILLFOCUS => {
+            PostMessageW(st.parent_hwnd, WM_APP_EDIT_FOCUS, 0, 0);
+            call_orig_wnd_proc(st.orig_proc, hwnd, msg, wparam, lparam)
+        }
         WM_DESTROY => restore_and_drop_edit_subclass(hwnd, msg, wparam, lparam, ptr, st.orig_proc),
         _ => call_orig_wnd_proc(st.orig_proc, hwnd, msg, wparam, lparam),
     }
@@ -448,7 +457,7 @@ impl QuickChatWindow {
 
     pub(super) fn handle_dblclk(&mut self, lparam: LPARAM) {
         let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
-        if y < 44
+        if y < self.dp(44)
             && !self.rects.copy.contains(x, y)
             && !self.rects.open_ide.contains(x, y)
             && !self.rects.close.contains(x, y)

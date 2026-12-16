@@ -1,5 +1,9 @@
+use std::time::{Duration, Instant};
+
 use serde_json::Value;
-use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, ShowWindow, SW_SHOWNOACTIVATE, WM_CLOSE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE, WM_CLOSE,
+};
 
 use crate::app::{list_all_cached_models, AppState};
 use crate::core::settings::patch_settings_atomic;
@@ -8,6 +12,7 @@ use crate::platform::sys::{
     is_windows_startup_pointing_here, open_or_focus_gemini_app, set_windows_startup,
     wake_or_focus_antigravity,
 };
+use crate::ui::hover_dock::HoverDockCmd;
 use crate::ui::studio::StudioAction;
 use crate::ui::tray_menu::TrayAction;
 
@@ -45,10 +50,7 @@ impl AppState {
             TrayAction::RandomModel => self.switch_random_model(),
             TrayAction::SelectPet(pid, lbl) => self.switch_pet_by_id(&pid, &lbl, true),
             TrayAction::AddRandomCompanion => self.add_companion_pet(None),
-            TrayAction::GatherCompanions => {
-                self.companions
-                    .gather_near(self.phys.x, self.phys.y, &self.scr, &self.personas);
-            }
+            TrayAction::GatherCompanions => self.gather_companions_and_encounter(),
             TrayAction::ShuffleSwarmModels => self.shuffle_swarm_and_save(),
             TrayAction::ClearCompanions => self.clear_companion_pets(),
             TrayAction::RemoveCompanion(pid) => self.remove_companion_pet(&pid),
@@ -91,6 +93,7 @@ impl AppState {
                 self.apply_size(self.pet_size, false);
                 self.patch_setting("desktopHudStyle", Value::from(st));
             }
+            TrayAction::SetMeetingDnd(mins) => self.apply_meeting_dnd(mins),
             TrayAction::Quit => {
                 self.flush_pet_count();
                 self.tray_menu.close();
@@ -109,9 +112,14 @@ impl AppState {
                 StudioAction::SelectPet(pid, name) => self.switch_pet_by_id(&pid, &name, true),
                 StudioAction::ToggleFavorite(pid) => self.toggle_favorite(pid),
                 StudioAction::AddCompanion(opt) => self.add_companion_pet(opt),
-                StudioAction::GatherCompanions => {
-                    self.companions
-                        .gather_near(self.phys.x, self.phys.y, &self.scr, &self.personas);
+                StudioAction::GatherCompanions => self.gather_companions_and_encounter(),
+                StudioAction::TestChemPair(a, b) => {
+                    self.gather_companions_near_main();
+                    self.trigger_pair_encounter(&a, &b);
+                }
+                StudioAction::TestChemCircle(ids) => {
+                    self.gather_companions_near_main();
+                    self.trigger_circle_encounter(ids);
                 }
                 StudioAction::ShuffleSwarmModels => self.shuffle_swarm_and_save(),
                 StudioAction::RemoveCompanion(pid) => self.remove_companion_pet(&pid),
@@ -158,5 +166,90 @@ impl AppState {
                 self.tray_menu.refresh_if_open(snap);
             }
         }
+    }
+
+    fn gather_companions_near_main(&mut self) {
+        let main_cx = self.phys.x + (self.win_w as f32) * 0.5;
+        self.companions.gather_near(
+            main_cx,
+            self.phys.standing_bar,
+            &self.scr,
+            &self.catalog_entries,
+            &self.personas,
+        );
+        self.social_main_dir = None;
+        self.social_main_bubble = None;
+    }
+
+    fn gather_companions_and_encounter(&mut self) {
+        self.gather_companions_near_main();
+        self.trigger_squad_encounter();
+    }
+
+    pub(crate) fn apply_meeting_dnd(&mut self, mins: i32) {
+        if mins < 0 {
+            self.meeting_dnd_until = None;
+            if self.user_visible && !self.hidden_by_fullscreen {
+                unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                self.apply_topmost();
+            }
+            self.step_companions(0.0);
+            self.sync_timer_cadence();
+            self.sync_studio_shared();
+            return;
+        }
+        self.meeting_dnd_until = if mins == 0 {
+            Some(None)
+        } else {
+            Some(Some(Instant::now() + Duration::from_secs((mins as u64) * 60)))
+        };
+        self.hover_dock.hide();
+        self.hover_dwell_start = None;
+        self.hover_leave_start = None;
+        unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        self.step_companions(0.0);
+        let anchor = self.pet_anchor();
+        self.approval_card.poll_and_render(
+            false,
+            &self.settings.pet_approval_mode,
+            false,
+            false,
+            &self.settings.language,
+            anchor,
+        );
+        self.sync_timer_cadence();
+        self.sync_studio_shared();
+    }
+
+    pub(crate) fn drain_hover_dock_cmds(&mut self) {
+        let cmds = self.hover_dock.drain_cmds();
+        for cmd in cmds {
+            match cmd {
+                HoverDockCmd::QuickChat => self.open_quick_chat(None),
+                HoverDockCmd::NextFavorite => self.cycle_next_favorite_pet(),
+                HoverDockCmd::ToggleGhost => {
+                    self.settings.ghost_mode = !self.settings.ghost_mode;
+                    self.patch_setting("ghostMode", Value::from(self.settings.ghost_mode));
+                    self.sync_studio_shared();
+                }
+                HoverDockCmd::OpenStudio => self.open_native_studio(),
+            }
+        }
+    }
+
+    fn cycle_next_favorite_pet(&mut self) {
+        if self.settings.favorite_pets.is_empty() {
+            self.switch_random_model();
+            return;
+        }
+        let favs = &self.settings.favorite_pets;
+        let cur_idx = favs.iter().position(|id| id == &self.settings.pet_id);
+        let next_idx = match cur_idx {
+            Some(i) => (i + 1) % favs.len(),
+            None => 0,
+        };
+        let next_id = favs[next_idx].clone();
+        let display = self.resolve_pet_display(&next_id);
+        self.switch_pet_by_id(&next_id, &display, true);
     }
 }

@@ -136,28 +136,113 @@ pub(super) fn workspace_tools_schema() -> Value {
         },
         {
             "name": "ws_edit_file",
-            "description": "Replace exact target text with replacement in a file.",
+            "description": "Replace exact target text(s) with replacement(s) in a single file. Pass either (target + replacement) or an edits array of multiple {target, replacement, replace_all} patches.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Target file path." },
-                    "target": { "type": "string", "description": "Exact existing text to replace." },
-                    "replacement": { "type": "string", "description": "Replacement text." },
-                    "replace_all": { "type": "boolean", "description": "Replace all occurrences instead of requiring a unique match (default false)." }
+                    "target": { "type": "string", "description": "Exact existing text to replace (single-edit mode)." },
+                    "replacement": { "type": "string", "description": "Replacement text (single-edit mode)." },
+                    "replace_all": { "type": "boolean", "description": "Replace all occurrences instead of requiring a unique match (default false)." },
+                    "edits": {
+                        "type": "array",
+                        "description": "Ordered list of {target, replacement, replace_all?} edits applied sequentially to the file (1..=20).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": { "type": "string" },
+                                "replacement": { "type": "string" },
+                                "replace_all": { "type": "boolean" }
+                            },
+                            "required": ["target", "replacement"],
+                            "additionalProperties": false
+                        }
+                    }
                 },
-                "required": ["path", "target", "replacement"],
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_read_batch",
+            "description": "Batch up to 12 read-only workspace operations (project_info, list_dir, read_file, search_text) in a single MCP call to reduce round-trips and approval prompts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ops": {
+                        "type": "array",
+                        "description": "List of read operations (1..=12), each with 'op': 'project_info' | 'list_dir' | 'read_file' | 'search_text' plus that op's normal parameters.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": { "type": "string", "enum": ["project_info", "list_dir", "read_file", "search_text"] },
+                                "path": { "type": "string" },
+                                "max_depth": { "type": "integer" },
+                                "limit": { "type": "integer" },
+                                "start_line": { "type": "integer" },
+                                "end_line": { "type": "integer" },
+                                "query": { "type": "string" },
+                                "case_sensitive": { "type": "boolean" }
+                            },
+                            "required": ["op"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["ops"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_write_batch",
+            "description": "Batch up to 12 workspace file writes or edits ('write' | 'edit') in a single MCP call instead of prompting per file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ops": {
+                        "type": "array",
+                        "description": "List of write/edit operations (1..=12), each with 'op': 'write' | 'edit', 'path', and write/edit fields.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": { "type": "string", "enum": ["write", "edit"] },
+                                "path": { "type": "string" },
+                                "content": { "type": "string" },
+                                "target": { "type": "string" },
+                                "replacement": { "type": "string" },
+                                "replace_all": { "type": "boolean" },
+                                "edits": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "target": { "type": "string" },
+                                            "replacement": { "type": "string" },
+                                            "replace_all": { "type": "boolean" }
+                                        },
+                                        "required": ["target", "replacement"],
+                                        "additionalProperties": false
+                                    }
+                                }
+                            },
+                            "required": ["op", "path"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["ops"],
                 "additionalProperties": false
             }
         },
         {
             "name": "ws_run_command",
-            "description": "Execute a PowerShell command in a working directory (timeout <= 30s, output <= 16 KB).",
+            "description": "Execute a PowerShell command in a working directory (timeout <= 90s, output <= 16 KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "PowerShell command to execute." },
                     "cwd": { "type": "string", "description": "Working directory (defaults to active workspace first root)." },
-                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds 1..=30 (default 15)." }
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds 1..=90 (default 25)." }
                 },
                 "required": ["command"],
                 "additionalProperties": false
@@ -176,8 +261,10 @@ pub(super) fn execute_workspace_tool(state: &McpState, name: &str, args: &Map<St
         "ws_list_dir" => read_tools::tool_ws_list_dir(state, args),
         "ws_read_file" => read_tools::tool_ws_read_file(state, args),
         "ws_search_text" => read_tools::tool_ws_search_text(state, args),
+        "ws_read_batch" => read_tools::tool_ws_read_batch(state, args),
         "ws_write_file" => write_tools::tool_ws_write_file(state, args),
         "ws_edit_file" => write_tools::tool_ws_edit_file(state, args),
+        "ws_write_batch" => write_tools::tool_ws_write_batch(state, args),
         "ws_run_command" => cmd_tools::tool_ws_run_command(state, args),
         _ => (
             json!({ "ok": false, "error": format!("Unknown workspace tool: {}", name) }),
@@ -324,5 +411,56 @@ mod tests {
         assert_eq!(res["ok"], false);
         assert_eq!(verdict, "error");
         assert!(res["error"].as_str().unwrap_or("").contains("timed out"));
+    }
+
+    #[test]
+    fn test_workspace_batch_read_edit_and_write() {
+        let (base, ws_dir, _store, state, _rx) = setup_ws_test();
+        let f1 = ws_dir.join("a.txt");
+        let f2 = ws_dir.join("b.txt");
+        let env_path = ws_dir.join(".env");
+        fs::write(&env_path, b"SECRET=nope").unwrap();
+
+        let mut wb = Map::new();
+        wb.insert(
+            "ops".into(),
+            json!([
+                { "op": "write", "path": f1.to_string_lossy(), "content": "alpha\nbeta\ngamma\n" },
+                { "op": "write", "path": f2.to_string_lossy(), "content": "one two\n" },
+                {
+                    "op": "edit",
+                    "path": f1.to_string_lossy(),
+                    "edits": [
+                        { "target": "alpha", "replacement": "ALPHA" },
+                        { "target": "gamma", "replacement": "GAMMA" }
+                    ]
+                },
+                { "op": "write", "path": env_path.to_string_lossy(), "content": "hack" }
+            ]),
+        );
+        let wres = execute_workspace_tool(&state, "ws_write_batch", &wb);
+        assert_eq!(wres["ok"], false);
+        assert_eq!(wres["succeeded"], 3);
+        assert_eq!(wres["failed"], 1);
+        assert!(wres["results"][3]["error"].as_str().unwrap().contains("ACCESS_DENIED"));
+
+        let mut rb = Map::new();
+        rb.insert(
+            "ops".into(),
+            json!([
+                { "op": "project_info" },
+                { "op": "list_dir" },
+                { "op": "read_file", "path": f1.to_string_lossy() },
+                { "op": "search_text", "query": "ALPHA" },
+                { "op": "read_file", "path": env_path.to_string_lossy() }
+            ]),
+        );
+        let rres = execute_workspace_tool(&state, "ws_read_batch", &rb);
+        assert_eq!(rres["ok"], true);
+        assert_eq!(rres["succeeded"], 4);
+        assert!(rres["results"][2]["content"].as_str().unwrap().contains("ALPHA\nbeta\nGAMMA"));
+        assert!(rres["results"][4]["error"].as_str().unwrap().contains("ACCESS_DENIED"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -9,6 +9,8 @@ param(
     [string]$Title = "",
     [string]$Body = "",
     [string]$Reply = "",
+    [string[]]$PackFiles = @(),
+    [string]$VerifyCmd = "",
     [int]$Limit = 20
 )
 
@@ -83,10 +85,29 @@ $result = switch ($Action) {
     }
     "post" {
         if (-not $To -or -not $Title -or -not $Body) { throw "-To, -Title, -Body la bat buoc cho Action=post" }
+        $fullBody = $Body
+        if ($PackFiles -and $PackFiles.Count -gt 0) {
+            $chunks = New-Object System.Collections.Generic.List[string]
+            foreach ($pf in $PackFiles) {
+                $leaf = Split-Path -Path $pf -Leaf
+                if ($leaf -match '^\.env' -or $leaf -in @('assistant.json', 'ipc.json', 'pet-chat.json')) { continue }
+                if (Test-Path -LiteralPath $pf -PathType Leaf) {
+                    $raw = Get-Content -LiteralPath $pf -Raw -Encoding UTF8
+                    if ($raw.Length -gt 8000) { $raw = $raw.Substring(0, 8000) + "`n... [truncated]" }
+                    $chunks.Add("### FILE: $pf`n``````text`n$raw`n``````")
+                }
+            }
+            if ($chunks.Count -gt 0) {
+                $fullBody += "`n`n[PRE-PACKED CONTEXT]`n" + ($chunks -join "`n`n")
+            }
+        }
+        if ($VerifyCmd) {
+            $fullBody += "`n`n[VERIFY COMMAND]`n$VerifyCmd"
+        }
         Invoke-McpTool -Port $cfg.Port -Token $cfg.Token -ToolName "bridge_post_task" -Arguments @{
             to    = $To
             title = $Title
-            body  = $Body
+            body  = $fullBody
         }
     }
     "close" {

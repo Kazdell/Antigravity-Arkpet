@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use super::oauth::parse_query_params;
 use super::rate_limit::{
     ToolRateLimiter, MAX_CMDS_PER_CHAT_PER_MIN, MAX_CONCURRENT_CHATS, MAX_GLOBAL_CMDS_PER_MIN,
 };
-use super::tools::{mcp_tools_schema_ref, McpPetCommand};
+use super::tools::{mcp_tools_schema, McpPetCommand};
 use super::tunnels::PublicTunnelManager;
 use super::{lock_mutex, McpState, ToolActivityEntry, OAUTH_CSRF_TTL_SEC, WORKER_POOL_SIZE};
 
@@ -292,6 +292,8 @@ impl McpServerHandle {
 
     pub fn status_seq(&self) -> u64 { self.state.status_seq.load(Ordering::Relaxed) }
 
+    pub fn notify_state_changed(&self) { self.state.bump_status_seq(); }
+
     pub fn start_tunnel(&self, provider: Option<&str>) -> Value {
         let port = self.state.bound_port.load(Ordering::Relaxed);
         let res = self.state.tunnel.start(if port > 0 { port } else { DEFAULT_MCP_PORT }, provider);
@@ -354,31 +356,33 @@ impl McpServerHandle {
         } else {
             cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MCP_PORT as u64) as u16
         };
-        static TOOLS_SUMMARY: OnceLock<Vec<Value>> = OnceLock::new();
-        let tools_summary: &Vec<Value> = TOOLS_SUMMARY.get_or_init(|| {
-            mcp_tools_schema_ref()
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .map(|t| json!({
-                            "name": t.get("name").cloned().unwrap_or(Value::Null),
-                            "description": t.get("description").cloned().unwrap_or(Value::Null),
-                        }))
-                        .collect()
-                })
-                .unwrap_or_default()
-        });
+        let compact_tools = cfg.get("mcpCompactTools").and_then(|v| v.as_bool()).unwrap_or(false);
+        let tools_val = mcp_tools_schema(compact_tools);
+        let tools_summary: Vec<Value> = tools_val
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|t| json!({
+                        "name": t.get("name").cloned().unwrap_or(Value::Null),
+                        "description": t.get("description").cloned().unwrap_or(Value::Null),
+                    }))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let active_ws = self.state.store.active_workspace().map(|w| {
             json!({
                 "id": w.id,
                 "name": w.name,
                 "rootCount": w.roots.len(),
+                "allowWrite": w.allow_workspace_write,
+                "allowShell": w.allow_workspace_shell,
             })
         });
 
         json!({
             "enabled": cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            "compactTools": compact_tools,
             "running": running, "port": port, "localUrl": format!("http://127.0.0.1:{}/mcp", port),
             "token": cfg.get("token").and_then(|v| v.as_str()).unwrap_or(""),
             "urlToken": cfg.get("urlToken").and_then(|v| v.as_str()).unwrap_or(""),

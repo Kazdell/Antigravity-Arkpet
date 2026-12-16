@@ -84,9 +84,10 @@ fn test_compute_desired_slots_pinned_and_swarm_limits() {
     snap5.active_agents.push(mk_agent("ag-5", "Architect", true, "thinking"));
     snap5.active_agents.push(mk_agent("ag-6", "ExtraIgnored", true, "coding"));
     let slots5 = compute_desired_slots(&settings_max5, &snap5, &catalog_models);
-    assert_eq!(slots5.len(), 8);
-    assert_eq!(slots5[6].slot_key, "swarm:ag-4");
-    assert_eq!(slots5[7].slot_key, "swarm:ag-5");
+    assert_eq!(slots5.len(), 9);
+    assert_eq!(slots5[3].slot_key, "pinned:3");
+    assert_eq!(slots5[7].slot_key, "swarm:ag-4");
+    assert_eq!(slots5[8].slot_key, "swarm:ag-5");
 }
 
 #[test]
@@ -120,6 +121,8 @@ fn test_swarm_stand_still_and_lock_interact_when_working() {
         cached_badge: None,
         cached_scr: scr,
         scr_tick: 0,
+        last_head_screen_y: 324,
+        social_dir: None,
     };
 
     assert!(slot.is_swarm_working());

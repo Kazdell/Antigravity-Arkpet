@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use serde_json::{Map, Value};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::UI::Controls::WC_EDITW;
@@ -6,7 +8,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, KillTimer,
     PostMessageW, SendMessageW, SetWindowPos, ShowWindow, ES_AUTOHSCROLL, GWLP_USERDATA,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOW, WM_CHAR, WM_DESTROY,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WNDPROC, WS_CHILD, WS_VISIBLE,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SETFOCUS, WNDPROC, WS_CHILD, WS_VISIBLE,
 };
 
 use crate::platform::sys::is_windows_startup_pointing_here;
@@ -17,7 +19,7 @@ use crate::platform::sys::{
 };
 
 use super::{
-    HitCmd, ScrollDrag, ScrollTarget, StudioAction, StudioTab, StudioWindow, HEADER_H, SIDEBAR_W,
+    HitCmd, ScrollDrag, ScrollTarget, StudioAction, StudioTab, StudioWindow,
     TIMER_PREVIEW, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_SEARCH_CHG,
 };
 
@@ -68,7 +70,16 @@ unsafe extern "system" fn edit_sub_proc(
     let res = call_orig_wnd_proc(orig, hwnd, msg, wparam, lparam);
     if st.kind == 0 && msg == WM_CHAR {
         PostMessageW(st.parent, WM_APP_SEARCH_CHG, 0, 0);
-    } else if msg == WM_KILLFOCUS {
+    } else if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
+        let studio_ptr = GetWindowLongPtrW(st.parent, GWLP_USERDATA) as *mut StudioWindow;
+        if !studio_ptr.is_null() {
+            let studio = &mut *studio_ptr;
+            if msg == WM_SETFOCUS {
+                studio.focused_edit = Some(st.kind);
+            } else if studio.focused_edit == Some(st.kind) {
+                studio.focused_edit = None;
+            }
+        }
         PostMessageW(st.parent, WM_APP_SEARCH_CHG, 1, 0);
     }
     res
@@ -112,32 +123,50 @@ impl StudioWindow {
             ScrollTarget::WorkspaceRight => self.ws_scroll = val.clamp(0, self.ws_max_scroll.max(0)),
             ScrollTarget::Quota => self.quota_scroll = val.clamp(0, self.quota_max_scroll.max(0)),
             ScrollTarget::Settings => self.set_scroll = val.clamp(0, self.set_max_scroll.max(0)),
+            ScrollTarget::SquadChem => self.chem_scroll = val.clamp(0, self.chem_max_scroll.max(0)),
         }
     }
 
     pub(super) fn handle_shortcut_key(&mut self, vk: usize) -> bool {
+        if self.handle_hotkey_capture_key(vk as u32) {
+            return true;
+        }
         let ctrl_down = unsafe { (GetKeyState(0x11) as u16 & 0x8000) != 0 };
         if vk == 0x1B {
+            if self.ctx_menu.take().is_some() {
+                self.invalidate();
+                return true;
+            }
+            if self.model_popover_open {
+                self.model_popover_open = false;
+                self.invalidate();
+                return true;
+            }
+            if self.picking_companion_slot.take().is_some() {
+                self.invalidate();
+                return true;
+            }
+            if self.tab == StudioTab::Catalog && !self.search_query.is_empty() {
+                self.dispatch_cmd(HitCmd::ClearSearch);
+                return true;
+            }
             self.dispatch_cmd(HitCmd::Close);
             return true;
         }
-        if !ctrl_down {
-            return false;
-        }
-        match vk {
-            0x46 => {
-                self.tab = StudioTab::Catalog;
-                self.sync_child_edits();
-                if !self.edit_search.is_null() {
-                    unsafe {
-                        ShowWindow(self.edit_search, SW_SHOW);
-                        SetFocus(self.edit_search);
-                    }
+        if (ctrl_down && vk == 0x46) || (!ctrl_down && vk == 0xBF && self.focused_edit.is_none()) {
+            self.tab = StudioTab::Catalog;
+            self.sync_child_edits();
+            if !self.edit_search.is_null() {
+                unsafe {
+                    ShowWindow(self.edit_search, SW_SHOW);
+                    SetFocus(self.edit_search);
                 }
-                self.invalidate();
-                true
             }
-            0x31..=0x36 => {
+            self.invalidate();
+            return true;
+        }
+        if ctrl_down {
+            if let 0x31..=0x36 = vk {
                 let target = match vk {
                     0x31 => StudioTab::Catalog,
                     0x32 => StudioTab::Assistant,
@@ -147,6 +176,64 @@ impl StudioWindow {
                     _ => StudioTab::Settings,
                 };
                 self.dispatch_cmd(HitCmd::Tab(target));
+                return true;
+            }
+            return false;
+        }
+        if self.tab != StudioTab::Catalog || self.focused_edit.is_some() {
+            return false;
+        }
+        let len = self.filtered_groups.len();
+        match vk {
+            0x25..=0x28 if len > 0 => {
+                let grid_area = self.layouts().catalog.grid_area;
+                let (cols, card_h, _, _) = self.catalog_grid_metrics(grid_area);
+                let cur = self.selected_group_idx.min(len - 1);
+                let next = match vk {
+                    0x25 => cur.saturating_sub(1),
+                    0x27 => (cur + 1).min(len - 1),
+                    0x26 => cur.saturating_sub(cols),
+                    _ => (cur + cols).min(len - 1),
+                };
+                self.keyboard_card_focus = true;
+                let header_h = self.catalog_top_strip_height();
+                let view_h = (grid_area.h - header_h).max(40);
+                let gap = self.dpi_scale.dp(10);
+                let row_top = (next / cols) as i32 * (card_h + gap);
+                let row_bot = row_top + card_h;
+                if row_top < self.grid_scroll {
+                    self.grid_scroll = row_top.max(0);
+                } else if row_bot > self.grid_scroll + view_h {
+                    self.grid_scroll = (row_bot - view_h).clamp(0, self.grid_max_scroll.max(0));
+                }
+                self.handle_select_group(next);
+                true
+            }
+            0x0D => {
+                if let Some(v0) = self
+                    .filtered_groups
+                    .get(self.selected_group_idx)
+                    .and_then(|g| g.variants.first())
+                    .cloned()
+                {
+                    if let Some(slot) = self.picking_companion_slot {
+                        self.dispatch_cmd(HitCmd::AssignCompanionSlot(slot, v0.id));
+                    } else {
+                        self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id, v0.name));
+                    }
+                    self.flash_card_until = Some((
+                        self.selected_group_idx,
+                        Instant::now() + Duration::from_millis(420),
+                    ));
+                    self.invalidate();
+                }
+                true
+            }
+            0x20 => {
+                const CLIPS: [&str; 5] = ["idle", "move", "interact", "grab", "fall"];
+                let pos = CLIPS.iter().position(|c| *c == self.preview_clip).unwrap_or(0);
+                self.preview_clip = CLIPS[(pos + 1) % CLIPS.len()];
+                self.invalidate();
                 true
             }
             _ => false,
@@ -154,22 +241,53 @@ impl StudioWindow {
     }
 
     pub(super) fn handle_double_click(&mut self, x: i32, y: i32) {
-        if y <= HEADER_H && x > SIDEBAR_W && x < self.win_w - 116 {
+        let shell = self.layouts().shell;
+        if y <= shell.header.y + shell.header.h
+            && x > shell.sidebar.x + shell.sidebar.w
+            && x < shell.btn_min.x
+        {
             self.toggle_maximize();
             return;
         }
         if self.tab != StudioTab::Catalog {
             return;
         }
-        let Some(idx) = self.zones.iter().find_map(|z| match z.cmd {
+        let Some(idx) = self.zones.iter().rev().find_map(|z| match z.cmd {
             HitCmd::SelectGroup(i) if z.rect.contains(x, y) => Some(i),
+            HitCmd::AssignCompanionSlot(_, _) if z.rect.contains(x, y) => Some(self.selected_group_idx),
             _ => None,
         }) else {
             return;
         };
         if let Some(v0) = self.filtered_groups.get(idx).and_then(|g| g.variants.first()).cloned() {
-            self.dispatch_cmd(HitCmd::SelectGroup(idx));
-            self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id, v0.name));
+            if let Some(slot) = self.picking_companion_slot {
+                self.dispatch_cmd(HitCmd::AssignCompanionSlot(slot, v0.id));
+            } else {
+                self.dispatch_cmd(HitCmd::SelectGroup(idx));
+                self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id, v0.name));
+            }
+            self.flash_card_until = Some((idx, Instant::now() + Duration::from_millis(420)));
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn handle_right_click(&mut self, x: i32, y: i32) {
+        if self.tab != StudioTab::Catalog {
+            return;
+        }
+        let found = self.zones.iter().rev().find_map(|z| match z.cmd {
+            HitCmd::SelectGroup(i) if z.rect.contains(x, y) => Some(i),
+            _ => None,
+        });
+        if let Some(idx) = found {
+            if let Some(v0) = self.filtered_groups.get(idx).and_then(|g| g.variants.first()) {
+                self.ctx_menu = Some((x, y, v0.id.clone(), idx));
+                self.invalidate();
+                return;
+            }
+        }
+        if self.ctx_menu.take().is_some() {
+            self.invalidate();
         }
     }
 
@@ -206,13 +324,30 @@ impl StudioWindow {
                 return;
             }
         }
-        for z in self.zones.clone() {
+        for z in self.zones.iter().rev().cloned() {
             if z.rect.contains(x, y) {
+                let keep_pop_toggle = matches!(z.cmd, HitCmd::ToggleModelPopover);
+                if !keep_pop_toggle {
+                    self.ctx_menu = None;
+                    if !self.model_popover_rect.contains(x, y) {
+                        self.model_popover_open = false;
+                    }
+                }
                 self.dispatch_cmd(z.cmd);
                 return;
             }
         }
-        if y <= HEADER_H && x > SIDEBAR_W && x < self.win_w - 116 && !self.maximized {
+        if self.ctx_menu.take().is_some() || self.model_popover_open {
+            self.model_popover_open = false;
+            self.invalidate();
+            return;
+        }
+        let shell = self.layouts().shell;
+        if y <= shell.header.y + shell.header.h
+            && x > shell.sidebar.x + shell.sidebar.w
+            && x < shell.btn_min.x
+            && !self.maximized
+        {
             let (mut cur, mut rc) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
             unsafe {
                 GetCursorPos(&mut cur);
@@ -277,6 +412,7 @@ impl StudioWindow {
         match cmd {
             HitCmd::Close => {
                 self.visible = false;
+                self.has_full_frame = false;
                 unsafe {
                     KillTimer(self.hwnd, TIMER_PREVIEW);
                     ShowWindow(self.hwnd, SW_HIDE);
@@ -329,8 +465,15 @@ impl StudioWindow {
             HitCmd::CatArtMode(am) => { self.cat_art_mode = am; self.invalidate(); }
             HitCmd::TogglePreviewFlip => { self.preview_flip = !self.preview_flip; self.invalidate(); }
             HitCmd::TogglePreviewZoom => { self.preview_zoom = !self.preview_zoom; self.invalidate(); }
-            HitCmd::SelectGroup(idx) => self.handle_select_group(idx),
-            HitCmd::ToggleFav(pid) => { let _ = self.action_tx.send(StudioAction::ToggleFavorite(pid)); }
+            HitCmd::SelectGroup(idx) => {
+                self.keyboard_card_focus = false;
+                self.ctx_menu = None;
+                self.handle_select_group(idx);
+            }
+            HitCmd::ToggleFav(pid) => {
+                self.ctx_menu = None;
+                let _ = self.action_tx.send(StudioAction::ToggleFavorite(pid));
+            }
             HitCmd::SelectVariant(vid) => {
                 self.selected_variant_id = vid;
                 self.ensure_preview_loaded();
@@ -338,6 +481,7 @@ impl StudioWindow {
             }
             HitCmd::PreviewClip(ck) => { self.preview_clip = ck; self.invalidate(); }
             HitCmd::ApplyAsMain(pid, name) => {
+                self.ctx_menu = None;
                 let _ = self.action_tx.send(StudioAction::SelectPet(pid, name.clone()));
                 let msg = match self.lang_code() {
                     "en" => format!("Selected {name} as Main Pet!"),
@@ -347,6 +491,7 @@ impl StudioWindow {
                 self.set_banner(msg, true);
             }
             HitCmd::AddAsCompanion(pid) => {
+                self.ctx_menu = None;
                 let _ = self.action_tx.send(StudioAction::AddCompanion(Some(pid)));
                 self.set_banner(
                     self.tr("Đã thêm Pet phụ lên màn hình!", "Added companion pet to desktop!", "已添加副宠到桌面！"),
@@ -368,6 +513,7 @@ impl StudioWindow {
                 self.set_banner(self.tr("Đã đóng Bridge Task.", "Closed Bridge Task.", "已关闭 Bridge 任务。"), true);
             }
             HitCmd::ToggleMcp => self.handle_toggle_mcp(),
+            HitCmd::ToggleMcpCompact => self.handle_toggle_mcp_compact(),
             HitCmd::CopyMcpToken => self.handle_copy_mcp_token(),
             HitCmd::CopyMcpUrl => self.handle_copy_mcp_url(),
             HitCmd::CopyMcpConfig => self.handle_copy_mcp_config(),
@@ -412,6 +558,10 @@ impl StudioWindow {
                 self.settings.swarm_max_companions = n;
                 self.patch_setting("swarmMaxCompanions", Value::from(n));
             }
+            HitCmd::SetSocialFrequency(freq) => {
+                self.settings.social_frequency = freq.to_string();
+                self.patch_setting("socialFrequency", Value::from(freq));
+            }
             HitCmd::RemoveCompanion(pid) => { let _ = self.action_tx.send(StudioAction::RemoveCompanion(pid)); }
             HitCmd::ToggleSwarmCompanions => {
                 self.settings.swarm_companions = !self.settings.swarm_companions;
@@ -434,11 +584,13 @@ impl StudioWindow {
                 let _ = self.action_tx.send(StudioAction::SetWindowsStartup(!is_windows_startup_pointing_here()));
             }
             HitCmd::SetPetChatProvider(provider) => self.handle_set_pet_chat_provider(provider),
-            HitCmd::CyclePetChatModel => self.handle_cycle_pet_chat_model(),
             HitCmd::CheckPetChatModels => self.trigger_check_pet_chat_models(),
             HitCmd::PastePetChatKey => self.handle_paste_pet_chat_key(),
             HitCmd::ClearPetChatKey => self.handle_clear_pet_chat_key(),
             HitCmd::TogglePetChatNotes => self.handle_toggle_pet_chat_notes(),
+            other => {
+                self.dispatch_extended_cmd(other);
+            }
         }
     }
 
@@ -451,6 +603,7 @@ impl StudioWindow {
         }
         self.zones
             .iter()
+            .rev()
             .find(|z| z.rect.contains(x, y))
             .map(|z| (z.rect.x, z.rect.y, z.rect.w, z.rect.h))
     }
@@ -519,7 +672,13 @@ impl StudioWindow {
             StudioTab::Settings => {
                 self.set_scroll = (self.set_scroll + step).clamp(0, self.set_max_scroll.max(0));
             }
-            _ => {}
+            StudioTab::Companions => {
+                let chem_card = self.squad_chem_card_rect();
+                if chem_card.contains(cur.x - rc.left, cur.y - rc.top) {
+                    self.chem_scroll =
+                        (self.chem_scroll + step / 2).clamp(0, self.chem_max_scroll.max(0));
+                }
+            }
         }
         self.invalidate();
     }

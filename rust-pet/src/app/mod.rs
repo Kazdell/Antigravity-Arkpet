@@ -36,10 +36,12 @@ use crate::bridges::agy_stream::AgyStreamEvent;
 use crate::bridges::ipc::{IpcEvent, LocalIpcHandle};
 use crate::bridges::mcp_server::{McpPetCommand, McpServerHandle};
 use crate::bridges::pet_chat::PetChatEvent;
+use crate::core::affinity::AffinityStore;
 use crate::core::assistant::AssistantStore;
 use crate::core::i18n::I18nStore;
 use crate::core::persona::{ParticleKind, PersonaSpec, PersonaStore, ReactionParticle};
 use crate::core::settings::{PetSettings, SnapshotMetrics};
+use crate::core::social_director::{ActorDirective, SocialDirector};
 use crate::engine::catalog::{CatalogVariant, PublicCatalog};
 use crate::engine::physics::{PetPhysics, ScreenMetrics, WindowBarrier};
 use crate::engine::poses::CustomPoseStore;
@@ -47,6 +49,7 @@ use crate::engine::PetPlayer;
 use crate::platform::gfx::DibSurface;
 use crate::ui::approval::ApprovalCardWindow;
 use crate::ui::companions::CompanionManager;
+use crate::ui::hover_dock::HoverDockOverlay;
 use crate::ui::hud::HudRenderer;
 use crate::ui::quick_chat::QuickChatWindow;
 use crate::ui::studio::{StudioAction, StudioWindow};
@@ -60,6 +63,10 @@ pub(crate) struct AppState {
     pub(crate) cache_root: PathBuf,
     pub(crate) poses: Arc<CustomPoseStore>,
     pub(crate) personas: Arc<PersonaStore>,
+    pub(crate) affinity: AffinityStore,
+    pub(crate) social: SocialDirector,
+    pub(crate) social_main_dir: Option<ActorDirective>,
+    pub(crate) social_main_bubble: Option<String>,
     pub(crate) i18n: I18nStore,
     pub(crate) hud: HudRenderer,
     pub(crate) assistant: Arc<AssistantStore>,
@@ -75,6 +82,9 @@ pub(crate) struct AppState {
     pub(crate) pet_chat_rx: mpsc::Receiver<PetChatEvent>,
     pub(crate) approval_card: ApprovalCardWindow,
     pub(crate) companions: CompanionManager,
+    pub(crate) hover_dock: HoverDockOverlay,
+    pub(crate) hover_dwell_start: Option<Instant>,
+    pub(crate) hover_leave_start: Option<Instant>,
     pub(crate) tray_menu: TrayMenuWindow,
     pub(crate) tray_rx: mpsc::Receiver<TrayAction>,
     pub(crate) studio_win: Box<StudioWindow>,
@@ -128,6 +138,7 @@ pub(crate) struct AppState {
     pub(crate) last_card_check: Instant,
     pub(crate) focus_until: Option<Instant>,
     pub(crate) focus_mins: u64,
+    pub(crate) meeting_dnd_until: Option<Option<Instant>>,
     pub(crate) registered_hotkey: String,
     pub(crate) pet_count_dirty: bool,
     pub(crate) smooth_vis_bot: f32,
@@ -183,6 +194,14 @@ impl AppState {
 
     pub(crate) fn push_pet_particle(&mut self, x: f32, y: f32, kind: ParticleKind) {
         self.particles.push(ReactionParticle::new(x, y, 1.0, kind));
+    }
+
+    pub(crate) fn is_meeting_dnd(&self) -> bool {
+        match self.meeting_dnd_until {
+            None => false,
+            Some(None) => true,
+            Some(Some(deadline)) => Instant::now() < deadline,
+        }
     }
 
     pub(crate) fn broadcast_state_sync(&mut self) {

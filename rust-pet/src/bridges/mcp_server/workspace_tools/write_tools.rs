@@ -48,17 +48,54 @@ pub(super) fn tool_ws_write_file(state: &McpState, args: &Map<String, Value>) ->
     }
 }
 
+const MAX_EDIT_OPS_PER_FILE: usize = 20;
+const MAX_WRITE_BATCH_OPS: usize = 12;
+
+fn parse_edit_specs(args: &Map<String, Value>) -> Result<Vec<(String, String, bool)>, String> {
+    if let Some(edits_val) = args.get("edits") {
+        let arr = edits_val
+            .as_array()
+            .ok_or_else(|| "edits must be an array of {target, replacement}".to_string())?;
+        if arr.is_empty() || arr.len() > MAX_EDIT_OPS_PER_FILE {
+            return Err(format!("edits must contain 1..={} items", MAX_EDIT_OPS_PER_FILE));
+        }
+        let mut specs = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| format!("edits[{}] must be an object", idx))?;
+            let target = obj.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            if target.is_empty() {
+                return Err(format!("edits[{}].target is required", idx));
+            }
+            let replacement = obj
+                .get("replacement")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("edits[{}].replacement is required", idx))?;
+            let replace_all = obj.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+            specs.push((target.to_string(), replacement.to_string(), replace_all));
+        }
+        return Ok(specs);
+    }
+
+    let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+    if target.is_empty() {
+        return Err("target or edits is required".to_string());
+    }
+    let Some(replacement) = args.get("replacement").and_then(|v| v.as_str()) else {
+        return Err("replacement is required".to_string());
+    };
+    let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+    Ok(vec![(target.to_string(), replacement.to_string(), replace_all)])
+}
+
 pub(super) fn tool_ws_edit_file(state: &McpState, args: &Map<String, Value>) -> (Value, String, &'static str) {
     let raw_path = args.get("path").and_then(|v| v.as_str());
     let log_target = raw_path.unwrap_or("").to_string();
-    let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
-    if target.is_empty() {
-        return (json!({ "ok": false, "error": "target is required" }), log_target, "error");
-    }
-    let Some(replacement) = args.get("replacement").and_then(|v| v.as_str()) else {
-        return (json!({ "ok": false, "error": "replacement is required" }), log_target, "error");
+    let specs = match parse_edit_specs(args) {
+        Ok(s) => s,
+        Err(e) => return (json!({ "ok": false, "error": e }), log_target, "error"),
     };
-    let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let (path, auth_verdict) = match authorize_path_tool(state, "ws_edit_file", raw_path, false, true) {
         Ok(res) => res,
@@ -74,35 +111,51 @@ pub(super) fn tool_ws_edit_file(state: &McpState, args: &Map<String, Value>) -> 
     if let Err(e) = ensure_path_and_parent_safe(&path) {
         return (json!({ "ok": false, "error": e }), path_str, "denied");
     }
-    let text = match fs::read_to_string(&path) {
+    let mut updated = match fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) => return (json!({ "ok": false, "error": format!("Failed to read file: {}", e) }), path_str, "error"),
     };
-    let count = text.matches(target).count();
-    if count == 0 {
-        return (json!({ "ok": false, "error": "Target text not found in file" }), path_str, "error");
+
+    let mut total_replacements = 0usize;
+    for (idx, (target, replacement, replace_all)) in specs.iter().enumerate() {
+        let count = updated.matches(target).count();
+        if count == 0 {
+            return (
+                json!({ "ok": false, "error": format!("Target text not found in file (edit #{})", idx) }),
+                path_str,
+                "error",
+            );
+        }
+        if count > 1 && !*replace_all {
+            return (
+                json!({
+                    "ok": false,
+                    "error": format!("Target #{} matched {} times; provide more context or set replace_all: true", idx, count),
+                }),
+                path_str,
+                "error",
+            );
+        }
+        if *replace_all {
+            updated = updated.replace(target, replacement);
+            total_replacements += count;
+        } else {
+            updated = updated.replacen(target, replacement, 1);
+            total_replacements += 1;
+        }
     }
-    if count > 1 && !replace_all {
-        return (
-            json!({
-                "ok": false,
-                "error": format!("Target matched {} times; provide more context or set replace_all: true", count),
-            }),
-            path_str,
-            "error",
-        );
-    }
-    let updated = if replace_all {
-        text.replace(target, replacement)
-    } else {
-        text.replacen(target, replacement, 1)
-    };
+
     if let Err(e) = ensure_path_and_parent_safe(&path) {
         return (json!({ "ok": false, "error": e }), path_str, "denied");
     }
     match fs::write(&path, updated.as_bytes()) {
         Ok(()) => (
-            json!({ "ok": true, "path": path_str, "replacements": if replace_all { count } else { 1 } }),
+            json!({
+                "ok": true,
+                "path": path_str,
+                "replacements": total_replacements,
+                "editsApplied": specs.len(),
+            }),
             path.to_string_lossy().to_string(),
             auth_verdict,
         ),
@@ -112,4 +165,69 @@ pub(super) fn tool_ws_edit_file(state: &McpState, args: &Map<String, Value>) -> 
             "error",
         ),
     }
+}
+
+pub(super) fn tool_ws_write_batch(state: &McpState, args: &Map<String, Value>) -> (Value, String, &'static str) {
+    let Some(ops) = args.get("ops").and_then(|v| v.as_array()) else {
+        return (json!({ "ok": false, "error": "ops array is required" }), String::new(), "error");
+    };
+    if ops.is_empty() || ops.len() > MAX_WRITE_BATCH_OPS {
+        return (
+            json!({ "ok": false, "error": format!("ops must contain 1..={} items", MAX_WRITE_BATCH_OPS) }),
+            String::new(),
+            "error",
+        );
+    }
+
+    let mut results = Vec::with_capacity(ops.len());
+    let mut succeeded = 0usize;
+    let mut any_denied = false;
+
+    for (idx, item) in ops.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            results.push(json!({ "index": idx, "ok": false, "error": "Each op must be an object" }));
+            continue;
+        };
+        let op = obj.get("op").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let (res, _tgt, verdict) = match op {
+            "write" | "write_file" => tool_ws_write_file(state, obj),
+            "edit" | "edit_file" => tool_ws_edit_file(state, obj),
+            _ => (
+                json!({ "ok": false, "error": format!("Unsupported write batch op '{}'; use write or edit", op) }),
+                String::new(),
+                "error",
+            ),
+        };
+        if verdict == "denied" {
+            any_denied = true;
+        }
+        if res.get("ok") == Some(&Value::Bool(true)) {
+            succeeded += 1;
+        }
+        let mut entry = res.as_object().cloned().unwrap_or_default();
+        entry.insert("index".into(), json!(idx));
+        entry.insert("op".into(), json!(op));
+        results.push(Value::Object(entry));
+    }
+
+    let failed = results.len().saturating_sub(succeeded);
+    let final_verdict = if any_denied {
+        "denied"
+    } else if succeeded > 0 {
+        "auto"
+    } else {
+        "error"
+    };
+    let target_label = format!("{} ops ({} ok, {} failed)", ops.len(), succeeded, failed);
+    (
+        json!({
+            "ok": failed == 0,
+            "total": results.len(),
+            "succeeded": succeeded,
+            "failed": failed,
+            "results": results,
+        }),
+        target_label,
+        final_verdict,
+    )
 }

@@ -7,8 +7,9 @@ use crate::platform::gfx::{
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_TOP, BG_BTN_HOV, BG_CANVAS, BG_CARD, BG_CARD_SEL,
-    BG_INSET, BG_RAIL, BORDER_INSET, ERR_BG, ERR_FG, HAIRLINE, INK_MUTED, INK_PRIMARY,
-    INK_SECONDARY, OK_FG, TOGGLE_ON_BG, TOP_RIM,
+    BG_INSET, BG_RAIL, BORDER_INSET, ERR_BG, ERR_FG, HAIRLINE, HOVER_ROW_BG, INK_MUTED,
+    INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, SUCCESS_BANNER_BG, TOGGLE_ON_BG,
+    TOP_RIM,
 };
 
 use super::layout::ShellLayout;
@@ -46,17 +47,19 @@ impl StudioWindow {
 
         if let Some((msg, ok, until)) = self.banner_msg.clone() {
             if Instant::now() < until {
-                let bx = shell.content.x + 20;
-                let by = wh - 46;
-                let bw = shell.content.w - 40;
-                let bg = if ok { [20, 48, 36, 244] } else { ERR_BG };
+                let s = self.dpi_scale;
+                let bx = shell.content.x + s.dp(20);
+                let bh = s.dp(32);
+                let by = wh - s.dp(46);
+                let bw = shell.content.w - s.dp(40);
+                let bg = if ok { SUCCESS_BANNER_BG } else { ERR_BG };
                 let fg = if ok { OK_FG } else { ERR_FG };
                 self.with_pm(|pm| {
-                    fill_rr_shadow(pm, (bx as f32, by as f32, bw as f32, 32.0), 8.0, 110);
-                    fill_rr(pm, (bx as f32, by as f32, bw as f32, 32.0), 8.0, bg);
-                    stroke_top_rim(pm, (bx as f32, by as f32, bw as f32, 32.0), 8.0, TOP_RIM);
+                    fill_rr_shadow(pm, (bx as f32, by as f32, bw as f32, bh as f32), s.dpf(RAD_CTRL), 110);
+                    fill_rr(pm, (bx as f32, by as f32, bw as f32, bh as f32), s.dpf(RAD_CTRL), bg);
+                    stroke_top_rim(pm, (bx as f32, by as f32, bw as f32, bh as f32), s.dpf(RAD_CTRL), TOP_RIM);
                 });
-                self.draw_text_clipped(self.font_small, &msg, bx + 14, by + 9, fg, RectI::new(bx, by, bw, 32));
+                self.draw_text_clipped(self.font_small, &msg, bx + s.dp(14), by + s.dp(8), fg, RectI::new(bx, by, bw, bh));
             } else {
                 self.banner_msg = None;
             }
@@ -73,6 +76,7 @@ impl StudioWindow {
     }
 
     fn draw_header(&mut self, shell: &ShellLayout) {
+        let s = self.dpi_scale;
         let title = match self.tab {
             StudioTab::Catalog => self.tr("Kho Nhân Vật", "Character Catalog", "角色库"),
             StudioTab::Assistant => self.tr("Trợ Lý & Gemini MCP", "Assistant & Gemini MCP", "助手与 Gemini MCP"),
@@ -81,20 +85,22 @@ impl StudioWindow {
             StudioTab::Quota => self.tr("Quota & Thống Kê", "Quota & Usage Stats", "配额与统计"),
             StudioTab::Settings => self.tr("Cài Đặt Desktop Pet", "Desktop Pet Settings", "桌面宠物设置"),
         };
-        self.draw_text(self.font_h1, title, shell.header.x + 18, 14, INK_PRIMARY);
+        self.draw_text(self.font_h1, title, shell.header.x + s.dp(18), s.dp(14), INK_PRIMARY);
 
         let (min_r, max_r, cls_r) = (shell.btn_min, shell.btn_max, shell.btn_close);
         let mh = min_r.contains(self.hover_pt.0, self.hover_pt.1);
         let xh = max_r.contains(self.hover_pt.0, self.hover_pt.1);
         let ch = cls_r.contains(self.hover_pt.0, self.hover_pt.1);
         let is_max = self.maximized;
+        let rad = s.dpf(RAD_CTRL);
+        let ico_sz = s.dpf(13.0);
         self.with_pm(|pm| {
-            if mh { fill_rr(pm, (min_r.x as f32, min_r.y as f32, min_r.w as f32, min_r.h as f32), 7.0, BG_BTN_HOV); }
-            if xh { fill_rr(pm, (max_r.x as f32, max_r.y as f32, max_r.w as f32, max_r.h as f32), 7.0, BG_BTN_HOV); }
-            if ch { fill_rr(pm, (cls_r.x as f32, cls_r.y as f32, cls_r.w as f32, cls_r.h as f32), 7.0, [185, 28, 28, 230]); }
-            draw_icon(pm, IconKind::Minimize, min_r.x as f32 + 15.0, min_r.y as f32 + 14.0, 13.0, INK_SECONDARY);
-            draw_icon(pm, IconKind::Maximize(is_max), max_r.x as f32 + 15.0, max_r.y as f32 + 14.0, 13.0, INK_SECONDARY);
-            draw_icon(pm, IconKind::Close, cls_r.x as f32 + 15.0, cls_r.y as f32 + 14.0, 13.0, if ch { INK_PRIMARY } else { INK_SECONDARY });
+            if mh { fill_rr(pm, (min_r.x as f32, min_r.y as f32, min_r.w as f32, min_r.h as f32), rad, BG_BTN_HOV); }
+            if xh { fill_rr(pm, (max_r.x as f32, max_r.y as f32, max_r.w as f32, max_r.h as f32), rad, BG_BTN_HOV); }
+            if ch { fill_rr(pm, (cls_r.x as f32, cls_r.y as f32, cls_r.w as f32, cls_r.h as f32), rad, ERR_BG); }
+            draw_icon(pm, IconKind::Minimize, min_r.x as f32 + min_r.w as f32 * 0.5, min_r.y as f32 + min_r.h as f32 * 0.5, ico_sz, INK_SECONDARY);
+            draw_icon(pm, IconKind::Maximize(is_max), max_r.x as f32 + max_r.w as f32 * 0.5, max_r.y as f32 + max_r.h as f32 * 0.5, ico_sz, INK_SECONDARY);
+            draw_icon(pm, IconKind::Close, cls_r.x as f32 + cls_r.w as f32 * 0.5, cls_r.y as f32 + cls_r.h as f32 * 0.5, ico_sz, if ch { INK_PRIMARY } else { INK_SECONDARY });
         });
         self.zone(min_r, HitCmd::Minimize);
         self.zone(max_r, HitCmd::ToggleMaximize);
@@ -102,10 +108,11 @@ impl StudioWindow {
     }
 
     fn draw_sidebar(&mut self, shell: &ShellLayout) {
+        let s = self.dpi_scale;
         let sw = shell.sidebar.w;
-        self.with_pm(|pm| draw_icon(pm, IconKind::Paw, 24.0, 25.0, 15.0, ACCENT_SOFT_FG));
-        self.draw_text(self.font_h1, "Pet Studio", 38, 16, INK_PRIMARY);
-        self.draw_text(self.font_badge, "Antigravity ArkPet · Spine 3.8", 38, 36, INK_MUTED);
+        self.with_pm(|pm| draw_icon(pm, IconKind::Paw, s.dpf(24.0), s.dpf(25.0), s.dpf(15.0), ACCENT_SOFT_FG));
+        self.draw_text(self.font_h1, "Pet Studio", s.dp(38), s.dp(15), INK_PRIMARY);
+        self.draw_text(self.font_badge, "Antigravity ArkPet · Spine 3.8", s.dp(38), s.dp(36), INK_MUTED);
 
         self.draw_sidebar_active_card(sw);
         self.draw_sidebar_nav(sw);
@@ -113,15 +120,17 @@ impl StudioWindow {
     }
 
     fn draw_sidebar_active_card(&mut self, sw: i32) {
-        let card = (12.0, 62.0, (sw - 24) as f32, 90.0);
+        let s = self.dpi_scale;
+        let card = (s.dpf(12.0), s.dpf(62.0), (sw - s.dp(24)) as f32, s.dpf(90.0));
+        let rad = s.dpf(RAD_CARD);
         self.with_pm(|pm| {
-            fill_rr(pm, card, 10.0, BG_CARD);
-            stroke_top_rim(pm, card, 10.0, TOP_RIM);
+            fill_rr(pm, card, rad, BG_CARD);
+            stroke_top_rim(pm, card, rad, TOP_RIM);
         });
         let active_name = self.catalog.as_ref().and_then(|c| c.by_id.get(&self.settings.pet_id)).map(|v| v.name.clone())
             .unwrap_or_else(|| self.settings.pet_id.strip_prefix("ark:").unwrap_or(&self.settings.pet_id).to_string());
-        let name_tr = self.truncate(self.font_h2, &active_name, sw - 46);
-        self.draw_text(self.font_h2, &name_tr, 22, 71, INK_PRIMARY);
+        let name_tr = self.truncate(self.font_h2, &active_name, sw - s.dp(46));
+        self.draw_text(self.font_h2, &name_tr, s.dp(22), s.dp(71), INK_PRIMARY);
 
         let st_txt = if self.antigravity_open {
             self.tr("Online · Đồng bộ", "Online · Synced", "在线 · 已同步")
@@ -129,12 +138,15 @@ impl StudioWindow {
             self.tr("Offline · Desktop", "Offline · Desktop", "离线 · 仅桌面")
         };
         let st_col = if self.antigravity_open { OK_FG } else { INK_MUTED };
-        self.with_pm(|pm| fill_circle(pm, 26.0, 96.0, 3.2, st_col));
-        self.draw_text(self.font_small, st_txt, 34, 90, st_col);
+        self.with_pm(|pm| fill_circle(pm, s.dpf(26.0), s.dpf(96.0), s.dpf(3.2), st_col));
+        self.draw_text(self.font_small, st_txt, s.dp(34), s.dp(90), st_col);
 
-        let bw = (sw - 46) / 2;
-        let vis_r = RectI::new(20, 116, bw, 26);
-        let chat_r = RectI::new(20 + bw + 6, 116, bw, 26);
+        let gap = s.dp(6);
+        let bw = (sw - s.dp(40) - gap) / 2;
+        let by = s.dp(116);
+        let bh = s.dp(26);
+        let vis_r = RectI::new(s.dp(20), by, bw, bh);
+        let chat_r = RectI::new(s.dp(20) + bw + gap, by, bw, bh);
         let vis_lbl = if self.pet_visible {
             self.tr("Ẩn Pet", "Hide Pet", "隐藏")
         } else {
@@ -155,56 +167,78 @@ impl StudioWindow {
         lbl: &str,
         badge: &str,
     ) {
+        let s = self.dpi_scale;
         let active = self.tab == tab;
         let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
+        let rad = s.dpf(RAD_CTRL);
         self.with_pm(|pm| {
             if active {
-                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), 8.0, ACCENT_SOFT_BG);
-                fill_rr(pm, (r.x as f32 + 2.0, r.y as f32 + 7.0, 3.0, 20.0), 1.5, ACCENT_TOP);
+                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, ACCENT_SOFT_BG);
+                fill_rr(pm, (r.x as f32 + s.dpf(2.0), r.y as f32 + s.dpf(6.0), s.dpf(3.0), r.h as f32 - s.dpf(12.0)), s.dpf(1.5), ACCENT_TOP);
             } else if hov {
-                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), 8.0, [255, 255, 255, 10]);
+                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, HOVER_ROW_BG);
             }
             let icol = if active { ACCENT_SOFT_FG } else { INK_SECONDARY };
-            draw_icon(pm, ico, r.x as f32 + 19.0, r.y as f32 + 17.0, 14.5, icol);
+            draw_icon(pm, ico, r.x as f32 + s.dpf(18.0), r.y as f32 + r.h as f32 * 0.5, s.dpf(14.5), icol);
         });
-        self.draw_text(self.font_body, lbl, r.x + 34, r.y + 9, if active { INK_PRIMARY } else { INK_SECONDARY });
+        let (_, lh) = self.measure(self.font_body, lbl);
+        self.draw_text(self.font_body, lbl, r.x + s.dp(34), r.y + ((r.h - lh) / 2).max(2), if active { INK_PRIMARY } else { INK_SECONDARY });
         if !badge.is_empty() {
-            let (bw, _) = self.measure(self.font_badge, badge);
-            self.draw_text(self.font_badge, badge, r.x + r.w - bw - 10, r.y + 10, if active { ACCENT_SOFT_FG } else { INK_MUTED });
+            let (bw, bh) = self.measure(self.font_mono, badge);
+            self.draw_text(self.font_mono, badge, r.x + r.w - bw - s.dp(10), r.y + ((r.h - bh) / 2).max(2), if active { ACCENT_SOFT_FG } else { INK_MUTED });
         }
         self.zone(r, HitCmd::Tab(tab));
     }
 
     fn draw_sidebar_nav(&mut self, sw: i32) {
+        let s = self.dpi_scale;
         let total_ready = self.catalog.as_ref().map(|c| c.operator_groups.len() + c.boss_groups.len()).unwrap_or(0);
         let ws_count = self.assistant.list_workspaces().len();
-        let navs: [(StudioTab, IconKind, &str, String); 6] = [
+        let g1 = [
             (StudioTab::Catalog, IconKind::Grid, self.tr("Kho Nhân Vật", "Catalog", "角色库"), format!("{total_ready}")),
+            (StudioTab::Companions, IconKind::Users, self.tr("Pet Phụ & Swarm", "Swarm Pets", "副宠与 Swarm"), format!("{}/{}", self.settings.companion_pets.len(), self.settings.swarm_max_companions.clamp(1, 5))),
+        ];
+        let g2 = [
+            (StudioTab::Quota, IconKind::Activity, self.tr("Quota & Thống Kê", "Quota & Stats", "配额与统计"), self.metrics.quota_pct.map(|q| format!("{q:.0}%")).unwrap_or_else(|| "—".into())),
             (StudioTab::Assistant, IconKind::Bot, self.tr("Trợ Lý & MCP", "Assistant & MCP", "助手与 MCP"), format!("{}", self.assistant.pending_count())),
             (StudioTab::Workspaces, IconKind::FolderPlus, self.tr("Workspaces", "Workspaces", "工作区"), format!("{ws_count}")),
-            (StudioTab::Companions, IconKind::Users, self.tr("Pet Phụ & Swarm", "Swarm Pets", "副宠与 Swarm"), format!("{}/{}", self.settings.companion_pets.len(), self.settings.swarm_max_companions.clamp(1, 5))),
-            (StudioTab::Quota, IconKind::Activity, self.tr("Quota & Thống Kê", "Quota & Stats", "配额与统计"), self.metrics.quota_pct.map(|q| format!("{q:.0}%")).unwrap_or_else(|| "—".into())),
             (StudioTab::Settings, IconKind::Sliders, self.tr("Cài Đặt", "Settings", "设置"), String::new()),
         ];
+        let groups = [
+            (self.tr("ĐỒNG HÀNH", "COMPANIONS", "伙伴系统"), g1.as_slice()),
+            (self.tr("TRỢ LÝ & HỆ THỐNG", "ASSISTANT & SYSTEM", "助手与系统"), g2.as_slice()),
+        ];
 
-        let mut ny = 166;
-        for (tab, ico, lbl, badge) in navs {
-            self.draw_sidebar_nav_item(RectI::new(12, ny, sw - 24, 34), tab, ico, lbl, &badge);
-            ny += 40;
+        let mut ny = s.dp(164);
+        let item_h = s.dp(32);
+        let item_step = s.dp(36);
+        let grp_hdr_h = s.dp(18);
+        let grp_gap = s.dp(8);
+        for (gi, (grp_lbl, items)) in groups.iter().enumerate() {
+            if gi > 0 {
+                ny += grp_gap;
+            }
+            self.draw_text(self.font_badge, grp_lbl, s.dp(16), ny, INK_MUTED);
+            ny += grp_hdr_h;
+            for (tab, ico, lbl, badge) in *items {
+                self.draw_sidebar_nav_item(RectI::new(s.dp(12), ny, sw - s.dp(24), item_h), *tab, *ico, lbl, badge);
+                ny += item_step;
+            }
         }
     }
 
     fn draw_sidebar_lang(&mut self, sw: i32) {
-        let ly = self.win_h - 44;
-        let track = RectI::new(12, ly, sw - 24, 30);
-        self.with_pm(|pm| fill_rr(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), 8.0, BG_INSET));
-        let lw = (track.w - 8) / 3;
+        let s = self.dpi_scale;
+        let ly = self.win_h - s.dp(44);
+        let track = RectI::new(s.dp(12), ly, sw - s.dp(24), s.dp(30));
+        self.with_pm(|pm| fill_rr(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), s.dpf(RAD_CTRL), BG_INSET));
+        let lw = (track.w - s.dp(8)) / 3;
         for (i, (code, lbl)) in [("vi", "VI"), ("en", "EN"), ("zh", "中文")].iter().enumerate() {
-            let lr = RectI::new(track.x + 3 + i as i32 * (lw + 1), ly + 3, lw, 24);
+            let lr = RectI::new(track.x + s.dp(3) + i as i32 * (lw + 1), ly + s.dp(3), lw, s.dp(24));
             let active = I18nStore::normalize_lang(&self.settings.language) == *code;
             let hov = lr.contains(self.hover_pt.0, self.hover_pt.1);
             if active || hov {
-                self.with_pm(|pm| fill_rr(pm, (lr.x as f32, lr.y as f32, lr.w as f32, lr.h as f32), 6.0, if active { BG_CARD_SEL } else { BG_BTN_HOV }));
+                self.with_pm(|pm| fill_rr(pm, (lr.x as f32, lr.y as f32, lr.w as f32, lr.h as f32), s.dpf(6.0), if active { BG_CARD_SEL } else { BG_BTN_HOV }));
             }
             let (tw, th) = self.measure(self.font_small, lbl);
             self.draw_text(self.font_small, lbl, lr.x + (lr.w - tw) / 2, lr.y + (lr.h - th) / 2, if active { INK_PRIMARY } else { INK_SECONDARY });
@@ -244,15 +278,15 @@ impl StudioWindow {
                 draw_line(pm, (r.x as f32 + 8.0, r.y as f32), ((r.x + r.w - 8) as f32, r.y as f32), 1.0, HAIRLINE);
             }
             if hov {
-                let (hy, hh, rad) = if clean { (r.y as f32, r.h as f32, 7.0) } else { (r.y as f32 + 1.0, r.h as f32 - 2.0, 6.0) };
-                fill_rr(pm, (r.x as f32, hy, r.w as f32, hh), rad, [255, 255, 255, 10]);
+                let (hy, hh, rad) = if clean { (r.y as f32, r.h as f32, RAD_CTRL) } else { (r.y as f32 + 1.0, r.h as f32 - 2.0, 6.0) };
+                fill_rr(pm, (r.x as f32, hy, r.w as f32, hh), rad, HOVER_ROW_BG);
             }
             let (sw_x, sw_y, sw_w, knob_r, on_dx) = if clean {
                 ((r.x + r.w - 44) as f32, (r.y + 7) as f32, 32.0, 5.2, 24.0)
             } else {
                 ((r.x + r.w - 46) as f32, (r.y + 8) as f32, 34.0, 5.5, 26.0)
             };
-            fill_rr(pm, (sw_x, sw_y, sw_w, 16.0), 8.0, if val { TOGGLE_ON_BG } else { [46, 54, 72, 240] });
+            fill_rr(pm, (sw_x, sw_y, sw_w, 16.0), 8.0, if val { TOGGLE_ON_BG } else { BG_BTN_HOV });
             fill_circle(pm, if val { sw_x + on_dx } else { sw_x + 8.0 }, sw_y + 8.0, knob_r, INK_PRIMARY);
         });
         if clean {

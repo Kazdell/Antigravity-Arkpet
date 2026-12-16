@@ -1,18 +1,61 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
+use crate::core::persona::PersonaArchetype;
 use crate::platform::gfx::{
-    fill_ambient_glow, fill_rr, fill_rr_border, stroke_rr, stroke_top_rim, RectI,
+    fill_ambient_glow, fill_rr, fill_rr_border, fill_rr_shadow, stroke_focus_ring, stroke_rr,
+    stroke_top_rim, RectI,
 };
 
 use crate::ui::icons::{draw_icon, IconKind};
+use crate::ui::particles::draw_reaction_particles;
 use crate::ui::theme::{
     ACCENT_RGB, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_TOP, BG_BTN_HOV, BG_CARD,
-    BG_CARD_HOV, BG_CARD_SEL, BG_INSET, BG_INSPECTOR, BORDER_INSET, HAIRLINE, INK_MUTED,
-    INK_PRIMARY, INK_SECONDARY, OK_FG, WARN_FG,
+    BG_CARD_HOV, BG_CARD_SEL, BG_INSET, BG_INSPECTOR, BORDER_INSET, FOCUS_RING, HAIRLINE,
+    INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, RAD_PILL, RARITY_4, RARITY_5,
+    RARITY_6, RARITY_BOSS, RARITY_LOW, WARN_FG,
 };
 use super::widgets::BtnTone;
 use super::{CatFilter, CatalogArtMode, CatalogViewMode, HitCmd, ScrollTarget, StudioWindow};
+
+const PERSONA_CYCLE: [Option<PersonaArchetype>; 10] = [
+    None,
+    Some(PersonaArchetype::GentleWarm),
+    Some(PersonaArchetype::CheerfulEnergetic),
+    Some(PersonaArchetype::CoolStoic),
+    Some(PersonaArchetype::VeteranMature),
+    Some(PersonaArchetype::FieryHotheaded),
+    Some(PersonaArchetype::ScholarTactician),
+    Some(PersonaArchetype::ShyReserved),
+    Some(PersonaArchetype::BossImposing),
+    Some(PersonaArchetype::MechanicalUnit),
+];
+
+fn is_boss_series(series: &str) -> bool {
+    series.eq_ignore_ascii_case("ark-boss") || series.to_ascii_lowercase().contains("boss")
+}
+
+fn format_rarity_badge(series: &str, rarity: i32) -> String {
+    if is_boss_series(series) {
+        "★".to_string()
+    } else {
+        format!("{rarity}★")
+    }
+}
+
+fn rarity_accent_color(series: &str, rarity: i32) -> [u8; 4] {
+    if is_boss_series(series) {
+        RARITY_BOSS
+    } else if rarity >= 6 {
+        RARITY_6
+    } else if rarity == 5 {
+        RARITY_5
+    } else if rarity == 4 {
+        RARITY_4
+    } else {
+        RARITY_LOW
+    }
+}
 
 impl StudioWindow {
     pub(super) fn draw_tab_catalog(&mut self, _content: RectI) {
@@ -22,7 +65,7 @@ impl StudioWindow {
             fill_rr_border(
                 pm,
                 (sb.x as f32, sb.y as f32, sb.w as f32, sb.h as f32),
-                8.0,
+                RAD_CTRL,
                 BG_INSET,
                 BORDER_INSET,
             );
@@ -30,11 +73,14 @@ impl StudioWindow {
                 pm,
                 IconKind::Search,
                 sb.x as f32 + 17.0,
-                sb.y as f32 + 17.0,
+                sb.y as f32 + sb.h as f32 * 0.5,
                 14.0,
                 INK_MUTED,
             );
         });
+        if self.focused_edit == Some(0) {
+            self.draw_focus_outline(sb, RAD_CTRL);
+        }
         if !self.edit_has_text(0) {
             let ph = self.tr(
                 "Tìm Operator, Boss, skin Arknights...",
@@ -45,12 +91,35 @@ impl StudioWindow {
                 self.font_small,
                 ph,
                 sb.x + 36,
-                sb.y + 10,
+                sb.y + (sb.h - 16) / 2,
                 INK_MUTED,
                 sb,
             );
         }
         self.zone(sb, HitCmd::FocusEdit(0));
+        if self.edit_has_text(0) {
+            let clr_r = RectI::new(sb.x + sb.w - 28, sb.y + (sb.h - 22) / 2, 22, 22);
+            let hov = clr_r.contains(self.hover_pt.0, self.hover_pt.1);
+            self.with_pm(|pm| {
+                if hov {
+                    fill_rr(
+                        pm,
+                        (clr_r.x as f32, clr_r.y as f32, clr_r.w as f32, clr_r.h as f32),
+                        RAD_CTRL,
+                        BG_BTN_HOV,
+                    );
+                }
+                draw_icon(
+                    pm,
+                    IconKind::Close,
+                    clr_r.x as f32 + clr_r.w as f32 * 0.5,
+                    clr_r.y as f32 + clr_r.h as f32 * 0.5,
+                    11.0,
+                    if hov { INK_PRIMARY } else { INK_MUTED },
+                );
+            });
+            self.zone(clr_r, HitCmd::ClearSearch);
+        }
 
         let imp_lbl = self.tr("Import Spine", "Import Spine", "导入 Spine");
         self.draw_pill_btn(
@@ -64,6 +133,7 @@ impl StudioWindow {
         self.draw_catalog_filters(l.filters_bar);
         self.draw_catalog_grid(l.grid_area);
         self.draw_catalog_inspector(l.inspector);
+        self.draw_catalog_context_menu();
     }
 
     fn draw_filter_cat_pills(&mut self, bar: RectI) {
@@ -106,59 +176,93 @@ impl StudioWindow {
         }
     }
 
-    fn draw_filter_rarity_pills(&mut self, bar: RectI) {
+    fn draw_filter_row2_pills(&mut self, bar: RectI) {
+        let ry = bar.y + self.dpi_scale.dp(34);
+        let rh = self.dpi_scale.dp(26);
         let mut rx = bar.x;
-        let ry = bar.y + 34;
         let all_lbl = self.tr("Tất cả ★", "All ★", "全部 ★");
         for (rv, lbl) in [(0, all_lbl), (6, "6★"), (5, "5★"), (4, "4★"), (3, "1-3★")] {
-            let rw = self.measure(self.font_small, lbl).0 + 18;
-            let r = RectI::new(rx, ry, rw, 26);
+            let rw = self.measure(self.font_badge, lbl).0 + 16;
+            let r = RectI::new(rx, ry, rw, rh);
             let tone = if self.rarity_filter == rv { BtnTone::SoftActive } else { BtnTone::Secondary };
             self.draw_pill_btn(&r, lbl, tone, None);
             self.zone(r, HitCmd::Rarity(rv));
-            rx += rw + 6;
+            rx += rw + 5;
         }
-    }
 
-    fn draw_filter_view_pills(&mut self, bar: RectI) {
-        let row3_y = bar.y + 66;
-        let mut ax = bar.x;
-        for (am, lbl) in [(CatalogArtMode::Model, "Model"), (CatalogArtMode::Portrait, "Portrait")] {
-            let w = self.measure(self.font_badge, lbl).0 + 18;
-            let r = RectI::new(ax, row3_y, w, 24);
-            let tone = if self.cat_art_mode == am { BtnTone::SoftActive } else { BtnTone::Secondary };
-            self.draw_pill_btn(&r, lbl, tone, None);
-            self.zone(r, HitCmd::CatArtMode(am));
-            ax += w + 5;
-        }
+        let lang = self.lang_code();
+        let p_lbl = match self.persona_filter {
+            None => self.tr("Tính cách: Tất cả", "Persona: All", "性格: 全部").to_string(),
+            Some(arch) => arch.display_label(lang).to_string(),
+        };
+        let pw = (self.measure(self.font_badge, &p_lbl).0 + 16).min(150);
+        let next_persona = {
+            let cur_pos = PERSONA_CYCLE.iter().position(|p| *p == self.persona_filter).unwrap_or(0);
+            PERSONA_CYCLE[(cur_pos + 1) % PERSONA_CYCLE.len()]
+        };
+        let pr = RectI::new(rx + 4, ry, pw, rh);
+        let p_tone = if self.persona_filter.is_some() { BtnTone::SoftActive } else { BtnTone::Secondary };
 
         let modes = [
             (CatalogViewMode::Cards, self.tr("Thẻ", "Cards", "卡片")),
-            (CatalogViewMode::Gallery, self.tr("Lưới lớn", "Grid", "大图网格")),
-            (CatalogViewMode::Showcase, self.tr("Xem mẫu", "Showcase", "预览展示")),
+            (CatalogViewMode::Gallery, self.tr("Lưới lớn", "Grid", "大图")),
+            (CatalogViewMode::Showcase, self.tr("Xem mẫu", "Show", "预览")),
         ];
-        let mode_widths: Vec<i32> = modes.iter().map(|(_, lbl)| self.measure(self.font_badge, lbl).0 + 18).collect();
-        let total_mw: i32 = mode_widths.iter().sum::<i32>() + (modes.len() as i32 - 1) * 5;
-        let mut vx = (bar.x + bar.w - total_mw).max(ax + 10);
-        for ((vm, lbl), mw) in modes.into_iter().zip(mode_widths) {
-            if vx + mw > bar.x + bar.w {
+        let art_items = [(CatalogArtMode::Model, "Model"), (CatalogArtMode::Portrait, "Portrait")];
+        let art_widths: Vec<i32> = art_items.iter().map(|(_, l)| self.measure(self.font_badge, l).0 + 14).collect();
+        let mode_widths: Vec<i32> = modes.iter().map(|(_, l)| self.measure(self.font_badge, l).0 + 14).collect();
+        let total_right_w: i32 = art_widths.iter().sum::<i32>()
+            + mode_widths.iter().sum::<i32>()
+            + ((art_items.len() + modes.len()) as i32 - 1) * 4
+            + 6;
+        let mut right_x = bar.x + bar.w - total_right_w;
+
+        if pr.x + pr.w + 6 <= right_x {
+            self.draw_pill_btn(&pr, &p_lbl, p_tone, None);
+            self.zone(pr, HitCmd::PersonaFilter(next_persona));
+        } else {
+            right_x = right_x.max(rx + 6);
+        }
+
+        for ((am, lbl), aw) in art_items.into_iter().zip(art_widths) {
+            if right_x + aw > bar.x + bar.w {
                 break;
             }
-            let r = RectI::new(vx, row3_y, mw, 24);
+            let r = RectI::new(right_x, ry, aw, rh);
+            let tone = if self.cat_art_mode == am { BtnTone::SoftActive } else { BtnTone::Secondary };
+            self.draw_pill_btn(&r, lbl, tone, None);
+            self.zone(r, HitCmd::CatArtMode(am));
+            right_x += aw + 4;
+        }
+        right_x += 4;
+        for ((vm, lbl), mw) in modes.into_iter().zip(mode_widths) {
+            if right_x + mw > bar.x + bar.w {
+                break;
+            }
+            let r = RectI::new(right_x, ry, mw, rh);
             let tone = if self.cat_view_mode == vm { BtnTone::SoftActive } else { BtnTone::Secondary };
             self.draw_pill_btn(&r, lbl, tone, None);
             self.zone(r, HitCmd::CatViewMode(vm));
-            vx += mw + 5;
+            right_x += mw + 4;
         }
     }
 
     fn draw_catalog_filters(&mut self, bar: RectI) {
         self.draw_filter_cat_pills(bar);
-        self.draw_filter_rarity_pills(bar);
-        self.draw_filter_view_pills(bar);
+        self.draw_filter_row2_pills(bar);
     }
 
-    fn catalog_grid_metrics(&self, area: RectI) -> (usize, i32, i32, bool) {
+    pub(super) fn catalog_top_strip_height(&self) -> i32 {
+        if self.picking_companion_slot.is_some() {
+            self.dpi_scale.dp(44)
+        } else if !self.settings.recent_pets.is_empty() {
+            self.dpi_scale.dp(42)
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn catalog_grid_metrics(&self, area: RectI) -> (usize, i32, i32, bool) {
         let is_wide = area.w >= 720;
         match self.cat_view_mode {
             CatalogViewMode::Gallery => {
@@ -178,36 +282,99 @@ impl StudioWindow {
         }
     }
 
+    fn draw_catalog_top_strip(&mut self, area: RectI) -> RectI {
+        let strip_h = self.catalog_top_strip_height();
+        if strip_h <= 0 {
+            return area;
+        }
+        if let Some(slot) = self.picking_companion_slot {
+            let br = RectI::new(area.x, area.y, area.w, strip_h - self.dpi_scale.dp(8));
+            self.with_pm(|pm| {
+                fill_rr_border(
+                    pm,
+                    (br.x as f32, br.y as f32, br.w as f32, br.h as f32),
+                    RAD_CTRL,
+                    ACCENT_SOFT_BG,
+                    ACCENT_RING,
+                );
+            });
+            let txt = match self.lang_code() {
+                "en" => format!("Picking Pet for Slot {} — Click a card to assign or Esc to cancel", slot + 1),
+                "zh" => format!("正在为槽位 {} 选择宠物 — 点击卡片指定或按 Esc 取消", slot + 1),
+                _ => format!("Đang chọn Pet cho Slot {} — Click thẻ để gán hoặc Esc để hủy", slot + 1),
+            };
+            self.draw_text_clipped(self.font_small, &txt, br.x + 12, br.y + (br.h - 16) / 2, ACCENT_SOFT_FG, br);
+        } else if !self.settings.recent_pets.is_empty() {
+            let row_h = strip_h - self.dpi_scale.dp(8);
+            let lbl = self.tr("Gần đây", "Recent", "最近");
+            self.draw_text_clipped(self.font_badge, lbl, area.x, area.y + (row_h - 14) / 2, INK_MUTED, area);
+            let mut rx = area.x + self.measure(self.font_badge, lbl).0 + 8;
+            let recent_ids: Vec<String> = self.settings.recent_pets.iter().take(6).cloned().collect();
+            for pid in recent_ids {
+                let Some(v) = self.catalog.as_ref().and_then(|c| c.by_id.get(&pid).cloned()) else {
+                    continue;
+                };
+                let short_nm = self.truncate(self.font_badge, &v.name, 78);
+                let pill_w = 34 + self.measure(self.font_badge, &short_nm).0;
+                if rx + pill_w > area.x + area.w {
+                    break;
+                }
+                let pr = RectI::new(rx, area.y, pill_w, row_h);
+                let hov = pr.contains(self.hover_pt.0, self.hover_pt.1);
+                let active = self.settings.pet_id == v.id;
+                self.with_pm(|pm| {
+                    let bg = if active { BG_CARD_SEL } else if hov { BG_CARD_HOV } else { BG_CARD };
+                    fill_rr_border(pm, (pr.x as f32, pr.y as f32, pr.w as f32, pr.h as f32), RAD_CTRL, bg, HAIRLINE);
+                });
+                if let Some(thumb) = self.load_catalog_thumb(&v, 22) {
+                    self.blit_rgba_clipped(&thumb, 22, 22, pr.x + 5, pr.y + (pr.h - 22) / 2, pr);
+                }
+                self.draw_text_clipped(self.font_badge, &short_nm, pr.x + 30, pr.y + (pr.h - 14) / 2, INK_PRIMARY, pr);
+                self.zone(pr, HitCmd::ApplyAsMain(v.id, v.name));
+                rx += pill_w + 6;
+            }
+        }
+        RectI::new(area.x, area.y + strip_h, area.w, (area.h - strip_h).max(40))
+    }
+
     fn draw_catalog_grid(&mut self, area: RectI) {
-        let gap = 10;
-        let (cols, card_h, thumb_side, is_gallery) = self.catalog_grid_metrics(area);
+        let cards_area = self.draw_catalog_top_strip(area);
+        let gap = self.dpi_scale.dp(10);
+        let (cols, card_h, thumb_side, is_gallery) = self.catalog_grid_metrics(cards_area);
 
         let total_rows = self.filtered_groups.len().div_ceil(cols) as i32;
-        let max_scroll = (total_rows * (card_h + gap) - area.h).max(0);
+        let max_scroll = (total_rows * (card_h + gap) - cards_area.h).max(0);
         self.grid_max_scroll = max_scroll;
         self.grid_scroll = self.grid_scroll.clamp(0, max_scroll);
-        let grid_w = if max_scroll > 0 { (area.w - 14).max(160) } else { area.w };
+        let grid_w = if max_scroll > 0 { (cards_area.w - 14).max(160) } else { cards_area.w };
         let card_w = ((grid_w - gap * (cols as i32 - 1)) / cols as i32).max(120);
 
         let favs: HashSet<String> = self.settings.favorite_pets.iter().cloned().collect();
         let count = self.filtered_groups.len();
         for idx in 0..count {
-            let cy = area.y + (idx / cols) as i32 * (card_h + gap) - self.grid_scroll;
-            if cy + card_h <= area.y || cy >= area.y + area.h {
+            let cy = cards_area.y + (idx / cols) as i32 * (card_h + gap) - self.grid_scroll;
+            if cy + card_h <= cards_area.y || cy >= cards_area.y + cards_area.h {
                 continue;
             }
-            let cx = area.x + (idx % cols) as i32 * (card_w + gap);
+            let cx = cards_area.x + (idx % cols) as i32 * (card_w + gap);
             let card_r = RectI::new(cx, cy, card_w, card_h);
             if is_gallery {
-                self.draw_catalog_gallery_card(idx, card_r, area, &favs, thumb_side);
+                self.draw_catalog_gallery_card(idx, card_r, cards_area, &favs, thumb_side);
             } else {
-                self.draw_catalog_card(idx, card_r, area, &favs, thumb_side);
+                self.draw_catalog_card(idx, card_r, cards_area, &favs, thumb_side);
             }
         }
-        self.draw_scrollbar(ScrollTarget::CatalogGrid, area, self.grid_scroll, max_scroll, area.h);
+        self.draw_scrollbar(ScrollTarget::CatalogGrid, cards_area, self.grid_scroll, max_scroll, cards_area.h);
     }
 
-    fn draw_card_frame(&mut self, card_r: RectI, clip: RectI, sel: bool, hov: bool) -> Option<(i32, i32)> {
+    fn draw_card_frame(
+        &mut self,
+        idx: usize,
+        card_r: RectI,
+        clip: RectI,
+        sel: bool,
+        hov: bool,
+    ) -> Option<(i32, i32)> {
         let bg = if sel { BG_CARD_SEL } else if hov { BG_CARD_HOV } else { BG_CARD };
         let fully_inside = card_r.y >= clip.y && card_r.y + card_r.h <= clip.y + clip.h;
         let draw_y = card_r.y.max(clip.y);
@@ -215,24 +382,42 @@ impl StudioWindow {
         if draw_h <= 2 {
             return None;
         }
+        let kb_focus = self.keyboard_card_focus && sel;
+        let flashing = self.flash_card_until.is_some_and(|(fidx, until)| fidx == idx && Instant::now() < until);
+        let scale = self.dpi_scale;
         self.with_pm(|pm| {
             fill_rr(
                 pm,
                 (card_r.x as f32, draw_y as f32, card_r.w as f32, draw_h as f32),
-                if fully_inside { 10.0 } else { 4.0 },
+                if fully_inside { RAD_CARD } else { 4.0 },
                 bg,
             );
-            if sel && fully_inside {
+            if flashing && fully_inside {
                 stroke_rr(
                     pm,
                     (card_r.x as f32 + 0.5, card_r.y as f32 + 0.5, card_r.w as f32 - 1.0, card_r.h as f32 - 1.0),
-                    10.0,
+                    RAD_CARD,
+                    2.0,
+                    WARN_FG,
+                );
+            } else if kb_focus && fully_inside {
+                stroke_focus_ring(
+                    pm,
+                    (card_r.x as f32 + 0.5, card_r.y as f32 + 0.5, card_r.w as f32 - 1.0, card_r.h as f32 - 1.0),
+                    RAD_CARD,
+                    scale,
+                );
+            } else if sel && fully_inside {
+                stroke_rr(
+                    pm,
+                    (card_r.x as f32 + 0.5, card_r.y as f32 + 0.5, card_r.w as f32 - 1.0, card_r.h as f32 - 1.0),
+                    RAD_CARD,
                     1.0,
                     ACCENT_RING,
                 );
                 fill_rr(pm, (card_r.x as f32 + 2.0, card_r.y as f32 + 18.0, 3.0, (card_r.h - 36).max(24) as f32), 1.5, ACCENT_TOP);
             } else if fully_inside {
-                stroke_top_rim(pm, (card_r.x as f32, card_r.y as f32, card_r.w as f32, card_r.h as f32), 10.0, HAIRLINE);
+                stroke_top_rim(pm, (card_r.x as f32, card_r.y as f32, card_r.w as f32, card_r.h as f32), RAD_CARD, HAIRLINE);
             }
         });
         Some((draw_y, draw_h))
@@ -269,7 +454,8 @@ impl StudioWindow {
         };
         let sel = idx == self.selected_group_idx;
         let hov = card_r.contains(self.hover_pt.0, self.hover_pt.1);
-        let Some((draw_y, draw_h)) = self.draw_card_frame(card_r, clip, sel, hov) else {
+        let rcol = rarity_accent_color(&g.series, g.rarity);
+        let Some((draw_y, draw_h)) = self.draw_card_frame(idx, card_r, clip, sel, hov) else {
             return;
         };
         let (cx, cy, card_w, card_h) = (card_r.x, card_r.y, card_r.w, card_r.h);
@@ -290,21 +476,23 @@ impl StudioWindow {
         let text_y = cy + (card_h - 42) / 2;
         let nm = self.truncate(self.font_h2, &g.name, (cx + card_w - 34 - text_x).max(40));
         self.draw_text_clipped(self.font_h2, &nm, text_x, text_y, INK_PRIMARY, clip);
-        let dot_cy = text_y + 31;
-        let dot_col = if g.any_baked { OK_FG } else { INK_MUTED };
-        if dot_cy >= clip.y + 4 && dot_cy <= clip.y + clip.h - 4 {
-            self.with_pm(|pm| crate::platform::gfx::fill_circle(pm, (text_x + 4) as f32, dot_cy as f32, 3.0, dot_col));
-        }
+        let star_str = format_rarity_badge(&g.series, g.rarity);
+        let (sw, _) = self.measure(self.font_small, &star_str);
+        self.draw_text_clipped(self.font_small, &star_str, text_x, text_y + 24, rcol, clip);
         let meta = if g.any_baked {
             let unit = self.tr("skin", "skins", "套皮肤");
-            format!("{}★ · {} {unit}", g.rarity, g.variants.len())
+            format!("· {} {unit}", g.variants.len())
         } else {
             let unbaked = self.tr("Chưa tải", "Not baked", "未加载");
-            format!("{}★ · {unbaked}", g.rarity)
+            format!("· {unbaked}")
         };
         let meta_col = if g.any_baked { INK_SECONDARY } else { INK_MUTED };
-        self.draw_text_clipped(self.font_small, &meta, text_x + 12, text_y + 24, meta_col, clip);
-        self.zone(RectI::new(cx, draw_y, card_w, draw_h), HitCmd::SelectGroup(idx));
+        self.draw_text_clipped(self.font_small, &meta, text_x + sw + 5, text_y + 24, meta_col, clip);
+        let click_cmd = match (self.picking_companion_slot, g.variants.first()) {
+            (Some(slot), Some(v0)) => HitCmd::AssignCompanionSlot(slot, v0.id.clone()),
+            _ => HitCmd::SelectGroup(idx),
+        };
+        self.zone(RectI::new(cx, draw_y, card_w, draw_h), click_cmd);
     }
 
     fn draw_catalog_gallery_card(&mut self, idx: usize, card_r: RectI, clip: RectI, favs: &HashSet<String>, thumb_side: i32) {
@@ -313,7 +501,8 @@ impl StudioWindow {
         };
         let sel = idx == self.selected_group_idx;
         let hov = card_r.contains(self.hover_pt.0, self.hover_pt.1);
-        let Some((draw_y, draw_h)) = self.draw_card_frame(card_r, clip, sel, hov) else {
+        let rcol = rarity_accent_color(&g.series, g.rarity);
+        let Some((draw_y, draw_h)) = self.draw_card_frame(idx, card_r, clip, sel, hov) else {
             return;
         };
         let (cx, cy, card_w, card_h) = (card_r.x, card_r.y, card_r.w, card_r.h);
@@ -323,7 +512,7 @@ impl StudioWindow {
         let sth = ((stage_r.y + stage_r.h).min(clip.y + clip.h) - sty).max(0);
         if sth > 2 {
             self.with_pm(|pm| {
-                fill_rr(pm, (stage_r.x as f32, sty as f32, stage_r.w as f32, sth as f32), 8.0, [11, 15, 22, 190]);
+                fill_rr(pm, (stage_r.x as f32, sty as f32, stage_r.w as f32, sth as f32), 8.0, BG_INSET);
             });
         }
 
@@ -341,29 +530,32 @@ impl StudioWindow {
         let (nw, _) = self.measure(self.font_h2, &nm);
         self.draw_text_clipped(self.font_h2, &nm, cx + (card_w - nw) / 2, cy + stage_h + 16, INK_PRIMARY, clip);
 
-        let meta = if g.any_baked {
+        let star_str = format_rarity_badge(&g.series, g.rarity);
+        let meta_tail = if g.any_baked {
             let unit = self.tr("skin", "skins", "套皮肤");
-            format!("{}★ · {} {unit}", g.rarity, g.variants.len())
+            format!(" · {} {unit}", g.variants.len())
         } else {
             let unbaked = self.tr("Chưa tải", "Not baked", "未加载");
-            format!("{}★ · {unbaked}", g.rarity)
+            format!(" · {unbaked}")
         };
-        let (mw, _) = self.measure(self.font_small, &meta);
-        let dot_x = cx + (card_w - mw - 10) / 2;
-        let dot_cy = cy + stage_h + 43;
-        if dot_cy >= clip.y + 4 && dot_cy <= clip.y + clip.h - 4 {
-            self.with_pm(|pm| crate::platform::gfx::fill_circle(pm, (dot_x + 3) as f32, dot_cy as f32, 2.8, if g.any_baked { OK_FG } else { INK_MUTED }));
-        }
+        let (sw, _) = self.measure(self.font_small, &star_str);
+        let (mw, _) = self.measure(self.font_small, &meta_tail);
+        let start_x = cx + (card_w - sw - mw) / 2;
+        self.draw_text_clipped(self.font_small, &star_str, start_x, cy + stage_h + 36, rcol, clip);
         self.draw_text_clipped(
             self.font_small,
-            &meta,
-            dot_x + 10,
+            &meta_tail,
+            start_x + sw,
             cy + stage_h + 36,
             if g.any_baked { INK_SECONDARY } else { INK_MUTED },
             clip,
         );
 
-        self.zone(RectI::new(cx, draw_y, card_w, draw_h), HitCmd::SelectGroup(idx));
+        let click_cmd = match (self.picking_companion_slot, g.variants.first()) {
+            (Some(slot), Some(v0)) => HitCmd::AssignCompanionSlot(slot, v0.id.clone()),
+            _ => HitCmd::SelectGroup(idx),
+        };
+        self.zone(RectI::new(cx, draw_y, card_w, draw_h), click_cmd);
     }
 
     fn preview_box_rect(insp: RectI) -> (RectI, i32) {
@@ -374,17 +566,17 @@ impl StudioWindow {
     pub(super) fn draw_preview_box_only(&mut self, insp: RectI) -> RectI {
         let (box_r, preview_box_h) = Self::preview_box_rect(insp);
         self.with_pm(|pm| {
-            fill_rr(pm, (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32), 10.0, BG_INSPECTOR);
+            fill_rr(pm, (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32), RAD_CARD, BG_INSPECTOR);
             fill_ambient_glow(
                 pm,
                 (insp.x as f32 + insp.w as f32 * 0.5, insp.y as f32 + preview_box_h as f32 * 0.52),
                 (preview_box_h as f32 * 0.95).max(175.0),
                 (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32),
-                10.0,
+                RAD_CARD,
                 ACCENT_RGB,
                 22,
             );
-            fill_rr(pm, (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32), 10.0, [9, 12, 18, 210]);
+            fill_rr(pm, (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32), RAD_CARD, BG_INSET);
         });
         self.render_inspector_preview_content(insp, preview_box_h, false);
         box_r
@@ -396,7 +588,7 @@ impl StudioWindow {
             fill_rr_border(
                 pm,
                 (insp.x as f32, insp.y as f32, insp.w as f32, insp.h as f32),
-                12.0,
+                RAD_CARD,
                 BG_INSPECTOR,
                 HAIRLINE,
             );
@@ -405,15 +597,15 @@ impl StudioWindow {
                 (insp.x as f32 + insp.w as f32 * 0.5, insp.y as f32 + preview_box_h as f32 * 0.52),
                 (preview_box_h as f32 * 0.95).max(175.0),
                 (insp.x as f32 + 1.0, insp.y as f32 + 1.0, insp.w as f32 - 2.0, preview_box_h as f32 + 22.0),
-                11.0,
+                RAD_CARD,
                 ACCENT_RGB,
                 22,
             );
             fill_rr(
                 pm,
                 (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32),
-                10.0,
-                [9, 12, 18, 210],
+                RAD_CARD,
+                BG_INSET,
             );
         });
 
@@ -423,7 +615,7 @@ impl StudioWindow {
         }
     }
 
-    fn step_preview_frame(&mut self, active_clip: &str, side: usize) -> bool {
+    fn step_preview_frame(&mut self, active_clip: &str, pw: usize, ph: usize) -> bool {
         let Some(p) = &mut self.preview_player else {
             return false;
         };
@@ -434,23 +626,24 @@ impl StudioWindow {
         let dt = (now - self.last_preview_t).as_secs_f32().clamp(0.005, 0.05);
         self.last_preview_t = now;
         if !self.preview_zoom {
-            p.step_and_render_rgba(active_clip, dt, self.preview_flip, side, side, &mut self.preview_rgba);
+            p.step_and_render_rgba(active_clip, dt, self.preview_flip, pw, ph, &mut self.preview_rgba);
             return true;
         }
-        let r_side = (side * 3) / 2;
+        let r_w = (pw * 3) / 2;
+        let r_h = (ph * 3) / 2;
         let mut big = std::mem::take(&mut self.preview_zoom_buf);
-        p.step_and_render_rgba(active_clip, dt, self.preview_flip, r_side, r_side, &mut big);
-        let ox = (r_side - side) / 2;
-        let oy = (r_side - side) / 2;
-        let need = side * side * 4;
+        p.step_and_render_rgba(active_clip, dt, self.preview_flip, r_w, r_h, &mut big);
+        let ox = (r_w - pw) / 2;
+        let oy = (r_h - ph) / 2;
+        let need = pw * ph * 4;
         if self.preview_rgba.len() != need {
             self.preview_rgba.resize(need, 0);
         }
-        for row in 0..side {
-            let src_off = ((oy + row) * r_side + ox) * 4;
-            let dst_off = row * side * 4;
-            self.preview_rgba[dst_off..dst_off + side * 4]
-                .copy_from_slice(&big[src_off..src_off + side * 4]);
+        for row in 0..ph {
+            let src_off = ((oy + row) * r_w + ox) * 4;
+            let dst_off = row * pw * 4;
+            self.preview_rgba[dst_off..dst_off + pw * 4]
+                .copy_from_slice(&big[src_off..src_off + pw * 4]);
         }
         self.preview_zoom_buf = big;
         true
@@ -471,9 +664,9 @@ impl StudioWindow {
             fill_rr_border(
                 pm,
                 (pill_x as f32, (mid_y - 34) as f32, pill_w as f32, 22.0),
-                11.0,
-                [250, 204, 21, 26],
-                [250, 204, 21, 95],
+                RAD_PILL,
+                BG_CARD,
+                WARN_FG,
             );
         });
         self.draw_text(self.font_badge, badge, pill_x + 11, mid_y - 30, WARN_FG);
@@ -496,13 +689,19 @@ impl StudioWindow {
 
     fn render_inspector_preview_content(&mut self, insp: RectI, preview_box_h: i32, register_zones: bool) {
         let side = (preview_box_h - 16).max(150) as usize;
+        let max_pw = (insp.w - 24).max(side as i32) as usize;
+        let pw = self.preview_player.as_ref().map_or(side, |p| {
+            ((side as f32) * p.ideal_aspect())
+                .round()
+                .clamp(side as f32, max_pw as f32) as usize
+        });
         let active_clip = self.preview_clip;
         let clip_ready = self.preview_player.as_ref().is_some_and(|p| p.has_clip(active_clip));
-        if self.step_preview_frame(active_clip, side) {
+        if self.step_preview_frame(active_clip, pw, side) {
             let tmp_rgba = std::mem::take(&mut self.preview_rgba);
-            let px = insp.x + (insp.w - side as i32) / 2;
+            let px = insp.x + (insp.w - pw as i32) / 2;
             let py = insp.y + 12 + (preview_box_h - side as i32) / 2;
-            self.blit_rgba_clipped(&tmp_rgba, side, side, px, py, insp);
+            self.blit_rgba_clipped(&tmp_rgba, pw, side, px, py, insp);
             self.preview_rgba = tmp_rgba;
 
             let b_zoom = RectI::new(insp.x + insp.w - 60, insp.y + 18, 42, 22);
@@ -521,6 +720,27 @@ impl StudioWindow {
             let lbl = self.tr("Chưa tải cache xem trước", "Preview cache not loaded", "未加载预览缓存");
             let (lw, _) = self.measure(self.font_small, lbl);
             self.draw_text(self.font_small, lbl, insp.x + (insp.w - lw) / 2, insp.y + preview_box_h / 2, INK_MUTED);
+        }
+        if !self.inspector_particles.is_empty() {
+            draw_reaction_particles(
+                &mut self.canvas,
+                (self.win_w as usize, self.win_h as usize),
+                &self.inspector_particles,
+            );
+        }
+        if let Some((msg, until)) = self.inspector_reaction_msg.clone() {
+            if Instant::now() < until {
+                let b_w = (insp.w - 36).min(self.measure(self.font_small, &msg).0 + 22);
+                let bx = insp.x + (insp.w - b_w) / 2;
+                let by = insp.y + 44;
+                let br = RectI::new(bx, by, b_w, 26);
+                self.with_pm(|pm| {
+                    fill_rr_shadow(pm, (br.x as f32, br.y as f32, br.w as f32, br.h as f32), RAD_CTRL, 85);
+                    fill_rr_border(pm, (br.x as f32, br.y as f32, br.w as f32, br.h as f32), RAD_CTRL, BG_CARD, ACCENT_RING);
+                });
+                let m_tr = self.truncate(self.font_small, &msg, b_w - 16);
+                self.draw_text_clipped(self.font_small, &m_tr, br.x + 8, br.y + 5, INK_PRIMARY, br);
+            }
         }
     }
 
@@ -580,7 +800,7 @@ impl StudioWindow {
             if active || hov {
                 let bg = match (active, clip_ready) {
                     (true, true) => ACCENT_SOFT_BG,
-                    (true, false) => [250, 204, 21, 28],
+                    (true, false) => BG_CARD_SEL,
                     (false, _) => BG_BTN_HOV,
                 };
                 self.with_pm(|pm| fill_rr(pm, (pr.x as f32, pr.y as f32, pr.w as f32, pr.h as f32), 6.0, bg));
@@ -639,11 +859,19 @@ impl StudioWindow {
         let nm = self.truncate(self.font_h1, &g.name, insp.w - 28);
         self.draw_text(self.font_h1, &nm, insp.x + 14, title_y, INK_PRIMARY);
         let unit = self.tr("trang phục", "outfits", "套皮肤");
-        let sub = format!("{}★ · {} · {} {unit}", g.rarity, g.series, g.variants.len());
-        self.draw_text(self.font_small, &sub, insp.x + 14, title_y + 24, INK_SECONDARY);
-        self.draw_text(self.font_badge, self.tr("TRANG PHỤC / DẠNG", "OUTFITS / FORMS", "皮肤 / 形态"), insp.x + 14, title_y + 48, INK_MUTED);
+        let star_str = format_rarity_badge(&g.series, g.rarity);
+        let sub = format!("{star_str} · {} · {} {unit}", g.series, g.variants.len());
+        self.draw_text(self.font_small, &sub, insp.x + 14, title_y + 22, INK_SECONDARY);
 
-        let list_y0 = title_y + 68;
+        let react_lbl = self.tr("Thử biểu cảm", "Test Reaction", "测试表情");
+        let react_w = self.measure(self.font_badge, react_lbl).0 + 18;
+        let react_r = RectI::new(insp.x + 14, title_y + 42, react_w, 22);
+        self.draw_pill_btn(&react_r, react_lbl, BtnTone::Secondary, None);
+        self.zone(react_r, HitCmd::TestInspectorReaction);
+
+        self.draw_text(self.font_badge, self.tr("TRANG PHỤC / DẠNG", "OUTFITS / FORMS", "皮肤 / 形态"), insp.x + 14, title_y + 70, INK_MUTED);
+
+        let list_y0 = title_y + 88;
         let footer_top = insp.y + insp.h - 86;
         let list_h = (footer_top - list_y0 - 10).max(40);
         let list_clip = RectI::new(insp.x + 12, list_y0, insp.w - 24, list_h);
@@ -692,5 +920,84 @@ impl StudioWindow {
         );
         self.zone(main_btn, HitCmd::ApplyAsMain(cur_id.clone(), cur_name));
         self.zone(comp_btn, HitCmd::AddAsCompanion(cur_id));
+    }
+
+    fn draw_catalog_context_menu(&mut self) {
+        let Some((mx, my, vid, gidx)) = self.ctx_menu.clone() else {
+            return;
+        };
+        let Some(g) = self.filtered_groups.get(gidx).cloned() else {
+            return;
+        };
+        let pet_name = g
+            .variants
+            .iter()
+            .find(|v| v.id == vid)
+            .map(|v| v.name.clone())
+            .unwrap_or_else(|| g.name.clone());
+        let is_fav = self.settings.favorite_pets.iter().any(|id| id == &vid);
+
+        let menu_w = self.dpi_scale.dp(192);
+        let row_h = self.dpi_scale.dp(32);
+        let pad = self.dpi_scale.dp(6);
+        let menu_h = row_h * 3 + pad * 2;
+        let x = mx.clamp(8, (self.win_w - menu_w - 8).max(8));
+        let y = my.clamp(8, (self.win_h - menu_h - 8).max(8));
+
+        self.with_pm(|pm| {
+            fill_rr_shadow(pm, (x as f32, y as f32, menu_w as f32, menu_h as f32), RAD_CARD, 110);
+            fill_rr_border(pm, (x as f32, y as f32, menu_w as f32, menu_h as f32), RAD_CARD, BG_CARD, FOCUS_RING);
+        });
+
+        let items = [
+            (
+                self.tr("Đặt làm Pet chính", "Set as Main Pet", "设为主宠"),
+                HitCmd::ApplyAsMain(vid.clone(), pet_name),
+            ),
+            (
+                self.tr("Thả vào Pet phụ", "Add as Companion", "添加为副宠"),
+                HitCmd::AddAsCompanion(vid.clone()),
+            ),
+            (
+                if is_fav {
+                    self.tr("Bỏ Yêu thích", "Remove Favorite", "取消收藏")
+                } else {
+                    self.tr("Lưu Yêu thích", "Save Favorite", "收藏")
+                },
+                HitCmd::ToggleFav(vid),
+            ),
+        ];
+
+        for (i, (lbl, cmd)) in items.into_iter().enumerate() {
+            let rr = RectI::new(x + pad, y + pad + i as i32 * row_h, menu_w - pad * 2, row_h);
+            let hov = rr.contains(self.hover_pt.0, self.hover_pt.1);
+            if hov {
+                self.with_pm(|pm| {
+                    fill_rr(pm, (rr.x as f32, rr.y as f32, rr.w as f32, rr.h as f32), RAD_CTRL, BG_CARD_HOV);
+                });
+            }
+            self.draw_text_clipped(
+                self.font_small,
+                lbl,
+                rr.x + 10,
+                rr.y + (rr.h - 16) / 2,
+                if hov { INK_PRIMARY } else { INK_SECONDARY },
+                rr,
+            );
+            self.zone(rr, cmd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_boss_rarity_badge_drops_number_and_uses_red_accent() {
+        assert_eq!(format_rarity_badge("ark-boss", 4), "★");
+        assert_eq!(rarity_accent_color("ark-boss", 4), RARITY_BOSS);
+        assert_eq!(format_rarity_badge("ark-op", 6), "6★");
+        assert_eq!(rarity_accent_color("ark-op", 6), RARITY_6);
     }
 }

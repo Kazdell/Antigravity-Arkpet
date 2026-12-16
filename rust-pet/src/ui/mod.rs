@@ -1,5 +1,6 @@
 pub mod approval;
 pub mod companions;
+pub mod hover_dock;
 pub mod hud;
 pub mod icons;
 pub mod particles;

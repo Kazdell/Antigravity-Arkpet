@@ -2,7 +2,8 @@ use crate::platform::gfx::{fill_rr, fill_rr_border, stroke_top_rim, RectI};
 use crate::ui::icons::IconKind;
 use crate::ui::theme::{
     ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_TOP, BG_CARD, BG_CARD_SEL, BG_INSET, BORDER_INSET,
-    ERR_BG, ERR_FG, HAIRLINE, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, OK_SOFT_BG,
+    ERR_BG, ERR_FG, HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG,
+    OK_SOFT_BG,
 };
 
 use super::layout::WorkspacesLayout;
@@ -58,7 +59,7 @@ impl StudioWindow {
                 let is_sel = ws.id == selected_id;
                 let hov = row.contains(self.hover_pt.0, self.hover_pt.1);
                 self.with_pm(|pm| {
-                    let bg = if is_sel { BG_CARD_SEL } else if hov { [255, 255, 255, 10] } else { BG_INSET };
+                    let bg = if is_sel { BG_CARD_SEL } else if hov { HOVER_ROW_BG } else { BG_INSET };
                     let br = if is_sel { ACCENT_TOP } else { BORDER_INSET };
                     fill_rr_border(pm, (row.x as f32, row.y as f32, row.w as f32, row.h as f32), 8.0, bg, br);
                     if is_active {

@@ -312,7 +312,13 @@ impl SpinePlayer {
                         continue;
                     }
                     if let Some(b) = player.try_measure_anim_bounds(alt) {
+                        let old_idle = idle_anim.clone();
                         idle_anim = alt.clone();
+                        for val in player.clip_map.values_mut() {
+                            if *val == old_idle {
+                                *val = alt.clone();
+                            }
+                        }
                         player.clip_map.insert("idle".into(), alt.clone());
                         if let Ok(cs) = CString::new(alt.as_str()) {
                             player.clip_cstrings.insert(alt.clone(), cs);
@@ -331,7 +337,8 @@ impl SpinePlayer {
         let init_vs = player.fit_view_size(ib.2, ib.3, player.vis_aspect);
         player.idle_cam = (ib.0 + ib.2 * 0.5, ib.1 + ib.3 * 0.5, init_vs);
         if !idle_anim.is_empty() {
-            player.clip_cams.insert(format!("{idle_anim}@10"), player.idle_cam);
+            let bucket = (player.vis_aspect.max(1.0) * 10.0).round() as i32;
+            player.clip_cams.insert(format!("{idle_anim}@{bucket}"), player.idle_cam);
         }
 
         if let Some(c_idle) = player.clip_cstrings.get(&idle_anim) {
@@ -428,7 +435,7 @@ impl SpinePlayer {
                 return Some((vx0, vy0, (vx1 - vx0).max(20.0), (vy1 - vy0).max(20.0)));
             }
         }
-        Some((b[0], b[1], b[2], b[3]))
+        None
     }
 
     fn try_measure_anim_bounds(&self, anim_name: &str) -> Option<(f32, f32, f32, f32)> {
@@ -464,8 +471,12 @@ impl SpinePlayer {
     }
 
     fn measure_anim_bounds(&self, anim_name: &str) -> (f32, f32, f32, f32) {
-        self.try_measure_anim_bounds(anim_name)
-            .unwrap_or((-110.0, 0.0, 220.0, 220.0))
+        self.try_measure_anim_bounds(anim_name).unwrap_or((
+            self.idle_cam.0 - self.base_vis_w * 0.5,
+            self.idle_by,
+            self.base_vis_w,
+            self.base_vis_h,
+        ))
     }
 
     fn apply_ik_mixes(&self, spec: &CompiledCustomClip) {
@@ -845,6 +856,40 @@ mod tests {
                 let touch_bot = vb >= h && (0..w).any(|x| buf[(h - 1) * stride + x * 4 + 3] >= 48);
                 assert!(!touch_bot, "{key} [{clip}] clipped at bottom");
             }
+        }
+    }
+
+    #[test]
+    fn test_boss_poses_preserve_scale() {
+        let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
+        let poses_path = Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json");
+        if !cache.exists() || !poses_path.exists() {
+            return;
+        }
+        let poses = CustomPoseStore::load(poses_path);
+        let h = 175usize;
+        let mut buf = Vec::new();
+        for key in ["1503_talula", "1506_patrt", "1505_frstar", "1515_bsnake", "2119_dyshhj", "1504_cqbw"] {
+            let Ok(mut sp) = SpinePlayer::load(cache, key, &poses) else { continue };
+            let sw = ((200.0 * sp.ideal_aspect()).round() as usize).clamp(200, 320);
+            sp.step_and_render_rgba("idle", 0.05, false, sw, 200, &mut buf);
+            let (it, ib) = compute_visible_vbounds(&buf, sw, 200);
+            let idle_vis_h = ib.saturating_sub(it);
+            assert!(idle_vis_h >= 120, "{key} [idle] too small: {idle_vis_h}/200");
+
+            for clip in ["move", "sit", "interact", "special", "grab", "fall"] {
+                if !sp.has_clip(clip) {
+                    continue;
+                }
+                sp.step_and_render_rgba(clip, 0.05, false, sw, 200, &mut buf);
+                let (ct, cb) = compute_visible_vbounds(&buf, sw, 200);
+                let clip_vis_h = cb.saturating_sub(ct);
+                assert!(
+                    clip_vis_h * 100 >= idle_vis_h * 84,
+                    "{key} [{clip}] shrunk too much in studio preview: {clip_vis_h}/200 vs idle {idle_vis_h}/200"
+                );
+            }
+            let _ = h;
         }
     }
 }

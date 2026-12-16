@@ -14,6 +14,7 @@ use crate::bridges::pet_chat::{
     save_pet_chat_config, set_gemini_api_key, PetChatProvider,
 };
 use crate::core::assistant::now_epoch_f64;
+use crate::core::persona::{PersonaArchetype, PersonaStore};
 use crate::core::spine_import::import_custom_spine_folder;
 use crate::engine::catalog::CatalogGroup;
 use crate::engine::PetPlayer;
@@ -96,7 +97,13 @@ impl StudioWindow {
                 .collect(),
             CatFilter::Ready => all_it().filter(|g| g.any_baked).collect(),
         };
-        self.filtered_groups = filter_catalog_groups(&source, &q, self.rarity_filter);
+        self.filtered_groups = filter_catalog_groups_with_persona(
+            &source,
+            &q,
+            self.rarity_filter,
+            self.persona_filter,
+            &self.personas,
+        );
         if self.selected_group_idx >= self.filtered_groups.len() {
             self.selected_group_idx = 0;
         }
@@ -163,7 +170,29 @@ impl StudioWindow {
         if wparam != TIMER_PREVIEW || !self.visible {
             return;
         }
-        if self.tab == StudioTab::Catalog && self.preview_player.is_some() {
+        let now = std::time::Instant::now();
+        let mut need_full = false;
+        let mut need_preview = false;
+        if self.flash_card_until.is_some_and(|(_, until)| now >= until) {
+            self.flash_card_until = None;
+            need_full = true;
+        }
+        if self.inspector_reaction_msg.as_ref().is_some_and(|(_, until)| now >= *until) {
+            self.inspector_reaction_msg = None;
+            need_preview = true;
+        }
+        if !self.inspector_particles.is_empty() {
+            for p in &mut self.inspector_particles {
+                p.y -= 0.75;
+                p.alpha -= 0.025;
+            }
+            self.inspector_particles.retain(|p| p.alpha > 0.02);
+            need_preview = true;
+        }
+        if need_full {
+            self.invalidate();
+        }
+        if self.tab == StudioTab::Catalog && (self.preview_player.is_some() || need_preview) {
             self.invalidate_preview_only();
         } else if self.tab == StudioTab::Assistant || self.tab == StudioTab::Workspaces {
             self.assist_tick = self.assist_tick.wrapping_add(1);
@@ -237,6 +266,7 @@ impl StudioWindow {
         }
         self.win_w = nw;
         self.win_h = nh;
+        self.has_full_frame = false;
         if self.visible {
             self.ensure_surface_buffers();
         }
@@ -315,6 +345,7 @@ impl StudioWindow {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn handle_cycle_pet_chat_model(&mut self) {
         let rt_dir = self.assistant.rt_dir();
         let mut cfg = load_pet_chat_config(&rt_dir);
@@ -435,6 +466,7 @@ impl StudioWindow {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn filter_catalog_groups(
     source: &[&CatalogGroup],
     query_lc: &str,
@@ -448,4 +480,95 @@ pub(super) fn filter_catalog_groups(
         })
         .map(|g| (*g).clone())
         .collect()
+}
+
+pub(super) fn filter_catalog_groups_with_persona(
+    source: &[&CatalogGroup],
+    query_lc: &str,
+    rarity: i32,
+    persona: Option<PersonaArchetype>,
+    personas: &PersonaStore,
+) -> Vec<CatalogGroup> {
+    source
+        .iter()
+        .filter(|g| {
+            let rarity_ok =
+                rarity <= 0 || ((rarity == 3 && g.rarity <= 3) || (rarity != 3 && g.rarity == rarity));
+            let query_ok = query_lc.is_empty() || g.search_text.contains(query_lc);
+            let persona_ok = match persona {
+                None => true,
+                Some(arch) => {
+                    let resolved = if let Some(v0) = g.variants.first() {
+                        personas.resolve(&v0.id, &v0.name, &g.series, g.rarity)
+                    } else {
+                        personas.resolve(&g.group_id, &g.name, &g.series, g.rarity)
+                    };
+                    resolved.archetype == arch
+                }
+            };
+            rarity_ok && query_ok && persona_ok
+        })
+        .map(|g| (*g).clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::catalog::CatalogVariant;
+
+    #[test]
+    fn test_filter_catalog_groups_with_persona_filter() {
+        let g_boss = CatalogGroup {
+            group_id: "b1".into(),
+            series: "ark-boss".into(),
+            name: "Patriot".into(),
+            rarity: 6,
+            is_custom: false,
+            any_baked: true,
+            search_text: "patriot boss".into(),
+            variants: vec![CatalogVariant {
+                id: "ark:enemy_1506_patriot".into(),
+                ark_key: "enemy_1506_patriot".into(),
+                safe_key: "enemy_1506_patriot".into(),
+                kind: "boss".into(),
+                series: "ark-boss".into(),
+                name: "Patriot".into(),
+                skin_label: "Default".into(),
+                rarity: 6,
+                is_default: true,
+                is_custom: false,
+                is_baked: true,
+                has_thumb: false,
+                avatar_path: None,
+                portrait_path: None,
+                search_text: "patriot".into(),
+            }],
+        };
+        let g_op = CatalogGroup {
+            group_id: "o1".into(),
+            series: "arknights".into(),
+            name: "SilverAsh".into(),
+            rarity: 6,
+            is_custom: false,
+            any_baked: true,
+            search_text: "silverash".into(),
+            variants: vec![],
+        };
+        let personas = PersonaStore::empty();
+        let src = vec![&g_boss, &g_op];
+        assert_eq!(
+            filter_catalog_groups_with_persona(&src, "", 0, None, &personas).len(),
+            2
+        );
+        let bosses = filter_catalog_groups_with_persona(
+            &src,
+            "",
+            0,
+            Some(PersonaArchetype::BossImposing),
+            &personas,
+        );
+        assert_eq!(bosses.len(), 1);
+        assert_eq!(bosses[0].name, "Patriot");
+    }
 }

@@ -211,7 +211,7 @@ pub(super) fn tool_ws_run_command(state: &McpState, args: &Map<String, Value>) -
         return (json!({ "ok": false, "error": "command is required" }), String::new(), "error");
     }
     let log_target = cmd_str.to_string();
-    let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(15).clamp(1, 30);
+    let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(25).clamp(1, 90);
 
     let (ws, roots) = active_workspace_and_roots(state);
     let (resolved_cwd, verdict) = match resolve_command_cwd(args, &roots) {

@@ -1,15 +1,22 @@
 use crate::bridges::pet_chat::{
     load_pet_chat_config, masked_gemini_key_label, resolve_gemini_api_key, PetChatProvider,
 };
+use crate::platform::gfx::{
+    fill_rr, fill_rr_border, fill_rr_shadow, stroke_focus_ring, stroke_top_rim, RectI,
+};
 use crate::platform::sys::is_windows_startup_pointing_here;
-use crate::platform::gfx::{fill_rr, stroke_top_rim, RectI};
-use crate::ui::theme::{ACCENT_SOFT_FG, BG_CARD, HAIRLINE, INK_MUTED, INK_SECONDARY, OK_FG};
+use crate::ui::theme::{
+    ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN, BG_BTN_HOV, BG_CARD, BG_CARD_HOV,
+    BG_INSET, BORDER_INSET, HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG,
+    RAD_CARD, RAD_CTRL,
+};
 
 use super::widgets::BtnTone;
 use super::{HitCmd, ScrollTarget, StudioWindow};
 
 impl StudioWindow {
     fn draw_settings_card_box(&mut self, card: RectI, clip: RectI, title: &str) -> Option<RectI> {
+        let sc = self.dpi_scale;
         let vy = card.y.max(clip.y);
         let vb = (card.y + card.h).min(clip.y + clip.h);
         if vb - vy <= 8 {
@@ -17,40 +24,153 @@ impl StudioWindow {
         }
         let vr = RectI::new(card.x, vy, card.w, vb - vy);
         self.with_pm(|pm| {
-            fill_rr(pm, (vr.x as f32, vr.y as f32, vr.w as f32, vr.h as f32), 10.0, BG_CARD);
+            fill_rr(
+                pm,
+                (vr.x as f32, vr.y as f32, vr.w as f32, vr.h as f32),
+                RAD_CARD,
+                BG_CARD,
+            );
             if card.y >= clip.y {
-                stroke_top_rim(pm, (vr.x as f32, vr.y as f32, vr.w as f32, vr.h as f32), 10.0, HAIRLINE);
+                stroke_top_rim(
+                    pm,
+                    (vr.x as f32, vr.y as f32, vr.w as f32, vr.h as f32),
+                    RAD_CARD,
+                    HAIRLINE,
+                );
             }
         });
-        if card.y + 12 >= clip.y && card.y + 30 <= clip.y + clip.h {
-            self.draw_text_clipped(self.font_h2, title, card.x + 14, card.y + 12, ACCENT_SOFT_FG, vr);
+        if card.y + sc.dp(12) >= clip.y && card.y + sc.dp(30) <= clip.y + clip.h {
+            self.draw_text_clipped(
+                self.font_h2,
+                title,
+                card.x + sc.dp(14),
+                card.y + sc.dp(12),
+                ACCENT_SOFT_FG,
+                vr,
+            );
         }
         Some(vr)
     }
 
     fn draw_settings_hud_card(&mut self, card: RectI, clip: RectI) {
-        let Some(vc) = self.draw_settings_card_box(card, clip, self.tr("Hiển thị & Desktop HUD", "Display & Desktop HUD", "显示与桌面 HUD")) else { return; };
+        let Some(vc) = self.draw_settings_card_box(
+            card,
+            clip,
+            self.tr("Hiển thị & Desktop HUD", "Display & Desktop HUD", "显示与桌面 HUD"),
+        ) else {
+            return;
+        };
+        let sc = self.dpi_scale;
         let (lx, left_w) = (card.x, card.w);
-        let mut cy = card.y + 42;
+        let mut cy = card.y + sc.dp(42);
         let hud_st = self.settings.desktop_hud_style.as_str();
         self.draw_settings_seg_compact(
-            RectI::new(lx, cy, left_w, 28), vc, self.tr("Vị trí HUD", "HUD Position", "HUD 位置"), 186,
+            RectI::new(lx, cy, left_w, sc.dp(28)),
+            vc,
+            self.tr("Vị trí HUD", "HUD Position", "HUD 位置"),
+            sc.dp(186),
             &[
-                (self.tr("Trên đầu", "Top", "顶部"), hud_st != "right" && hud_st != "off", HitCmd::SetHudStyle("top")),
-                (self.tr("Bên phải", "Right", "右侧"), hud_st == "right", HitCmd::SetHudStyle("right")),
-                (self.tr("Ẩn", "Hide", "隐藏"), hud_st == "off", HitCmd::SetHudStyle("off")),
+                (
+                    self.tr("Trên đầu", "Top", "顶部"),
+                    hud_st != "right" && hud_st != "off",
+                    HitCmd::SetHudStyle("top"),
+                ),
+                (
+                    self.tr("Bên phải", "Right", "右侧"),
+                    hud_st == "right",
+                    HitCmd::SetHudStyle("right"),
+                ),
+                (
+                    self.tr("Ẩn", "Hide", "隐藏"),
+                    hud_st == "off",
+                    HitCmd::SetHudStyle("off"),
+                ),
             ],
         );
-        cy += 34;
-        self.draw_settings_seg_compact(
-            RectI::new(lx, cy, left_w, 28), vc, self.tr("Cỡ nhân vật", "Pet Size", "角色大小"), 186,
-            &[
-                ("128px", self.settings.desktop_size <= 136, HitCmd::SetSize(128)),
-                ("152px", self.settings.desktop_size > 136 && self.settings.desktop_size <= 168, HitCmd::SetSize(152)),
-                ("184px", self.settings.desktop_size > 168, HitCmd::SetSize(184)),
-            ],
-        );
-        cy += 38;
+        cy += sc.dp(34);
+
+        // Pet Size stepper row (96..=240px)
+        let row_h = sc.dp(28).max(28);
+        if cy >= vc.y + 2 && cy + row_h <= vc.y + vc.h - 2 {
+            let lbl = self.tr("Cỡ nhân vật (96–240)", "Pet Size (96–240)", "角色大小 (96–240)");
+            let step_w = sc.dp(46);
+            let val_w = sc.dp(66);
+            let gap = sc.dp(6);
+            let plus_r = RectI::new(lx + left_w - step_w - sc.dp(12), cy, step_w, row_h);
+            let val_r = RectI::new(plus_r.x - val_w - gap, cy, val_w, row_h);
+            let minus_r = RectI::new(val_r.x - step_w - gap, cy, step_w, row_h);
+
+            let lbl_tr = self.truncate(self.font_small, lbl, (minus_r.x - lx - sc.dp(20)).max(60));
+            self.draw_text_clipped(self.font_small, &lbl_tr, lx + sc.dp(14), cy + sc.dp(6), INK_PRIMARY, vc);
+
+            self.draw_pill_btn(&minus_r, "-8px", BtnTone::Secondary, None);
+            self.zone(minus_r, HitCmd::AdjustSizeDelta(-8));
+
+            self.with_pm(|pm| {
+                fill_rr_border(
+                    pm,
+                    (val_r.x as f32, val_r.y as f32, val_r.w as f32, val_r.h as f32),
+                    RAD_CTRL,
+                    BG_INSET,
+                    BORDER_INSET,
+                );
+            });
+            let sz_txt = format!("{}px", self.settings.desktop_size);
+            let (tw, th) = self.measure(self.font_mono, &sz_txt);
+            self.draw_text_clipped(
+                self.font_mono,
+                &sz_txt,
+                val_r.x + (val_r.w - tw) / 2,
+                val_r.y + (val_r.h - th) / 2,
+                INK_PRIMARY,
+                vc,
+            );
+
+            self.draw_pill_btn(&plus_r, "+8px", BtnTone::Secondary, None);
+            self.zone(plus_r, HitCmd::AdjustSizeDelta(8));
+        }
+        cy += sc.dp(34);
+
+        // Compact presets row (96, 128, 152, 184, 224)
+        let presets: [i32; 5] = [96, 128, 152, 184, 224];
+        if cy >= vc.y + 2 && cy + row_h <= vc.y + vc.h - 2 {
+            let lbl = self.tr("Cỡ nhanh", "Size Presets", "快捷尺寸");
+            let seg_w = sc.dp(220).min((left_w - sc.dp(120)).max(150));
+            let lbl_tr = self.truncate(self.font_small, lbl, (left_w - seg_w - sc.dp(28)).max(60));
+            self.draw_text_clipped(self.font_small, &lbl_tr, lx + sc.dp(14), cy + sc.dp(6), INK_SECONDARY, vc);
+            let sx = lx + left_w - seg_w - sc.dp(12);
+            self.with_pm(|pm| fill_rr(pm, (sx as f32, cy as f32, seg_w as f32, row_h as f32), RAD_CTRL, BG_INSET));
+            let iw = (seg_w - 8) / presets.len() as i32;
+            for (i, sz) in presets.iter().enumerate() {
+                let r = RectI::new(sx + 2 + i as i32 * (iw + 1), cy + 2, iw, row_h - 4);
+                let active = self.settings.desktop_size == *sz;
+                let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
+                if active || hov {
+                    self.with_pm(|pm| {
+                        fill_rr(
+                            pm,
+                            (r.x as f32, r.y as f32, r.w as f32, r.h as f32),
+                            5.0,
+                            if active { ACCENT_SOFT_BG } else { BG_BTN_HOV },
+                        );
+                    });
+                }
+                let ptxt = sz.to_string();
+                let (tw, th) = self.measure(self.font_mono, &ptxt);
+                self.draw_text_clipped(
+                    self.font_mono,
+                    &ptxt,
+                    r.x + (r.w - tw) / 2,
+                    r.y + (r.h - th) / 2,
+                    if active { ACCENT_SOFT_FG } else { INK_SECONDARY },
+                    vc,
+                );
+                self.zone(r, HitCmd::SetSize(*sz));
+            }
+        }
+        cy += sc.dp(34);
+
+        let toggle_h = sc.dp(30);
         for (key, lbl, val) in [
             ("showDesktopQuotaRing", self.tr("Hiện Model Quota (%) trên HUD", "Show Model Quota (%) on HUD", "HUD 显示模型配额 (%)"), self.settings.show_desktop_quota_ring),
             ("showDesktopCtxRing", self.tr("Hiện Context Window trên HUD", "Show Context Window on HUD", "HUD 显示上下文占用"), self.settings.show_desktop_ctx_ring),
@@ -59,18 +179,28 @@ impl StudioWindow {
             ("showBubble", self.tr("Hiện bong bóng thoại của Pet", "Show Pet Speech Bubble", "显示宠物气泡对话"), self.settings.show_bubble),
             ("showShadow", self.tr("Bóng đổ chân thực", "Realistic Drop Shadow", "显示桌面真实阴影"), self.settings.show_shadow),
         ] {
-            self.draw_clean_toggle_row(RectI::new(lx + 6, cy, left_w - 12, 30), vc, lbl, val, HitCmd::ToggleSetting(key));
-            cy += 30;
+            self.draw_clean_toggle_row(RectI::new(lx + sc.dp(6), cy, left_w - sc.dp(12), toggle_h), vc, lbl, val, HitCmd::ToggleSetting(key));
+            cy += toggle_h;
         }
     }
 
     fn draw_settings_ide_card(&mut self, card: RectI, clip: RectI) {
-        let Some(vc) = self.draw_settings_card_box(card, clip, self.tr("Tích hợp Antigravity & Hệ thống", "Antigravity & System Integration", "Antigravity 与系统集成")) else { return; };
+        let Some(vc) = self.draw_settings_card_box(
+            card,
+            clip,
+            self.tr("Tích hợp Antigravity & Hệ thống", "Antigravity & System Integration", "Antigravity 与系统集成"),
+        ) else {
+            return;
+        };
+        let sc = self.dpi_scale;
         let (lx, left_w) = (card.x, card.w);
-        let mut cy = card.y + 42;
+        let mut cy = card.y + sc.dp(42);
         let ap = &self.settings.pet_approval_mode;
         self.draw_settings_seg_compact(
-            RectI::new(lx, cy, left_w, 28), vc, self.tr("Duyệt lệnh IDE", "IDE Approval", "IDE 工具确认"), 196,
+            RectI::new(lx, cy, left_w, sc.dp(28)),
+            vc,
+            self.tr("Duyệt lệnh IDE", "IDE Approval", "IDE 工具确认"),
+            sc.dp(196),
             &[
                 ("Auto", ap.eq_ignore_ascii_case("auto"), HitCmd::SetApprovalMode("auto")),
                 ("Risky", ap.eq_ignore_ascii_case("risky"), HitCmd::SetApprovalMode("risky")),
@@ -78,22 +208,101 @@ impl StudioWindow {
                 ("Off", ap.eq_ignore_ascii_case("off"), HitCmd::SetApprovalMode("off")),
             ],
         );
-        cy += 36;
+        cy += sc.dp(36);
+        let toggle_h = sc.dp(30);
         for (key, lbl, val) in [
             ("wakeAntigravityOnChat", self.tr("Tự đánh thức Antigravity khi chat", "Auto-wake Antigravity on chat", "聊天时自动唤醒 Antigravity"), self.settings.wake_antigravity_on_chat),
             ("soundAlert", self.tr("Âm báo nhẹ khi có nhắc nhở / duyệt", "Subtle chime on reminder / approval", "提醒或确认时播放轻提示音"), self.settings.sound_alert),
         ] {
-            self.draw_clean_toggle_row(RectI::new(lx + 6, cy, left_w - 12, 30), vc, lbl, val, HitCmd::ToggleSetting(key));
-            cy += 30;
+            self.draw_clean_toggle_row(RectI::new(lx + sc.dp(6), cy, left_w - sc.dp(12), toggle_h), vc, lbl, val, HitCmd::ToggleSetting(key));
+            cy += toggle_h;
         }
         let st_on = is_windows_startup_pointing_here();
-        self.draw_clean_toggle_row(RectI::new(lx + 6, cy, left_w - 12, 30), vc, self.tr("Chạy cùng Windows (Startup)", "Run at Windows Startup", "开机自启动 (Windows)"), st_on, HitCmd::ToggleStartup);
+        self.draw_clean_toggle_row(
+            RectI::new(lx + sc.dp(6), cy, left_w - sc.dp(12), toggle_h),
+            vc,
+            self.tr("Chạy cùng Windows (Startup)", "Run at Windows Startup", "开机自启动 (Windows)"),
+            st_on,
+            HitCmd::ToggleStartup,
+        );
+        cy += toggle_h + sc.dp(4);
+
+        // Global Hotkey Recorder row
+        let hk_h = sc.dp(28).max(28);
+        if cy >= vc.y + 2 && cy + hk_h <= vc.y + vc.h - 2 {
+            let lbl = self.tr("Phím tắt Quick Chat", "Quick Chat Hotkey", "Quick Chat 快捷键");
+            let hk_w = sc.dp(188).min((left_w - sc.dp(130)).max(120));
+            let hk_r = RectI::new(lx + left_w - hk_w - sc.dp(12), cy, hk_w, hk_h);
+            let lbl_tr = self.truncate(self.font_small, lbl, (hk_r.x - lx - sc.dp(20)).max(60));
+            self.draw_text_clipped(self.font_small, &lbl_tr, lx + sc.dp(14), cy + sc.dp(6), INK_PRIMARY, vc);
+
+            let hov = hk_r.contains(self.hover_pt.0, self.hover_pt.1);
+            let capturing = self.hotkey_capture_active;
+            self.with_pm(|pm| {
+                let rf = (hk_r.x as f32, hk_r.y as f32, hk_r.w as f32, hk_r.h as f32);
+                if capturing {
+                    fill_rr(pm, rf, RAD_CTRL, BG_INSET);
+                    stroke_focus_ring(pm, rf, RAD_CTRL, sc);
+                } else {
+                    fill_rr_border(
+                        pm,
+                        rf,
+                        RAD_CTRL,
+                        if hov { BG_BTN_HOV } else { BG_INSET },
+                        if hov { ACCENT_RING } else { BORDER_INSET },
+                    );
+                }
+            });
+
+            if capturing {
+                let msg = self.tr(
+                    "Nhấn tổ hợp phím... (Esc hủy)",
+                    "Press key combo... (Esc cancel)",
+                    "请按快捷键... (Esc 取消)",
+                );
+                let tr = self.truncate(self.font_badge, msg, hk_r.w - sc.dp(14));
+                let (tw, th) = self.measure(self.font_badge, &tr);
+                self.draw_text_clipped(
+                    self.font_badge,
+                    &tr,
+                    hk_r.x + (hk_r.w - tw) / 2,
+                    hk_r.y + (hk_r.h - th) / 2,
+                    ACCENT_SOFT_FG,
+                    vc,
+                );
+            } else {
+                let key_txt = if self.settings.global_hotkey.trim().is_empty() {
+                    "Alt+Space"
+                } else {
+                    self.settings.global_hotkey.trim()
+                };
+                let tr = self.truncate(self.font_mono, key_txt, hk_r.w - sc.dp(14));
+                let (tw, th) = self.measure(self.font_mono, &tr);
+                self.draw_text_clipped(
+                    self.font_mono,
+                    &tr,
+                    hk_r.x + (hk_r.w - tw) / 2,
+                    hk_r.y + (hk_r.h - th) / 2,
+                    INK_PRIMARY,
+                    vc,
+                );
+            }
+            self.zone(hk_r, HitCmd::StartHotkeyCapture);
+        }
     }
 
     fn draw_settings_physics_card(&mut self, card: RectI, clip: RectI) {
-        let Some(vc) = self.draw_settings_card_box(card, clip, self.tr("Vật lý & Di chuyển Pet", "Physics & Pet Movement", "物理交互与移动")) else { return; };
+        let Some(vc) = self.draw_settings_card_box(
+            card,
+            clip,
+            self.tr("Vật lý & Di chuyển Pet", "Physics & Pet Movement", "物理交互与移动"),
+        ) else {
+            return;
+        };
+        let sc = self.dpi_scale;
         let (rx, right_w) = (card.x, card.w);
-        let mut cy = card.y + 42;
+        let mut cy = card.y + sc.dp(42);
+        let row_h = sc.dp(31);
         for (key, lbl, val) in [
             ("freeRoam", self.tr("Đi lại tự do (Free Roam)", "Free Roam Walking", "桌面自由走动"), self.settings.free_roam),
             ("windowPhysics", self.tr("Trọng lực & Đứng trên nóc cửa sổ", "Gravity & Stand on Windows", "重力掉落与窗口顶部站立"), self.settings.window_physics),
@@ -104,32 +313,39 @@ impl StudioWindow {
             ("ghostMode", self.tr("Ghost Mode (Xuyên chuột · Giữ Alt)", "Ghost Mode (Click-through · Hold Alt)", "幽灵穿透模式（按住 Alt 拖动）"), self.settings.ghost_mode),
             ("staticIdle", self.tr("Đứng yên tiết kiệm CPU", "Static Idle (Save CPU)", "静态待机省电模式"), self.settings.static_idle),
         ] {
-            self.draw_clean_toggle_row(RectI::new(rx + 6, cy, right_w - 12, 31), vc, lbl, val, HitCmd::ToggleSetting(key));
-            cy += 31;
+            self.draw_clean_toggle_row(RectI::new(rx + sc.dp(6), cy, right_w - sc.dp(12), row_h), vc, lbl, val, HitCmd::ToggleSetting(key));
+            cy += row_h;
         }
     }
 
     fn draw_settings_petchat_card(&mut self, card: RectI, clip: RectI) {
-        let Some(vc) = self.draw_settings_card_box(card, clip, "Pet Chat Backend (Quick Chat)") else { return; };
+        let Some(vc) = self.draw_settings_card_box(card, clip, "Pet Chat Backend (Quick Chat)") else {
+            return;
+        };
+        let sc = self.dpi_scale;
         let (rx, right_w) = (card.x, card.w);
         let cfg = load_pet_chat_config(&self.assistant.rt_dir());
-        let mut cy = card.y + 42;
+        let mut cy = card.y + sc.dp(42);
         self.draw_settings_seg_compact(
-            RectI::new(rx, cy, right_w, 28), vc, self.tr("Nhà cung cấp", "Provider", "模型提供商"), 196,
+            RectI::new(rx, cy, right_w, sc.dp(28)),
+            vc,
+            self.tr("Nhà cung cấp", "Provider", "模型提供商"),
+            sc.dp(196),
             &[
                 ("Gemini API", cfg.provider == PetChatProvider::GeminiApi, HitCmd::SetPetChatProvider(PetChatProvider::GeminiApi)),
                 ("Ollama Local", cfg.provider == PetChatProvider::Ollama, HitCmd::SetPetChatProvider(PetChatProvider::Ollama)),
             ],
         );
-        cy += 34;
+        cy += sc.dp(34);
         let check_lbl = self.tr("Kiểm tra", "Check", "检测");
-        if cy >= vc.y + 2 && cy + 28 <= vc.y + vc.h - 2 {
+        let btn_h = sc.dp(28).max(28);
+        if cy >= vc.y + 2 && cy + btn_h <= vc.y + vc.h - 2 {
             let has_key = resolve_gemini_api_key(&cfg).is_some();
-            self.draw_text_clipped(self.font_small, self.tr("Model", "Model", "模型"), rx + 14, cy + 6, INK_SECONDARY, vc);
-            let check_w = 88;
-            let check_r = RectI::new(rx + right_w - check_w - 12, cy, check_w, 26);
-            let pill_w = (check_r.x - rx - 82).clamp(110, 190);
-            let pill_r = RectI::new(check_r.x - pill_w - 6, cy, pill_w, 26);
+            self.draw_text_clipped(self.font_small, self.tr("Model", "Model", "模型"), rx + sc.dp(14), cy + sc.dp(6), INK_SECONDARY, vc);
+            let check_w = sc.dp(88);
+            let check_r = RectI::new(rx + right_w - check_w - sc.dp(12), cy, check_w, btn_h);
+            let pill_w = (check_r.x - rx - sc.dp(82)).clamp(sc.dp(110), sc.dp(210));
+            let pill_r = RectI::new(check_r.x - pill_w - sc.dp(6), cy, pill_w, btn_h);
             let (active_model, models, needs_key) = match cfg.provider {
                 PetChatProvider::GeminiApi => (cfg.gemini_model.as_str(), cfg.gemini_models.as_slice(), !has_key),
                 PetChatProvider::Ollama => (cfg.ollama_model.as_str(), cfg.ollama_models.as_slice(), false),
@@ -142,22 +358,32 @@ impl StudioWindow {
                 self.draw_pill_btn(&check_r, check_lbl, BtnTone::Secondary, None);
             } else if models.is_empty() {
                 let cur = if active_model.is_empty() { self.tr("Chưa kiểm tra", "Not checked", "未检测") } else { active_model };
-                let lbl = self.truncate(self.font_badge, cur, pill_w - 14);
+                let lbl = self.truncate(self.font_badge, cur, pill_w - sc.dp(14));
                 self.draw_pill_btn(&pill_r, &lbl, BtnTone::Secondary, None);
                 self.zone(pill_r, HitCmd::CheckPetChatModels);
                 self.draw_pill_btn(&check_r, check_lbl, BtnTone::AccentOutline, None);
                 self.zone(check_r, HitCmd::CheckPetChatModels);
             } else {
-                let pos = models.iter().position(|m| m == active_model).map(|i| i + 1).unwrap_or(1);
-                let lbl = self.truncate(self.font_badge, &format!("{active_model} ({pos}/{})", models.len()), pill_w - 14);
-                self.draw_pill_btn(&pill_r, &lbl, BtnTone::SoftActive, None);
-                self.zone(pill_r, HitCmd::CyclePetChatModel);
+                self.model_popover_rect = pill_r;
+                let cur = if active_model.is_empty() {
+                    models.first().map(String::as_str).unwrap_or("")
+                } else {
+                    active_model
+                };
+                let lbl = self.truncate(self.font_badge, &format!("{cur} ▾"), pill_w - sc.dp(14));
+                let tone = if self.model_popover_open {
+                    BtnTone::AccentOutline
+                } else {
+                    BtnTone::SoftActive
+                };
+                self.draw_pill_btn(&pill_r, &lbl, tone, None);
+                self.zone(pill_r, HitCmd::ToggleModelPopover);
                 self.draw_pill_btn(&check_r, check_lbl, BtnTone::Secondary, None);
                 self.zone(check_r, HitCmd::CheckPetChatModels);
             }
         }
-        cy += 34;
-        if cy >= vc.y + 2 && cy + 28 <= vc.y + vc.h - 2 {
+        cy += sc.dp(34);
+        if cy >= vc.y + 2 && cy + btn_h <= vc.y + vc.h - 2 {
             let has_key = resolve_gemini_api_key(&cfg).is_some();
             let raw_status = masked_gemini_key_label(&cfg);
             let key_status = if !has_key {
@@ -168,51 +394,144 @@ impl StudioWindow {
                 raw_status
             };
             let key_col = if !has_key { INK_MUTED } else { OK_FG };
-            let clear_r = RectI::new(rx + right_w - 84, cy, 72, 26);
-            let paste_r = RectI::new(clear_r.x - 104, cy, 98, 26);
-            let st_txt = self.truncate(self.font_badge, &format!("Key: {key_status}"), (paste_r.x - rx - 20).max(70));
-            self.draw_text_clipped(self.font_badge, &st_txt, rx + 14, cy + 7, key_col, vc);
+            let clear_w = sc.dp(72);
+            let paste_w = sc.dp(98);
+            let clear_r = RectI::new(rx + right_w - clear_w - sc.dp(12), cy, clear_w, btn_h);
+            let paste_r = RectI::new(clear_r.x - paste_w - sc.dp(6), cy, paste_w, btn_h);
+            let st_txt = self.truncate(self.font_badge, &format!("Key: {key_status}"), (paste_r.x - rx - sc.dp(20)).max(70));
+            self.draw_text_clipped(self.font_badge, &st_txt, rx + sc.dp(14), cy + sc.dp(7), key_col, vc);
             self.draw_pill_btn(&paste_r, self.tr("Dán Key", "Paste Key", "粘贴密钥"), BtnTone::AccentOutline, None);
             self.zone(paste_r, HitCmd::PastePetChatKey);
             self.draw_pill_btn(&clear_r, self.tr("Xóa Key", "Clear Key", "清除密钥"), BtnTone::Secondary, None);
             self.zone(clear_r, HitCmd::ClearPetChatKey);
         }
-        cy += 34;
-        self.draw_clean_toggle_row(RectI::new(rx + 6, cy, right_w - 12, 30), vc, self.tr("Gửi kèm Ghi chú ghim vào Pet Chat", "Include pinned Notes in Pet Chat", "在 Pet Chat 中附带置顶笔记"), cfg.include_notes, HitCmd::TogglePetChatNotes);
+        cy += sc.dp(34);
+        self.draw_clean_toggle_row(
+            RectI::new(rx + sc.dp(6), cy, right_w - sc.dp(12), sc.dp(30)),
+            vc,
+            self.tr("Gửi kèm Ghi chú ghim vào Pet Chat", "Include pinned Notes in Pet Chat", "在 Pet Chat 中附带置顶笔记"),
+            cfg.include_notes,
+            HitCmd::TogglePetChatNotes,
+        );
+    }
+
+    fn draw_model_popover_overlay(&mut self, bounds: RectI) {
+        if !self.model_popover_open {
+            return;
+        }
+        let cfg = load_pet_chat_config(&self.assistant.rt_dir());
+        let (active_model, models) = match cfg.provider {
+            PetChatProvider::GeminiApi => (cfg.gemini_model.as_str(), cfg.gemini_models.as_slice()),
+            PetChatProvider::Ollama => (cfg.ollama_model.as_str(), cfg.ollama_models.as_slice()),
+        };
+        if models.is_empty() {
+            return;
+        }
+
+        let sc = self.dpi_scale;
+        let anchor = self.model_popover_rect;
+        let item_h = sc.dp(28).max(28);
+        let pad = sc.dp(6);
+        let max_items = models.len().min(8);
+        let pop_w = anchor.w.max(sc.dp(230)).min((bounds.w - sc.dp(16)).max(180));
+        let pop_h = max_items as i32 * item_h + pad * 2;
+
+        let min_x = bounds.x + sc.dp(6);
+        let max_x = (bounds.x + bounds.w - pop_w - sc.dp(6)).max(min_x);
+        let pop_x = anchor.x.clamp(min_x, max_x);
+        let below_y = anchor.y + anchor.h + sc.dp(4);
+        let pop_y = if below_y + pop_h <= bounds.y + bounds.h - sc.dp(6) {
+            below_y
+        } else {
+            (anchor.y - pop_h - sc.dp(4)).max(bounds.y + sc.dp(6))
+        };
+        let pop = RectI::new(pop_x, pop_y, pop_w, pop_h);
+
+        self.with_pm(|pm| {
+            let rf = (pop.x as f32, pop.y as f32, pop.w as f32, pop.h as f32);
+            fill_rr_shadow(pm, rf, RAD_CARD, 96);
+            fill_rr_border(pm, rf, RAD_CARD, BG_CARD_HOV, ACCENT_RING);
+        });
+
+        for (idx, m) in models.iter().take(max_items).enumerate() {
+            let ir = RectI::new(pop.x + pad, pop.y + pad + idx as i32 * item_h, pop.w - pad * 2, item_h);
+            let is_active = m == active_model;
+            let hov = ir.contains(self.hover_pt.0, self.hover_pt.1);
+            if is_active || hov {
+                let row_bg = if is_active {
+                    ACCENT_SOFT_BG
+                } else if hov {
+                    HOVER_ROW_BG
+                } else {
+                    BG_BTN
+                };
+                self.with_pm(|pm| {
+                    fill_rr(pm, (ir.x as f32, ir.y as f32, ir.w as f32, ir.h as f32), RAD_CTRL, row_bg);
+                });
+            }
+            let prefix = if is_active { "✓ " } else { "  " };
+            let txt = self.truncate(self.font_small, &format!("{prefix}{m}"), ir.w - sc.dp(12));
+            let (_, th) = self.measure(self.font_small, &txt);
+            self.draw_text_clipped(
+                self.font_small,
+                &txt,
+                ir.x + sc.dp(6),
+                ir.y + (ir.h - th) / 2,
+                if is_active { ACCENT_SOFT_FG } else if hov { INK_PRIMARY } else { INK_SECONDARY },
+                pop,
+            );
+            self.zone(ir, HitCmd::SelectPetChatModel(m.clone()));
+        }
     }
 
     pub(super) fn draw_tab_settings(&mut self, content: RectI) {
-        let clip = RectI::new(content.x + 18, content.y + 10, content.w - 36, content.h - 20);
+        let sc = self.dpi_scale;
+        let clip = RectI::new(
+            content.x + sc.dp(18),
+            content.y + sc.dp(10),
+            content.w - sc.dp(36),
+            content.h - sc.dp(20),
+        );
         self.set_scroll = self.set_scroll.clamp(0, self.set_max_scroll.max(0));
         let start_y = clip.y - self.set_scroll;
-        let inner_w = clip.w - 14;
-        let col_gap = 12;
+        let inner_w = clip.w - sc.dp(14);
+        let col_gap = sc.dp(12);
         let left_w = (inner_w - col_gap) / 2;
         let right_w = inner_w - col_gap - left_w;
         let lx = clip.x;
         let rx = clip.x + left_w + col_gap;
 
-        let mut ly = start_y;
-        let hud_card = RectI::new(lx, ly, left_w, 298);
-        self.draw_settings_hud_card(hud_card, clip);
-        ly += hud_card.h + 12;
+        let hdr_h = sc.dp(42);
+        let pad_b = sc.dp(12);
+        let hud_h = hdr_h + sc.dp(34) * 3 + sc.dp(30) * 6 + pad_b;
+        let ide_h = hdr_h + sc.dp(36) + sc.dp(30) * 3 + sc.dp(36) + pad_b;
+        let phys_h = hdr_h + sc.dp(31) * 8 + pad_b;
+        let pc_h = hdr_h + sc.dp(34) * 3 + sc.dp(30) + pad_b;
 
-        let ide_card = RectI::new(lx, ly, left_w, 186);
+        let mut ly = start_y;
+        let hud_card = RectI::new(lx, ly, left_w, hud_h);
+        self.draw_settings_hud_card(hud_card, clip);
+        ly += hud_card.h + sc.dp(12);
+
+        let ide_card = RectI::new(lx, ly, left_w, ide_h);
         self.draw_settings_ide_card(ide_card, clip);
-        ly += ide_card.h + 8;
+        ly += ide_card.h + sc.dp(8);
 
         let mut ry = start_y;
-        let phys_card = RectI::new(rx, ry, right_w, 298);
+        let phys_card = RectI::new(rx, ry, right_w, phys_h);
         self.draw_settings_physics_card(phys_card, clip);
-        ry += phys_card.h + 12;
+        ry += phys_card.h + sc.dp(12);
 
-        let pc_card = RectI::new(rx, ry, right_w, 186);
+        let pc_card = RectI::new(rx, ry, right_w, pc_h);
         self.draw_settings_petchat_card(pc_card, clip);
-        ry += pc_card.h + 8;
+        ry += pc_card.h + sc.dp(8);
 
         let max_bottom = ly.max(ry);
         self.set_max_scroll = ((max_bottom - start_y) - clip.h).max(0);
         self.set_scroll = self.set_scroll.clamp(0, self.set_max_scroll);
         self.draw_scrollbar(ScrollTarget::Settings, clip, self.set_scroll, self.set_max_scroll, clip.h);
+
+        // Floating Level +2 Model Popover rendered last so it stays on top of cards
+        self.draw_model_popover_overlay(content);
     }
 }

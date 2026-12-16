@@ -15,7 +15,7 @@ use std::time::Instant;
 use serde_json::json;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD, NIM_DELETE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -24,8 +24,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, ICON_BIG, ICON_SMALL, IDC_ARROW,
     IDI_APPLICATION, MSG, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
     WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETICON, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use app::tray_bridge::{add_tray_icon, load_app_icon};
@@ -36,10 +36,12 @@ use bridges::agy_stream::AgyStreamEvent;
 use bridges::ipc::{start_ipc_server, try_send_existing_instance};
 use bridges::mcp_server::McpServerHandle;
 use bridges::pet_chat::PetChatEvent;
+use core::affinity::AffinityStore;
 use core::assistant::AssistantStore;
 use core::i18n::{find_app_root, I18nStore};
 use core::persona::{ParticleKind, PersonaStore};
 use core::settings::{load_settings, runtime_dir, PetSettings, SnapshotMetrics};
+use core::social_director::SocialDirector;
 use engine::catalog::{load_catalog, CatalogVariant};
 use engine::physics::{enumerate_window_barriers, query_screen_metrics, PetPhysics, ScreenMetrics};
 use engine::poses::CustomPoseStore;
@@ -51,6 +53,7 @@ use platform::sys::{
 };
 use ui::approval::ApprovalCardWindow;
 use ui::companions::CompanionManager;
+use ui::hover_dock::HoverDockOverlay;
 use ui::hud::HudRenderer;
 use ui::quick_chat::QuickChatWindow;
 use ui::studio::StudioWindow;
@@ -102,7 +105,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER => {
             if wparam == TIMER_FRAME {
                 app.render_and_present();
-                app.poll_approval_and_chat();
+                app.drain_hover_dock_cmds();
+                if !app.is_meeting_dnd() {
+                    app.poll_approval_and_chat();
+                }
             } else if wparam == TIMER_SYNC {
                 app.poll_antigravity_sync();
             }
@@ -134,6 +140,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_MBUTTONUP => {
             app.open_quick_chat(None);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            if GetKeyState(0x12) < 0 {
+                let delta = ((wparam >> 16) as u16) as i16 as i32;
+                let step = if delta.abs() >= 120 {
+                    (delta / 120) * 8
+                } else if delta > 0 {
+                    8
+                } else if delta < 0 {
+                    -8
+                } else {
+                    0
+                };
+                if step != 0 {
+                    let next = core::settings::clamp_desktop_size(app.settings.desktop_size + step);
+                    app.apply_size(next, true);
+                }
+            }
             0
         }
         WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => {
@@ -419,6 +444,7 @@ fn main() {
     let settings = load_settings(&rt_dir);
     let poses = Arc::new(CustomPoseStore::load(&poses_path));
     let personas = Arc::new(PersonaStore::load(&rig_data));
+    let affinity = AffinityStore::load(&rig_data);
     let i18n = I18nStore::load(&app_root);
     let hud = HudRenderer::new();
     let assistant = Arc::new(AssistantStore::load(&rt_dir));
@@ -484,6 +510,10 @@ fn main() {
             cache_root: cache_root.clone(),
             poses: Arc::clone(&poses),
             personas,
+            affinity,
+            social: SocialDirector::new(),
+            social_main_dir: None,
+            social_main_bubble: None,
             i18n,
             hud,
             assistant: Arc::clone(&assistant),
@@ -499,6 +529,9 @@ fn main() {
             pet_chat_rx,
             approval_card: ApprovalCardWindow::new(hinst, rt_dir),
             companions: CompanionManager::new(hinst, hwnd, cache_root),
+            hover_dock: HoverDockOverlay::new(hinst),
+            hover_dwell_start: None,
+            hover_leave_start: None,
             tray_menu: TrayMenuWindow::new(hinst, tray_wake_tx),
             tray_rx,
             studio_win: StudioWindow::new(
@@ -560,6 +593,7 @@ fn main() {
             last_card_check: now,
             focus_until: None,
             focus_mins: 25,
+            meeting_dnd_until: None,
             registered_hotkey: reg_hk,
             pet_count_dirty: false,
             smooth_vis_bot: 0.0,

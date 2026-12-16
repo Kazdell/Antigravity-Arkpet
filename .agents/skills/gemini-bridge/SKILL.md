@@ -17,12 +17,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .agents/skills/gemini-bridge
 # Trả lời 1 task để Gemini Web đọc lại bằng bridge_list_tasks
 powershell -NoProfile -ExecutionPolicy Bypass -File .agents/skills/gemini-bridge/scripts/bridge_sync.ps1 -Action reply -Id br_xxxx -Reply "Nội dung phản hồi..."
 
-# Chủ động gửi chỉ thị/batch mới cho Gemini Web
-powershell -NoProfile -ExecutionPolicy Bypass -File .agents/skills/gemini-bridge/scripts/bridge_sync.ps1 -Action post -To gemini_web -Title "Batch mới" -Body "..."
+# Chủ động gửi chỉ thị/batch mới cho Gemini Web (tùy chọn -PackFiles & -VerifyCmd để Gemini không phải đọc lại)
+powershell -NoProfile -ExecutionPolicy Bypass -File .agents/skills/gemini-bridge/scripts/bridge_sync.ps1 -Action post -To gemini_web -Title "Batch mới" -Body "..." -PackFiles "file1.rs","file2.json" -VerifyCmd "cargo test ..."
 ```
 
 ## 2. Guards Bắt Buộc Khi Điều Phối Gemini Web
-- **Remote Sandbox Guard**: Mọi prompt giao cho Gemini Web **BẮT BUỘC** chỉ định ghi file bằng `ws_write_file`, đọc bằng `ws_read_file`, báo cáo bằng `bridge_post_task`, và **CẤM** viết file ra `/tmp` hoặc `/mnt` trên container remote.
+- **Remote Sandbox Guard**: Mọi prompt giao cho Gemini Web **BẮT BUỘC** chỉ định gộp tối đa trong **1 lần gọi** bằng **`mcp_batch`** (kết hợp cả đọc + ghi/sửa + chạy lệnh kiểm tra + `bridge_post_task`/`notify_pet` trong tối đa `32` steps/call) hoặc **`ws_read_batch`** (cho cụm chỉ-đọc), báo cáo bằng `bridge_post_task`, và **CẤM** viết file ra `/tmp` hoặc `/mnt` trên container remote. Nhờ vậy giảm tối đa số lượt bấm "Cho phép" trên Gemini Web xuống 1 lần/lượt.
 - **Pre-Scale Stability Gate**: Trước khi mở nhiều chat song song (`>= 3` chats / tăng req/phút), kiểm tra MCP tunnel ổn định trên 1 luồng trước và cân nhắc chi phí thao tác tay của User vs script cục bộ.
 - **Spine / Asset QA Gate *(on-demand, không đặt always_on)***: Khi ghép batch pose Spine từ Gemini Web, `merge_gemini_poses.mjs --dry-run` chỉ check schema JSON; chạy thêm auditor (`audit_new_batches.mjs` / `audit_all_custom_poses.mjs`) trước khi chốt hoàn thành.
 
@@ -36,4 +36,4 @@ Khi người dùng muốn Antigravity tự động nhận & phản hồi khi Gem
 
 ## 3. Prompt Chuẩn Để Gắn Lên Gemini Web (1 Tab Cố Định / Gem)
 Dán 1 lần vào đầu cuộc trò chuyện (hoặc Custom Instructions của Gem) trên Gemini Web:
-> *"Khi làm việc với repo DesktopPet, luôn giao tiếp qua MCP Antigravity Pet Assistant bằng `bridge_list_tasks(to: 'gemini_web')` để nhận phản hồi/task mới từ Antigravity, và gọi `bridge_post_task(to: 'antigravity', title: '...', body: '...')` để đẩy kết quả hoặc JSON về cho Antigravity. Không mở chat mới."*
+> *"Khi làm việc với repo DesktopPet, luôn giao tiếp qua MCP Antigravity Pet Assistant. Hạn chế tối đa gọi tool lẻ: gom toàn bộ bước đọc chỉ-đọc vào `ws_read_batch` (<= 12 ops) hoặc gộp cả quy trình (`bridge_list_tasks`, đọc/sửa/chạy kiểm tra, `bridge_post_task`/`bridge_reply_task`) vào **1 lần gọi `mcp_batch` duy nhất** (<= 32 steps; hỗ trợ nối biến `$0.tasks[0].id` / `$last.stdout`). Không mở chat mới."*

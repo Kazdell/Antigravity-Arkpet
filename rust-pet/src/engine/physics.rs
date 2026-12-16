@@ -238,6 +238,7 @@ pub struct PetPhysics {
     pub last_roam_mode: RoamMode,
     pub oneshot_clip: Option<&'static str>,
     pub oneshot_timer: f32,
+    pub just_landed: bool,
     pub just_landed_impact: f32,
     pub rng_state: u64,
 }
@@ -260,6 +261,7 @@ impl PetPhysics {
             last_roam_mode: RoamMode::Idle,
             oneshot_clip: None,
             oneshot_timer: 0.0,
+            just_landed: false,
             just_landed_impact: 0.0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
         }
@@ -280,6 +282,20 @@ impl PetPhysics {
             self.roam_mode = RoamMode::Idle;
             self.roam_elapsed = 0.0;
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_social_stance(&mut self, facing_left: bool, mode: RoamMode, dur: f32) {
+        self.facing_left = facing_left;
+        self.roam_mode = mode;
+        self.roam_elapsed = 0.0;
+        self.roam_duration = dur.max(0.1);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_oneshot(&mut self, clip: &'static str, dur: f32) {
+        self.oneshot_clip = Some(clip);
+        self.oneshot_timer = dur.max(0.05);
     }
 
     pub fn can_sit(&self, scr: &ScreenMetrics) -> bool {
@@ -470,6 +486,7 @@ impl PetPhysics {
     }
 
     fn land_at(&mut self, y: f32, bar: Option<WindowBarrier>) {
+        self.just_landed = true;
         self.just_landed_impact = self.vy;
         self.y = y;
         self.vx = 0.0;
@@ -558,6 +575,7 @@ impl PetPhysics {
     }
 
     pub fn step(&mut self, ctx: &StepCtx<'_>) {
+        self.just_landed = false;
         self.just_landed_impact = 0.0;
         if self.oneshot_timer > 0.0 {
             self.oneshot_timer = (self.oneshot_timer - ctx.dt).max(0.0);
@@ -660,5 +678,46 @@ mod tests {
         phys.pause_walk();
         assert!(matches!(phys.roam_mode, RoamMode::Idle));
         assert_eq!(phys.active_clip(false, true, true, false), "idle");
+    }
+
+    #[test]
+    fn test_just_landed_flag_sets_on_land_and_resets_next_step() {
+        let scr = mk_scr(0, 0, 1920, 1032, &[(0, 1920, 1032)]);
+        let mut phys = PetPhysics::new(400.0, 788.0);
+        phys.airborne = true;
+        phys.vy = 220.0;
+        assert!(!phys.just_landed);
+
+        let ctx = StepCtx {
+            dt: 0.05,
+            win_w: 340,
+            pet_w: 220,
+            foot_offset: 240,
+            floor_win_y: 1032 - 240,
+            scr: &scr,
+            barriers: &[],
+            free_roam: true,
+            window_physics: true,
+            is_grabbed: false,
+            phase: "idle",
+        };
+        phys.step(&ctx);
+        assert!(phys.just_landed);
+        assert!(!phys.airborne);
+
+        phys.step(&ctx);
+        assert!(!phys.just_landed);
+    }
+
+    #[test]
+    fn test_social_helpers_stance_and_oneshot() {
+        let mut phys = PetPhysics::new(400.0, 792.0);
+        phys.set_social_stance(false, RoamMode::Sit, 12.0);
+        assert!(!phys.facing_left);
+        assert_eq!(phys.roam_mode, RoamMode::Sit);
+        assert_eq!(phys.roam_duration, 12.0);
+
+        phys.set_oneshot("special", 2.0);
+        assert_eq!(phys.active_clip(false, true, true, false), "special");
     }
 }

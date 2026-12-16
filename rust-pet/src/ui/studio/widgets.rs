@@ -11,13 +11,15 @@ use crate::engine::catalog::CatalogVariant;
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{
-    blit_rgba_premul_clipped, fill_rr, fill_rr_border, fill_rr_vgrad, stroke_top_rim, RectI,
+    blit_rgba_premul_clipped, fill_rr, fill_rr_border, fill_rr_vgrad, stroke_focus_ring,
+    stroke_top_rim, RectI,
 };
 
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    ACCENT_BOT, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN, BG_BTN_HOV,
-    BG_INSET, INK_PRIMARY, INK_SECONDARY, OK_FG, OK_SOFT_BG, TOP_RIM, TOP_RIM_CTA,
+    ACCENT_BOT, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN,
+    BG_BTN_HOV, BG_INSET, FOCUS_RING, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, OK_SOFT_BG,
+    RAD_CARD, RAD_CTRL, TOP_RIM, TOP_RIM_CTA,
 };
 use super::{CatalogArtMode, HitCmd, HitZone, ScrollTarget, ScrollbarHit, StudioWindow, WM_APP_THUMB_READY};
 
@@ -45,6 +47,18 @@ impl StudioWindow {
 
     pub(super) fn measure(&self, font: HFONT, text: &str) -> (i32, i32) {
         self.tmask.measure(font, text)
+    }
+
+    pub(super) fn draw_focus_outline(&mut self, r: RectI, radius: f32) {
+        let scale = self.dpi_scale;
+        self.with_pm(|pm| {
+            stroke_focus_ring(
+                pm,
+                (r.x as f32, r.y as f32, r.w as f32, r.h as f32),
+                radius,
+                scale,
+            );
+        });
     }
 
     pub(super) fn draw_scrollbar(
@@ -79,7 +93,7 @@ impl StudioWindow {
         } else if hov {
             ACCENT_SOFT_FG
         } else {
-            [148, 163, 184, 130]
+            INK_MUTED
         };
         self.with_pm(|pm| {
             fill_rr(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), 3.0, BG_INSET);
@@ -266,34 +280,35 @@ impl StudioWindow {
 
     fn draw_pill_btn_bg(&mut self, r: &RectI, tone: BtnTone, hov: bool) -> [u8; 4] {
         let rect_f = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+        let rad_card = RAD_CARD.min(RAD_CTRL + 1.0);
         self.with_pm(|pm| match tone {
             BtnTone::PrimaryCta => {
-                let top = if hov { [89, 154, 252, 255] } else { ACCENT_TOP };
-                let bot = if hov { [46, 111, 242, 255] } else { ACCENT_BOT };
-                fill_rr_vgrad(pm, rect_f, 8.0, top, bot);
-                stroke_top_rim(pm, rect_f, 8.0, TOP_RIM_CTA);
+                let top = if hov { FOCUS_RING } else { ACCENT_TOP };
+                let bot = if hov { ACCENT_TOP } else { ACCENT_BOT };
+                fill_rr_vgrad(pm, rect_f, rad_card, top, bot);
+                stroke_top_rim(pm, rect_f, rad_card, TOP_RIM_CTA);
             }
             BtnTone::AccentOutline => {
-                let bg = if hov { [38, 56, 88, 250] } else { [28, 40, 64, 245] };
-                let brd = if hov { [96, 165, 250, 210] } else { [96, 165, 250, 135] };
-                fill_rr_border(pm, rect_f, 8.0, bg, brd);
-                stroke_top_rim(pm, rect_f, 8.0, TOP_RIM_CTA);
+                let bg = if hov { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG };
+                let brd = if hov { FOCUS_RING } else { ACCENT_RING };
+                fill_rr_border(pm, rect_f, rad_card, bg, brd);
+                stroke_top_rim(pm, rect_f, rad_card, TOP_RIM_CTA);
             }
             BtnTone::SoftActive => {
-                fill_rr(pm, rect_f, 7.0, if hov { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG });
+                fill_rr(pm, rect_f, RAD_CTRL, if hov { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG });
             }
             BtnTone::SoftSuccess => {
-                fill_rr(pm, rect_f, 8.0, OK_SOFT_BG);
+                fill_rr(pm, rect_f, rad_card, OK_SOFT_BG);
             }
             BtnTone::Secondary => {
-                fill_rr(pm, rect_f, 7.0, if hov { BG_BTN_HOV } else { BG_BTN });
+                fill_rr(pm, rect_f, RAD_CTRL, if hov { BG_BTN_HOV } else { BG_BTN });
                 if hov {
-                    stroke_top_rim(pm, rect_f, 7.0, TOP_RIM);
+                    stroke_top_rim(pm, rect_f, RAD_CTRL, TOP_RIM);
                 }
             }
         });
         match tone {
-            BtnTone::PrimaryCta | BtnTone::AccentOutline => [255, 255, 255, 255],
+            BtnTone::PrimaryCta | BtnTone::AccentOutline => INK_PRIMARY,
             BtnTone::SoftActive => ACCENT_SOFT_FG,
             BtnTone::SoftSuccess => OK_FG,
             BtnTone::Secondary => if hov { INK_PRIMARY } else { INK_SECONDARY },

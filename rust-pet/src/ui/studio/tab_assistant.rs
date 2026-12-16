@@ -443,7 +443,16 @@ impl StudioWindow {
             let max_chats = mcp_st.get("maxConcurrentChats").and_then(|v| v.as_u64()).unwrap_or(5);
             let max_cmds = mcp_st.get("maxCmdsPerChatPerMin").and_then(|v| v.as_u64()).unwrap_or(36);
             let max_global = mcp_st.get("maxGlobalCmdsPerMin").and_then(|v| v.as_u64()).unwrap_or(150);
-            let foot = if !last_tool.is_empty() {
+            let latest_batch = self
+                .mcp
+                .tool_logs()
+                .into_iter()
+                .rev()
+                .find(|e| e.tool == "mcp_batch")
+                .map(|e| format!("Batch [{}]: {}", e.ts, e.target));
+            let foot = if let Some(batch_line) = latest_batch {
+                format!("{batch_line} · {call_count} calls · {tool_count} tools")
+            } else if !last_tool.is_empty() {
                 match self.lang_code() {
                     "en" => format!("Latest: {last_tool} · {call_count} calls · {max_chats} chats × {max_cmds}/m (cap {max_global}/m)"),
                     "zh" => format!("最近: {last_tool} · {call_count} 次调用 · {max_chats} 会话 × {max_cmds}/分（上限 {max_global}/分）"),
@@ -478,21 +487,53 @@ impl StudioWindow {
         y += 8;
         self.draw_mcp_tunnel_section(col, x0, cw, &mut y, tun);
 
-        let ws_lbl = match self.assistant.active_workspace() {
-            Some(ws) => match self.lang_code() {
-                "en" => format!("Workspace: {} ({} folders) · Open Workspaces", ws.name, ws.roots.len()),
-                "zh" => format!("工作区: {} ({} 个目录) · 打开工作区", ws.name, ws.roots.len()),
-                _ => format!("Workspace: {} ({} folders) · Mở tab Workspaces", ws.name, ws.roots.len()),
-            },
-            None => self.tr(
-                "Workspace: Chưa chọn · Mở tab Workspaces",
-                "Workspace: None · Open Workspaces tab",
-                "工作区：未选择 · 打开工作区标签",
-            ).to_string(),
+        let compact_on = mcp_st.get("compactTools").and_then(|v| v.as_bool()).unwrap_or(false);
+        let (ws_lbl, ws_tone) = match self.assistant.active_workspace() {
+            Some(ws) => {
+                let turbo = if ws.allow_workspace_write && ws.allow_workspace_shell {
+                    self.tr("Auto-Run: ON", "Auto-Run: ON", "自动执行: 开")
+                } else if ws.allow_workspace_write || ws.allow_workspace_shell {
+                    self.tr("Auto-Run: Một phần", "Auto-Run: Partial", "自动执行: 部分")
+                } else {
+                    self.tr("Auto-Run: Hỏi duyệt", "Auto-Run: Prompt", "自动执行: 询问")
+                };
+                let lbl = format!("WS: {} · {turbo}", ws.name);
+                let tone = if ws.allow_workspace_write && ws.allow_workspace_shell {
+                    BtnTone::SoftSuccess
+                } else {
+                    BtnTone::SoftActive
+                };
+                (lbl, tone)
+            }
+            None => (
+                self.tr(
+                    "Workspace: Chưa chọn · Mở Workspaces",
+                    "Workspace: None · Open Workspaces",
+                    "工作区：未选择 · 打开工作区",
+                )
+                .to_string(),
+                BtnTone::Secondary,
+            ),
         };
-        let ws_r = RectI::new(x0, y, cw, 22);
-        self.draw_pill_btn(&ws_r, &ws_lbl, BtnTone::SoftActive, Some(IconKind::FolderPlus));
+        let thin_w = 134.min((cw * 40) / 100);
+        let ws_w = (cw - thin_w - 6).max(120);
+        let ws_r = RectI::new(x0, y, ws_w, 22);
+        let thin_r = RectI::new(x0 + ws_w + 6, y, cw - ws_w - 6, 22);
+        let ws_tr = self.truncate(self.font_badge, &ws_lbl, ws_w - 28);
+        self.draw_pill_btn(&ws_r, &ws_tr, ws_tone, Some(IconKind::FolderPlus));
+        let thin_lbl = if compact_on {
+            self.tr("Thin Schema: 3", "Thin Schema: 3", "精简模式: 3")
+        } else {
+            self.tr("Full Schema", "Full Schema", "完整模式")
+        };
+        self.draw_pill_btn(
+            &thin_r,
+            thin_lbl,
+            if compact_on { BtnTone::SoftActive } else { BtnTone::Secondary },
+            None,
+        );
         self.zone(ws_r, HitCmd::Tab(StudioTab::Workspaces));
+        self.zone(thin_r, HitCmd::ToggleMcpCompact);
         y += 26;
 
         let guide = RectI::new(x0, y, cw, (col.y + col.h - 10) - y);

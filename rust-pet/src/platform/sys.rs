@@ -26,8 +26,10 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    GetLastInputInfo, RegisterHotKey, UnregisterHotKey, LASTINPUTINFO, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
@@ -1074,6 +1076,22 @@ pub unsafe fn install_edit_subclass<T>(
         GWLP_WNDPROC,
         hook_proc.map(|f| f as usize as isize).unwrap_or(0),
     );
+}
+
+/// Returns seconds elapsed since the last OS keyboard or mouse input event.
+#[allow(dead_code)]
+pub fn os_idle_secs() -> f32 {
+    unsafe {
+        let mut lii = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut lii) == 0 {
+            return 0.0;
+        }
+        let now = GetTickCount();
+        now.wrapping_sub(lii.dwTime) as f32 / 1000.0
+    }
 }
 
 #[cfg(test)]

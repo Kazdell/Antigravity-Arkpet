@@ -1,6 +1,6 @@
 [package]
 name = "rust-pet"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Antigravity ArkPet — Windows desktop pet and IDE companion powered by Spine 3.8 (inspired by isHarryh/Ark-Pets)"
 
@@ -29,6 +29,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Input_KeyboardAndMouse",

@@ -26,16 +26,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub use crate::bridges::agy_stream::*;
 use crate::core::settings::{ChatFeedMsg, ConversationItem, PetSettings, SnapshotMetrics};
 use crate::engine::physics::query_screen_metrics;
-use crate::platform::gfx::{make_font, wide_null, DibSurface, GdiTextMask};
+use crate::platform::gfx::{
+    make_role_font, wide_null, window_dpi_scale, DibSurface, FontRole, GdiTextMask,
+};
 use crate::platform::sys::{discover_skills, install_edit_subclass};
+use crate::ui::theme::{DpiScale, EDIT_BG_COLORREF, EDIT_FG_COLORREF};
 use input::{
     edit_subclass_proc, EditSubclassState, WM_APP_EDIT_CHANGED, WM_APP_EDIT_ESC,
-    WM_APP_EDIT_NAV, WM_APP_EDIT_SUBMIT, WM_APP_EDIT_TAB,
+    WM_APP_EDIT_FOCUS, WM_APP_EDIT_NAV, WM_APP_EDIT_SUBMIT, WM_APP_EDIT_TAB,
 };
 use render::HitRects;
 
 pub(super) const DRAWER_W: i32 = 414;
 pub(super) const DRAWER_H: i32 = 520;
+const WM_DPICHANGED: u32 = 0x02E0;
+const EM_SETRECT: u32 = 0x00B3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatTargetMode {
@@ -64,10 +69,10 @@ pub(super) struct DragState {
     moved: bool,
 }
 
-fn clamp_drawer_pos(x: i32, y: i32) -> (i32, i32) {
-    let scr = query_screen_metrics(x + DRAWER_W / 2, y + DRAWER_H / 2, true);
-    let max_x = (scr.work_right - DRAWER_W - 8).max(scr.work_left + 8);
-    let max_y = (scr.work_bottom - DRAWER_H - 8).max(scr.work_top + 8);
+fn clamp_drawer_pos(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let scr = query_screen_metrics(x + w / 2, y + h / 2, true);
+    let max_x = (scr.work_right - w - 8).max(scr.work_left + 8);
+    let max_y = (scr.work_bottom - h - 8).max(scr.work_top + 8);
     (
         x.clamp(scr.work_left + 8, max_x),
         y.clamp(scr.work_top + 8, max_y),
@@ -77,18 +82,20 @@ fn clamp_drawer_pos(x: i32, y: i32) -> (i32, i32) {
 pub(crate) fn compute_drawer_pos(
     anchor: (i32, i32, i32, i32),
     saved: Option<(i32, i32)>,
+    w: i32,
+    h: i32,
 ) -> (i32, i32) {
     if let Some((sx, sy)) = saved {
-        return clamp_drawer_pos(sx, sy);
+        return clamp_drawer_pos(sx, sy, w, h);
     }
     let (ax, ay, aw, ah) = anchor;
     let scr = query_screen_metrics(ax + aw / 2, ay + ah / 2, true);
-    let x_left = ax - DRAWER_W - 8;
+    let x_left = ax - w - 8;
     let x_right = ax + aw + 8;
-    let max_x = (scr.work_right - DRAWER_W - 8).max(scr.work_left + 8);
+    let max_x = (scr.work_right - w - 8).max(scr.work_left + 8);
     let x = if x_left < scr.work_left + 8 { x_right } else { x_left }.clamp(scr.work_left + 8, max_x);
-    let max_y = (scr.work_bottom - DRAWER_H - 8).max(scr.work_top + 8);
-    let y = (ay + (ah - DRAWER_H) / 2).clamp(scr.work_top + 8, max_y);
+    let max_y = (scr.work_bottom - h - 8).max(scr.work_top + 8);
+    let y = (ay + (ah - h) / 2).clamp(scr.work_top + 8, max_y);
     (x, y)
 }
 
@@ -101,7 +108,10 @@ pub struct QuickChatWindow {
     pub(super) font_title: HFONT,
     pub(super) font_body: HFONT,
     pub(super) font_small: HFONT,
+    pub(super) font_mono: HFONT,
     font_edit: HFONT,
+    pub(super) dpi_scale: DpiScale,
+    pub(super) edit_focused: bool,
     pub(super) surface: DibSurface,
     pub(super) scratch: GdiTextMask,
     pub(super) rgba: Vec<u8>,
@@ -142,11 +152,14 @@ impl QuickChatWindow {
             owner,
             hwnd: std::ptr::null_mut(),
             edit_hwnd: std::ptr::null_mut(),
-            edit_bg_brush: unsafe { CreateSolidBrush(0x001C_120E as COLORREF) },
-            font_title: make_font(13, true),
-            font_body: make_font(12, false),
-            font_small: make_font(11, true),
-            font_edit: make_font(14, false),
+            edit_bg_brush: unsafe { CreateSolidBrush(EDIT_BG_COLORREF as COLORREF) },
+            font_title: make_role_font(FontRole::Display, 14, true),
+            font_body: make_role_font(FontRole::Text, 13, false),
+            font_small: make_role_font(FontRole::Text, 12, false),
+            font_mono: make_role_font(FontRole::Mono, 12, true),
+            font_edit: make_role_font(FontRole::Text, 13, false),
+            dpi_scale: DpiScale::DEFAULT,
+            edit_focused: false,
             surface: DibSurface::new(DRAWER_W, DRAWER_H),
             scratch: GdiTextMask::new(400, 40),
             rgba: vec![0u8; (DRAWER_W * DRAWER_H * 4) as usize],
@@ -179,6 +192,80 @@ impl QuickChatWindow {
             actions: VecDeque::new(),
             rects: HitRects::default(),
         }
+    }
+
+    #[inline]
+    pub(super) fn dp(&self, logical: i32) -> i32 {
+        self.dpi_scale.dp(logical)
+    }
+
+    #[inline]
+    pub(super) fn dpf(&self, logical: f32) -> f32 {
+        self.dpi_scale.dpf(logical)
+    }
+
+    #[inline]
+    pub(super) fn win_w(&self) -> i32 {
+        self.dp(DRAWER_W)
+    }
+
+    #[inline]
+    pub(super) fn win_h(&self) -> i32 {
+        self.dp(DRAWER_H)
+    }
+
+    fn rebuild_fonts(&mut self) {
+        unsafe {
+            for f in [
+                self.font_title,
+                self.font_body,
+                self.font_small,
+                self.font_mono,
+                self.font_edit,
+            ] {
+                if !f.is_null() {
+                    DeleteObject(f as _);
+                }
+            }
+        }
+        self.font_title = make_role_font(FontRole::Display, self.dp(14), true);
+        self.font_body = make_role_font(FontRole::Text, self.dp(13), false);
+        self.font_small = make_role_font(FontRole::Text, self.dp(12), false);
+        self.font_mono = make_role_font(FontRole::Mono, self.dp(12), true);
+        self.font_edit = make_role_font(FontRole::Text, self.dp(13), false);
+        if !self.edit_hwnd.is_null() {
+            unsafe {
+                SendMessageW(self.edit_hwnd, 0x0030, self.font_edit as WPARAM, 1);
+            }
+        }
+    }
+
+    fn apply_dpi_scale(&mut self, new_scale: DpiScale, resize_pos: Option<(i32, i32)>) {
+        if new_scale == self.dpi_scale && resize_pos.is_none() {
+            return;
+        }
+        self.dpi_scale = new_scale;
+        self.rebuild_fonts();
+        let (w, h) = (self.win_w(), self.win_h());
+        self.surface = DibSurface::new(w, h);
+        self.scratch = GdiTextMask::new(w.max(400), self.dp(44).max(40));
+        self.rgba.resize((w * h * 4) as usize, 0);
+        if let Some((x, y)) = resize_pos {
+            if !self.hwnd.is_null() {
+                unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        std::ptr::null_mut(),
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        self.layout_and_repaint();
     }
 
     pub fn is_visible(&self) -> bool {
@@ -220,6 +307,7 @@ impl QuickChatWindow {
                 self as *mut Self as *mut std::ffi::c_void,
             );
             self.hwnd = hwnd;
+            self.dpi_scale = window_dpi_scale(hwnd);
             let pref: u32 = 2;
             let _ = DwmSetWindowAttribute(hwnd, 33, &pref as *const u32 as *const std::ffi::c_void, 4);
 
@@ -235,10 +323,10 @@ impl QuickChatWindow {
                 WC_EDITW,
                 empty.as_ptr(),
                 style,
-                14,
-                396,
-                DRAWER_W - 28,
-                72,
+                self.dp(16),
+                self.dp(390),
+                self.win_w() - self.dp(32),
+                self.dp(78),
                 hwnd,
                 std::ptr::null_mut(),
                 self.hinstance,
@@ -254,6 +342,9 @@ impl QuickChatWindow {
                     slash_open: false,
                 }
             });
+            if self.dpi_scale != DpiScale::DEFAULT {
+                self.apply_dpi_scale(self.dpi_scale, None);
+            }
         }
     }
 
@@ -266,10 +357,15 @@ impl QuickChatWindow {
         prefill: Option<&str>,
     ) {
         self.ensure_window();
+        let cur_scale = window_dpi_scale(self.hwnd);
+        if cur_scale != self.dpi_scale {
+            self.apply_dpi_scale(cur_scale, None);
+        }
         self.sync_snapshot(snap, settings, lang);
         self.last_anchor = anchor;
         self.saved_pos = settings.quick_chat_x.zip(settings.quick_chat_y);
-        let (x, y) = compute_drawer_pos(anchor, self.saved_pos);
+        let (w, h) = (self.win_w(), self.win_h());
+        let (x, y) = compute_drawer_pos(anchor, self.saved_pos, w, h);
         self.win_pos = (x, y);
         self.drag = None;
         if let Some(txt) = prefill {
@@ -277,7 +373,7 @@ impl QuickChatWindow {
         }
         unsafe {
             let topmost = if settings.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            SetWindowPos(self.hwnd, topmost, x, y, DRAWER_W, DRAWER_H, SWP_NOACTIVATE);
+            SetWindowPos(self.hwnd, topmost, x, y, w, h, SWP_NOACTIVATE);
             ShowWindow(self.hwnd, SW_SHOW);
             SetForegroundWindow(self.hwnd);
             SetFocus(self.edit_hwnd);
@@ -302,10 +398,20 @@ impl QuickChatWindow {
         if self.hwnd.is_null() {
             return;
         }
-        let edit_h = if self.slash_open { 64 } else { 78 };
-        let edit_y = DRAWER_H - 44 - edit_h - 6;
+        let edit_h = self.dp(if self.slash_open { 64 } else { 78 });
+        let edit_w = self.win_w() - self.dp(32);
+        let edit_y = self.win_h() - self.dp(46) - edit_h - self.dp(6);
         if !self.edit_hwnd.is_null() {
-            unsafe { MoveWindow(self.edit_hwnd, 16, edit_y, DRAWER_W - 32, edit_h, 1) };
+            unsafe {
+                MoveWindow(self.edit_hwnd, self.dp(16), edit_y, edit_w, edit_h, 1);
+                let rc = RECT {
+                    left: self.dp(6),
+                    top: self.dp(4),
+                    right: (edit_w - self.dp(6)).max(self.dp(20)),
+                    bottom: (edit_h - self.dp(4)).max(self.dp(16)),
+                };
+                SendMessageW(self.edit_hwnd, EM_SETRECT, 0, &rc as *const RECT as LPARAM);
+            }
         }
         unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 0) };
     }
@@ -328,6 +434,7 @@ impl QuickChatWindow {
     }
 
     pub(super) fn update_drag(&mut self) {
+        let (win_w, win_h) = (self.win_w(), self.win_h());
         let Some(d) = self.drag.as_mut() else {
             return;
         };
@@ -335,7 +442,7 @@ impl QuickChatWindow {
         unsafe { GetCursorPos(&mut pt) };
         let nx = d.start_win.0 + (pt.x - d.start_cursor.0);
         let ny = d.start_win.1 + (pt.y - d.start_cursor.1);
-        let (cx, cy) = clamp_drawer_pos(nx, ny);
+        let (cx, cy) = clamp_drawer_pos(nx, ny, win_w, win_h);
         if cx != d.cur_win.0 || cy != d.cur_win.1 {
             d.cur_win = (cx, cy);
             d.moved = d.moved || cx != d.start_win.0 || cy != d.start_win.1;
@@ -368,7 +475,7 @@ impl QuickChatWindow {
 
     pub(super) fn reset_position_to_anchor(&mut self) {
         self.saved_pos = None;
-        let (x, y) = compute_drawer_pos(self.last_anchor, None);
+        let (x, y) = compute_drawer_pos(self.last_anchor, None, self.win_w(), self.win_h());
         self.win_pos = (x, y);
         if !self.hwnd.is_null() {
             unsafe {
@@ -396,14 +503,14 @@ impl QuickChatWindow {
                 this.render_canvas();
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                BitBlt(hdc, 0, 0, DRAWER_W, DRAWER_H, this.surface.hdc, 0, 0, SRCCOPY);
+                BitBlt(hdc, 0, 0, this.win_w(), this.win_h(), this.surface.hdc, 0, 0, SRCCOPY);
                 EndPaint(hwnd, &ps);
                 0
             }
             WM_CTLCOLOREDIT => {
                 let hdc = wparam as HDC;
-                SetTextColor(hdc, 0x00FC_F6F3);
-                SetBkColor(hdc, 0x001C_120E);
+                SetTextColor(hdc, EDIT_FG_COLORREF);
+                SetBkColor(hdc, EDIT_BG_COLORREF);
                 this.edit_bg_brush as LRESULT
             }
             WM_MOUSEMOVE => { this.handle_mouse_move(hwnd, lparam); 0 }
@@ -429,6 +536,21 @@ impl QuickChatWindow {
                 this.layout_and_repaint();
                 0
             }
+            WM_APP_EDIT_FOCUS => {
+                this.edit_focused = wparam != 0;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam & 0xFFFF) as u32;
+                let new_scale = DpiScale::from_dpi(new_dpi);
+                if new_scale != this.dpi_scale {
+                    let sug = &*(lparam as *const RECT);
+                    this.win_pos = (sug.left, sug.top);
+                    this.apply_dpi_scale(new_scale, Some((sug.left, sug.top)));
+                }
+                0
+            }
             WM_NCHITTEST => {
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
@@ -451,7 +573,13 @@ impl Drop for QuickChatWindow {
             if !self.hwnd.is_null() {
                 DestroyWindow(self.hwnd);
             }
-            for f in [self.font_title, self.font_body, self.font_small, self.font_edit] {
+            for f in [
+                self.font_title,
+                self.font_body,
+                self.font_small,
+                self.font_mono,
+                self.font_edit,
+            ] {
                 if !f.is_null() {
                     DeleteObject(f as _);
                 }
@@ -470,13 +598,13 @@ mod tests {
     #[test]
     fn test_compute_drawer_pos_uses_saved_and_clamps() {
         let anchor = (500, 400, 152, 152);
-        let default_pos = compute_drawer_pos(anchor, None);
+        let default_pos = compute_drawer_pos(anchor, None, DRAWER_W, DRAWER_H);
         assert_ne!(default_pos, (180, 120));
 
-        let saved_pos = compute_drawer_pos(anchor, Some((180, 120)));
+        let saved_pos = compute_drawer_pos(anchor, Some((180, 120)), DRAWER_W, DRAWER_H);
         assert_eq!(saved_pos, (180, 120));
 
-        let clamped = compute_drawer_pos(anchor, Some((-9999, -9999)));
+        let clamped = compute_drawer_pos(anchor, Some((-9999, -9999)), DRAWER_W, DRAWER_H);
         let scr = query_screen_metrics(-9999 + DRAWER_W / 2, -9999 + DRAWER_H / 2, true);
         assert_eq!(clamped, (scr.work_left + 8, scr.work_top + 8));
     }

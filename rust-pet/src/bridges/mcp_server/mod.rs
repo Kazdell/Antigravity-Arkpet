@@ -27,7 +27,8 @@ use rate_limit::{
     MAX_GLOBAL_CMDS_PER_MIN,
 };
 use rate_limit::ToolRateLimiter;
-pub use tools::{mcp_tools_schema_ref, McpPetCommand};
+pub use tools::McpPetCommand;
+use tools::mcp_tools_schema;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize};
@@ -168,13 +169,13 @@ mod tests {
         let scopes = vec!["pet:read".to_string(), "pet:write".to_string()];
         let resp = handle_jsonrpc(&state, &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }), &scopes).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert!(tools.len() >= 16, "Expected >= 16 tools, got {}", tools.len());
+        assert!(tools.len() >= 19, "Expected >= 19 tools, got {}", tools.len());
         let names: Vec<&str> = tools.iter().filter_map(|t| t.get("name").and_then(|v| v.as_str())).collect();
         for expected in [
             "get_pet_status", "notify_pet", "add_note", "list_notes", "delete_note",
             "set_reminder", "list_reminders", "complete_reminder", "switch_pet",
-            "ws_project_info", "ws_list_dir", "ws_read_file", "ws_search_text",
-            "ws_write_file", "ws_edit_file", "ws_run_command",
+            "ws_project_info", "ws_list_dir", "ws_read_file", "ws_search_text", "ws_read_batch",
+            "ws_write_file", "ws_edit_file", "ws_write_batch", "ws_run_command", "mcp_batch",
         ] {
             assert!(names.contains(&expected), "Missing tool {}", expected);
         }
@@ -182,10 +183,11 @@ mod tests {
             let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let ann = &tool["annotations"];
             assert!(ann.is_object(), "Missing annotations on {}", name);
-            if matches!(name, "get_pet_status" | "ws_read_file" | "ws_search_text" | "ws_list_dir") {
+            assert!(ann["title"].is_string(), "Missing annotations.title on {}", name);
+            if matches!(name, "get_pet_status" | "ws_read_file" | "ws_search_text" | "ws_list_dir" | "ws_read_batch") {
                 assert_eq!(ann["readOnlyHint"], true, "{} must be readOnlyHint", name);
                 assert_eq!(ann["destructiveHint"], false, "{} must not be destructive", name);
-            } else if matches!(name, "ws_write_file" | "ws_run_command") {
+            } else if matches!(name, "ws_write_file" | "ws_write_batch" | "ws_run_command" | "mcp_batch") {
                 assert_eq!(ann["readOnlyHint"], false, "{} must not be readOnlyHint", name);
                 assert_eq!(ann["destructiveHint"], true, "{} must be destructiveHint", name);
             }
@@ -324,7 +326,7 @@ mod tests {
         }), &read_scopes).unwrap();
         assert_eq!(ok_resp["result"]["isError"], false);
 
-        for write_tool in ["ws_write_file", "ws_run_command", "add_note", "agy_ask"] {
+        for write_tool in ["ws_write_file", "ws_write_batch", "ws_run_command", "add_note", "agy_ask", "mcp_batch"] {
             let denied = handle_jsonrpc(&state, &json!({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -422,6 +424,75 @@ mod tests {
         let seq_before = state_anon.status_seq.load(Ordering::Relaxed);
         state_anon.record_tool_log("get_pet_status", "", "ok");
         assert!(state_anon.status_seq.load(Ordering::Relaxed) > seq_before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mcp_batch_pipeline_stop_on_error_and_scope_guard() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_mcp_batch_{}", crate::core::assistant::new_id("mb")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = McpState::new_for_test(Arc::clone(&store), tx);
+        let scopes = vec!["pet:read".into(), "pet:write".into()];
+
+        let ok_resp = handle_jsonrpc(&state, &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "mcp_batch",
+                "arguments": {
+                    "steps": [
+                        { "tool": "get_pet_status", "args": {} },
+                        { "tool": "add_note", "args": { "text": "Batch pipeline note", "tag": "test" } },
+                        { "tool": "list_notes", "query": "Batch pipeline" },
+                        { "tool": "bridge_post_task", "args": { "to": "antigravity", "title": "Done", "body": "Note ${1.note.id}" } },
+                        { "tool": "bridge_list_tasks", "args": { "to": "antigravity" } },
+                        { "tool": "bridge_reply_task", "args": { "id": "$4.tasks[0].id", "reply": "Chained ${last.count} task(s)" } }
+                    ]
+                }
+            }
+        }), &scopes).unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false);
+        let body: Value = serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["succeeded"], 6);
+        assert_eq!(body["results"][2]["count"], 1);
+        assert!(body["results"][3]["task"]["body"].as_str().unwrap().starts_with("Note note_"));
+        assert_eq!(body["results"][5]["task"]["reply"], "Chained 1 task(s)");
+
+        store.update_mcp_config(&json!({ "mcpCompactTools": true }));
+        let compact_resp = handle_jsonrpc(&state, &json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/list"
+        }), &scopes).unwrap();
+        let compact_names: Vec<&str> = compact_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(compact_names, vec!["mcp_batch", "ws_read_batch", "bridge_list_tasks"]);
+
+        let err_resp = handle_jsonrpc(&state, &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "mcp_batch",
+                "arguments": {
+                    "steps": [
+                        { "tool": "mcp_batch", "args": {} },
+                        { "tool": "get_pet_status", "args": {} }
+                    ]
+                }
+            }
+        }), &scopes).unwrap();
+        assert_eq!(err_resp["result"]["isError"], true);
+        let err_body: Value = serde_json::from_str(err_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err_body["failed"], 1);
+        assert_eq!(err_body["skipped"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

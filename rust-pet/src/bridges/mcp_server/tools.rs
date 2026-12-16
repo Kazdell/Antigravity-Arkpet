@@ -129,6 +129,33 @@ pub fn mcp_tools_schema_ref() -> &'static Value {
                 "required": ["query"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "mcp_batch",
+            "description": "Cloudflare-style universal batch executor: run up to 32 sequential tool steps across Workspace (read/list/search/write/edit/command), Bridge (list/post/reply), and Pet (status/notify/notes/reminders) in ONE single MCP call. Supports variable chaining between steps via '$0.field', '$last.stdout', or '${0.tasks[0].id}'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered pipeline steps (1..=32). Each step is { \"tool\": \"<name>\", \"args\": { ... } }. Args values may reference prior step outputs using '$<idx>.path', '$last.path', '$prev.path', or '${<idx>.path}'.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": { "type": "string", "description": "Any MCP tool name except mcp_batch." },
+                                "args": { "type": "object", "description": "Tool arguments object (optional)." }
+                            },
+                            "required": ["tool"]
+                        }
+                    },
+                    "stop_on_error": {
+                        "type": "boolean",
+                        "description": "Stop immediately if any step fails or is denied (default true)."
+                    }
+                },
+                "required": ["steps"],
+                "additionalProperties": false
+            }
         }
     ])
     .as_array()
@@ -150,19 +177,72 @@ pub fn mcp_tools_schema_ref() -> &'static Value {
     })
 }
 
+pub fn mcp_tools_schema(compact: bool) -> Value {
+    let full = mcp_tools_schema_ref();
+    if !compact {
+        return full.clone();
+    }
+    let filtered: Vec<Value> = full
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|t| {
+                    matches!(
+                        t.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        "ws_read_batch" | "mcp_batch" | "bridge_list_tasks"
+                    )
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Value::Array(filtered)
+}
+
+fn tool_title(name: &str) -> &'static str {
+    match name {
+        "get_pet_status" => "Get Pet Status",
+        "notify_pet" => "Notify Pet",
+        "add_note" => "Add Note",
+        "list_notes" => "List Notes",
+        "delete_note" => "Delete Note",
+        "set_reminder" => "Set Reminder",
+        "list_reminders" => "List Reminders",
+        "complete_reminder" => "Complete Reminder",
+        "switch_pet" => "Switch Pet",
+        "ws_project_info" => "Workspace Project Info",
+        "ws_list_dir" => "List Workspace Directory",
+        "ws_read_file" => "Read Workspace File",
+        "ws_search_text" => "Search Workspace Text",
+        "ws_read_batch" => "Batch Read Workspace",
+        "ws_write_file" => "Write Workspace File",
+        "ws_edit_file" => "Edit Workspace File",
+        "ws_write_batch" => "Batch Write/Edit Workspace",
+        "ws_run_command" => "Run Workspace Command",
+        "agy_list_conversations" => "List Antigravity Conversations",
+        "agy_ask" => "Ask Antigravity CLI",
+        "bridge_post_task" => "Post Bridge Task",
+        "bridge_list_tasks" => "List Bridge Tasks",
+        "bridge_reply_task" => "Reply Bridge Task",
+        "mcp_batch" => "Universal MCP Pipeline Batch",
+        _ => "Desktop Pet Tool",
+    }
+}
+
 fn tool_annotations(name: &str) -> Value {
     let read_only = is_read_only_tool(name);
     let destructive = matches!(
         name,
-        "delete_note" | "ws_write_file" | "ws_edit_file" | "ws_run_command"
+        "delete_note" | "ws_write_file" | "ws_edit_file" | "ws_write_batch" | "ws_run_command" | "mcp_batch"
     );
     let idempotent = read_only
         || matches!(
             name,
             "delete_note" | "complete_reminder" | "switch_pet" | "ws_write_file" | "bridge_reply_task"
         );
-    let open_world = matches!(name, "ws_run_command" | "agy_ask");
+    let open_world = matches!(name, "ws_run_command" | "agy_ask" | "mcp_batch");
     json!({
+        "title": tool_title(name),
         "readOnlyHint": read_only,
         "destructiveHint": destructive,
         "idempotentHint": idempotent,
@@ -170,18 +250,259 @@ fn tool_annotations(name: &str) -> Value {
     })
 }
 
-pub(super) fn execute_tool(state: &McpState, name: &str, args: &Map<String, Value>) -> Value {
+const MAX_MCP_BATCH_STEPS: usize = 32;
+const MAX_MCP_BATCH_OUTPUT_CHARS: usize = 44_000;
+
+fn lookup_step_path<'a>(prev_results: &'a [Value], expr: &str) -> Option<&'a Value> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() || prev_results.is_empty() {
+        return None;
+    }
+    let (head, rest) = match trimmed.find(['.', '[']) {
+        Some(pos) => (&trimmed[..pos], &trimmed[pos..]),
+        None => (trimmed, ""),
+    };
+    let mut cur = if head == "prev" || head == "last" {
+        prev_results.last()?
+    } else if let Ok(idx) = head.parse::<usize>() {
+        prev_results.get(idx)?
+    } else {
+        return None;
+    };
+
+    let mut rem = rest;
+    while !rem.is_empty() {
+        if let Some(after_dot) = rem.strip_prefix('.') {
+            let end = after_dot.find(['.', '[']).unwrap_or(after_dot.len());
+            let key = &after_dot[..end];
+            if key.is_empty() {
+                return None;
+            }
+            cur = cur.get(key)?;
+            rem = &after_dot[end..];
+        } else {
+            let after_open = rem.strip_prefix('[')?;
+            let close = after_open.find(']')?;
+            let idx: usize = after_open[..close].trim().parse().ok()?;
+            cur = cur.get(idx)?;
+            rem = &after_open[close + 1..];
+        }
+    }
+    Some(cur)
+}
+
+fn value_to_inline_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn resolve_string_refs(s: &str, prev_results: &[Value]) -> Value {
+    if prev_results.is_empty() || !s.contains('$') {
+        return Value::String(s.to_string());
+    }
+    if let Some(expr) = s.strip_prefix('$') {
+        if let Some(inner) = expr.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+            if !inner.contains("${") {
+                if let Some(v) = lookup_step_path(prev_results, inner) {
+                    return v.clone();
+                }
+            }
+        } else if !expr.contains([' ', '\n', '\t', '$', '{', '}']) {
+            if let Some(v) = lookup_step_path(prev_results, expr) {
+                return v.clone();
+            }
+        }
+    }
+    if !s.contains("${") {
+        return Value::String(s.to_string());
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            let expr = &after[..end];
+            if let Some(val) = lookup_step_path(prev_results, expr) {
+                out.push_str(&value_to_inline_str(val));
+            } else {
+                out.push_str("${");
+                out.push_str(expr);
+                out.push('}');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str("${");
+            rest = after;
+            break;
+        }
+    }
+    out.push_str(rest);
+    Value::String(out)
+}
+
+fn resolve_json_refs(val: &Value, prev_results: &[Value]) -> Value {
+    match val {
+        Value::String(s) => resolve_string_refs(s, prev_results),
+        Value::Array(arr) => Value::Array(arr.iter().map(|v| resolve_json_refs(v, prev_results)).collect()),
+        Value::Object(obj) => Value::Object(
+            obj.iter()
+                .map(|(k, v)| (k.clone(), resolve_json_refs(v, prev_results)))
+                .collect(),
+        ),
+        _ => val.clone(),
+    }
+}
+
+fn extract_step_args(step_obj: &Map<String, Value>, prev_results: &[Value]) -> Map<String, Value> {
+    let raw_map = if let Some(explicit) = step_obj.get("args").and_then(|v| v.as_object()) {
+        explicit.clone()
+    } else {
+        let mut flat = Map::new();
+        for (k, v) in step_obj {
+            if k != "tool" {
+                flat.insert(k.clone(), v.clone());
+            }
+        }
+        flat
+    };
+    raw_map
+        .into_iter()
+        .map(|(k, v)| (k, resolve_json_refs(&v, prev_results)))
+        .collect()
+}
+
+fn tool_mcp_batch(state: &McpState, args: &Map<String, Value>, scopes: &[String]) -> Value {
+    let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
+        return json!({ "ok": false, "error": "steps array is required" });
+    };
+    if steps.is_empty() || steps.len() > MAX_MCP_BATCH_STEPS {
+        return json!({
+            "ok": false,
+            "error": format!("steps must contain 1..={} items", MAX_MCP_BATCH_STEPS)
+        });
+    }
+    let stop_on_error = args.get("stop_on_error").and_then(|v| v.as_bool()).unwrap_or(true);
+    let started = std::time::Instant::now();
+
+    let mut raw_results: Vec<Value> = Vec::with_capacity(steps.len());
+    let mut results = Vec::with_capacity(steps.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut used_chars = 0usize;
+    let mut budget_hit = false;
+
+    for (idx, item) in steps.iter().enumerate() {
+        let Some(step_obj) = item.as_object() else {
+            failed += 1;
+            let r = json!({ "ok": false, "error": "Each step must be an object" });
+            raw_results.push(r);
+            results.push(json!({ "index": idx, "ok": false, "error": "Each step must be an object" }));
+            if stop_on_error {
+                break;
+            }
+            continue;
+        };
+        let step_tool = step_obj.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let step_res = if step_tool.is_empty() {
+            json!({ "ok": false, "error": "step.tool is required" })
+        } else if step_tool == "mcp_batch" {
+            json!({ "ok": false, "error": "Nested mcp_batch calls are not allowed" })
+        } else if !has_tool_scope(step_tool, scopes) {
+            state.record_tool_log(step_tool, "", "denied");
+            json!({
+                "ok": false,
+                "error": format!("ACCESS_DENIED: missing required scope for tool '{}'", step_tool)
+            })
+        } else {
+            let step_args = extract_step_args(step_obj, &raw_results);
+            execute_tool_inner(state, step_tool, &step_args, scopes)
+        };
+
+        let ok = step_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        if ok {
+            succeeded += 1;
+        } else {
+            failed += 1;
+        }
+        raw_results.push(step_res.clone());
+
+        let mut entry = Map::new();
+        entry.insert("index".into(), json!(idx));
+        entry.insert("tool".into(), json!(step_tool));
+        entry.insert("ok".into(), json!(ok));
+
+        let serialized_len = step_res.to_string().len();
+        if budget_hit || used_chars + serialized_len > MAX_MCP_BATCH_OUTPUT_CHARS {
+            budget_hit = true;
+            if let Some(err) = step_res.get("error") {
+                entry.insert("error".into(), err.clone());
+            } else {
+                entry.insert(
+                    "note".into(),
+                    json!("Output omitted due to 44k batch response budget; step executed."),
+                );
+            }
+        } else if let Some(obj) = step_res.as_object() {
+            for (k, v) in obj {
+                if k != "ok" {
+                    entry.insert(k.clone(), v.clone());
+                }
+            }
+            used_chars += serialized_len;
+        } else {
+            entry.insert("result".into(), step_res);
+            used_chars += serialized_len;
+        }
+        results.push(Value::Object(entry));
+
+        if !ok && stop_on_error {
+            break;
+        }
+    }
+
+    let skipped = steps.len().saturating_sub(results.len());
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let summary = format!("{succeeded}/{} ok ({failed} err, {skipped} skip) · {elapsed_ms}ms", steps.len());
+    state.record_tool_log("mcp_batch", &summary, if failed == 0 { "ok" } else { "error" });
+
+    json!({
+        "ok": failed == 0 && skipped == 0,
+        "total": steps.len(),
+        "executed": results.len(),
+        "succeeded": succeeded,
+        "failed": failed,
+        "skipped": skipped,
+        "durationMs": elapsed_ms,
+        "truncated": budget_hit,
+        "results": results,
+    })
+}
+
+pub(super) fn execute_tool(state: &McpState, name: &str, args: &Map<String, Value>, scopes: &[String]) -> Value {
     state.call_count.fetch_add(1, Ordering::Relaxed);
     *lock_mutex(&state.last_tool_name) = name.to_string();
     *lock_mutex(&state.last_call_at) = now_epoch_f64();
+    execute_tool_inner(state, name, args, scopes)
+}
+
+fn execute_tool_inner(state: &McpState, name: &str, args: &Map<String, Value>, scopes: &[String]) -> Value {
+    if name == "mcp_batch" {
+        return tool_mcp_batch(state, args, scopes);
+    }
 
     match name {
         "ws_project_info"
         | "ws_list_dir"
         | "ws_read_file"
         | "ws_search_text"
+        | "ws_read_batch"
         | "ws_write_file"
         | "ws_edit_file"
+        | "ws_write_batch"
         | "ws_run_command" => super::workspace_tools::execute_workspace_tool(state, name, args),
         "agy_list_conversations"
         | "agy_ask"
@@ -361,6 +682,7 @@ fn is_read_only_tool(name: &str) -> bool {
             | "ws_list_dir"
             | "ws_read_file"
             | "ws_search_text"
+            | "ws_read_batch"
             | "agy_list_conversations"
             | "bridge_list_tasks"
     )
@@ -414,7 +736,7 @@ pub(super) fn handle_jsonrpc(state: &McpState, payload: &Value, scopes: &[String
         "tools/list" => Some(json!({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": { "tools": mcp_tools_schema_ref() }
+            "result": { "tools": mcp_tools_schema(state.store.is_compact_mcp_tools()) }
         })),
         "tools/call" => {
             let tname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -430,7 +752,7 @@ pub(super) fn handle_jsonrpc(state: &McpState, payload: &Value, scopes: &[String
                     "error": format!("ACCESS_DENIED: missing required scope for tool '{}'", tname)
                 })
             } else {
-                execute_tool(state, tname, &targs)
+                execute_tool(state, tname, &targs, scopes)
             };
             let is_err = !res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
             let text = serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into());

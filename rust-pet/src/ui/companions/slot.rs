@@ -18,6 +18,7 @@ use super::render::{render_companion_frame, status_rgb, CachedBadge, SlotRenderC
 use super::CompanionInteraction;
 use crate::core::persona::{ParticleKind, PersonaStore, ReactionParticle};
 use crate::core::settings::PetSettings;
+use crate::core::social_director::ActorDirective;
 use crate::engine::physics::{PetPhysics, ScreenMetrics};
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::spine::{list_cached_rig_keys, SpinePlayer};
@@ -225,6 +226,8 @@ pub(super) struct CompanionSlot {
     pub cached_badge: Option<CachedBadge>,
     pub cached_scr: ScreenMetrics,
     pub scr_tick: u32,
+    pub last_head_screen_y: i32,
+    pub social_dir: Option<ActorDirective>,
 }
 
 impl CompanionSlot {
@@ -274,6 +277,8 @@ impl CompanionSlot {
             particles: Vec::new(), click_streak: 0, last_click_at: None,
             visible_now: false, topmost_now: false, ghost_now: false,
             cached_badge: None, cached_scr: scr, scr_tick: 0,
+            last_head_screen_y: init_y as i32 + 24,
+            social_dir: None,
         }
     }
 
@@ -514,7 +519,7 @@ impl CompanionSlot {
             &mut self.sprite_rgba,
         );
 
-        let (_, vbot) = compute_visible_vbounds(&self.sprite_rgba, sprite_side, sprite_side);
+        let (vis_top, vbot) = compute_visible_vbounds(&self.sprite_rgba, sprite_side, sprite_side);
         let seat_drop = if self.player.is_seated(clip) && !self.phys.airborne {
             (self.pet_size as f32 * 0.06).round() as i32
         } else {
@@ -522,6 +527,7 @@ impl CompanionSlot {
         };
         let foot_off = self.foot_offset();
         let sprite_y = (foot_off - vbot as i32 + seat_drop).max(18);
+        self.last_head_screen_y = self.phys.y.round() as i32 + sprite_y + vis_top as i32;
         let halo_rgb = (self.role == CompanionRole::Swarm)
             .then(|| status_rgb(&self.swarm_status))
             .flatten();

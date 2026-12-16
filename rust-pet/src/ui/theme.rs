@@ -1,4 +1,4 @@
-//! Shared Wand Obsidian design tokens across Pet Studio, Quick Chat, Tray Menu, Approval Card, and HUD.
+//! Shared Rhodes Obsidian v2 design tokens across Pet Studio, Quick Chat, Tray Menu, Approval Card, and HUD.
 
 pub const BG_CANVAS: [u8; 4] = [13, 15, 20, 255];      // #0D0F14
 pub const BG_RAIL: [u8; 4] = [18, 21, 30, 255];        // #12151E
@@ -39,3 +39,95 @@ pub const HAIRLINE: [u8; 4] = [255, 255, 255, 14];
 pub const BORDER_INSET: [u8; 4] = [255, 255, 255, 22];
 pub const TOP_RIM: [u8; 4] = [255, 255, 255, 22];
 pub const TOP_RIM_CTA: [u8; 4] = [255, 255, 255, 48];
+
+// Rhodes Obsidian v2 semantic & interactive tokens
+#[allow(dead_code)]
+pub const FOCUS_RING: [u8; 4] = [96, 165, 250, 255];         // #60A5FA
+#[allow(dead_code)]
+pub const SEMANTIC_DANGER: [u8; 4] = [252, 165, 165, 255]; // #FCA5A5
+#[allow(dead_code)]
+pub const DANGER_BAR: [u8; 4] = [239, 68, 68, 255];        // #EF4444
+#[allow(dead_code)]
+pub const WARN_BAR: [u8; 4] = [245, 158, 11, 255];
+#[allow(dead_code)]
+pub const OK_BAR: [u8; 4] = [52, 211, 153, 240];
+#[allow(dead_code)]
+pub const SUCCESS_BANNER_BG: [u8; 4] = [20, 48, 36, 244];
+#[allow(dead_code)]
+pub const HOVER_ROW_BG: [u8; 4] = [255, 255, 255, 10];
+#[allow(dead_code)]
+pub const STATUS_OFFLINE_DOT: [u8; 4] = [98, 109, 130, 245];
+#[allow(dead_code)]
+pub const AVATAR_RING_BG: [u8; 4] = [18, 23, 36, 255];
+
+// Rarity signature colors
+#[allow(dead_code)]
+pub const RARITY_6: [u8; 4] = [245, 158, 11, 255];
+#[allow(dead_code)]
+pub const RARITY_5: [u8; 4] = [253, 230, 138, 255];
+#[allow(dead_code)]
+pub const RARITY_4: [u8; 4] = [167, 139, 250, 255];
+#[allow(dead_code)]
+pub const RARITY_LOW: [u8; 4] = [148, 163, 184, 255];
+#[allow(dead_code)]
+pub const RARITY_BOSS: [u8; 4] = [248, 113, 113, 255];
+
+// Corner radii
+#[allow(dead_code)]
+pub const RAD_WINDOW: f32 = 12.0;
+#[allow(dead_code)]
+pub const RAD_CARD: f32 = 10.0;
+#[allow(dead_code)]
+pub const RAD_CTRL: f32 = 7.0;
+#[allow(dead_code)]
+pub const RAD_PILL: f32 = 999.0;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DpiScale(pub f32);
+
+#[allow(dead_code)]
+impl DpiScale {
+    pub const DEFAULT: Self = Self(1.0);
+
+    pub fn from_dpi(dpi: u32) -> Self {
+        Self((dpi as f32 / 96.0).clamp(1.0, 2.5))
+    }
+
+    #[inline]
+    pub fn dp(self, logical: i32) -> i32 {
+        (logical as f32 * self.0).round() as i32
+    }
+
+    #[inline]
+    pub fn dpf(self, logical: f32) -> f32 {
+        logical * self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DpiScale;
+
+    #[test]
+    fn test_dpi_scale_clamping() {
+        assert_eq!(DpiScale::from_dpi(0), DpiScale::DEFAULT);
+        assert_eq!(DpiScale::from_dpi(72), DpiScale(1.0));
+        assert_eq!(DpiScale::from_dpi(96), DpiScale(1.0));
+        assert_eq!(DpiScale::from_dpi(120), DpiScale(1.25));
+        assert_eq!(DpiScale::from_dpi(144), DpiScale(1.5));
+        assert_eq!(DpiScale::from_dpi(240), DpiScale(2.5));
+        assert_eq!(DpiScale::from_dpi(384), DpiScale(2.5));
+    }
+
+    #[test]
+    fn test_dpi_scale_rounding() {
+        let s125 = DpiScale(1.25);
+        assert_eq!(s125.dp(10), 13);
+        assert_eq!(s125.dp(11), 14);
+        assert_eq!(s125.dp(12), 15);
+        assert_eq!(DpiScale(1.5).dp(3), 5);
+        assert_eq!(DpiScale::DEFAULT.dp(-5), -5);
+        assert_eq!(DpiScale(1.5).dpf(1.5), 2.25);
+    }
+}

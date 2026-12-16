@@ -1,7 +1,8 @@
+mod bubble;
 mod render;
 mod slot;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
@@ -10,16 +11,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU}
 
 use crate::core::persona::{PersonaStore, ReactionParticle};
 use crate::core::settings::{PetSettings, SnapshotMetrics};
+use crate::core::social_director::{apply_social_directive, ActorDirective, SocialActorSnapshot};
 use crate::engine::catalog::CatalogVariant as CatalogEntry;
-use crate::engine::physics::{query_screen_metrics, ScreenMetrics, StepCtx, WindowBarrier};
+use crate::engine::physics::{query_screen_metrics, RoamMode, ScreenMetrics, StepCtx, WindowBarrier};
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::spine::{find_rig_files, list_cached_rig_keys};
+use crate::engine::PetPlayer;
 use crate::platform::gfx::{make_font, GdiTextMask};
 use slot::{
     is_active_swarm_status, CompanionRole, CompanionSlot, DesiredSlot,
 };
 
-const MAX_PINNED_COMPANIONS: usize = 3;
+const MAX_PINNED_COMPANIONS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanionInteraction {
@@ -51,11 +54,14 @@ fn compute_desired_slots(
     snap: &SnapshotMetrics,
     available_models: &[String],
 ) -> Vec<DesiredSlot> {
+    let max_pinned = settings
+        .swarm_max_companions
+        .clamp(1, MAX_PINNED_COMPANIONS as i32) as usize;
     let mut slots: Vec<DesiredSlot> = settings
         .companion_pets
         .iter()
         .filter(|s| !s.trim().is_empty())
-        .take(MAX_PINNED_COMPANIONS)
+        .take(max_pinned)
         .enumerate()
         .map(|(idx, pid)| DesiredSlot {
             slot_key: format!("pinned:{idx}"),
@@ -126,6 +132,7 @@ pub struct CompanionManager {
     hinstance: HINSTANCE,
     rig_cache: PathBuf,
     slots: Vec<CompanionSlot>,
+    bubble: bubble::SocialBubbleOverlay,
     scratch: GdiTextMask,
     font_badge: HFONT,
     spawn_seq: usize,
@@ -150,6 +157,7 @@ impl CompanionManager {
             hinstance,
             rig_cache,
             slots: Vec::new(),
+            bubble: bubble::SocialBubbleOverlay::new(hinstance),
             scratch: GdiTextMask::new(220, 32),
             font_badge: make_font(11, true),
             spawn_seq: 0,
@@ -175,6 +183,7 @@ impl CompanionManager {
                 slot.sync_topmost_flag(always_on_top, true);
             }
         }
+        self.bubble.sync_topmost(always_on_top);
     }
 
     pub fn sync_desired(
@@ -261,6 +270,10 @@ impl CompanionManager {
         if lock_roam {
             slot.phys.pause_walk();
         }
+        let social_locks_roam = slot
+            .social_dir
+            .as_ref()
+            .is_some_and(|d| d.hold_roam || d.target_x.is_some() || d.clip_override.is_some());
         let foot_off = slot.foot_offset();
         let phase = if ctx.settings.swarm_sync_main_phase {
             slot.swarm_phase()
@@ -275,7 +288,7 @@ impl CompanionManager {
             floor_win_y: slot_scr.work_bottom - foot_off,
             scr: &slot_scr,
             barriers: ctx.barriers,
-            free_roam: ctx.settings.free_roam && !lock_roam,
+            free_roam: ctx.settings.free_roam && !lock_roam && !social_locks_roam,
             window_physics: ctx.settings.window_physics,
             is_grabbed,
             phase,
@@ -315,37 +328,166 @@ impl CompanionManager {
             font_badge: self.font_badge,
         };
 
+        if !ctx.visible {
+            self.bubble.hide();
+        }
         for slot in &mut self.slots {
             Self::step_single_slot(slot, &env, &mut self.scratch, &mut interactions);
         }
         interactions
     }
 
+    pub fn collect_social_snapshots(
+        &self,
+        catalog: &[CatalogEntry],
+        personas: &PersonaStore,
+    ) -> Vec<SocialActorSnapshot> {
+        let mut out = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            if !slot.visible_now
+                || slot.needs_load
+                || matches!(slot.player, PetPlayer::None)
+                || slot.hwnd.is_null()
+            {
+                continue;
+            }
+            let short = slot.pet_id.strip_prefix("ark:").unwrap_or(&slot.pet_id);
+            let entry = catalog
+                .iter()
+                .find(|e| e.id == slot.pet_id || e.ark_key == short);
+            let (display_name, series, rarity) = if let Some(e) = entry {
+                let name = if e.name.trim().is_empty() {
+                    short.to_string()
+                } else {
+                    e.name.clone()
+                };
+                (name, e.series.clone(), e.rarity)
+            } else {
+                (short.to_string(), String::new(), 4)
+            };
+            let persona = personas.resolve(&slot.pet_id, &display_name, &series, rarity);
+            let (work_left, work_right) = slot
+                .phys
+                .standing_bar
+                .map_or((slot.cached_scr.work_left, slot.cached_scr.work_right), |b| {
+                    (b.left, b.right)
+                });
+            out.push(SocialActorSnapshot {
+                actor_id: slot.slot_key.clone(),
+                pet_id: slot.pet_id.clone(),
+                display_name,
+                series,
+                rarity,
+                persona,
+                center_x: slot.phys.x + (slot.win_w as f32) * 0.5,
+                foot_y: slot.phys.y + (slot.foot_offset() as f32),
+                standing_hwnd: slot.phys.standing_hwnd,
+                work_left,
+                work_right,
+                is_grabbed: slot.input.dragging && slot.input.drag_moved,
+                airborne: slot.phys.airborne,
+                is_busy: slot.is_swarm_working(),
+                just_landed: slot.phys.just_landed,
+            });
+        }
+        out
+    }
+
+    pub fn apply_social_directives(
+        &mut self,
+        dirs: &HashMap<String, ActorDirective>,
+        dt: f32,
+        visible: bool,
+        settings: &PetSettings,
+        ghost_dim: bool,
+    ) {
+        let mut active_bubble: Option<(i32, i32, String, ScreenMetrics)> = None;
+        for slot in &mut self.slots {
+            if let Some(dir) = dirs.get(&slot.slot_key) {
+                let is_grabbed = slot.input.dragging && slot.input.drag_moved;
+                if !is_grabbed {
+                    let prev_locked = slot
+                        .social_dir
+                        .as_ref()
+                        .is_some_and(|d| d.hold_roam || d.target_x.is_some() || d.clip_override.is_some());
+                    let steer_dt = if prev_locked { dt } else { 0.0 };
+                    apply_social_directive(
+                        &mut slot.phys,
+                        &mut slot.particles,
+                        dir,
+                        slot.win_w,
+                        steer_dt,
+                        &slot.cached_scr,
+                        38.0,
+                    );
+                }
+                if visible && settings.show_bubble && active_bubble.is_none() {
+                    if let Some(ref txt) = dir.bubble_text {
+                        let cx = slot.phys.x.round() as i32 + slot.win_w / 2;
+                        active_bubble = Some((cx, slot.last_head_screen_y, txt.clone(), slot.cached_scr));
+                    }
+                }
+                slot.social_dir = Some(dir.clone());
+            } else {
+                slot.social_dir = None;
+            }
+        }
+        if let Some((cx, head_y, txt, slot_scr)) = active_bubble {
+            self.bubble.show_for_companion(
+                cx,
+                head_y,
+                &txt,
+                &slot_scr,
+                settings.always_on_top,
+                ghost_dim,
+            );
+        } else {
+            self.bubble.hide();
+        }
+    }
+
     pub fn gather_near(
         &mut self,
         main_x: f32,
-        main_y: f32,
+        main_bar: Option<WindowBarrier>,
         scr: &ScreenMetrics,
+        catalog: &[CatalogEntry],
         personas: &PersonaStore,
     ) {
+        let use_bar = main_bar.filter(|b| (b.right - b.left) >= 240);
         for (i, slot) in self.slots.iter_mut().enumerate() {
             let tier = (i / 2) as f32;
-            let dist = 96.0 + tier * 90.0;
+            let dist = 84.0 + tier * 88.0;
             let sign = if i % 2 == 0 { -1.0 } else { 1.0 };
-            let max_x = (scr.work_right - slot.win_w).max(scr.work_left) as f32;
-            let floor_y = (scr.work_bottom - slot.foot_offset()) as f32;
-            slot.phys.x = (main_x + sign * dist).clamp(scr.work_left as f32, max_x);
-            slot.phys.y = main_y.clamp(scr.work_top as f32, floor_y);
+            let (min_x, max_x, target_y, bar_hwnd, bar_opt) = if let Some(b) = use_bar {
+                let lo = b.left as f32;
+                let hi = (b.right - slot.win_w).max(b.left) as f32;
+                let y = (b.top - slot.foot_offset()).max(scr.work_top) as f32;
+                (lo, hi, y, b.hwnd, Some(b))
+            } else {
+                let lo = scr.work_left as f32;
+                let hi = (scr.work_right - slot.win_w).max(scr.work_left) as f32;
+                let y = (scr.work_bottom - slot.foot_offset()).max(scr.work_top) as f32;
+                (lo, hi, y, 0, None)
+            };
+            slot.phys.x = (main_x - (slot.win_w as f32) * 0.5 + sign * dist).clamp(min_x, max_x);
+            slot.phys.y = target_y;
             slot.phys.vx = 0.0;
             slot.phys.vy = 0.0;
             slot.phys.airborne = false;
             slot.phys.altitude = 0.0;
-            slot.phys.standing_hwnd = 0;
-            slot.phys.standing_bar = None;
-            slot.phys.facing_left = sign > 0.0;
-            slot.phys.oneshot_clip = Some("interact");
-            slot.phys.oneshot_timer = 1.4;
-            let spec = personas.resolve(&slot.pet_id, "", "", 4);
+            slot.phys.standing_hwnd = bar_hwnd;
+            slot.phys.standing_bar = bar_opt;
+            slot.phys.oneshot_clip = None;
+            slot.phys.oneshot_timer = 0.0;
+            slot.phys.set_social_stance(sign > 0.0, RoamMode::Idle, 1.8);
+            slot.social_dir = None;
+            let short = slot.pet_id.strip_prefix("ark:").unwrap_or(&slot.pet_id);
+            let (dname, series, rarity) = catalog
+                .iter()
+                .find(|e| e.id == slot.pet_id || e.ark_key == short)
+                .map_or(("", "", 4), |e| (e.name.as_str(), e.series.as_str(), e.rarity));
+            let spec = personas.resolve(&slot.pet_id, dname, series, rarity);
             let jitter = (slot.phys.next_rand_f32() - 0.5) * 20.0;
             slot.particles.push(ReactionParticle::new(
                 (slot.win_w as f32) * 0.5 + jitter,
@@ -429,6 +571,7 @@ impl CompanionManager {
     }
 
     pub fn destroy_all(&mut self) {
+        self.bubble.destroy();
         for slot in &mut self.slots {
             slot.destroy_window();
         }

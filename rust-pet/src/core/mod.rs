@@ -1,8 +1,10 @@
+pub mod affinity;
 pub mod approval_queue;
 pub mod assistant;
 pub mod i18n;
 pub mod persona;
 pub mod settings;
+pub mod social_director;
 pub mod spine_import;
 pub mod thumb_io;
 

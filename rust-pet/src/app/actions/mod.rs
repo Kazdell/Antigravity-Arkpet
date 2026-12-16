@@ -35,6 +35,7 @@ impl AppState {
         if vis {
             self.apply_topmost();
         }
+        self.step_companions(0.0);
         self.sync_timer_cadence();
         self.sync_studio_shared();
     }
@@ -119,7 +120,8 @@ impl AppState {
     }
 
     pub(crate) fn add_companion_pet(&mut self, opt_pid: Option<String>) {
-        if self.settings.companion_pets.len() >= 3 {
+        let max_c = self.settings.swarm_max_companions.clamp(1, 5) as usize;
+        if self.settings.companion_pets.len() >= max_c {
             return;
         }
         let chosen = opt_pid

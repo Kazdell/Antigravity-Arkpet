@@ -8,9 +8,10 @@ use crate::platform::gfx::{
 };
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    ACCENT_BOT, ACCENT_RGB, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_TOP, BG_BTN, BG_BTN_HOV,
-    BG_INSET, BG_RAIL, BORDER_INSET, ERR_BG, HAIRLINE, INK_PRIMARY, INK_SECONDARY, TOP_RIM,
-    TOP_RIM_CTA,
+    DpiScale, ACCENT_BOT, ACCENT_RGB, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG,
+    ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN, BG_BTN_HOV, BG_INSET, BG_RAIL, BORDER_INSET, DANGER_BAR,
+    ERR_BG, ERR_FG, FOCUS_RING, HAIRLINE, INK_PRIMARY, INK_SECONDARY, RAD_CARD, RAD_CTRL,
+    RAD_WINDOW, SEMANTIC_DANGER, TOP_RIM, TOP_RIM_CTA, WARN_BAR, WARN_FG,
 };
 
 pub const CARD_W_APPROVAL: i32 = 468;
@@ -44,6 +45,7 @@ pub struct ApprovalRenderCtx<'a> {
     pub hover_pt: (i32, i32),
     pub is_risky: bool,
     pub risk_lbl: &'a str,
+    pub scale: DpiScale,
 }
 
 pub fn present_card_surface(surface: &mut DibSurface, rgba: &[u8], w: i32, h: i32) {
@@ -68,11 +70,11 @@ pub fn present_card_surface(surface: &mut DibSurface, rgba: &[u8], w: i32, h: i3
 
 fn countdown_bar_color(rem_sec: i32) -> [u8; 4] {
     if rem_sec <= 6 {
-        [239, 68, 68, 255]
+        DANGER_BAR
     } else if rem_sec <= 15 {
-        [245, 158, 11, 255]
+        WARN_BAR
     } else {
-        [59, 130, 246, 255]
+        ACCENT_TOP
     }
 }
 
@@ -90,49 +92,90 @@ fn is_mcp_readonly(req: &Value) -> bool {
     is_mcp && matches!(tool, "ws_list_dir" | "ws_read_file" | "ws_search_text")
 }
 
-fn paint_header_buttons(pm: &mut PixmapMut<'_>, w: i32, rects: &mut CardRects, hover_pt: (i32, i32)) {
-    fill_rr(pm, ((w - 122) as f32, 14.0, 42.0, 22.0), 6.0, BG_INSET);
-    rects.copy = RectI::new(w - 72, 13, 24, 24);
-    rects.close = RectI::new(w - 42, 13, 24, 24);
+fn paint_header_buttons(
+    pm: &mut PixmapMut<'_>,
+    w: i32,
+    rects: &mut CardRects,
+    hover_pt: (i32, i32),
+    scale: DpiScale,
+) {
+    let (btn, gap, y, pad) = (scale.dp(28), scale.dp(4), scale.dp(12), scale.dp(18));
+    let rad = scale.dpf(RAD_CTRL);
+    let ico_sz = scale.dpf(13.0);
+    rects.close = RectI::new(w - pad - btn, y, btn, btn);
+    rects.copy = RectI::new(rects.close.x - gap - btn, y, btn, btn);
+    fill_rr(
+        pm,
+        (
+            (rects.copy.x - scale.dp(50)) as f32,
+            (y + scale.dp(2)) as f32,
+            scale.dpf(44.0),
+            scale.dpf(24.0),
+        ),
+        rad,
+        BG_INSET,
+    );
     for (r, ico, is_cls) in [(rects.copy, IconKind::Copy, false), (rects.close, IconKind::Close, true)] {
         let hov = r.contains(hover_pt.0, hover_pt.1);
         if hov {
             let bg = if is_cls { ERR_BG } else { BG_BTN_HOV };
-            fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), 6.0, bg);
+            fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, bg);
         }
-        draw_icon(pm, ico, r.x as f32 + 12.0, r.y as f32 + 12.0, 13.0, if hov { INK_PRIMARY } else { INK_SECONDARY });
+        draw_icon(
+            pm,
+            ico,
+            r.x as f32 + r.w as f32 * 0.5,
+            r.y as f32 + r.h as f32 * 0.5,
+            ico_sz,
+            if hov { INK_PRIMARY } else { INK_SECONDARY },
+        );
     }
 }
 
 fn paint_action_buttons(pm: &mut PixmapMut<'_>, w: i32, rects: &mut CardRects, ctx: &ApprovalRenderCtx<'_>) {
+    let s = ctx.scale;
     let show_folder = is_mcp_readonly(ctx.req);
-    rects.ask = RectI::new(18, 178, 112, 32);
-    rects.folder = if show_folder { RectI::new(138, 178, 96, 32) } else { RectI::default() };
-    rects.deny = RectI::new(w - 216, 178, 94, 32);
-    rects.allow = RectI::new(w - 114, 178, 96, 32);
+    let (pad, gap, btn_y, btn_h) = (s.dp(18), s.dp(8), s.dp(178), s.dp(32));
+    let rad = s.dpf(RAD_CTRL);
+    rects.ask = RectI::new(pad, btn_y, s.dp(112), btn_h);
+    rects.folder = if show_folder {
+        RectI::new(rects.ask.x + rects.ask.w + gap, btn_y, s.dp(96), btn_h)
+    } else {
+        RectI::default()
+    };
+    let allow_w = s.dp(96);
+    let deny_w = s.dp(94);
+    rects.allow = RectI::new(w - pad - allow_w, btn_y, allow_w, btn_h);
+    rects.deny = RectI::new(rects.allow.x - gap - deny_w, btn_y, deny_w, btn_h);
 
     let ask_hov = rects.ask.contains(ctx.hover_pt.0, ctx.hover_pt.1);
-    fill_rr(pm, (rects.ask.x as f32, rects.ask.y as f32, rects.ask.w as f32, rects.ask.h as f32), 7.0, if ask_hov { BG_BTN_HOV } else { BG_BTN });
+    fill_rr(pm, (rects.ask.x as f32, rects.ask.y as f32, rects.ask.w as f32, rects.ask.h as f32), rad, if ask_hov { BG_BTN_HOV } else { BG_BTN });
 
     if show_folder {
         let fld_hov = rects.folder.contains(ctx.hover_pt.0, ctx.hover_pt.1);
         fill_rr_border(
             pm,
             (rects.folder.x as f32, rects.folder.y as f32, rects.folder.w as f32, rects.folder.h as f32),
-            7.0,
-            if fld_hov { [30, 58, 95, 255] } else { [22, 42, 70, 240] },
-            [96, 165, 250, 110],
+            rad,
+            if fld_hov { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG },
+            ACCENT_RING,
         );
     }
 
     let deny_hov = rects.deny.contains(ctx.hover_pt.0, ctx.hover_pt.1);
-    fill_rr_border(pm, (rects.deny.x as f32, rects.deny.y as f32, rects.deny.w as f32, rects.deny.h as f32), 7.0, if deny_hov { [153, 27, 27, 240] } else { [108, 28, 34, 210] }, [248, 113, 113, 95]);
+    fill_rr_border(
+        pm,
+        (rects.deny.x as f32, rects.deny.y as f32, rects.deny.w as f32, rects.deny.h as f32),
+        rad,
+        if deny_hov { ERR_BG } else { BG_BTN },
+        SEMANTIC_DANGER,
+    );
 
     let alw_hov = rects.allow.contains(ctx.hover_pt.0, ctx.hover_pt.1);
     let alw_rect = (rects.allow.x as f32, rects.allow.y as f32, rects.allow.w as f32, rects.allow.h as f32);
-    let (top, bot) = if alw_hov { ([89, 154, 252, 255], [46, 111, 242, 255]) } else { (ACCENT_TOP, ACCENT_BOT) };
-    fill_rr_vgrad(pm, alw_rect, 8.0, top, bot);
-    stroke_top_rim(pm, alw_rect, 8.0, TOP_RIM_CTA);
+    let (top, bot) = if alw_hov { (FOCUS_RING, ACCENT_TOP) } else { (ACCENT_TOP, ACCENT_BOT) };
+    fill_rr_vgrad(pm, alw_rect, rad, top, bot);
+    stroke_top_rim(pm, alw_rect, rad, TOP_RIM_CTA);
 }
 
 fn paint_approval_card_shapes(
@@ -147,21 +190,31 @@ fn paint_approval_card_shapes(
     let Some(mut pm) = PixmapMut::from_bytes(rgba, w as u32, h as u32) else {
         return false;
     };
-    let card_r = (6.0, 4.0, (w - 12) as f32, (h - 10) as f32);
-    fill_rr_shadow(&mut pm, card_r, 12.0, 115);
-    let border_col = if ctx.is_risky { [239, 68, 68, 120] } else { BORDER_INSET };
-    fill_rr_border(&mut pm, card_r, 12.0, BG_RAIL, border_col);
-    stroke_top_rim(&mut pm, card_r, 12.0, TOP_RIM);
-    let glow_rgb = if ctx.is_risky { [239, 68, 68] } else { ACCENT_RGB };
-    fill_ambient_glow(&mut pm, ((w as f32) * 0.25, 24.0), 150.0, card_r, 12.0, glow_rgb, 20);
+    let s = ctx.scale;
+    let win_rad = s.dpf(RAD_WINDOW);
+    let card_rad = s.dpf(RAD_CARD);
+    let ctrl_rad = s.dpf(RAD_CTRL);
+    let card_r = (s.dpf(6.0), s.dpf(4.0), (w - s.dp(12)) as f32, (h - s.dp(10)) as f32);
+    fill_rr_shadow(&mut pm, card_r, win_rad, 115);
+    let border_col = if ctx.is_risky { DANGER_BAR } else { BORDER_INSET };
+    fill_rr_border(&mut pm, card_r, win_rad, BG_RAIL, border_col);
+    stroke_top_rim(&mut pm, card_r, win_rad, TOP_RIM);
+    let glow_rgb = if ctx.is_risky {
+        [DANGER_BAR[0], DANGER_BAR[1], DANGER_BAR[2]]
+    } else {
+        ACCENT_RGB
+    };
+    fill_ambient_glow(&mut pm, ((w as f32) * 0.25, s.dpf(24.0)), s.dpf(150.0), card_r, win_rad, glow_rgb, 20);
 
-    paint_header_buttons(&mut pm, w, rects, ctx.hover_pt);
+    paint_header_buttons(&mut pm, w, rects, ctx.hover_pt, s);
 
-    let pill_col = if ctx.is_risky { [127, 29, 29, 120] } else { ACCENT_SOFT_BG };
-    fill_rr(&mut pm, (18.0, 42.0, 76.0, 20.0), 5.0, pill_col);
-    fill_rr_border(&mut pm, (18.0, 68.0, (w - 36) as f32, 90.0), 8.0, BG_INSET, HAIRLINE);
-    fill_rr(&mut pm, (18.0, 166.0, (w - 36) as f32, 4.0), 2.0, [255, 255, 255, 16]);
-    fill_rr(&mut pm, (18.0, 166.0, ((w - 36) as f32 * frac).max(4.0), 4.0), 2.0, countdown_bar_color(rem_sec));
+    let pill_col = if ctx.is_risky { ERR_BG } else { ACCENT_SOFT_BG };
+    let pad = s.dpf(18.0);
+    let inner_w = (w - s.dp(36)) as f32;
+    fill_rr(&mut pm, (pad, s.dpf(44.0), s.dpf(76.0), s.dpf(20.0)), ctrl_rad, pill_col);
+    fill_rr_border(&mut pm, (pad, s.dpf(68.0), inner_w, s.dpf(90.0)), card_rad, BG_INSET, HAIRLINE);
+    fill_rr(&mut pm, (pad, s.dpf(166.0), inner_w, s.dpf(4.0)), s.dpf(2.0), HAIRLINE);
+    fill_rr(&mut pm, (pad, s.dpf(166.0), (inner_w * frac).max(s.dpf(4.0)), s.dpf(4.0)), s.dpf(2.0), countdown_bar_color(rem_sec));
 
     paint_action_buttons(&mut pm, w, rects, ctx);
     true
@@ -180,23 +233,24 @@ fn draw_approval_card_texts(
     tool: &str,
     detail: &str,
 ) {
+    let s = ctx.scale;
     let cs = (w as usize, h as usize);
     let title = approval_card_title(ctx.lang, ctx.is_risky);
-    mask.draw_text(rgba, cs, fonts.title, title, (18, 15), [243, 246, 252, 255]);
+    mask.draw_text(rgba, cs, fonts.title, title, (s.dp(18), s.dp(15)), INK_PRIMARY);
     if ctx.q_total > 1 {
-        mask.draw_text(rgba, cs, fonts.meta, &format!("1/{}", ctx.q_total), (w - 156, 16), [147, 197, 253, 255]);
+        mask.draw_text(rgba, cs, fonts.mono, &format!("1/{}", ctx.q_total), (rects.copy.x - s.dp(88), s.dp(16)), ACCENT_SOFT_FG);
     }
-    mask.draw_text(rgba, cs, fonts.btn, &format!("{rem_sec}s"), (w - 112, 18), [226, 232, 240, 255]);
+    mask.draw_text(rgba, cs, fonts.mono, &format!("{rem_sec}s"), (rects.copy.x - s.dp(42), s.dp(18)), INK_PRIMARY);
 
-    let pill_txt_col = if ctx.is_risky { [252, 165, 165, 255] } else { ACCENT_SOFT_FG };
-    mask.draw_text(rgba, cs, fonts.meta, &ctx.risk_lbl.to_ascii_uppercase(), (26, 45), pill_txt_col);
+    let pill_txt_col = if ctx.is_risky { SEMANTIC_DANGER } else { ACCENT_SOFT_FG };
+    mask.draw_text(rgba, cs, fonts.meta, &ctx.risk_lbl.to_ascii_uppercase(), (s.dp(26), s.dp(47)), pill_txt_col);
     let summary = ctx.req.get("summary").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).unwrap_or(tool);
-    let meta_txt = mask.truncate(fonts.meta, summary, w - 116);
-    mask.draw_text(rgba, cs, fonts.meta, &meta_txt, (102, 45), [154, 165, 184, 255]);
+    let meta_txt = mask.truncate(fonts.meta, summary, w - s.dp(116));
+    mask.draw_text(rgba, cs, fonts.meta, &meta_txt, (s.dp(102), s.dp(47)), INK_SECONDARY);
 
     for (i, line) in detail.lines().take(4).enumerate() {
-        let clipped = mask.truncate(fonts.mono, line, w - 52);
-        mask.draw_text(rgba, cs, fonts.mono, &clipped, (26, 75 + (i as i32) * 19), [232, 237, 245, 255]);
+        let clipped = mask.truncate(fonts.mono, line, w - s.dp(52));
+        mask.draw_text(rgba, cs, fonts.mono, &clipped, (s.dp(26), s.dp(75) + (i as i32) * s.dp(19)), INK_PRIMARY);
     }
 
     let is_mcp = ctx.req.get("source").and_then(|x| x.as_str()) == Some("mcp");
@@ -208,12 +262,13 @@ fn draw_approval_card_texts(
     let lbl_deny = crate::core::i18n::tr(ctx.lang, "Từ chối (N)", "Deny (N)", "拒绝 (N)");
     let lbl_allow = crate::core::i18n::tr(ctx.lang, "Cho phép (Y)", "Allow (Y)", "允许 (Y)");
     let lbl_folder = crate::core::i18n::tr(ctx.lang, "Thư mục (F)", "Folder (F)", "文件夹 (F)");
-    mask.draw_text(rgba, cs, fonts.btn, lbl_ask, (rects.ask.x + 10, rects.ask.y + 8), [203, 213, 225, 255]);
+    let btn_ty = s.dp(8);
+    mask.draw_text(rgba, cs, fonts.btn, lbl_ask, (rects.ask.x + s.dp(10), rects.ask.y + btn_ty), INK_PRIMARY);
     if is_mcp_readonly(ctx.req) {
-        mask.draw_text(rgba, cs, fonts.btn, lbl_folder, (rects.folder.x + 12, rects.folder.y + 8), [191, 219, 254, 255]);
+        mask.draw_text(rgba, cs, fonts.btn, lbl_folder, (rects.folder.x + s.dp(12), rects.folder.y + btn_ty), ACCENT_SOFT_FG);
     }
-    mask.draw_text(rgba, cs, fonts.btn, lbl_deny, (rects.deny.x + 12, rects.deny.y + 8), [254, 226, 226, 255]);
-    mask.draw_text(rgba, cs, fonts.btn, lbl_allow, (rects.allow.x + 10, rects.allow.y + 8), [255, 255, 255, 255]);
+    mask.draw_text(rgba, cs, fonts.btn, lbl_deny, (rects.deny.x + s.dp(12), rects.deny.y + btn_ty), ERR_FG);
+    mask.draw_text(rgba, cs, fonts.btn, lbl_allow, (rects.allow.x + s.dp(10), rects.allow.y + btn_ty), INK_PRIMARY);
 }
 
 pub fn draw_approval_card(
@@ -223,8 +278,8 @@ pub fn draw_approval_card(
     rects: &mut CardRects,
     ctx: &ApprovalRenderCtx<'_>,
 ) -> (i32, i32) {
-    let w = CARD_W_APPROVAL;
-    let h = 228;
+    let w = ctx.scale.dp(CARD_W_APPROVAL);
+    let h = ctx.scale.dp(228);
     rgba.resize((w * h * 4) as usize, 0);
     rgba.fill(0);
 
@@ -270,9 +325,10 @@ pub fn draw_waiting_card(
     rects: &mut CardRects,
     pending: &Value,
     lang: &str,
+    scale: DpiScale,
 ) -> (i32, i32) {
-    let w = CARD_W_WAITING;
-    let h = 192;
+    let w = scale.dp(CARD_W_WAITING);
+    let h = scale.dp(192);
     rects.folder = RectI::default();
     rgba.resize((w * h * 4) as usize, 0);
     rgba.fill(0);
@@ -281,22 +337,46 @@ pub fn draw_waiting_card(
     let detail = pending.get("detail").and_then(|x| x.as_str()).unwrap_or("");
 
     if let Some(mut pm) = PixmapMut::from_bytes(rgba, w as u32, h as u32) {
-        let card_r = (6.0, 4.0, (w - 12) as f32, (h - 10) as f32);
-        fill_rr_shadow(&mut pm, card_r, 12.0, 110);
-        fill_rr_border(&mut pm, card_r, 12.0, [18, 21, 30, 250], [245, 158, 11, 115]);
-        stroke_top_rim(&mut pm, card_r, 12.0, [255, 255, 255, 24]);
-        fill_ambient_glow(&mut pm, ((w as f32) * 0.25, 24.0), 140.0, card_r, 12.0, [245, 158, 11], 18);
+        let win_rad = scale.dpf(RAD_WINDOW);
+        let card_rad = scale.dpf(RAD_CARD);
+        let ctrl_rad = scale.dpf(RAD_CTRL);
+        let card_r = (scale.dpf(6.0), scale.dpf(4.0), (w - scale.dp(12)) as f32, (h - scale.dp(10)) as f32);
+        fill_rr_shadow(&mut pm, card_r, win_rad, 110);
+        fill_rr_border(&mut pm, card_r, win_rad, BG_RAIL, WARN_BAR);
+        stroke_top_rim(&mut pm, card_r, win_rad, TOP_RIM);
+        fill_ambient_glow(
+            &mut pm,
+            ((w as f32) * 0.25, scale.dpf(24.0)),
+            scale.dpf(140.0),
+            card_r,
+            win_rad,
+            [WARN_BAR[0], WARN_BAR[1], WARN_BAR[2]],
+            18,
+        );
 
-        rects.close = RectI::new(w - 42, 13, 24, 24);
-        draw_icon(&mut pm, IconKind::Close, rects.close.x as f32 + 12.0, rects.close.y as f32 + 12.0, 13.0, INK_SECONDARY);
-        fill_rr_border(&mut pm, (18.0, 60.0, (w - 36) as f32, 74.0), 8.0, BG_INSET, HAIRLINE);
+        let cls_sz = scale.dp(28);
+        rects.close = RectI::new(w - scale.dp(18) - cls_sz, scale.dp(12), cls_sz, cls_sz);
+        draw_icon(
+            &mut pm,
+            IconKind::Close,
+            rects.close.x as f32 + rects.close.w as f32 * 0.5,
+            rects.close.y as f32 + rects.close.h as f32 * 0.5,
+            scale.dpf(13.0),
+            INK_SECONDARY,
+        );
+        fill_rr_border(&mut pm, (scale.dpf(18.0), scale.dpf(60.0), (w - scale.dp(36)) as f32, scale.dpf(74.0)), card_rad, BG_INSET, HAIRLINE);
 
-        rects.dismiss = RectI::new(w - 220, 144, 92, 32);
-        rects.focus = RectI::new(w - 120, 144, 102, 32);
-        fill_rr(&mut pm, (rects.dismiss.x as f32, rects.dismiss.y as f32, rects.dismiss.w as f32, rects.dismiss.h as f32), 7.0, BG_BTN);
+        let btn_y = scale.dp(144);
+        let btn_h = scale.dp(32);
+        let foc_w = scale.dp(102);
+        let dis_w = scale.dp(92);
+        let gap = scale.dp(8);
+        rects.focus = RectI::new(w - scale.dp(18) - foc_w, btn_y, foc_w, btn_h);
+        rects.dismiss = RectI::new(rects.focus.x - gap - dis_w, btn_y, dis_w, btn_h);
+        fill_rr(&mut pm, (rects.dismiss.x as f32, rects.dismiss.y as f32, rects.dismiss.w as f32, rects.dismiss.h as f32), ctrl_rad, BG_BTN);
         let foc_rect = (rects.focus.x as f32, rects.focus.y as f32, rects.focus.w as f32, rects.focus.h as f32);
-        fill_rr_vgrad(&mut pm, foc_rect, 8.0, ACCENT_TOP, ACCENT_BOT);
-        stroke_top_rim(&mut pm, foc_rect, 8.0, TOP_RIM_CTA);
+        fill_rr_vgrad(&mut pm, foc_rect, ctrl_rad, ACCENT_TOP, ACCENT_BOT);
+        stroke_top_rim(&mut pm, foc_rect, ctrl_rad, TOP_RIM_CTA);
     } else {
         return (w, h);
     }
@@ -308,19 +388,20 @@ pub fn draw_waiting_card(
         "Antigravity is waiting",
         "Antigravity 正在等待确认",
     );
-    mask.draw_text(rgba, cs, fonts.title, title, (18, 15), [252, 211, 77, 255]);
+    mask.draw_text(rgba, cs, fonts.title, title, (scale.dp(18), scale.dp(15)), WARN_FG);
     let cat_lbl = crate::core::i18n::tr(lang, "Loại", "Category", "类型");
-    mask.draw_text(rgba, cs, fonts.meta, &format!("{cat_lbl}: {cat}"), (18, 38), [154, 165, 184, 255]);
+    mask.draw_text(rgba, cs, fonts.meta, &format!("{cat_lbl}: {cat}"), (scale.dp(18), scale.dp(38)), INK_SECONDARY);
 
     for (i, line) in detail.lines().take(3).enumerate() {
-        let clipped = mask.truncate(fonts.mono, line, w - 52);
-        mask.draw_text(rgba, cs, fonts.mono, &clipped, (26, 68 + (i as i32) * 19), [232, 237, 245, 255]);
+        let clipped = mask.truncate(fonts.mono, line, w - scale.dp(52));
+        mask.draw_text(rgba, cs, fonts.mono, &clipped, (scale.dp(26), scale.dp(68) + (i as i32) * scale.dp(19)), INK_PRIMARY);
     }
 
     let lbl_dis = crate::core::i18n::tr(lang, "Bỏ qua", "Dismiss", "忽略");
     let lbl_foc = crate::core::i18n::tr(lang, "Mở App", "Focus App", "聚焦应用");
-    mask.draw_text(rgba, cs, fonts.btn, lbl_dis, (rects.dismiss.x + 20, rects.dismiss.y + 8), [203, 213, 225, 255]);
-    mask.draw_text(rgba, cs, fonts.btn, lbl_foc, (rects.focus.x + 22, rects.focus.y + 8), [255, 255, 255, 255]);
+    let btn_ty = scale.dp(8);
+    mask.draw_text(rgba, cs, fonts.btn, lbl_dis, (rects.dismiss.x + scale.dp(20), rects.dismiss.y + btn_ty), INK_PRIMARY);
+    mask.draw_text(rgba, cs, fonts.btn, lbl_foc, (rects.focus.x + scale.dp(22), rects.focus.y + btn_ty), INK_PRIMARY);
 
     (w, h)
 }

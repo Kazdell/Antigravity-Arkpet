@@ -21,6 +21,8 @@ const MAX_SEARCH_DURATION: Duration = Duration::from_secs(8);
 const MAX_READ_LINES: usize = 400;
 const MAX_READ_CHARS: usize = 24_000;
 const MAX_WS_SEARCH_INFLIGHT: usize = 4;
+const MAX_READ_BATCH_OPS: usize = 12;
+const MAX_READ_BATCH_CHARS: usize = 36_000;
 
 pub(super) fn tool_ws_project_info(state: &McpState) -> Value {
     match state.store.active_workspace() {
@@ -383,4 +385,90 @@ pub(super) fn tool_ws_search_text(state: &McpState, args: &Map<String, Value>) -
     }
 
     (body, root.to_string_lossy().to_string(), auth_verdict)
+}
+
+pub(super) fn tool_ws_read_batch(state: &McpState, args: &Map<String, Value>) -> (Value, String, &'static str) {
+    let Some(ops) = args.get("ops").and_then(|v| v.as_array()) else {
+        return (json!({ "ok": false, "error": "ops array is required" }), String::new(), "error");
+    };
+    if ops.is_empty() || ops.len() > MAX_READ_BATCH_OPS {
+        return (
+            json!({ "ok": false, "error": format!("ops must contain 1..={} items", MAX_READ_BATCH_OPS) }),
+            String::new(),
+            "error",
+        );
+    }
+
+    let mut results = Vec::with_capacity(ops.len());
+    let mut used_chars = 0usize;
+    let mut budget_hit = false;
+    let mut succeeded = 0usize;
+    let mut any_denied = false;
+
+    for (idx, item) in ops.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            results.push(json!({ "index": idx, "ok": false, "error": "Each op must be an object" }));
+            continue;
+        };
+        let op = obj.get("op").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if budget_hit {
+            results.push(json!({
+                "index": idx,
+                "op": op,
+                "ok": false,
+                "error": "Batch output budget reached (36k chars); split remaining reads into another call."
+            }));
+            continue;
+        }
+        let (res, _tgt, verdict) = match op {
+            "project_info" => {
+                let r = tool_ws_project_info(state);
+                let v = if r.get("ok") == Some(&Value::Bool(true)) { "auto" } else { "error" };
+                (r, String::new(), v)
+            }
+            "list_dir" => tool_ws_list_dir(state, obj),
+            "read_file" => tool_ws_read_file(state, obj),
+            "search_text" => tool_ws_search_text(state, obj),
+            _ => (
+                json!({ "ok": false, "error": format!("Unsupported read batch op '{}'; use project_info, list_dir, read_file, or search_text", op) }),
+                String::new(),
+                "error",
+            ),
+        };
+        if verdict == "denied" {
+            any_denied = true;
+        }
+        if res.get("ok") == Some(&Value::Bool(true)) {
+            succeeded += 1;
+        }
+        let item_len = res.to_string().len();
+        used_chars += item_len;
+        if used_chars >= MAX_READ_BATCH_CHARS {
+            budget_hit = true;
+        }
+        let mut entry = res.as_object().cloned().unwrap_or_default();
+        entry.insert("index".into(), json!(idx));
+        entry.insert("op".into(), json!(op));
+        results.push(Value::Object(entry));
+    }
+
+    let final_verdict = if any_denied {
+        "denied"
+    } else if succeeded > 0 {
+        "auto"
+    } else {
+        "error"
+    };
+    let target_label = format!("{} ops ({} ok)", ops.len(), succeeded);
+    (
+        json!({
+            "ok": succeeded > 0,
+            "total": results.len(),
+            "succeeded": succeeded,
+            "truncated": budget_hit,
+            "results": results,
+        }),
+        target_label,
+        final_verdict,
+    )
 }

@@ -23,9 +23,11 @@ use crate::core::approval_queue::{
     write_ready_marker, HookToolCache,
 };
 use crate::platform::gfx::{
-    make_font, present_layered_surface, wide_null, DibSurface, GdiTextMask,
+    make_role_font, present_layered_surface, wide_null, window_dpi_scale, DibSurface, FontRole,
+    GdiTextMask,
 };
 use crate::platform::sys::{play_subtle_chime, wake_or_focus_antigravity};
+use crate::ui::theme::DpiScale;
 use render::{
     draw_approval_card, draw_waiting_card, present_card_surface, ApprovalRenderCtx, CardFonts,
     CardRects, CARD_W_APPROVAL, MAX_CARD_H,
@@ -39,6 +41,7 @@ pub struct ApprovalCardWindow {
     approvals_dir: PathBuf,
     ready_file: PathBuf,
     hwnd: HWND,
+    dpi_scale: DpiScale,
     fonts: CardFonts,
     surface: DibSurface,
     scratch: GdiTextMask,
@@ -72,11 +75,12 @@ impl ApprovalCardWindow {
             approvals_dir,
             ready_file,
             hwnd: std::ptr::null_mut(),
+            dpi_scale: DpiScale::DEFAULT,
             fonts: CardFonts {
-                title: make_font(13, true),
-                meta: make_font(11, false),
-                mono: make_font(12, false),
-                btn: make_font(12, true),
+                title: make_role_font(FontRole::Display, 14, true),
+                meta: make_role_font(FontRole::Text, 12, false),
+                mono: make_role_font(FontRole::Mono, 12, false),
+                btn: make_role_font(FontRole::Text, 12, true),
             },
             surface: DibSurface::new(CARD_W_APPROVAL, MAX_CARD_H),
             scratch: GdiTextMask::new(400, 32),
@@ -132,6 +136,35 @@ impl ApprovalCardWindow {
                 std::ptr::null_mut(),
                 self.hinstance,
                 self_ptr,
+            );
+            self.sync_dpi_scale();
+        }
+    }
+
+    fn rebuild_fonts(&mut self) {
+        unsafe {
+            for f in [self.fonts.title, self.fonts.meta, self.fonts.mono, self.fonts.btn] {
+                if !f.is_null() {
+                    DeleteObject(f as _);
+                }
+            }
+        }
+        self.fonts = CardFonts {
+            title: make_role_font(FontRole::Display, self.dpi_scale.dp(14), true),
+            meta: make_role_font(FontRole::Text, self.dpi_scale.dp(12), false),
+            mono: make_role_font(FontRole::Mono, self.dpi_scale.dp(12), false),
+            btn: make_role_font(FontRole::Text, self.dpi_scale.dp(12), true),
+        };
+    }
+
+    fn sync_dpi_scale(&mut self) {
+        let new_scale = window_dpi_scale(self.hwnd);
+        if new_scale != self.dpi_scale {
+            self.dpi_scale = new_scale;
+            self.rebuild_fonts();
+            self.scratch = GdiTextMask::new(
+                new_scale.dp(CARD_W_APPROVAL).max(400),
+                new_scale.dp(40).max(32),
             );
         }
     }
@@ -427,8 +460,9 @@ impl ApprovalCardWindow {
                 work = mi.rcWork;
             }
         }
-        let margin = 10;
-        let mut x = if ax - w - 6 < work.left + margin { ax + aw + 6 } else { ax - w - 6 };
+        let margin = self.dpi_scale.dp(10);
+        let gap = self.dpi_scale.dp(6);
+        let mut x = if ax - w - gap < work.left + margin { ax + aw + gap } else { ax - w - gap };
         x = x.clamp(work.left + margin, (work.right - w - margin).max(work.left + margin));
         let mut y = ay + ah / 2 - h / 2;
         y = y.clamp(work.top + margin, (work.bottom - h - margin).max(work.top + margin));
@@ -441,6 +475,8 @@ impl ApprovalCardWindow {
     }
 
     fn render_approval(&mut self, req: &Value, q_total: usize, t_ms: f64, lang: &str, anchor: (i32, i32, i32, i32)) {
+        self.ensure_window();
+        self.sync_dpi_scale();
         let kind = req.get("kind").and_then(|x| x.as_str()).unwrap_or("command");
         let tool = req.get("tool").and_then(|x| x.as_str()).unwrap_or("");
         let target = req.get("target").and_then(|x| x.as_str()).unwrap_or("");
@@ -460,13 +496,16 @@ impl ApprovalCardWindow {
             hover_pt: self.hover_pt,
             is_risky,
             risk_lbl,
+            scale: self.dpi_scale,
         };
         let (w, h) = draw_approval_card(&mut self.rgba, &mut self.scratch, &self.fonts, &mut self.rects, &ctx);
         self.commit_layered_window(w, h, anchor);
     }
 
     fn render_waiting(&mut self, pending: &Value, lang: &str, anchor: (i32, i32, i32, i32)) {
-        let (w, h) = draw_waiting_card(&mut self.rgba, &mut self.scratch, &self.fonts, &mut self.rects, pending, lang);
+        self.ensure_window();
+        self.sync_dpi_scale();
+        let (w, h) = draw_waiting_card(&mut self.rgba, &mut self.scratch, &self.fonts, &mut self.rects, pending, lang, self.dpi_scale);
         self.commit_layered_window(w, h, anchor);
     }
 }
