@@ -5236,7 +5236,7 @@
       },
       "clickCombo": {
         "vi": [
-          "Gaoo! Chọc tận {combo} lần rồi đấy {user}! Bộ tưởng tiểu thư đây rảnh lắm để đứng yên cho bạn trêu hả?!",
+          "Gaoo! Chọc tận {combo} lần rồi đấy {user}! Bộ tưởng tiểu thư đây rảnh lắm để đứng yên cho {user} trêu hả?!",
           "{combo} lần liên tiếp luôn?! Nếu không phải nể mặt {user} thì {self} đã cho ăn một gậy cảnh cáo rồi đấy!"
         ],
         "en": [
@@ -5266,7 +5266,7 @@
       },
       "done": {
         "vi": [
-          "Mọi thứ ổn thỏa cả rồi nhé, {user}. Bạn cứ chợp mắt một lát đi, {self} vẫn đang mở mắt canh chừng đây mà~",
+          "Mọi thứ ổn thỏa cả rồi nhé, {user}. Cứ chợp mắt một lát đi, {self} vẫn đang mở mắt canh chừng đây mà~",
           "Xong việc an toàn là tốt nhất rồi. Nghỉ ngơi chút đi {user}, đường còn dài lắm."
         ],
         "en": [

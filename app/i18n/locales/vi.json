@@ -107,87 +107,87 @@
     "proud": "Tự hào"
   },
   "bubble": {
-    "greetSelect": "Xin chào! Mình là {name} ✦",
+    "greetSelect": "Xin chào! Mình là {name}",
     "favSaved": "Đã lưu {name} vào Bộ sưu tập",
     "favRemoved": "Đã bỏ {name} khỏi Bộ sưu tập",
     "thinking": [
       "Đang suy nghĩ hướng giải quyết gọn nhất...",
-      "Phân tích kỹ bài toán nhé ✦",
+      "Phân tích kỹ bài toán nhé",
       "Chờ chút, đang ghép các mảnh ghép lại...",
-      "Đang cân nhắc phương án ít rủi ro nhất nè ✦",
+      "Đang cân nhắc phương án ít rủi ro nhất nè",
       "Khoan đã, để mình nhìn toàn cảnh kiến trúc trước...",
-      "Đang vắt óc tìm cách tối ưu nhất cho bạn!",
-      "Hừm... chỗ này có cách làm đẹp hơn nhiều ✦",
+      "Đang vắt óc tìm cách tối ưu nhất cho {user}!",
+      "Hừm... chỗ này có cách làm đẹp hơn nhiều",
       "Đang phác thảo từng bước rõ ràng nhé~"
     ],
     "reading": [
       "Đang đọc source code để nắm ngữ cảnh...",
-      "Đang soi kỹ từng đoạn logic ✦",
+      "Đang soi kỹ từng đoạn logic",
       "Lướt nhanh mã nguồn để không bỏ sót gì nhé!",
-      "Đọc kỹ trước khi sửa để khỏi phát sinh bug ✦",
+      "Đọc kỹ trước khi sửa để khỏi phát sinh bug",
       "Đang lần theo luồng dữ liệu xem chạy ra sao...",
       "Hiểu rõ gốc rễ rồi mới ra tay nha~"
     ],
     "readingTarget": [
       "Đang đọc {target}...",
-      "Xem kỹ {target} xíu nhé ✦",
+      "Xem kỹ {target} xíu nhé",
       "Đang soi logic trong {target}...",
-      "Kiểm tra cấu trúc {target} trước khi đụng vào ✦"
+      "Kiểm tra cấu trúc {target} trước khi đụng vào"
     ],
     "searching": [
       "Đang lục tìm thông tin liên quan...",
-      "Truy vết trong codebase ngay đây ✦",
+      "Truy vết trong codebase ngay đây",
       "Đang tìm manh mối chính xác nhất!",
       "Quét nhanh xem chỗ nào gọi tới hàm này...",
-      "Đang lần dấu vết trong dự án nè ✦",
+      "Đang lần dấu vết trong dự án nè",
       "Chờ tẹo, sắp tóm được đúng chỗ rồi!"
     ],
     "editing": [
       "Đang viết code cẩn thận từng dòng!",
-      "Đang chỉnh sửa sạch đẹp ngay đây ✦",
+      "Đang chỉnh sửa sạch đẹp ngay đây",
       "Tay gõ phím không ngừng nghỉ!",
-      "Cắt gọt gọn gàng, không thừa một dòng nào ✦",
+      "Cắt gọt gọn gàng, không thừa một dòng nào",
       "Đang ráp phần xử lý mới vào đây...",
-      "Chỉnh nhẹ nhàng chuẩn xác từng dấu chấm phẩy ✦",
+      "Chỉnh nhẹ nhàng chuẩn xác từng dấu chấm phẩy",
       "Đang hoàn thiện bản vá mượt mà nhất!"
     ],
     "editingTarget": [
-      "Đang sửa {target} ✦",
+      "Đang sửa {target}",
       "Cập nhật {target} ngay đây!",
       "Đang gọt giũa lại {target}...",
-      "Chỉnh sửa gọn gàng trong {target} ✦"
+      "Chỉnh sửa gọn gàng trong {target}"
     ],
     "running": [
       "Đang chạy lệnh kiểm chứng...",
-      "Chờ terminal trả kết quả xíu nhé ✦",
+      "Chờ terminal trả kết quả xíu nhé",
       "Đang build & test nhẹ nhàng!",
-      "Chạy thực tế kiểm tra xem mượt chưa nè ✦",
+      "Chạy thực tế kiểm tra xem mượt chưa nè",
       "Hồi hộp chờ exit code 0...",
-      "Đang test kỹ trước khi bàn giao nhé ✦"
+      "Đang test kỹ trước khi bàn giao nhé"
     ],
     "runningTarget": [
       "Đang chạy {target}...",
-      "Thực thi {target} nhé ✦",
+      "Thực thi {target} nhé",
       "Kiểm chứng bằng {target} ngay đây..."
     ],
     "toolDone": [
       "Xong {tool} rồi, đi tiếp bước sau!",
-      "Đã có kết quả từ {tool}, đang tổng hợp ✦",
+      "Đã có kết quả từ {tool}, đang tổng hợp",
       "Ngon lành bước {tool}, tiến lên thôi!",
-      "Thu xong dữ liệu từ {tool} rồi nè ✦"
+      "Thu xong dữ liệu từ {tool} rồi nè"
     ],
     "done": [
-      "Xong rồi! Tuyệt vời! ✦",
-      "Hoàn thành nhiệm vụ! Mời bạn kiểm tra ✦",
+      "Xong rồi! Tuyệt vời!",
+      "Hoàn thành nhiệm vụ! Mời {user} kiểm tra",
       "Mượt mà luôn, sẵn sàng việc tiếp theo!",
-      "Đã chốt đơn gọn gàng, vào nghiệm thu nhé ✦",
-      "Mọi thứ đã khớp răm rắp! ✦",
-      "Mission complete! Bạn xem thử ưng chưa nha~"
+      "Đã chốt đơn gọn gàng, vào nghiệm thu nhé",
+      "Mọi thứ đã khớp răm rắp!",
+      "Mission complete! {user} xem thử ưng chưa nha~"
     ],
     "doneLong": [
-      "Hoàn thành lượt dài ({sec}s)! Quay lại xem nhé ✦",
-      "Xong xuôi sau {sec}s rồi nè! ✦",
-      "Chiến hết {sec}s — thành quả sẵn sàng rồi đó! ✦"
+      "Hoàn thành lượt dài ({sec}s)! Quay lại xem nhé",
+      "Xong xuôi sau {sec}s rồi nè!",
+      "Chiến hết {sec}s — thành quả sẵn sàng rồi đó!"
     ],
     "error": [
       "Ối, gặp trục trặc nhỏ — để kiểm tra lại!",
@@ -196,9 +196,9 @@
       "Phát hiện lỗi rồi — tìm nguyên nhân gốc ngay đây!"
     ],
     "ready": [
-      "Xin chào! Sẵn sàng đồng hành ✦",
+      "Xin chào! Sẵn sàng đồng hành",
       "Chào mừng quay lại code cùng nhau!",
-      "Năng lượng đầy bình, chiến dự án thôi nào ✦"
+      "Năng lượng đầy bình, chiến dự án thôi nào"
     ],
     "lowQuota": [
       "Quota sắp cạn (<25%)! Tiết kiệm chút nhé"
@@ -208,50 +208,50 @@
     ],
     "clickIdle": [
       "Hì hì, xoa đầu thích quá~ ♡",
-      "Nạp đầy năng lượng rồi, chiến tiếp nào! ✦",
+      "Nạp đầy năng lượng rồi, chiến tiếp nào!",
       "Có việc gì cứ gọi mình hoặc mở Chat nhanh nhé!",
-      "Ở đây trông Quota & Context giùm bạn nè~",
+      "Ở đây trông Quota & Context giùm {user} nè~",
       "Ê, nhớ duỗi vai uống ngụm nước đó nha~",
-      "Bấm chuột giữa là mở Chat nhanh liền luôn ✦",
+      "Bấm chuột giữa là mở Chat nhanh liền luôn",
       "Thử nhấc mình lên rồi thả lên nóc cửa sổ xem!",
-      "Mình luôn trực ở góc màn hình chờ lệnh bạn nè ♡",
+      "Mình luôn trực ở góc màn hình chờ lệnh {user} nè ♡",
       "Hôm nay tâm trạng tốt ghê, code chắc ít bug lắm!"
     ],
     "clickThinking": [
-      "Suỵt, đang vắt óc suy nghĩ chút nhé! ✦",
+      "Suỵt, đang vắt óc suy nghĩ chút nhé!",
       "Đang tính nước đi đẹp nhất, chờ tẹo nha~",
       "Cảm ơn đã cổ vũ, sắp chốt phương án rồi!",
-      "Đang xoay bánh răng trong đầu hết công suất luôn ✦",
+      "Đang xoay bánh răng trong đầu hết công suất luôn",
       "Gần thông suốt rồi, đừng làm mình quên ý nha~"
     ],
     "clickEditing": [
       "Đang tập trung sửa {target}, đừng chọc kẻo gõ nhầm nha~",
-      "Cổ vũ thế này chắc chắn code không bug! ✦",
+      "Cổ vũ thế này chắc chắn code không bug!",
       "Đang chăm chỉ chỉnh code, sắp xong rồi!",
-      "Tay đang gõ nhanh như gió, chờ xíu xiu nữa thôi ✦",
-      "Sửa xong {target} là mình qua chơi với bạn liền~"
+      "Tay đang gõ nhanh như gió, chờ xíu xiu nữa thôi",
+      "Sửa xong {target} là mình qua chơi với {user} liền~"
     ],
     "clickRunning": [
       "Đang đợi lệnh chạy xong nè, hồi hộp quá!",
-      "Chạy xong cái này là có kết quả ngay! ✦",
+      "Chạy xong cái này là có kết quả ngay!",
       "Cầu mong exit code 0 nào~",
-      "Mắt dán vào terminal chờ màu xanh lá ✦"
+      "Mắt dán vào terminal chờ màu xanh lá"
     ],
     "clickSearching": [
-      "Đang lật tung tài liệu tìm cho bạn nè!",
-      "Sắp tìm thấy chỗ cần sửa rồi ✦",
+      "Đang lật tung tài liệu tìm cho {user} nè!",
+      "Sắp tìm thấy chỗ cần sửa rồi",
       "Mắt đại bàng đang quét toàn bộ codebase~"
     ],
     "clickError": [
       "Không sao đâu, bình tĩnh debug là ra liền!",
       "Đừng lo, lỗi nhỏ thôi mình xử đẹp!",
-      "Bug trốn kỹ tới đâu cũng bị lôi ra thôi ✦"
+      "Bug trốn kỹ tới đâu cũng bị lôi ra thôi"
     ],
     "clickCombo": [
       "Khoan đã, chọc nhiều quá chóng mặt rồi đó~!",
-      "Áaa xoa đầu combo x{combo} luôn, thích quá đi mất! ✦",
+      "Áaa xoa đầu combo x{combo} luôn, thích quá đi mất!",
       "Thôi mà ngại quá đi, quay lại code nào~ ♡",
-      "Combo x{combo}! Nạp lố năng lượng rồi nè!! ✦",
+      "Combo x{combo}! Nạp lố năng lượng rồi nè!!",
       "Hì hì dừng tay không mình cười rớt khỏi cửa sổ đó~"
     ],
     "grabbed": [
@@ -270,22 +270,22 @@
     ],
     "landedHard": [
       "Ui da! Hạ cánh 9.5 điểm, hơi ê mông xíu~",
-      "Đáp đất an toàn! Ném nhẹ tay hơn xíu nha ✦",
+      "Đáp đất an toàn! Ném nhẹ tay hơn xíu nha",
       "Hú hồn, may mà giữ thăng bằng kịp!",
       "Bịch! Trình nhảy dù đỉnh cao luôn~"
     ],
     "ambientIdle": [
       "Đi dạo một vòng cho đỡ mỏi chân nào~",
-      "Không khí trên desktop hôm nay yên bình ghê ✦",
+      "Không khí trên desktop hôm nay yên bình ghê",
       "Nhớ nghỉ mắt 20 giây nếu nhìn màn hình lâu rồi nhé!",
       "Mọi chỉ số vẫn ổn áp, cứ thong thả làm việc thôi~",
-      "Hôm nay mình nên thử thêm skin mới không nhỉ? ✦",
+      "Hôm nay mình nên thử thêm skin mới không nhỉ?",
       "Nếu cần hỏi nhanh, bấm Alt+Space gọi mình nhé!",
-      "Trông chừng màn hình thay bạn nè, yên tâm đi~"
+      "Trông chừng màn hình thay {user} nè, yên tâm đi~"
     ],
     "livingCoffee": [
       "Làm ngụm cà phê lấy tỉnh táo nào ☕",
-      "Nghỉ tay xíu, bạn cũng uống nước nhé~",
+      "Nghỉ tay xíu, {user} cũng uống nước nhé~",
       "Một tách cà phê thơm lừng cho buổi code hiệu quả ☕"
     ],
     "livingMusic": [
@@ -371,8 +371,8 @@
     "attachFile": "Đính kèm tệp...",
     "useClipboard": "Lấy Clipboard",
     "openIde": "Mở trong Antigravity",
-    "dropHint": "Thả tệp hoặc văn bản vào để hỏi Antigravity ✦",
-    "timerDone": "Hết giờ tập trung ({label})! Đứng dậy uống nước xíu nhé ✦",
+    "dropHint": "Thả tệp hoặc văn bản vào để hỏi Antigravity",
+    "timerDone": "Hết giờ tập trung ({label})! Đứng dậy uống nước xíu nhé",
     "timerSet": "Đã đặt hẹn giờ {mins} phút ({label})"
   },
   "approval": {
@@ -393,7 +393,7 @@
     "queueBadge": "{idx}/{total}",
     "bubbleAsk": "Có lệnh cần bạn duyệt nè!",
     "bubbleWait": "Antigravity đang chờ bạn xác nhận!",
-    "bubbleAllowed": "Đã duyệt — chạy ngay đây ✦",
+    "bubbleAllowed": "Đã duyệt — chạy ngay đây",
     "bubbleDenied": "Đã chặn theo yêu cầu của bạn!",
     "riskDelete": "XÓA DỮ LIỆU",
     "riskGit": "LỆNH GIT",

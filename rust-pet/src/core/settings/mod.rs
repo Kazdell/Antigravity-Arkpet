@@ -4,8 +4,8 @@ mod storage;
 
 #[allow(unused_imports)]
 pub use snapshot::{
-    merge_settings_from_snapshot, parse_snapshot_merged, parse_snapshot_value,
-    parse_snapshot_value_merged, SnapshotMetrics,
+    merge_settings_from_snapshot, parse_snapshot_value, parse_snapshot_value_merged,
+    SnapshotMetrics,
 };
 pub use startup::file_mtime;
 pub use storage::{load_settings, patch_settings_atomic, runtime_dir};
@@ -19,6 +19,8 @@ pub struct PetSettings {
     pub pet_id: String,
     #[serde(default = "default_lang")]
     pub language: String,
+    #[serde(default = "default_user_title")]
+    pub user_title: String,
     #[serde(default = "default_true")]
     pub auto_mode: bool,
     #[serde(default)]
@@ -111,23 +113,55 @@ pub struct PetSettings {
     pub quick_chat_x: Option<i32>,
     #[serde(default)]
     pub quick_chat_y: Option<i32>,
+    #[serde(default)]
+    pub desktop_control_enabled: bool,
+    #[serde(default = "default_true")]
+    pub gemini_auto_paste: bool,
+    #[serde(default)]
+    pub gemini_auto_submit: bool,
+    #[serde(default = "default_true")]
+    pub capture_exclude_pet: bool,
 }
 
-fn default_pet_id() -> String { "ark:2013_cerber".into() }
-fn default_lang() -> String { "vi".into() }
-fn default_pinned_quota() -> String { "gemini-5h".into() }
+use crate::core::constants::{
+    DEFAULT_APPROVAL_MODE, DEFAULT_CURRENCY, DEFAULT_DESKTOP_SIZE_PX, DEFAULT_HOTKEY,
+    DEFAULT_HUD_STYLE, DEFAULT_LANG, DEFAULT_PET_ID, DEFAULT_PINNED_QUOTA_ID,
+    DEFAULT_SOCIAL_FREQUENCY, DEFAULT_SWARM_MAX_COMPANIONS, MAX_DESKTOP_SIZE_PX,
+    MIN_DESKTOP_SIZE_PX, RECENT_PETS_CAP,
+};
+
+fn default_pet_id() -> String { DEFAULT_PET_ID.into() }
+fn default_lang() -> String { DEFAULT_LANG.into() }
+fn default_user_title() -> String { crate::core::constants::DEFAULT_USER_TITLE.into() }
+
+/// Sanitize a user-chosen title: trim, drop control chars and `<>`, cap 32 chars.
+pub fn normalize_user_title(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>'))
+        .take(32)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        crate::core::constants::DEFAULT_USER_TITLE.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+fn default_pinned_quota() -> String { DEFAULT_PINNED_QUOTA_ID.into() }
 fn default_true() -> bool { true }
-fn default_size() -> i32 { 152 }
-fn default_hotkey() -> String { "Alt+Space".into() }
-fn default_approval_mode() -> String { "auto".into() }
-fn default_currency() -> String { "USD".into() }
-fn default_hud_style() -> String { "top".into() }
-fn default_swarm_max() -> i32 { 3 }
-fn default_social_frequency() -> String { "balanced".into() }
+fn default_size() -> i32 { DEFAULT_DESKTOP_SIZE_PX }
+fn default_hotkey() -> String { DEFAULT_HOTKEY.into() }
+fn default_approval_mode() -> String { DEFAULT_APPROVAL_MODE.into() }
+fn default_currency() -> String { DEFAULT_CURRENCY.into() }
+fn default_hud_style() -> String { DEFAULT_HUD_STYLE.into() }
+fn default_swarm_max() -> i32 { DEFAULT_SWARM_MAX_COMPANIONS }
+fn default_social_frequency() -> String { DEFAULT_SOCIAL_FREQUENCY.into() }
 
 #[allow(dead_code)]
 pub fn clamp_desktop_size(px: i32) -> i32 {
-    px.clamp(96, 240)
+    px.clamp(MIN_DESKTOP_SIZE_PX, MAX_DESKTOP_SIZE_PX)
 }
 
 #[allow(dead_code)]
@@ -138,7 +172,7 @@ pub fn push_recent_pet(list: &mut Vec<String>, pet_id: &str) {
     }
     list.retain(|id| id != trimmed);
     list.insert(0, trimmed.to_string());
-    list.truncate(6);
+    list.truncate(RECENT_PETS_CAP);
 }
 
 impl Default for PetSettings {
@@ -146,6 +180,7 @@ impl Default for PetSettings {
         Self {
             pet_id: default_pet_id(),
             language: default_lang(),
+            user_title: default_user_title(),
             auto_mode: true,
             pinned_action: None,
             pinned_quota_id: default_pinned_quota(),
@@ -192,6 +227,10 @@ impl Default for PetSettings {
             social_frequency: default_social_frequency(),
             quick_chat_x: None,
             quick_chat_y: None,
+            desktop_control_enabled: false,
+            gemini_auto_paste: true,
+            gemini_auto_submit: false,
+            capture_exclude_pet: true,
         }
     }
 }
@@ -261,6 +300,25 @@ pub struct UsageWindowStats {
 mod tests {
     use super::*;
     use serde_json::{Map, Value};
+
+    #[test]
+    fn test_normalize_user_title() {
+        assert_eq!(normalize_user_title("  Sensei "), "Sensei");
+        assert_eq!(normalize_user_title(""), "Doctor");
+        assert_eq!(normalize_user_title(" \r\n\t<>"), "Doctor");
+        assert_eq!(normalize_user_title("A<b>\nC"), "AbC");
+        assert_eq!(normalize_user_title(&"x".repeat(50)).chars().count(), 32);
+    }
+
+    #[test]
+    fn test_user_title_serde_compat() {
+        let s: PetSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.user_title, "Doctor");
+        let s: PetSettings = serde_json::from_str(r#"{"userTitle":"Sensei"}"#).unwrap();
+        assert_eq!(s.user_title, "Sensei");
+        let v = serde_json::to_value(PetSettings::default()).unwrap();
+        assert_eq!(v["userTitle"], "Doctor");
+    }
 
     #[test]
     fn test_default_hud_style_is_top() {

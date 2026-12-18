@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::app::AppState;
 use crate::platform::gfx::wide_null;
 use crate::platform::sys::is_windows_startup_pointing_here;
-use crate::ui::tray_menu::{render_tray_icon_rgba, TrayMenuSnapshot, TrayPetItem};
+use crate::ui::tray_menu::{render_tray_icon_rgba, TrayActionItem, TrayMenuSnapshot, TrayPetItem};
 
 pub(crate) fn create_hicon_from_rgba(rgba: &[u8], w: i32, h: i32) -> HICON {
     if rgba.len() < (w * h * 4) as usize {
@@ -179,6 +179,30 @@ impl AppState {
                 })
             })
             .collect();
+        let r1 = |v: Option<f32>| v.map(|x| (x * 10.0).round() / 10.0);
+        let bubble_at = {
+            static LAST: std::sync::Mutex<(Option<String>, f64)> = std::sync::Mutex::new((None, 0.0));
+            let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = Some(self.metrics.bubble.clone()).filter(|b| !b.is_empty());
+            if g.0 != cur {
+                g.1 = if cur.is_some() { crate::core::assistant::now_epoch_f64() * 1000.0 } else { 0.0 };
+                g.0 = cur;
+            }
+            g.1
+        };
+        {
+            static CAT_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let p = std::sync::Arc::as_ptr(&self.catalog) as usize;
+            if CAT_PTR.swap(p, std::sync::atomic::Ordering::Relaxed) != p {
+                let mut pets: Vec<&crate::engine::catalog::CatalogVariant> = self.catalog.by_id.values().collect();
+                pets.sort_by(|a, b| a.id.cmp(&b.id));
+                self.mcp.set_pet_catalog(serde_json::Value::Array(
+                    pets.iter()
+                        .map(|v| json!({ "id": v.id, "name": v.name, "series": v.series, "rarity": v.rarity }))
+                        .collect(),
+                ));
+            }
+        }
         self.mcp.set_pet_status(json!({
             "petId": self.settings.pet_id,
             "name": self.resolve_pet_display(&self.settings.pet_id),
@@ -186,9 +210,10 @@ impl AppState {
             "action": self.metrics.action,
             "bubble": self.metrics.bubble,
             "antigravityOpen": self.antigravity_open,
-            "quotaPct": self.metrics.quota_pct,
-            "ctxPct": self.metrics.ctx_pct,
-            "cachePct": self.metrics.cache_pct,
+            "bubbleAt": bubble_at,
+            "quotaPct": r1(self.metrics.quota_pct),
+            "ctxPct": r1(self.metrics.ctx_pct),
+            "cachePct": r1(self.metrics.cache_pct),
             "petCount": self.settings.pet_count,
             "pendingReminders": pending_reminders,
             "recentConversations": recent_conversations,
@@ -206,7 +231,7 @@ impl AppState {
     }
 
     pub(crate) fn find_catalog_entry(&self, pet_id: &str) -> Option<&crate::engine::catalog::CatalogVariant> {
-        crate::engine::catalog::find_catalog_variant(&self.catalog_entries, pet_id)
+        self.catalog.find_variant(pet_id)
     }
 
     pub(crate) fn resolve_pet_display(&self, pet_id: &str) -> String {
@@ -222,13 +247,29 @@ impl AppState {
     fn current_square_avatar(&self, tmp_out: &mut Vec<u8>) -> usize {
         let (w, h) = (self.sprite_w, self.sprite_h);
         if w == 0 || h == 0 || self.sprite_rgba.len() < w * h * 4 {
+            if let Some(v) = self.find_catalog_entry(&self.settings.pet_id) {
+                let fallback = v.avatar_path.as_deref().or(v.portrait_path.as_deref());
+                if let Some(p) = fallback {
+                    if let Some(px) = crate::ui::studio::decode_scaled_png_rgba_fit(p, 64, false) {
+                        *tmp_out = px;
+                        return 64;
+                    }
+                }
+            }
             return 0;
         }
-        let side = w.min(h);
+        let (vt, vb) = crate::platform::gfx::compute_visible_vbounds(&self.sprite_rgba, w, h);
+        let vis_h = vb.saturating_sub(vt);
+        let side = if vis_h > 0 { vis_h.max(w.min(h) * 3 / 4).min(w.min(h)) } else { w.min(h) };
         let x0 = (w - side) / 2;
+        let y0 = if vis_h > 0 {
+            vt.saturating_sub(side.saturating_sub(vis_h) / 2).min(h - side)
+        } else {
+            (h - side) / 2
+        };
         tmp_out.resize(side * side * 4, 0);
         for y in 0..side {
-            let src_off = (y * w + x0) * 4;
+            let src_off = ((y0 + y) * w + x0) * 4;
             let dst_off = y * side * 4;
             tmp_out[dst_off..dst_off + side * 4].copy_from_slice(&self.sprite_rgba[src_off..src_off + side * 4]);
         }
@@ -295,15 +336,18 @@ impl AppState {
             .iter()
             .map(|pid| map_item(pid, false))
             .collect();
-        let profiles = self
-            .profile_list
-            .iter()
-            .map(|(k, lbl)| {
-                let id = format!("ark:{k}");
-                TrayPetItem {
-                    active: id == self.settings.pet_id,
-                    id,
-                    label: lbl.clone(),
+        let actions = self
+            .player
+            .available_actions()
+            .into_iter()
+            .map(|(clip, raw, duration_sec)| {
+                let active = self.pinned_action.as_deref() == Some(clip.as_str());
+                let label = format_tray_action_label(&self.settings.language, &clip, &raw);
+                TrayActionItem {
+                    clip,
+                    label,
+                    duration_sec,
+                    active,
                 }
             })
             .collect();
@@ -333,7 +377,11 @@ impl AppState {
             online: self.antigravity_open,
             visible: self.user_visible && !self.hidden_by_fullscreen,
             metrics_line: parts.join(" · "),
-            hotkey: self.settings.global_hotkey.clone(),
+            hotkey: {
+                let hk = self.settings.global_hotkey.trim();
+                let off = hk.is_empty() || hk.eq_ignore_ascii_case("off") || hk.eq_ignore_ascii_case("none");
+                if self.hotkey_ok && !off { self.settings.global_hotkey.clone() } else { String::new() }
+            },
             focus_active: self.focus_until.is_some(),
             dnd_remaining_min: compute_dnd_remaining_min(
                 self.meeting_dnd_until,
@@ -342,26 +390,61 @@ impl AppState {
             all_models_count: self.all_models.len(),
             current_is_favorite,
             favorites,
-            profiles,
+            pinned_action: self.pinned_action.clone(),
+            actions,
             companions,
-            max_companions: self.settings.swarm_max_companions.clamp(1, 5) as usize,
+            max_companions: self
+                .settings
+                .swarm_max_companions
+                .clamp(1, crate::core::constants::MAX_COMPANIONS as i32)
+                as usize,
             free_roam: self.settings.free_roam,
             window_physics: self.settings.window_physics,
             show_bubble: self.settings.show_bubble,
             ghost_mode: self.settings.ghost_mode,
             always_on_top: self.settings.always_on_top,
             auto_hide_fullscreen: self.settings.auto_hide_fullscreen,
+            capture_exclude_pet: self.settings.capture_exclude_pet,
             windows_startup: is_windows_startup_pointing_here(),
             pet_size: self.pet_size,
             hud_style: self.settings.desktop_hud_style.clone(),
             avatar_rgba,
             avatar_side,
+            desktop_ctl_state: {
+                use crate::core::desktop_control::SessionState as S;
+                match self.desktop_ctl.status().state {
+                    S::Running => Some("running".to_string()),
+                    S::Reviewing => Some("reviewing".to_string()),
+                    S::Paused => Some("paused".to_string()),
+                    _ => None,
+                }
+            },
         }
     }
 
     pub(crate) fn show_context_menu(&mut self) {
         let snap = self.build_tray_snapshot();
         self.tray_menu.open_at_cursor(snap);
+    }
+}
+
+fn format_tray_action_label(lang: &str, clip_id: &str, raw_name: &str) -> String {
+    let lc = crate::core::i18n::I18nStore::normalize_lang(lang);
+    let prefix = match clip_id {
+        "idle" => crate::core::i18n::tr(lc, "Thư giãn", "Idle / Relax", "休闲待机"),
+        "move" => crate::core::i18n::tr(lc, "Đi dạo", "Move / Walk", "走动"),
+        "sit" => crate::core::i18n::tr(lc, "Ngồi nghỉ", "Sit", "坐下休息"),
+        "sleep" => crate::core::i18n::tr(lc, "Ngủ", "Sleep", "睡觉"),
+        "interact" => crate::core::i18n::tr(lc, "Tương tác", "Interact", "互动"),
+        "special" => crate::core::i18n::tr(lc, "Đặc biệt", "Special", "特殊动作"),
+        "grab" => crate::core::i18n::tr(lc, "Nhấc lên", "Grab", "拎起"),
+        "fall" => crate::core::i18n::tr(lc, "Rơi xuống", "Fall", "下落"),
+        _ => return raw_name.to_string(),
+    };
+    if raw_name.eq_ignore_ascii_case(clip_id) {
+        prefix.to_string()
+    } else {
+        format!("{prefix} · {raw_name}")
     }
 }
 

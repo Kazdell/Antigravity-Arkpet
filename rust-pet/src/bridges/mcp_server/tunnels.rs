@@ -460,6 +460,7 @@ impl TailscaleFunnelManager {
 
 struct CloudflaredInner {
     child: Option<Child>,
+    child_job: Option<crate::platform::sys::ChildJobGuard>,
     public_origin: String,
     state: String,
     error: String,
@@ -476,7 +477,7 @@ impl CloudflaredTunnelManager {
     fn new(status_seq: Arc<AtomicU64>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(CloudflaredInner {
-                child: None, public_origin: String::new(),
+                child: None, child_job: None, public_origin: String::new(),
                 state: "stopped".to_string(), error: String::new(),
                 cached_exe: None, exe_checked_at: None,
             })),
@@ -582,6 +583,7 @@ impl CloudflaredTunnelManager {
             } else if g.state == "running" {
                 g.state = "stopped".to_string();
             }
+            g.child_job = None;
             g.public_origin.clear();
             status_seq.fetch_add(1, Ordering::Relaxed);
         }).ok();
@@ -608,6 +610,7 @@ impl CloudflaredTunnelManager {
                 .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
             {
                 Ok(child) => {
+                    g.child_job = crate::platform::sys::attach_child_kill_on_close(&child);
                     g.child = Some(Self::spawn_watcher(
                         Arc::clone(&self.inner),
                         Arc::clone(&self.status_seq),
@@ -619,6 +622,7 @@ impl CloudflaredTunnelManager {
                     g.state = "error".to_string();
                     g.error = e.to_string();
                     g.child = None;
+                    g.child_job = None;
                     crate::core::record_diagnostic("tunnel", &format!("cloudflared spawn failed: {e}"));
                     self.status_seq.fetch_add(1, Ordering::Relaxed);
                     return json!({ "ok": false, "error": g.error });
@@ -629,12 +633,12 @@ impl CloudflaredTunnelManager {
     }
 
     fn stop(&self) -> Value {
-        let child = {
+        let (child, _job) = {
             let mut g = lock_mutex(&self.inner);
             g.public_origin.clear();
             g.state = "stopped".to_string();
             g.error.clear();
-            g.child.take()
+            (g.child.take(), g.child_job.take())
         };
         if let Some(mut c) = child { let _ = c.kill(); let _ = c.wait(); }
         self.status_seq.fetch_add(1, Ordering::Relaxed);

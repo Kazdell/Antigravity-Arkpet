@@ -3,7 +3,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::constants::DEFAULT_USER_TITLE;
 use crate::core::i18n::I18nStore;
+use crate::core::settings::normalize_user_title;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,9 +120,9 @@ impl VoiceRegister {
     pub fn pronouns(self, lang: &str) -> (&'static str, &'static str) {
         match I18nStore::normalize_lang(lang) {
             "en" => match self {
-                Self::Automaton => ("this unit", "Operator"),
+                Self::Automaton => ("this unit", "Doctor"),
                 Self::Overlord => ("I", "you"),
-                _ => ("I", "you"),
+                _ => ("I", "Doctor"),
             },
             "zh" => match self {
                 Self::Overlord => ("本座", "汝"),
@@ -129,26 +131,47 @@ impl VoiceRegister {
                 _ => ("我", "你"),
             },
             _ => match self {
-                Self::YouthF => ("em", "bạn"),
-                Self::YouthM => ("tớ", "bạn"),
-                Self::MatureM => ("tôi", "bạn"),
-                Self::MatureF => ("tôi", "bạn"),
-                Self::BluntRebel => ("tôi", "cậu"),
+                Self::YouthF | Self::YouthM => ("em", "Doctor"),
+                Self::MatureM | Self::MatureF | Self::BluntRebel => ("tôi", "Doctor"),
                 Self::Overlord => ("ta", "ngươi"),
-                Self::Automaton => ("đơn vị", "chỉ huy"),
+                Self::Automaton => ("đơn vị", "Doctor"),
             },
         }
     }
 
+    pub fn effective_user_word<'a>(self, lang: &str, user_title: &'a str) -> &'a str {
+        if matches!(self, Self::Overlord) {
+            return self.pronouns(lang).1;
+        }
+        let clean = user_title.trim();
+        if clean.is_empty()
+            || clean.chars().any(|c| c.is_control() || c == '<' || c == '>')
+            || clean.chars().count() > 32
+            || (I18nStore::normalize_lang(lang) == "zh"
+                && clean.eq_ignore_ascii_case(DEFAULT_USER_TITLE))
+        {
+            return self.pronouns(lang).1;
+        }
+        clean
+    }
+
+    pub fn prompt_register_hint_for(self, user_title: &str) -> String {
+        if matches!(self, Self::Overlord) {
+            return self.prompt_register_hint().to_string();
+        }
+        let user = normalize_user_title(user_title);
+        self.prompt_register_hint().replace(DEFAULT_USER_TITLE, &user)
+    }
+
     pub fn prompt_register_hint(self) -> &'static str {
         match self {
-            Self::YouthF => "Xưng hô nhẹ nhàng, thân mật (xưng 'em' hoặc 'mình', gọi 'bạn'), giọng điệu trẻ trung và mềm mại.",
-            Self::YouthM => "Xưng hô tự nhiên, gần gũi (xưng 'tớ' hoặc 'mình', gọi 'bạn'), giọng điệu năng động và thẳng thắn.",
-            Self::MatureM => "Xưng hô điềm đạm, chững chạc (xưng 'tôi', gọi 'bạn'), giọng điệu trầm ổn và đáng tin cậy.",
-            Self::MatureF => "Xưng hô lịch thiệp, chín chắn (xưng 'tôi', gọi 'bạn'), giọng điệu dịu dàng nhưng dứt khoát.",
-            Self::BluntRebel => "Xưng hô ngang hàng, bộc trực (xưng 'tôi', gọi 'cậu'), giọng điệu hơi cộc lốc nhưng không ác ý.",
+            Self::YouthF => "Xưng hô nhẹ nhàng, thân mật (xưng 'em', gọi người dùng là 'Doctor'), giọng điệu trẻ trung và mềm mại.",
+            Self::YouthM => "Xưng hô lễ phép, gần gũi (xưng 'em', gọi người dùng là 'Doctor'), giọng điệu năng động và thẳng thắn.",
+            Self::MatureM => "Xưng hô điềm đạm, chững chạc (xưng 'tôi', gọi người dùng là 'Doctor'), giọng điệu trầm ổn và đáng tin cậy.",
+            Self::MatureF => "Xưng hô lịch thiệp, chín chắn (xưng 'tôi', gọi người dùng là 'Doctor'), giọng điệu dịu dàng nhưng dứt khoát.",
+            Self::BluntRebel => "Xưng hô ngang hàng, bộc trực (xưng 'tôi', gọi người dùng là 'Doctor'), giọng điệu hơi cộc lốc nhưng không ác ý.",
             Self::Overlord => "Xưng hô bề trên, uy nghi (xưng 'ta', gọi 'ngươi'), giọng điệu trang trọng và đầy tự tôn.",
-            Self::Automaton => "Xưng hô chuẩn mực cơ khí (xưng 'đơn vị' hoặc 'tôi', gọi 'chỉ huy'), giọng điệu khách quan và chính xác.",
+            Self::Automaton => "Xưng hô chuẩn mực cơ khí (xưng 'đơn vị' hoặc 'tôi', gọi người dùng là 'Doctor'), giọng điệu khách quan và chính xác.",
         }
     }
 }
@@ -425,6 +448,7 @@ pub fn capitalize_sentence(input: &str) -> String {
     out
 }
 
+#[cfg(test)]
 pub fn render_quote_template(
     tmpl: &str,
     pet_name: &str,
@@ -433,7 +457,20 @@ pub fn render_quote_template(
     combo: u32,
     target: Option<&str>,
 ) -> String {
-    let (self_word, user_word) = register.pronouns(lang);
+    render_quote_template_with_user(tmpl, pet_name, register, lang, combo, target, None)
+}
+
+pub fn render_quote_template_with_user(
+    tmpl: &str,
+    pet_name: &str,
+    register: VoiceRegister,
+    lang: &str,
+    combo: u32,
+    target: Option<&str>,
+    user_title: Option<&str>,
+) -> String {
+    let (self_word, _) = register.pronouns(lang);
+    let user_word = register.effective_user_word(lang, user_title.unwrap_or(DEFAULT_USER_TITLE));
     let combo_str = combo.to_string();
     let rendered = tmpl
         .replace("{name}", pet_name)
@@ -447,6 +484,17 @@ pub fn render_quote_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_custom_user_title_rendering() {
+        for reg in [VoiceRegister::YouthF, VoiceRegister::MatureM, VoiceRegister::Automaton] {
+            let s = render_quote_template_with_user("hi {user}", "P", reg, "vi", 1, None, Some("Sensei"));
+            assert!(s.contains("Sensei"), "{s}");
+        }
+        let o = render_quote_template_with_user("hi {user}", "P", VoiceRegister::Overlord, "vi", 1, None, Some("Sensei"));
+        assert!(o.contains("ngươi") && !o.contains("Sensei"));
+        assert!(VoiceRegister::YouthF.prompt_register_hint_for("Sensei").contains("'Sensei'"));
+    }
 
     #[test]
     fn test_extract_base_char_key_and_exact_variant() {
@@ -580,7 +628,7 @@ mod tests {
         assert_eq!(hq.len(), 1);
         assert_eq!(
             render_quote_template(&hq[0], "Amiya", amiya.register, "vi", 3, None),
-            "Em chào bạn, Amiya sẵn sàng rồi!"
+            "Em chào Doctor, Amiya sẵn sàng rồi!"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -602,7 +650,7 @@ mod tests {
         );
         assert_eq!(
             rendered,
-            "Em đã chạm 5 lần vào đầu! Bạn thấy Amiya thế nào?"
+            "Em đã chạm 5 lần vào đầu! Doctor thấy Amiya thế nào?"
         );
     }
 

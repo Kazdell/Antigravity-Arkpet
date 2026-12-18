@@ -8,8 +8,7 @@ use crate::app::{AppState, WM_AGY_EVENT};
 use crate::bridges::pet_chat::{spawn_pet_chat, PetChatEvent, PetChatRequest};
 use crate::core::settings::patch_settings_atomic;
 use crate::platform::sys::{
-    handoff_prompt_to_gemini, open_or_focus_gemini_app, read_clipboard_text,
-    wake_or_focus_antigravity,
+    read_clipboard_text, wake_or_focus_antigravity,
 };
 use crate::ui::approval::ApprovalDecision;
 use crate::ui::quick_chat::{spawn_agy_stream, AgyStreamEvent, ChatTargetMode, QuickChatAction};
@@ -49,7 +48,11 @@ impl AppState {
 
         match cmd.as_str() {
             "/timer" => {
-                let mins = arg.trim_end_matches('m').trim().parse::<u64>().unwrap_or(25);
+                let mins = arg
+                    .trim_end_matches('m')
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(crate::core::constants::DEFAULT_FOCUS_MINS);
                 self.toggle_focus_timer(mins);
                 let reply = if self.focus_until.is_some() {
                     format!("\nĐã bật hẹn giờ tập trung {mins} phút.")
@@ -62,16 +65,9 @@ impl AppState {
             "/notes" => self.cmd_list_notes(),
             "/remind" => self.cmd_add_reminder(arg),
             "/reminders" => self.cmd_list_reminders(),
-            "/gemini" => {
-                let p = arg.to_string();
-                std::thread::spawn(move || {
-                    let _ = if p.is_empty() { open_or_focus_gemini_app() } else { handoff_prompt_to_gemini(&p) };
-                });
-                self.quick_chat.push_message("assistant", "\nĐã chuyển sang Google Gemini App!");
-            }
             _ => self.quick_chat.push_message(
                 "assistant",
-                "\nLệnh hỗ trợ: /timer, /note, /notes, /remind, /reminders, /gemini",
+                "\nLệnh hỗ trợ: /timer, /note, /notes, /remind, /reminders",
             ),
         }
     }
@@ -209,6 +205,7 @@ impl AppState {
                 pinned_notes,
                 history,
                 prompt,
+                user_title: self.settings.user_title.clone(),
             },
             self.pet_chat_tx.clone(),
             self.hwnd as isize,
@@ -230,9 +227,6 @@ impl AppState {
                     conversation_id: String::new(),
                 });
             }
-            QuickChatAction::SendPrompt { mode: ChatTargetMode::GeminiApp, prompt } => {
-                self.handle_quick_chat_action(QuickChatAction::HandoffGemini { prompt });
-            }
             QuickChatAction::SendToAgy { prompt, conversation_id } => {
                 if self.settings.wake_antigravity_on_chat && !self.antigravity_open {
                     let _ = wake_or_focus_antigravity();
@@ -252,11 +246,6 @@ impl AppState {
                 self.quick_chat
                     .push_message("assistant", "\nKhông tìm thấy agy.exe — đang mở Antigravity IDE!");
                 let _ = wake_or_focus_antigravity();
-            }
-            QuickChatAction::HandoffGemini { prompt } => {
-                std::thread::spawn(move || { let _ = handoff_prompt_to_gemini(&prompt); });
-                self.quick_chat
-                    .push_message("assistant", "\nĐã copy prompt & mở Google Gemini App.");
             }
             QuickChatAction::LocalCommand { raw } => self.handle_local_chat_command(&raw),
             QuickChatAction::SaveLastNote(text) => {

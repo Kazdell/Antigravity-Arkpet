@@ -3,15 +3,16 @@ use tiny_skia::PixmapMut;
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 
 use crate::platform::gfx::{
-    fill_ambient_glow, fill_rr, fill_rr_border, fill_rr_shadow, fill_rr_vgrad,
-    stroke_top_rim, DibSurface, GdiTextMask, RectI,
+    fill_rr, fill_rr_border, fill_rr_shadow, fill_rr_vgrad, stroke_top_rim, DibSurface,
+    GdiTextMask, RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    DpiScale, ACCENT_BOT, ACCENT_RGB, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG,
-    ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN, BG_BTN_HOV, BG_INSET, BG_RAIL, BORDER_INSET, DANGER_BAR,
-    ERR_BG, ERR_FG, FOCUS_RING, HAIRLINE, INK_PRIMARY, INK_SECONDARY, RAD_CARD, RAD_CTRL,
-    RAD_WINDOW, SEMANTIC_DANGER, TOP_RIM, TOP_RIM_CTA, WARN_BAR, WARN_FG,
+    DpiScale, ACCENT_AMBER, ACCENT_BOT, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG,
+    ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN, BG_BTN_HOV, BG_INSET, BG_SURFACE, BORDER_CONTROL,
+    BORDER_SUBTLE, DANGER_BAR, ERR_BG, ERR_FG, FOCUS_RING, HAIRLINE, INK_ON_ACCENT, INK_PRIMARY,
+    INK_SECONDARY, RAD_CARD, RAD_CTRL, RAD_WINDOW, SEMANTIC_DANGER, STATUS_DANGER, TOP_RIM_CTA,
+    WARN_BAR, WARN_FG,
 };
 
 pub const CARD_W_APPROVAL: i32 = 468;
@@ -196,15 +197,9 @@ fn paint_approval_card_shapes(
     let ctrl_rad = s.dpf(RAD_CTRL);
     let card_r = (s.dpf(6.0), s.dpf(4.0), (w - s.dp(12)) as f32, (h - s.dp(10)) as f32);
     fill_rr_shadow(&mut pm, card_r, win_rad, 115);
-    let border_col = if ctx.is_risky { DANGER_BAR } else { BORDER_INSET };
-    fill_rr_border(&mut pm, card_r, win_rad, BG_RAIL, border_col);
-    stroke_top_rim(&mut pm, card_r, win_rad, TOP_RIM);
-    let glow_rgb = if ctx.is_risky {
-        [DANGER_BAR[0], DANGER_BAR[1], DANGER_BAR[2]]
-    } else {
-        ACCENT_RGB
-    };
-    fill_ambient_glow(&mut pm, ((w as f32) * 0.25, s.dpf(24.0)), s.dpf(150.0), card_r, win_rad, glow_rgb, 20);
+    let border_col = if ctx.is_risky { DANGER_BAR } else { BORDER_CONTROL };
+    let bar_col = if ctx.is_risky { STATUS_DANGER } else { ACCENT_AMBER };
+    crate::platform::gfx::draw_prts_panel(&mut pm, card_r, win_rad, s, BG_SURFACE, border_col, bar_col);
 
     paint_header_buttons(&mut pm, w, rects, ctx.hover_pt, s);
 
@@ -212,7 +207,7 @@ fn paint_approval_card_shapes(
     let pad = s.dpf(18.0);
     let inner_w = (w - s.dp(36)) as f32;
     fill_rr(&mut pm, (pad, s.dpf(44.0), s.dpf(76.0), s.dpf(20.0)), ctrl_rad, pill_col);
-    fill_rr_border(&mut pm, (pad, s.dpf(68.0), inner_w, s.dpf(90.0)), card_rad, BG_INSET, HAIRLINE);
+    fill_rr_border(&mut pm, (pad, s.dpf(68.0), inner_w, s.dpf(90.0)), card_rad, BG_INSET, BORDER_SUBTLE);
     fill_rr(&mut pm, (pad, s.dpf(166.0), inner_w, s.dpf(4.0)), s.dpf(2.0), HAIRLINE);
     fill_rr(&mut pm, (pad, s.dpf(166.0), (inner_w * frac).max(s.dpf(4.0)), s.dpf(4.0)), s.dpf(2.0), countdown_bar_color(rem_sec));
 
@@ -268,7 +263,7 @@ fn draw_approval_card_texts(
         mask.draw_text(rgba, cs, fonts.btn, lbl_folder, (rects.folder.x + s.dp(12), rects.folder.y + btn_ty), ACCENT_SOFT_FG);
     }
     mask.draw_text(rgba, cs, fonts.btn, lbl_deny, (rects.deny.x + s.dp(12), rects.deny.y + btn_ty), ERR_FG);
-    mask.draw_text(rgba, cs, fonts.btn, lbl_allow, (rects.allow.x + s.dp(10), rects.allow.y + btn_ty), INK_PRIMARY);
+    mask.draw_text(rgba, cs, fonts.btn, lbl_allow, (rects.allow.x + s.dp(10), rects.allow.y + btn_ty), INK_ON_ACCENT);
 }
 
 pub fn draw_approval_card(
@@ -342,17 +337,7 @@ pub fn draw_waiting_card(
         let ctrl_rad = scale.dpf(RAD_CTRL);
         let card_r = (scale.dpf(6.0), scale.dpf(4.0), (w - scale.dp(12)) as f32, (h - scale.dp(10)) as f32);
         fill_rr_shadow(&mut pm, card_r, win_rad, 110);
-        fill_rr_border(&mut pm, card_r, win_rad, BG_RAIL, WARN_BAR);
-        stroke_top_rim(&mut pm, card_r, win_rad, TOP_RIM);
-        fill_ambient_glow(
-            &mut pm,
-            ((w as f32) * 0.25, scale.dpf(24.0)),
-            scale.dpf(140.0),
-            card_r,
-            win_rad,
-            [WARN_BAR[0], WARN_BAR[1], WARN_BAR[2]],
-            18,
-        );
+        crate::platform::gfx::draw_prts_panel(&mut pm, card_r, win_rad, scale, BG_SURFACE, WARN_BAR, ACCENT_AMBER);
 
         let cls_sz = scale.dp(28);
         rects.close = RectI::new(w - scale.dp(18) - cls_sz, scale.dp(12), cls_sz, cls_sz);
@@ -401,7 +386,7 @@ pub fn draw_waiting_card(
     let lbl_foc = crate::core::i18n::tr(lang, "Mở App", "Focus App", "聚焦应用");
     let btn_ty = scale.dp(8);
     mask.draw_text(rgba, cs, fonts.btn, lbl_dis, (rects.dismiss.x + scale.dp(20), rects.dismiss.y + btn_ty), INK_PRIMARY);
-    mask.draw_text(rgba, cs, fonts.btn, lbl_foc, (rects.focus.x + scale.dp(22), rects.focus.y + btn_ty), INK_PRIMARY);
+    mask.draw_text(rgba, cs, fonts.btn, lbl_foc, (rects.focus.x + scale.dp(22), rects.focus.y + btn_ty), INK_ON_ACCENT);
 
     (w, h)
 }

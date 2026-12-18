@@ -2,13 +2,13 @@ use crate::bridges::pet_chat::{
     load_pet_chat_config, masked_gemini_key_label, resolve_gemini_api_key, PetChatProvider,
 };
 use crate::platform::gfx::{
-    fill_rr, fill_rr_border, fill_rr_shadow, stroke_focus_ring, stroke_top_rim, RectI,
+    draw_prts_panel, fill_rr, fill_rr_border, fill_rr_shadow, stroke_focus_ring, RectI,
 };
 use crate::platform::sys::is_windows_startup_pointing_here;
 use crate::ui::theme::{
-    ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN, BG_BTN_HOV, BG_CARD, BG_CARD_HOV,
-    BG_INSET, BORDER_INSET, HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG,
-    RAD_CARD, RAD_CTRL,
+    ACCENT_PRTS, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN, BG_BTN_HOV, BG_CARD_HOV,
+    BG_INSET, BG_SURFACE, BORDER_CONTROL, BORDER_INSET, BORDER_SUBTLE, HOVER_ROW_BG, INK_MUTED,
+    INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL,
 };
 
 use super::widgets::BtnTone;
@@ -24,20 +24,15 @@ impl StudioWindow {
         }
         let vr = RectI::new(card.x, vy, card.w, vb - vy);
         self.with_pm(|pm| {
-            fill_rr(
+            draw_prts_panel(
                 pm,
                 (vr.x as f32, vr.y as f32, vr.w as f32, vr.h as f32),
-                RAD_CARD,
-                BG_CARD,
+                sc.dpf(RAD_CARD),
+                sc,
+                BG_SURFACE,
+                BORDER_SUBTLE,
+                ACCENT_PRTS,
             );
-            if card.y >= clip.y {
-                stroke_top_rim(
-                    pm,
-                    (vr.x as f32, vr.y as f32, vr.w as f32, vr.h as f32),
-                    RAD_CARD,
-                    HAIRLINE,
-                );
-            }
         });
         if card.y + sc.dp(12) >= clip.y && card.y + sc.dp(30) <= clip.y + clip.h {
             self.draw_text_clipped(
@@ -63,6 +58,36 @@ impl StudioWindow {
         let sc = self.dpi_scale;
         let (lx, left_w) = (card.x, card.w);
         let mut cy = card.y + sc.dp(42);
+
+        // "Pet Calls You" row
+        let (box_r, _edit_r, save_r, reset_r, in_view) = self.settings_user_title_rects();
+        if in_view {
+            let lbl = self.tr("Xưng hô của Pet", "Pet Calls You", "宠物称呼");
+            let lbl_tr = self.truncate(self.font_small, lbl, (box_r.x - lx - sc.dp(20)).max(40));
+            self.draw_text_clipped(self.font_small, &lbl_tr, lx + sc.dp(14), cy + sc.dp(6), INK_PRIMARY, vc);
+            let focused = !self.edit_user_title.is_null()
+                && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.edit_user_title };
+            self.with_pm(|pm| {
+                fill_rr_border(
+                    pm,
+                    (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32),
+                    RAD_CTRL,
+                    BG_INSET,
+                    if focused { ACCENT_RING } else { BORDER_INSET },
+                );
+            });
+            if !focused {
+                let cur = self.settings.user_title.clone();
+                let (_, th) = self.measure(self.font_small, &cur);
+                self.draw_text_clipped(self.font_small, &cur, box_r.x + sc.dp(10), box_r.y + (box_r.h - th) / 2, INK_SECONDARY, vc);
+            }
+            self.zone(box_r, HitCmd::FocusEdit(4));
+            self.draw_pill_btn(&save_r, self.tr("Lưu", "Save", "保存"), BtnTone::PrimaryCta, None);
+            self.zone(save_r, HitCmd::SaveUserTitle);
+            self.draw_pill_btn(&reset_r, self.tr("Mặc định", "Default", "默认"), BtnTone::Secondary, None);
+            self.zone(reset_r, HitCmd::ResetUserTitle);
+        }
+        cy += sc.dp(34);
         let hud_st = self.settings.desktop_hud_style.as_str();
         self.draw_settings_seg_compact(
             RectI::new(lx, cy, left_w, sc.dp(28)),
@@ -170,12 +195,54 @@ impl StudioWindow {
         }
         cy += sc.dp(34);
 
+        // Compact 1-row HUD Metric Chips (replaces 3 stacked toggle switches)
+        let chip_row_h = sc.dp(32);
+        if cy >= vc.y + 2 && cy + chip_row_h <= vc.y + vc.h - 2 {
+            let lbl = self.tr("Thông số HUD", "HUD Metrics", "HUD 显示指标");
+            self.draw_text_clipped(self.font_small, lbl, lx + sc.dp(14), cy + sc.dp(7), INK_PRIMARY, vc);
+            let chips = [
+                ("showDesktopQuotaRing", self.tr("Quota %", "Quota %", "配额 %"), self.settings.show_desktop_quota_ring),
+                ("showDesktopCtxRing", self.tr("Context", "Context", "上下文"), self.settings.show_desktop_ctx_ring),
+                ("showDesktopCacheRing", self.tr("Cache Hit", "Cache Hit", "缓存命中"), self.settings.show_desktop_cache_ring),
+            ];
+            let chip_widths: Vec<i32> = chips
+                .iter()
+                .map(|(_, l, on)| {
+                    let t = if *on { format!("✓ {l}") } else { (*l).to_string() };
+                    self.measure(self.font_badge, &t).0 + sc.dp(18)
+                })
+                .collect();
+            let gap = sc.dp(6);
+            let mut cx = lx + left_w - sc.dp(12);
+            for ((key, clbl, on), cw) in chips.iter().zip(chip_widths.iter()).rev() {
+                cx -= *cw;
+                let cr = RectI::new(cx, cy + sc.dp(2), *cw, sc.dp(26));
+                let hov = cr.contains(self.hover_pt.0, self.hover_pt.1);
+                let txt = if *on { format!("✓ {clbl}") } else { (*clbl).to_string() };
+                self.with_pm(|pm| {
+                    let bg = if *on { ACCENT_SOFT_BG } else if hov { BG_BTN_HOV } else { BG_INSET };
+                    let br = if *on { ACCENT_PRTS } else { BORDER_CONTROL };
+                    fill_rr_border(pm, (cr.x as f32, cr.y as f32, cr.w as f32, cr.h as f32), sc.dpf(RAD_CTRL), bg, br);
+                });
+                let (tw, th) = self.measure(self.font_badge, &txt);
+                self.draw_text_clipped(
+                    self.font_badge,
+                    &txt,
+                    cr.x + (cr.w - tw) / 2,
+                    cr.y + (cr.h - th) / 2,
+                    if *on { ACCENT_PRTS } else { INK_SECONDARY },
+                    vc,
+                );
+                self.zone(cr, HitCmd::ToggleSetting(key));
+                cx -= gap;
+            }
+        }
+        cy += chip_row_h;
+
         let toggle_h = sc.dp(30);
         for (key, lbl, val) in [
-            ("showDesktopQuotaRing", self.tr("Hiện Model Quota (%) trên HUD", "Show Model Quota (%) on HUD", "HUD 显示模型配额 (%)"), self.settings.show_desktop_quota_ring),
-            ("showDesktopCtxRing", self.tr("Hiện Context Window trên HUD", "Show Context Window on HUD", "HUD 显示上下文占用"), self.settings.show_desktop_ctx_ring),
-            ("showDesktopCacheRing", self.tr("Hiện Cache Hit (%) trên HUD", "Show Cache Hit (%) on HUD", "HUD 显示缓存命中 (%)"), self.settings.show_desktop_cache_ring),
             ("hideMetricsOffline", self.tr("Ẩn số liệu khi đóng Antigravity", "Hide metrics when Antigravity closed", "关闭 Antigravity 时隐藏指标"), self.settings.hide_metrics_offline),
+            ("captureExcludePet", self.tr("Ẩn Pet khi chụp màn hình (Screen/AI)", "Hide Pet in Screenshots (Screen/AI)", "截图时隐藏宠物与 HUD"), self.settings.capture_exclude_pet),
             ("showBubble", self.tr("Hiện bong bóng thoại của Pet", "Show Pet Speech Bubble", "显示宠物气泡对话"), self.settings.show_bubble),
             ("showShadow", self.tr("Bóng đổ chân thực", "Realistic Drop Shadow", "显示桌面真实阴影"), self.settings.show_shadow),
         ] {
@@ -238,6 +305,7 @@ impl StudioWindow {
 
             let hov = hk_r.contains(self.hover_pt.0, self.hover_pt.1);
             let capturing = self.hotkey_capture_active;
+            let hk_failed = !crate::core::hotkey_registered_ok();
             self.with_pm(|pm| {
                 let rf = (hk_r.x as f32, hk_r.y as f32, hk_r.w as f32, hk_r.h as f32);
                 if capturing {
@@ -249,7 +317,13 @@ impl StudioWindow {
                         rf,
                         RAD_CTRL,
                         if hov { BG_BTN_HOV } else { BG_INSET },
-                        if hov { ACCENT_RING } else { BORDER_INSET },
+                        if hk_failed {
+                            crate::ui::theme::WARN_FG
+                        } else if hov {
+                            ACCENT_RING
+                        } else {
+                            BORDER_INSET
+                        },
                     );
                 }
             });
@@ -272,18 +346,26 @@ impl StudioWindow {
                 );
             } else {
                 let key_txt = if self.settings.global_hotkey.trim().is_empty() {
-                    "Alt+Space"
+                    "Ctrl+`"
                 } else {
                     self.settings.global_hotkey.trim()
                 };
-                let tr = self.truncate(self.font_mono, key_txt, hk_r.w - sc.dp(14));
+                let shown = if hk_failed {
+                    format!(
+                        "{key_txt} ({})",
+                        self.tr("bị chiếm!", "in use!", "被占用!")
+                    )
+                } else {
+                    key_txt.to_string()
+                };
+                let tr = self.truncate(self.font_mono, &shown, hk_r.w - sc.dp(14));
                 let (tw, th) = self.measure(self.font_mono, &tr);
                 self.draw_text_clipped(
                     self.font_mono,
                     &tr,
                     hk_r.x + (hk_r.w - tw) / 2,
                     hk_r.y + (hk_r.h - th) / 2,
-                    INK_PRIMARY,
+                    if hk_failed { crate::ui::theme::WARN_FG } else { INK_PRIMARY },
                     vc,
                 );
             }
@@ -354,7 +436,8 @@ impl StudioWindow {
                 self.draw_pill_btn(&pill_r, self.tr("Đang kiểm tra...", "Checking...", "检测中..."), BtnTone::Secondary, None);
                 self.draw_pill_btn(&check_r, "...", BtnTone::Secondary, None);
             } else if needs_key {
-                self.draw_pill_btn(&pill_r, self.tr("Chờ API Key...", "Need API Key...", "等待密钥..."), BtnTone::Secondary, None);
+                self.draw_pill_btn(&pill_r, self.tr("Chờ API Key...", "Need API Key...", "等待密钥..."), BtnTone::AccentOutline, None);
+                self.zone(pill_r, HitCmd::PastePetChatKey);
                 self.draw_pill_btn(&check_r, check_lbl, BtnTone::Secondary, None);
             } else if models.is_empty() {
                 let cur = if active_model.is_empty() { self.tr("Chưa kiểm tra", "Not checked", "未检测") } else { active_model };
@@ -494,7 +577,7 @@ impl StudioWindow {
         );
         self.set_scroll = self.set_scroll.clamp(0, self.set_max_scroll.max(0));
         let start_y = clip.y - self.set_scroll;
-        let inner_w = clip.w - sc.dp(14);
+        let inner_w = clip.w - sc.dp(18);
         let col_gap = sc.dp(12);
         let left_w = (inner_w - col_gap) / 2;
         let right_w = inner_w - col_gap - left_w;
@@ -503,7 +586,7 @@ impl StudioWindow {
 
         let hdr_h = sc.dp(42);
         let pad_b = sc.dp(12);
-        let hud_h = hdr_h + sc.dp(34) * 3 + sc.dp(30) * 6 + pad_b;
+        let hud_h = hdr_h + sc.dp(34) * 3 + sc.dp(34) + sc.dp(32) + sc.dp(30) * 4 + pad_b;
         let ide_h = hdr_h + sc.dp(36) + sc.dp(30) * 3 + sc.dp(36) + pad_b;
         let phys_h = hdr_h + sc.dp(31) * 8 + pad_b;
         let pc_h = hdr_h + sc.dp(34) * 3 + sc.dp(30) + pad_b;

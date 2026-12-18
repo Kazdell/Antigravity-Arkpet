@@ -5,6 +5,7 @@
 //! - Full OAuth 2.1 + PKCE S256 (RFC 9728, RFC 8414, RFC 7591) + 9 safe assistant tools.
 
 mod bridge_tools;
+mod desktop_tools;
 mod http_router;
 mod lifecycle;
 mod oauth;
@@ -71,6 +72,8 @@ pub(super) struct McpState {
     pub(super) store: Arc<AssistantStore>,
     pub(super) cmd_tx: mpsc::Sender<McpPetCommand>,
     pub(super) pet_status: Mutex<Value>,
+    /// Compact `[{id,name,series,rarity}]` list pushed by the app; read by `list_pets`.
+    pub(super) pet_catalog: Mutex<Value>,
     tunnel: PublicTunnelManager,
     csrf_nonces: Mutex<HashMap<String, f64>>,
     active_sessions: Mutex<HashMap<String, f64>>,
@@ -82,6 +85,9 @@ pub(super) struct McpState {
     sse_streams: AtomicUsize,
     sse_wake_lock: Mutex<()>,
     sse_wake_cv: Condvar,
+    sse_events: Mutex<VecDeque<(u64, String)>>,
+    sse_event_seq: AtomicU64,
+    desktop_ctl: Mutex<Option<Arc<crate::core::desktop_control::DesktopController>>>,
     access_logs: Mutex<VecDeque<String>>,
     tool_logs: Mutex<VecDeque<ToolActivityEntry>>,
     bound_port: AtomicU16,
@@ -141,6 +147,49 @@ mod tests {
         assert!(!is_allowed_oauth_redirect_uri("https://evil.com/cb"));
         assert!(!is_allowed_oauth_redirect_uri("http://gemini.google.com/oauth"));
         assert!(!is_allowed_oauth_redirect_uri("http://claude.ai/api/mcp/auth_callback"));
+    }
+
+    #[test]
+    fn test_list_pets_scopes_and_desktop_annotations() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_mcp_test_{}", crate::core::assistant::new_id("m")));
+        let _ = std::fs::create_dir_all(&dir);
+        let (tx, _rx) = mpsc::channel();
+        let state = McpState::new_for_test(Arc::new(AssistantStore::load(&dir)), tx);
+        let read = vec!["pet:read".to_string()];
+        let call = |name: &str, args: Value, scopes: &[String]| {
+            let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
+            let resp = handle_jsonrpc(&state, &req, scopes).unwrap();
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("{}").to_string();
+            serde_json::from_str::<Value>(&text).unwrap_or(Value::Null)
+        };
+
+        assert_eq!(call("list_pets", json!({}), &read)["total"], 0);
+        *lock_mutex(&state.pet_catalog) = json!([
+            { "id": "amiya", "name": "Amiya", "series": "Arknights", "rarity": 5 },
+            { "id": "texas", "name": "Texas", "series": "Arknights", "rarity": 5 },
+            { "id": "castle3", "name": "Castle-3", "series": "Arknights", "rarity": 1 },
+            { "id": "other", "name": "Other", "series": "Misc", "rarity": 6 }
+        ]);
+        assert_eq!(call("list_pets", json!({ "query": "ARK" }), &read)["total"], 3);
+        assert_eq!(call("list_pets", json!({ "query": "ark", "rarity": 5, "limit": 1 }), &read)["count"], 1);
+        assert_eq!(call("list_pets", json!({ "rarity": 7 }), &read)["ok"], false);
+
+        for ro in ["desktop_status", "desktop_observe", "desktop_windows", "desktop_inspect_ui", "list_pets"] {
+            assert!(tools::has_tool_scope(ro, &read), "{ro} must be pet:read");
+            assert_eq!(tools::mcp_tools_schema(false).as_array().unwrap().iter().find(|t| t["name"] == ro).unwrap()["annotations"]["readOnlyHint"], true);
+        }
+        assert!(tools::has_tool_scope("desktop_session", &read));
+        for w in ["desktop_act", "desktop_open_url", "desktop_focus_window", "overlay_annotate"] {
+            assert!(!tools::has_tool_scope(w, &read), "{w} needs pet:write");
+        }
+        let denied = call("desktop_session", json!({ "op": "start" }), &read);
+        assert!(denied["error"].as_str().unwrap().contains("pet:write"));
+        let schema = tools::mcp_tools_schema(false);
+        let ann = |n: &str| schema.as_array().unwrap().iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
+        for n in ["desktop_open_url", "desktop_focus_window", "desktop_act"] {
+            assert_eq!(ann(n)["openWorldHint"], true, "{n}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

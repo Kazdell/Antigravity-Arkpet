@@ -12,6 +12,8 @@ use subtle::ConstantTimeEq;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::core::constants::{IPC_FILE_NAME, PID_FILE_NAME};
+
 const MAX_NDJSON_LINE_BYTES: usize = 1024 * 1024; // 1 MB
 const APPROVAL_TIMEOUT_SECS: u64 = 65;
 
@@ -78,24 +80,11 @@ fn generate_hex_token(num_bytes: usize) -> Result<String, String> {
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
-    }
-    let pid = std::process::id();
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("runtime");
-    let tmp = path.with_file_name(format!("{file_name}.{pid}.tmp"));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write tmp failed: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("rename tmp failed: {e}")
-    })
+    crate::core::write_bytes_atomic(path, bytes)
 }
 
 fn cleanup_runtime_files_if_owned(rt_dir: &Path, pid: u32) {
-    let ipc_path = rt_dir.join("ipc.json");
+    let ipc_path = rt_dir.join(IPC_FILE_NAME);
     let owns_ipc = std::fs::read_to_string(&ipc_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -105,7 +94,7 @@ fn cleanup_runtime_files_if_owned(rt_dir: &Path, pid: u32) {
         let _ = std::fs::remove_file(&ipc_path);
     }
 
-    let pid_path = rt_dir.join("desktop-pet.pid");
+    let pid_path = rt_dir.join(PID_FILE_NAME);
     let owns_pid = std::fs::read_to_string(&pid_path)
         .ok()
         .and_then(|raw| raw.trim().parse::<u32>().ok())
@@ -412,8 +401,8 @@ pub fn start_ipc_server(
     }))
     .map_err(|e| format!("serialize ipc.json failed: {e}"))?;
 
-    write_file_atomic(&rt_dir.join("ipc.json"), &info_json)?;
-    write_file_atomic(&rt_dir.join("desktop-pet.pid"), pid.to_string().as_bytes())?;
+    write_file_atomic(&rt_dir.join(IPC_FILE_NAME), &info_json)?;
+    write_file_atomic(&rt_dir.join(PID_FILE_NAME), pid.to_string().as_bytes())?;
 
     let (event_tx, event_rx) = mpsc::channel::<IpcEvent>();
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -598,5 +587,42 @@ mod tests {
             assert_eq!(resp["ok"], expected_ok);
             assert_eq!(resp["cmd"], mtype);
         }
+    }
+
+    #[test]
+    fn test_write_file_atomic_sequential_and_concurrent() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_ipc_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p = dir.join("ipc.json");
+        write_file_atomic(&p, b"first").unwrap();
+        write_file_atomic(&p, b"second").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"second");
+
+        let mut workers = Vec::new();
+        for tid in 0..4 {
+            let d = dir.clone();
+            workers.push(std::thread::spawn(move || {
+                let target = d.join(format!("worker_{tid}.json"));
+                for iter in 0..5 {
+                    let body = format!("{{\"t\":{tid},\"i\":{iter}}}");
+                    write_file_atomic(&target, body.as_bytes()).unwrap();
+                }
+            }));
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+        for tid in 0..4 {
+            let body = std::fs::read_to_string(dir.join(format!("worker_{tid}.json"))).unwrap();
+            assert_eq!(body, format!("{{\"t\":{tid},\"i\":4}}"));
+        }
+        let leftover_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "no .tmp files should remain");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

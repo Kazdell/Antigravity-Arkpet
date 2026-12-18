@@ -81,7 +81,13 @@ pub fn path_is_hard_denied(p: &Path) -> bool {
         }
         if matches!(
             part,
-            ".ssh" | ".aws" | ".gnupg" | "assistant.json" | "ipc.json" | "desktop-pet.pid" | "pet-chat.json"
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | crate::core::constants::ASSISTANT_FILE_NAME
+                | crate::core::constants::IPC_FILE_NAME
+                | crate::core::constants::PID_FILE_NAME
+                | crate::core::constants::PET_CHAT_FILE_NAME
         ) {
             return true;
         }

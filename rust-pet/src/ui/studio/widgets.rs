@@ -18,8 +18,8 @@ use crate::platform::gfx::{
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     ACCENT_BOT, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN,
-    BG_BTN_HOV, BG_INSET, FOCUS_RING, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, OK_SOFT_BG,
-    RAD_CARD, RAD_CTRL, TOP_RIM, TOP_RIM_CTA,
+    BG_BTN_HOV, BG_ELEVATED, BG_INSET, BORDER_CONTROL, FOCUS_RING, INK_MUTED, INK_ON_ACCENT,
+    INK_PRIMARY, INK_SECONDARY, OK_FG, OK_SOFT_BG, RAD_CARD, RAD_CTRL, STATUS_DANGER, TOP_RIM_CTA,
 };
 use super::{CatalogArtMode, HitCmd, HitZone, ScrollTarget, ScrollbarHit, StudioWindow, WM_APP_THUMB_READY};
 
@@ -29,6 +29,7 @@ pub(super) enum BtnTone {
     AccentOutline,
     SoftActive,
     SoftSuccess,
+    StopAction,
     Secondary,
 }
 
@@ -231,10 +232,10 @@ impl StudioWindow {
             CatalogArtMode::Portrait => self.load_portrait_thumb(v, &chibi_path, target),
         };
 
-        if !self.thumb_cache.contains_key(&key) && self.thumb_cache.len() >= 160 {
+        if !self.thumb_cache.contains_key(&key) && self.thumb_cache.len() >= 384 {
             self.thumb_cache.retain(|_, val| val.is_some());
-            if self.thumb_cache.len() >= 160 {
-                let drop_keys: Vec<String> = self.thumb_cache.keys().take(40).cloned().collect();
+            if self.thumb_cache.len() >= 384 {
+                let drop_keys: Vec<String> = self.thumb_cache.keys().take(96).cloned().collect();
                 for k in drop_keys {
                     self.thumb_cache.remove(&k);
                 }
@@ -300,17 +301,26 @@ impl StudioWindow {
             BtnTone::SoftSuccess => {
                 fill_rr(pm, rect_f, rad_card, OK_SOFT_BG);
             }
+            BtnTone::StopAction => {
+                let brd = if hov { STATUS_DANGER } else { BORDER_CONTROL };
+                fill_rr_border(pm, rect_f, RAD_CTRL, BG_ELEVATED, brd);
+            }
             BtnTone::Secondary => {
-                fill_rr(pm, rect_f, RAD_CTRL, if hov { BG_BTN_HOV } else { BG_BTN });
-                if hov {
-                    stroke_top_rim(pm, rect_f, RAD_CTRL, TOP_RIM);
-                }
+                fill_rr_border(
+                    pm,
+                    rect_f,
+                    RAD_CTRL,
+                    if hov { BG_BTN_HOV } else { BG_BTN },
+                    if hov { BORDER_CONTROL } else { [35, 45, 63, 255] },
+                );
             }
         });
         match tone {
-            BtnTone::PrimaryCta | BtnTone::AccentOutline => INK_PRIMARY,
+            BtnTone::PrimaryCta => INK_ON_ACCENT,
+            BtnTone::AccentOutline => INK_PRIMARY,
             BtnTone::SoftActive => ACCENT_SOFT_FG,
             BtnTone::SoftSuccess => OK_FG,
+            BtnTone::StopAction => if hov { STATUS_DANGER } else { INK_SECONDARY },
             BtnTone::Secondary => if hov { INK_PRIMARY } else { INK_SECONDARY },
         }
     }
@@ -454,7 +464,7 @@ fn scale_decoded_rgba_fit(img: &DecodedImage, target: usize, rounded: bool) -> O
     Some(out)
 }
 
-fn decode_scaled_png_rgba_fit(path: &Path, target: usize, rounded: bool) -> Option<Vec<u8>> {
+pub(crate) fn decode_scaled_png_rgba_fit(path: &Path, target: usize, rounded: bool) -> Option<Vec<u8>> {
     let img = decode_png_rgba(path)?;
     scale_decoded_rgba_fit(&img, target, rounded)
 }

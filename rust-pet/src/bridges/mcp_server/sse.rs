@@ -46,6 +46,10 @@ fn write_sse_chunk(w: &mut dyn Write, chunked: bool, data: &[u8]) -> std::io::Re
     w.flush()
 }
 
+fn format_sse_message(data: &str) -> String {
+    format!("event: message\ndata: {data}\n\n")
+}
+
 pub(super) fn spawn_mcp_sse_stream(
     req: Request,
     state: Arc<McpState>,
@@ -86,9 +90,15 @@ pub(super) fn spawn_mcp_sse_stream(
             {
                 return;
             }
+            let mut last_seq = state.sse_event_seq.load(Ordering::Acquire);
+            let mut last_write = std::time::Instant::now();
             loop {
-                let guard = lock_mutex(&state.sse_wake_lock);
-                let _ = state.sse_wake_cv.wait_timeout(guard, Duration::from_secs(15));
+                {
+                    let guard = lock_mutex(&state.sse_wake_lock);
+                    if state.sse_event_seq.load(Ordering::Acquire) == last_seq {
+                        let _ = state.sse_wake_cv.wait_timeout(guard, Duration::from_secs(15));
+                    }
+                }
                 if state.stop_flag.load(Ordering::Relaxed) {
                     break;
                 }
@@ -97,8 +107,28 @@ pub(super) fn spawn_mcp_sse_stream(
                 {
                     break;
                 }
-                if write_sse_chunk(&mut *w, chunked, b": ping\n\n").is_err() {
+                let pending: Vec<(u64, String)> = lock_mutex(&state.sse_events)
+                    .iter()
+                    .filter(|(s, _)| *s > last_seq)
+                    .cloned()
+                    .collect();
+                let mut failed = false;
+                for (s, data) in pending {
+                    last_seq = s;
+                    if write_sse_chunk(&mut *w, chunked, format_sse_message(&data).as_bytes()).is_err() {
+                        failed = true;
+                        break;
+                    }
+                    last_write = std::time::Instant::now();
+                }
+                if failed {
                     break;
+                }
+                if last_write.elapsed() >= Duration::from_secs(15) {
+                    if write_sse_chunk(&mut *w, chunked, b": ping\n\n").is_err() {
+                        break;
+                    }
+                    last_write = std::time::Instant::now();
                 }
             }
             if chunked {
@@ -106,4 +136,17 @@ pub(super) fn spawn_mcp_sse_stream(
                 let _ = w.flush();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_sse_message;
+
+    #[test]
+    fn sse_frame_format() {
+        let data = r#"{"jsonrpc":"2.0","method":"notifications/bridge_updated","params":{}}"#;
+        let f = format_sse_message(data);
+        assert!(f.starts_with("event: message\ndata: {"));
+        assert!(f.ends_with("\n\n"));
+    }
 }

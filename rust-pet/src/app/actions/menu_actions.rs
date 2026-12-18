@@ -49,6 +49,25 @@ impl AppState {
             TrayAction::ToggleCurrentFavorite => self.toggle_current_favorite(),
             TrayAction::RandomModel => self.switch_random_model(),
             TrayAction::SelectPet(pid, lbl) => self.switch_pet_by_id(&pid, &lbl, true),
+            TrayAction::SetPetAction(act_opt) => {
+                match act_opt {
+                    Some(ref clip) if self.pinned_action.as_deref() == Some(clip.as_str()) => {
+                        self.pinned_action = None;
+                        self.phys.clear_oneshot();
+                    }
+                    Some(clip) => {
+                        self.phys.clear_oneshot();
+                        if clip != "move" {
+                            self.phys.pause_walk();
+                        }
+                        self.pinned_action = Some(clip);
+                    }
+                    None => {
+                        self.pinned_action = None;
+                        self.phys.clear_oneshot();
+                    }
+                }
+            }
             TrayAction::AddRandomCompanion => self.add_companion_pet(None),
             TrayAction::GatherCompanions => self.gather_companions_and_encounter(),
             TrayAction::ShuffleSwarmModels => self.shuffle_swarm_and_save(),
@@ -86,7 +105,17 @@ impl AppState {
                 }
                 self.patch_setting("autoHideFullscreen", Value::from(self.settings.auto_hide_fullscreen));
             }
-            TrayAction::ToggleStartup => set_windows_startup(!is_windows_startup_pointing_here()),
+            TrayAction::ToggleCaptureExclude => {
+                self.settings.capture_exclude_pet = !self.settings.capture_exclude_pet;
+                self.sync_desktop_control_settings();
+                self.patch_setting("captureExcludePet", Value::from(self.settings.capture_exclude_pet));
+            }
+            TrayAction::ToggleStartup => {
+                let next = !is_windows_startup_pointing_here();
+                set_windows_startup(next);
+                self.settings.windows_startup = next;
+                self.patch_setting("windowsStartup", Value::from(next));
+            }
             TrayAction::SetSize(sz) => self.apply_size(sz, true),
             TrayAction::SetHudStyle(st) => {
                 self.settings.desktop_hud_style = st.clone();
@@ -94,6 +123,15 @@ impl AppState {
                 self.patch_setting("desktopHudStyle", Value::from(st));
             }
             TrayAction::SetMeetingDnd(mins) => self.apply_meeting_dnd(mins),
+            TrayAction::PauseDesktopControl => {
+                let _ = self.desktop_ctl.pause();
+            }
+            TrayAction::ResumeDesktopControl => {
+                let _ = self.desktop_ctl.resume();
+            }
+            TrayAction::StopDesktopControl => {
+                let _ = self.desktop_ctl.stop();
+            }
             TrayAction::Quit => {
                 self.flush_pet_count();
                 self.tray_menu.close();
@@ -130,23 +168,27 @@ impl AppState {
                     patch_settings_atomic(&self.rt_dir, patch);
                     self.apply_hot_settings();
                 }
+                StudioAction::StopDesktopControl => self.stop_desktop_control(),
                 StudioAction::SetSize(sz) => self.apply_size(sz, true),
                 StudioAction::SetLanguage(lc) => {
                     self.settings.language = lc.clone();
                     self.patch_setting("language", Value::from(lc.clone()));
                     let cat = std::sync::Arc::new(load_catalog(&self.rig_data, &self.app_root, &lc));
-                    self.catalog_entries = cat.by_id.values().cloned().collect();
                     self.catalog = cat;
                     self.companions.sync_desired(
                         &self.settings,
                         &self.metrics,
-                        &self.catalog_entries,
+                        &self.catalog,
                         &self.settings.language,
                     );
                     self.quick_chat
                         .sync_snapshot(&self.metrics, &self.settings, &self.settings.language);
                 }
-                StudioAction::SetWindowsStartup(en) => set_windows_startup(en),
+                StudioAction::SetWindowsStartup(en) => {
+                    set_windows_startup(en);
+                    self.settings.windows_startup = en;
+                    self.patch_setting("windowsStartup", Value::from(en));
+                }
                 StudioAction::CatalogReloaded => {
                     self.all_models = list_all_cached_models(&self.cache_root);
                     let cat = std::sync::Arc::new(load_catalog(
@@ -154,7 +196,6 @@ impl AppState {
                         &self.app_root,
                         &self.settings.language,
                     ));
-                    self.catalog_entries = cat.by_id.values().cloned().collect();
                     self.catalog = cat;
                 }
             }
@@ -174,7 +215,7 @@ impl AppState {
             main_cx,
             self.phys.standing_bar,
             &self.scr,
-            &self.catalog_entries,
+            &self.catalog,
             &self.personas,
         );
         self.social_main_dir = None;

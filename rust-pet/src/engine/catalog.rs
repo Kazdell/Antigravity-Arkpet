@@ -52,6 +52,33 @@ pub struct PublicCatalog {
     pub baked_items: Vec<CatalogVariant>,
     #[serde(skip)]
     pub by_id: HashMap<String, CatalogVariant>,
+    #[serde(skip)]
+    pub by_safe_key: HashMap<String, String>,
+}
+
+impl PublicCatalog {
+    /// O(1) lookup by canonical id, `ark:` alias, safe_key or ark_key.
+    pub fn find_variant(&self, pet_id: &str) -> Option<&CatalogVariant> {
+        if let Some(v) = self.by_id.get(pet_id) {
+            return Some(v);
+        }
+        let raw = pet_id.strip_prefix("ark:").unwrap_or(pet_id);
+        if let Some(v) = self.by_id.get(&format!("ark:{raw}")) {
+            return Some(v);
+        }
+        self.by_safe_key.get(raw).and_then(|id| self.by_id.get(id))
+    }
+}
+
+fn index_by_safe_key(by_id: &HashMap<String, CatalogVariant>) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(by_id.len() * 2);
+    for v in by_id.values() {
+        out.entry(v.safe_key.clone()).or_insert_with(|| v.id.clone());
+        if v.ark_key != v.safe_key {
+            out.entry(v.ark_key.clone()).or_insert_with(|| v.id.clone());
+        }
+    }
+    out
 }
 
 fn parse_rarity(tags: &[Value]) -> i32 {
@@ -459,18 +486,6 @@ fn finalize_ark_groups(map: HashMap<String, CatalogGroup>, lc: &str, is_boss: bo
     out
 }
 
-pub fn find_catalog_variant<'a>(entries: &'a [CatalogVariant], pet_id: &str) -> Option<&'a CatalogVariant> {
-    let raw_key = pet_id.strip_prefix("ark:").unwrap_or(pet_id);
-    entries
-        .iter()
-        .find(|v| v.id == pet_id)
-        .or_else(|| {
-            entries
-                .iter()
-                .find(|v| v.safe_key == raw_key || v.ark_key == raw_key)
-        })
-}
-
 pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatalog {
     let lc = I18nStore::normalize_lang(lang);
     let ark_dir = rig_data.join("ark-models");
@@ -478,14 +493,25 @@ pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatal
     let thumbs_dir = ark_dir.join("thumbs");
     let avatars_dir = ark_dir.join("avatars");
 
-    let raw_index = read_json_value(&ark_dir.join("models_data.json"));
-    let ark_i18n = read_json_value(&ark_dir.join("ark_i18n_en.json"));
-    let custom_raw = read_json_value(&ark_dir.join("custom_models.json"));
-    let overrides = read_json_value(&app_root.join("i18n").join("ark-overrides.json"));
-
-    let cached_rigs = scan_cached_rigs(&cache_dir);
-    let thumbs_map = scan_image_dir(&thumbs_dir);
-    let avatars_map = scan_image_dir(&avatars_dir);
+    let (raw_index, ark_i18n, custom_raw, overrides, cached_rigs, thumbs_map, avatars_map) =
+        std::thread::scope(|s| {
+            let t_raw = s.spawn(|| read_json_value(&ark_dir.join("models_data.json")));
+            let t_i18n = s.spawn(|| read_json_value(&ark_dir.join("ark_i18n_en.json")));
+            let t_custom = s.spawn(|| read_json_value(&ark_dir.join("custom_models.json")));
+            let t_over = s.spawn(|| read_json_value(&app_root.join("i18n").join("ark-overrides.json")));
+            let t_rigs = s.spawn(|| scan_cached_rigs(&cache_dir));
+            let t_thumbs = s.spawn(|| scan_image_dir(&thumbs_dir));
+            let t_avatars = s.spawn(|| scan_image_dir(&avatars_dir));
+            (
+                t_raw.join().unwrap_or(Value::Null),
+                t_i18n.join().unwrap_or(Value::Null),
+                t_custom.join().unwrap_or(Value::Null),
+                t_over.join().unwrap_or(Value::Null),
+                t_rigs.join().unwrap_or_default(),
+                t_thumbs.join().unwrap_or_default(),
+                t_avatars.join().unwrap_or_default(),
+            )
+        });
 
     let ctx = ArkCatalogCtx {
         lc,
@@ -508,12 +534,14 @@ pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatal
     let operator_groups = finalize_ark_groups(acc.op_groups, lc, false, &mut acc.by_id);
     let boss_groups = finalize_ark_groups(acc.boss_groups, lc, true, &mut acc.by_id);
 
+    let by_safe_key = index_by_safe_key(&acc.by_id);
     PublicCatalog {
         lang: lc.to_string(),
         operator_groups,
         boss_groups,
         baked_items: acc.baked_items,
         by_id: acc.by_id,
+        by_safe_key,
     }
 }
 
@@ -523,7 +551,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn test_find_catalog_variant_canonical_ark_and_aliases() {
+    fn test_find_variant_canonical_ark_and_aliases() {
         let entries = vec![
             CatalogVariant {
                 id: "ark:char_002_amiya".into(),
@@ -560,24 +588,35 @@ mod tests {
                 portrait_path: None,
             },
         ];
+        let by_id: HashMap<String, CatalogVariant> =
+            entries.into_iter().map(|v| (v.id.clone(), v)).collect();
+        let by_safe_key = index_by_safe_key(&by_id);
+        let cat = PublicCatalog {
+            lang: "en".into(),
+            operator_groups: vec![],
+            boss_groups: vec![],
+            baked_items: vec![],
+            by_id,
+            by_safe_key,
+        };
 
         assert_eq!(
-            find_catalog_variant(&entries, "ark:char_002_amiya").map(|v| v.name.as_str()),
+            cat.find_variant("ark:char_002_amiya").map(|v| v.name.as_str()),
             Some("Amiya")
         );
         assert_eq!(
-            find_catalog_variant(&entries, "char_002_amiya").map(|v| v.id.as_str()),
+            cat.find_variant("char_002_amiya").map(|v| v.id.as_str()),
             Some("ark:char_002_amiya")
         );
         assert_eq!(
-            find_catalog_variant(&entries, "ark:char_1037_texas2_winter_1").map(|v| v.id.as_str()),
+            cat.find_variant("ark:char_1037_texas2_winter_1").map(|v| v.id.as_str()),
             Some("ark:char_1037_texas2#winter#1")
         );
         assert_eq!(
-            find_catalog_variant(&entries, "char_1037_texas2#winter#1").map(|v| v.id.as_str()),
+            cat.find_variant("char_1037_texas2#winter#1").map(|v| v.id.as_str()),
             Some("ark:char_1037_texas2#winter#1")
         );
-        assert!(find_catalog_variant(&entries, "ark:unknown_char").is_none());
+        assert!(cat.find_variant("ark:unknown_char").is_none());
     }
 
     #[test]

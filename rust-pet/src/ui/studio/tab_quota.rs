@@ -1,10 +1,13 @@
-use crate::platform::gfx::{draw_line, fill_rr, fill_rr_border, stroke_top_rim, RectI};
+use crate::platform::gfx::{draw_divider_1px, draw_line, draw_prts_panel, fill_rr, fill_rr_border, RectI};
 
 use crate::ui::theme::{
-    ACCENT_SOFT_FG, ACCENT_TOP, BG_CARD, BG_INSET, DANGER_BAR, FOCUS_RING, HAIRLINE, INK_MUTED,
-    INK_PRIMARY, INK_SECONDARY, OK_BAR, OK_FG, RAD_CARD, RAD_CTRL, WARN_BAR, WARN_FG,
+    ACCENT_PRTS, ACCENT_SOFT_FG, ACCENT_TOP, BG_INSET, BG_SURFACE, BORDER_SUBTLE, DANGER_BAR,
+    FOCUS_RING, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_BAR, OK_FG, RAD_CARD, RAD_CTRL, WARN_BAR,
+    WARN_FG,
 };
 use super::{ScrollTarget, StudioWindow};
+
+type StatStripCell<'a> = (&'a str, String, [u8; 4], Option<(String, [u8; 4])>);
 
 pub(super) fn format_compact_tokens(n: u64) -> String {
     if n >= 1_000_000_000 {
@@ -81,13 +84,52 @@ impl StudioWindow {
             return None;
         }
         let vr = RectI::new(card.x, vy, card.w, vb - vy);
+        let sc = self.dpi_scale;
         self.with_pm(|pm| {
-            fill_rr(pm, (vr.x as f32, vr.y as f32, vr.w as f32, vr.h as f32), RAD_CARD, BG_CARD);
-            if card.y >= clip.y {
-                stroke_top_rim(pm, (vr.x as f32, vr.y as f32, vr.w as f32, vr.h as f32), RAD_CARD, HAIRLINE);
-            }
+            draw_prts_panel(
+                pm,
+                (vr.x as f32, vr.y as f32, vr.w as f32, vr.h as f32),
+                sc.dpf(RAD_CARD),
+                sc,
+                BG_SURFACE,
+                BORDER_SUBTLE,
+                ACCENT_PRTS,
+            );
         });
         Some(vr)
+    }
+
+    fn draw_stat_strip(
+        &mut self,
+        strip: RectI,
+        cells: &[StatStripCell<'_>],
+        vc: RectI,
+    ) {
+        if strip.y < vc.y + 2 || strip.y + strip.h > vc.y + vc.h - 2 || cells.is_empty() {
+            return;
+        }
+        let sc = self.dpi_scale;
+        let cw = strip.w / cells.len() as i32;
+        self.with_pm(|pm| {
+            draw_divider_1px(pm, (strip.x as f32, strip.y as f32), ((strip.x + strip.w) as f32, strip.y as f32), BORDER_SUBTLE);
+            draw_divider_1px(pm, (strip.x as f32, (strip.y + strip.h) as f32), ((strip.x + strip.w) as f32, (strip.y + strip.h) as f32), BORDER_SUBTLE);
+            for i in 1..cells.len() {
+                let vx = (strip.x + i as i32 * cw) as f32;
+                draw_divider_1px(pm, (vx, strip.y as f32 + 4.0), (vx, (strip.y + strip.h) as f32 - 4.0), BORDER_SUBTLE);
+            }
+        });
+        for (i, (lbl, val, fg, sub)) in cells.iter().enumerate() {
+            let cx = strip.x + i as i32 * cw;
+            let px = cx + if i == 0 { 0 } else { sc.dp(12) };
+            let mw = (cw - if i == 0 { sc.dp(8) } else { sc.dp(18) }).max(40);
+            self.draw_text_clipped(self.font_badge, lbl, px, strip.y + sc.dp(6), INK_MUTED, vc);
+            let val_tr = self.truncate(self.font_mono, val, mw);
+            self.draw_text_clipped(self.font_mono, &val_tr, px, strip.y + sc.dp(23), *fg, vc);
+            if let Some((sub_txt, sub_fg)) = sub {
+                let sub_tr = self.truncate(self.font_mono, sub_txt, mw);
+                self.draw_text_clipped(self.font_mono, &sub_tr, px, strip.y + sc.dp(40), *sub_fg, vc);
+            }
+        }
     }
 
     fn draw_progress_bar_clipped(&mut self, bar: RectI, frac: f32, col: [u8; 4], clip: RectI) {
@@ -115,16 +157,65 @@ impl StudioWindow {
         let val = self.metrics.quota_pct.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "—".into());
         let sub = self.format_quota_buckets_line();
         self.draw_text_clipped(self.font_small, &title, card.x + sc.dp(14), card.y + sc.dp(12), INK_SECONDARY, vc);
-        self.draw_text_clipped(self.font_mono, &val, card.x + sc.dp(14), card.y + sc.dp(42), INK_PRIMARY, vc);
-        let sub_tr = self.truncate(self.font_mono, &sub, card.w - sc.dp(28));
-        self.draw_text_clipped(self.font_mono, &sub_tr, card.x + sc.dp(14), card.y + sc.dp(72), INK_MUTED, vc);
+        self.draw_text_clipped(self.font_mono, &val, card.x + sc.dp(14), card.y + sc.dp(42), OK_FG, vc);
+        let max_sub_w = card.w - sc.dp(28);
+        let sub_lines = self.wrap_quota_buckets(&sub, max_sub_w);
+        if sub_lines.len() == 1 {
+            self.draw_text_clipped(self.font_mono, &sub_lines[0], card.x + sc.dp(14), card.y + sc.dp(72), INK_SECONDARY, vc);
+        } else {
+            let start_y = if sub_lines.len() >= 3 { sc.dp(60) } else { sc.dp(64) };
+            let step_y = sc.dp(14);
+            for (idx, line) in sub_lines.iter().take(3).enumerate() {
+                self.draw_text_clipped(
+                    self.font_mono,
+                    line,
+                    card.x + sc.dp(14),
+                    card.y + start_y + idx as i32 * step_y,
+                    INK_SECONDARY,
+                    vc,
+                );
+            }
+        }
         let frac = self.metrics.quota_pct.unwrap_or(0.0) / 100.0;
+        let bar_y = if sub_lines.len() >= 3 { sc.dp(106) } else { sc.dp(102) };
         self.draw_progress_bar_clipped(
-            RectI::new(card.x + sc.dp(14), card.y + sc.dp(102), card.w - sc.dp(28), sc.dp(7)),
+            RectI::new(card.x + sc.dp(14), card.y + bar_y, card.w - sc.dp(28), sc.dp(7)),
             frac,
             OK_BAR,
             vc,
         );
+    }
+
+    fn wrap_quota_buckets(&self, sub: &str, max_w: i32) -> Vec<String> {
+        let tokens: Vec<&str> = sub.split(" · ").collect();
+        if tokens.len() <= 1 || self.measure(self.font_mono, sub).0 <= max_w {
+            return vec![self.truncate(self.font_mono, sub, max_w)];
+        }
+        let mut lines = Vec::new();
+        let mut cur = String::new();
+        for tok in tokens {
+            let cand = if cur.is_empty() {
+                tok.to_string()
+            } else {
+                format!("{cur} · {tok}")
+            };
+            if self.measure(self.font_mono, &cand).0 <= max_w {
+                cur = cand;
+            } else {
+                if !cur.is_empty() {
+                    lines.push(self.truncate(self.font_mono, &cur, max_w));
+                }
+                cur = tok.to_string();
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(self.truncate(self.font_mono, &cur, max_w));
+        }
+        if lines.len() > 3 {
+            let rest = lines.split_off(2).join(" · ");
+            lines.push(self.truncate(self.font_mono, &rest, max_w));
+        }
+        lines
     }
 
     fn draw_quota_context_card(&mut self, card: RectI, clip: RectI) {
@@ -276,8 +367,17 @@ impl StudioWindow {
             self.tr("Burn Rate: đang thu thập dữ liệu lượt chạy...", "Burn Rate: collecting turn data...", "消耗速率：正在采集轮次数据...").into()
         };
         let fnt = if has_burn { self.font_mono } else { self.font_small };
-        let tr = self.truncate(fnt, &burn_txt, burn_r.w - sc.dp(16));
-        self.draw_text_clipped(fnt, &tr, burn_r.x + sc.dp(8), burn_r.y + sc.dp(10), INK_SECONDARY, vc);
+        let max_bw = burn_r.w - sc.dp(16);
+        if self.measure(fnt, &burn_txt).0 <= max_bw {
+            self.draw_text_clipped(fnt, &burn_txt, burn_r.x + sc.dp(8), burn_r.y + sc.dp(10), INK_SECONDARY, vc);
+        } else if let Some((a, b)) = burn_txt.rsplit_once(" · ") {
+            let b_clean = b.trim();
+            self.draw_text_clipped(fnt, &self.truncate(fnt, a, max_bw), burn_r.x + sc.dp(8), burn_r.y + sc.dp(3), INK_SECONDARY, vc);
+            self.draw_text_clipped(fnt, &self.truncate(fnt, b_clean, max_bw), burn_r.x + sc.dp(8), burn_r.y + sc.dp(19), INK_PRIMARY, vc);
+        } else {
+            let tr = self.truncate(fnt, &burn_txt, max_bw);
+            self.draw_text_clipped(fnt, &tr, burn_r.x + sc.dp(8), burn_r.y + sc.dp(10), INK_SECONDARY, vc);
+        }
     }
 
     fn draw_context_detail_card(&mut self, card: RectI, clip: RectI) {
@@ -315,20 +415,12 @@ impl StudioWindow {
         self.draw_context_thresholds(bar, limit, vc);
 
         let cell_y = card.y + sc.dp(122);
-        let cell_w = (w_in - sc.dp(16)) / 3;
         let cells = [
-            ("Fresh Input", format_compact_tokens(self.metrics.context_input_tokens), INK_PRIMARY),
-            ("Cache Read", format_compact_tokens(self.metrics.context_cache_read_tokens), OK_FG),
-            ("Last Output", format_compact_tokens(self.metrics.context_output_tokens), ACCENT_SOFT_FG),
+            ("Fresh Input", format_compact_tokens(self.metrics.context_input_tokens), INK_PRIMARY, None),
+            ("Cache Read", format_compact_tokens(self.metrics.context_cache_read_tokens), OK_FG, None),
+            ("Last Output", format_compact_tokens(self.metrics.context_output_tokens), ACCENT_PRTS, None),
         ];
-        for (i, (lbl, val, fg)) in cells.iter().enumerate() {
-            let cr = RectI::new(x0 + i as i32 * (cell_w + sc.dp(8)), cell_y, cell_w, sc.dp(44));
-            if cr.y >= vc.y + 2 && cr.y + cr.h <= vc.y + vc.h - 2 {
-                self.with_pm(|pm| fill_rr(pm, (cr.x as f32, cr.y as f32, cr.w as f32, cr.h as f32), RAD_CTRL, BG_INSET));
-                self.draw_text_clipped(self.font_badge, lbl, cr.x + sc.dp(8), cr.y + sc.dp(6), INK_MUTED, vc);
-                self.draw_text_clipped(self.font_mono, val, cr.x + sc.dp(8), cr.y + sc.dp(22), *fg, vc);
-            }
-        }
+        self.draw_stat_strip(RectI::new(x0, cell_y, w_in, sc.dp(44)), &cells, vc);
 
         self.draw_context_burn_line(RectI::new(x0, card.y + sc.dp(176), w_in, sc.dp(36)), vc);
     }
@@ -338,12 +430,14 @@ impl StudioWindow {
             return;
         }
         let sc = self.dpi_scale;
-        self.with_pm(|pm| fill_rr(pm, (sp_r.x as f32, sp_r.y as f32, sp_r.w as f32, sp_r.h as f32), RAD_CTRL, BG_INSET));
+        self.with_pm(|pm| {
+            draw_divider_1px(pm, (sp_r.x as f32, (sp_r.y + sp_r.h) as f32), ((sp_r.x + sp_r.w) as f32, (sp_r.y + sp_r.h) as f32), BORDER_SUBTLE);
+        });
         if self.metrics.sparkline.len() < 2 {
             self.draw_text_clipped(
                 self.font_small,
                 self.tr("Chưa đủ điểm sparkline.", "Not enough sparkline data yet.", "趋势图数据点不足。"),
-                sp_r.x + sc.dp(10),
+                sp_r.x + sc.dp(4),
                 sp_r.y + sc.dp(36),
                 INK_MUTED,
                 vc,
@@ -360,17 +454,17 @@ impl StudioWindow {
             "zh" => format!("最近 {n_pts} 轮上下文 ({min_s} -> {max_s})"),
             _ => format!("Context {n_pts} lượt gần nhất ({min_s} -> {max_s})"),
         };
-        self.draw_text_clipped(self.font_mono, &header, sp_r.x + sc.dp(10), sp_r.y + sc.dp(8), INK_MUTED, vc);
+        self.draw_text_clipped(self.font_mono, &header, sp_r.x + sc.dp(2), sp_r.y + sc.dp(6), INK_MUTED, vc);
 
         let pts = self.metrics.sparkline.clone();
         let n = pts.len();
-        let px0 = sp_r.x as f32 + sc.dpf(12.0);
-        let pw = (sp_r.w as f32 - sc.dpf(24.0)).max(20.0);
-        let py0 = sp_r.y as f32 + sc.dpf(28.0);
-        let ph = (sp_r.h as f32 - sc.dpf(38.0)).max(16.0);
-        let bar_w = (pw / n as f32 - 4.0).max(4.0);
-        let hi_col = [FOCUS_RING[0], FOCUS_RING[1], FOCUS_RING[2], 210];
-        let lo_col = [WARN_BAR[0], WARN_BAR[1], WARN_BAR[2], 210];
+        let px0 = sp_r.x as f32 + sc.dpf(4.0);
+        let pw = (sp_r.w as f32 - sc.dpf(8.0)).max(20.0);
+        let py0 = sp_r.y as f32 + sc.dpf(26.0);
+        let ph = (sp_r.h as f32 - sc.dpf(30.0)).max(16.0);
+        let bar_w = (pw / n as f32 - 5.0).max(5.0);
+        let hi_col = [FOCUS_RING[0], FOCUS_RING[1], FOCUS_RING[2], 225];
+        let lo_col = [WARN_BAR[0], WARN_BAR[1], WARN_BAR[2], 225];
         self.with_pm(|pm| {
             for (idx, (used, cache_hit)) in pts.iter().enumerate() {
                 let frac = ((*used - min_u) as f32 / (max_u - min_u) as f32).clamp(0.15, 1.0);
@@ -378,7 +472,7 @@ impl StudioWindow {
                 let bh = ph * frac;
                 let by = py0 + ph - bh;
                 let bcol = if *cache_hit >= 90.0 { hi_col } else { lo_col };
-                fill_rr(pm, (bx, by, bar_w, bh), 2.5, bcol);
+                fill_rr(pm, (bx, by, bar_w, bh), 2.0, bcol);
             }
         });
     }
@@ -390,7 +484,7 @@ impl StudioWindow {
         let w_in = card.w - sc.dp(32);
         self.draw_text_clipped(
             self.font_h2,
-            self.tr("SPEED MONITOR & CONTEXT TREND", "SPEED MONITOR & CONTEXT TREND", "速度监控与上下文趋势"),
+            self.tr("TỐC ĐỘ STREAM & XU HƯỚNG CONTEXT", "STREAM SPEED & CONTEXT TREND", "流式速度与上下文趋势"),
             x0,
             card.y + sc.dp(14),
             ACCENT_SOFT_FG,
@@ -398,20 +492,11 @@ impl StudioWindow {
         );
 
         let speed_cells = [
-            (self.tr("Tốc độ live", "Live Speed", "实时速度"), format!("{:.1} tok/s", self.metrics.speed_tps), OK_FG),
-            (self.tr("TB phiên", "Session Avg", "会话均值"), format!("{:.1} tok/s", self.metrics.speed_avg_tps), INK_PRIMARY),
-            ("TTFT / Turn", format!("{:.1}s / {:.1}s", self.metrics.speed_ttft_sec, self.metrics.speed_turn_sec), ACCENT_SOFT_FG),
+            (self.tr("Tốc độ live", "Live Speed", "实时速度"), format!("{:.1} tok/s", self.metrics.speed_tps), OK_FG, None),
+            (self.tr("TB phiên", "Session Avg", "会话均值"), format!("{:.1} tok/s", self.metrics.speed_avg_tps), INK_PRIMARY, None),
+            ("TTFT / Turn", format!("{:.1}s / {:.1}s", self.metrics.speed_ttft_sec, self.metrics.speed_turn_sec), ACCENT_PRTS, None),
         ];
-        let cw = (w_in - sc.dp(12)) / 3;
-        for (i, (lbl, val, fg)) in speed_cells.iter().enumerate() {
-            let cr = RectI::new(x0 + i as i32 * (cw + sc.dp(6)), card.y + sc.dp(42), cw, sc.dp(46));
-            if cr.y >= vc.y + 2 && cr.y + cr.h <= vc.y + vc.h - 2 {
-                self.with_pm(|pm| fill_rr(pm, (cr.x as f32, cr.y as f32, cr.w as f32, cr.h as f32), RAD_CTRL, BG_INSET));
-                self.draw_text_clipped(self.font_badge, lbl, cr.x + sc.dp(8), cr.y + sc.dp(6), INK_MUTED, vc);
-                let tr = self.truncate(self.font_mono, val, cr.w - sc.dp(12));
-                self.draw_text_clipped(self.font_mono, &tr, cr.x + sc.dp(8), cr.y + sc.dp(24), *fg, vc);
-            }
-        }
+        self.draw_stat_strip(RectI::new(x0, card.y + sc.dp(42), w_in, sc.dp(46)), &speed_cells, vc);
 
         let think_txt = format!(
             "Last Turn: {} output · {} thinking tokens",
@@ -429,32 +514,37 @@ impl StudioWindow {
         let w_in = card.w - sc.dp(32);
         self.draw_text_clipped(
             self.font_h2,
-            self.tr("USAGE MONITOR & CHI PHÍ TOKEN", "USAGE MONITOR & TOKEN COST", "用量监控与 Token 费用"),
+            self.tr("MỨC DÙNG & CHI PHÍ TOKEN", "TOKEN USAGE & COST", "用量监控与 Token 费用"),
             x0,
             card.y + sc.dp(14),
             ACCENT_SOFT_FG,
             vc,
         );
 
-        let cols = [
-            (self.tr("Phiên hiện tại", "Current Session", "当前会话"), self.metrics.usage_session.clone()),
-            (self.tr("Hôm nay", "Today", "今日"), self.metrics.usage_today.clone()),
-            (self.tr("7 ngày gần nhất", "Last 7 Days", "近 7 天"), self.metrics.usage_week.clone()),
+        let u_sess = &self.metrics.usage_session;
+        let u_today = &self.metrics.usage_today;
+        let u_week = &self.metrics.usage_week;
+        let usage_cells = [
+            (
+                self.tr("Phiên hiện tại", "Current Session", "当前会话"),
+                format!("{} turns · {}", u_sess.turns, format_compact_tokens(u_sess.total_tokens)),
+                INK_PRIMARY,
+                Some((format!("~${:.2} · Cache {:.1}%", u_sess.cost_usd, u_sess.cache_hit_rate), OK_FG)),
+            ),
+            (
+                self.tr("Hôm nay", "Today", "今日"),
+                format!("{} turns · {}", u_today.turns, format_compact_tokens(u_today.total_tokens)),
+                INK_PRIMARY,
+                Some((format!("~${:.2} · Cache {:.1}%", u_today.cost_usd, u_today.cache_hit_rate), OK_FG)),
+            ),
+            (
+                self.tr("7 ngày gần nhất", "Last 7 Days", "近 7 天"),
+                format!("{} turns · {}", u_week.turns, format_compact_tokens(u_week.total_tokens)),
+                INK_PRIMARY,
+                Some((format!("~${:.2} · Cache {:.1}%", u_week.cost_usd, u_week.cache_hit_rate), OK_FG)),
+            ),
         ];
-        let cw = (w_in - sc.dp(16)) / 3;
-        for (i, (lbl, u)) in cols.iter().enumerate() {
-            let cr = RectI::new(x0 + i as i32 * (cw + sc.dp(8)), card.y + sc.dp(42), cw, sc.dp(58));
-            if cr.y >= vc.y + 2 && cr.y + cr.h <= vc.y + vc.h - 2 {
-                self.with_pm(|pm| fill_rr(pm, (cr.x as f32, cr.y as f32, cr.w as f32, cr.h as f32), RAD_CTRL, BG_INSET));
-                self.draw_text_clipped(self.font_badge, lbl, cr.x + sc.dp(10), cr.y + sc.dp(7), INK_MUTED, vc);
-                let main_line = format!("{} turns · {}", u.turns, format_compact_tokens(u.total_tokens));
-                let sub_line = format!("~${:.2} · Cache {:.1}%", u.cost_usd, u.cache_hit_rate);
-                let main_tr = self.truncate(self.font_mono, &main_line, cr.w - sc.dp(18));
-                let sub_tr = self.truncate(self.font_mono, &sub_line, cr.w - sc.dp(18));
-                self.draw_text_clipped(self.font_mono, &main_tr, cr.x + sc.dp(10), cr.y + sc.dp(23), INK_PRIMARY, vc);
-                self.draw_text_clipped(self.font_mono, &sub_tr, cr.x + sc.dp(10), cr.y + sc.dp(40), OK_FG, vc);
-            }
-        }
+        self.draw_stat_strip(RectI::new(x0, card.y + sc.dp(42), w_in, sc.dp(58)), &usage_cells, vc);
 
         self.draw_text_clipped(
             self.font_badge,

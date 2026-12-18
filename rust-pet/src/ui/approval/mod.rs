@@ -137,8 +137,15 @@ impl ApprovalCardWindow {
                 self.hinstance,
                 self_ptr,
             );
+            crate::platform::desktop_ctl::capture::set_exclude_from_capture(self.hwnd, true);
             self.sync_dpi_scale();
         }
+    }
+
+    /// Toggles WDA_EXCLUDEFROMCAPTURE (default: excluded at creation).
+    #[allow(dead_code)]
+    pub fn set_capture_excluded(&self, exclude: bool) {
+        crate::platform::desktop_ctl::capture::set_exclude_from_capture(self.hwnd, exclude);
     }
 
     fn rebuild_fonts(&mut self) {
@@ -467,6 +474,27 @@ impl ApprovalCardWindow {
         let mut y = ay + ah / 2 - h / 2;
         y = y.clamp(work.top + margin, (work.bottom - h - margin).max(work.top + margin));
 
+        // MCP / desktop_control cards: follow the user's foreground monitor instead of the pet's.
+        let wants_fg = self.active_req.as_ref().is_some_and(|r| {
+            Self::is_mcp_source(r) || r.get("tool").and_then(|t| t.as_str()) == Some("desktop_control")
+        });
+        if wants_fg {
+            unsafe {
+                use windows_sys::Win32::Graphics::Gdi::MonitorFromWindow;
+                let fg = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+                if !fg.is_null() {
+                    let fmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                    let mut fmi: MONITORINFO = std::mem::zeroed();
+                    fmi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if !fmon.is_null() && fmon != hmon_of(ax, ay, aw, ah) && GetMonitorInfoW(fmon, &mut fmi) != 0 {
+                        let fw = fmi.rcWork;
+                        x = (fw.right - w - margin).max(fw.left + margin);
+                        y = (fw.bottom - h - margin).max(fw.top + margin);
+                    }
+                }
+            }
+        }
+
         present_layered_surface(self.hwnd, &self.surface, POINT { x, y });
         unsafe {
             SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
@@ -525,6 +553,11 @@ impl Drop for ApprovalCardWindow {
         }
     }
 }
+
+fn hmon_of(ax: i32, ay: i32, aw: i32, ah: i32) -> windows_sys::Win32::Graphics::Gdi::HMONITOR {
+    unsafe { MonitorFromPoint(POINT { x: ax + aw / 2, y: ay + ah / 2 }, MONITOR_DEFAULTTONEAREST) }
+}
+
 
 #[cfg(test)]
 mod tests {

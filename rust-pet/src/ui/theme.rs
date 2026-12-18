@@ -1,84 +1,134 @@
-//! Shared Rhodes Obsidian v2 design tokens across Pet Studio, Quick Chat, Tray Menu, Approval Card, and HUD.
+//! Shared PRTS Tactical Obsidian design tokens across Pet Studio, Quick Chat, Tray Menu, Approval Card, and HUD.
+//! Spec reference: `D:\DesktopPet\DESIGN.md`.
 
-pub const BG_CANVAS: [u8; 4] = [13, 15, 20, 255];      // #0D0F14
-pub const BG_RAIL: [u8; 4] = [18, 21, 30, 255];        // #12151E
-pub const BG_INSPECTOR: [u8; 4] = [20, 24, 34, 255];   // #141822
-pub const BG_CARD: [u8; 4] = [23, 27, 38, 255];        // #171B26
-pub const BG_CARD_HOV: [u8; 4] = [31, 37, 51, 255];    // #1F2533
-pub const BG_CARD_SEL: [u8; 4] = [34, 42, 60, 255];    // #222A3C
-pub const BG_INSET: [u8; 4] = [9, 11, 16, 255];        // #090B10
-pub const BG_BTN: [u8; 4] = [29, 35, 50, 255];         // #1D2332
-pub const BG_BTN_HOV: [u8; 4] = [39, 47, 67, 255];     // #272F43
+// Surface hierarchy (0 card-in-card nesting)
+pub const BG_CANVAS: [u8; 4] = [11, 14, 20, 255];      // #0B0E14
+pub const BG_SURFACE: [u8; 4] = [18, 23, 33, 255];     // #121721
+pub const BG_ELEVATED: [u8; 4] = [26, 34, 48, 255];    // #1A2230
+pub const BG_ELEVATED_HOV: [u8; 4] = [36, 46, 66, 255]; // #242E42
+pub const BG_INSET: [u8; 4] = [8, 11, 16, 255];        // #080B10
 
-/// Win32 COLORREF (0x00BBGGRR) matching BG_INSET (#090B10) for child EDIT controls.
-pub const EDIT_BG_COLORREF: u32 = 0x0010_0B09;
-pub const EDIT_FG_COLORREF: u32 = 0x00F5_EDE8;
+// Backward-compatible surface aliases mapped to PRTS tokens
+pub const BG_RAIL: [u8; 4] = BG_CANVAS;
+#[allow(dead_code)]
+pub const BG_INSPECTOR: [u8; 4] = BG_SURFACE;
+pub const BG_CARD: [u8; 4] = BG_SURFACE;
+pub const BG_CARD_HOV: [u8; 4] = BG_ELEVATED;
+pub const BG_CARD_SEL: [u8; 4] = BG_ELEVATED;
+pub const BG_BTN: [u8; 4] = BG_ELEVATED;
+pub const BG_BTN_HOV: [u8; 4] = BG_ELEVATED_HOV;
 
-pub const INK_PRIMARY: [u8; 4] = [232, 237, 245, 255];   // #E8EDF5 (~14.6:1 on BG_CARD)
-pub const INK_SECONDARY: [u8; 4] = [166, 178, 198, 255]; // #A6B2C6 (~7.9:1 on BG_CARD)
-/// WCAG AA >= 4.5:1 muted ink on BG_CARD & BG_RAIL (#8896AE -> ~5.3:1 on #171B26).
+/// Win32 COLORREF (0x00BBGGRR) matching BG_INSET (#080B10) and INK_PRIMARY (#F1F5F9) for child EDIT controls.
+pub const EDIT_BG_COLORREF: u32 = 0x0010_0B08;
+pub const EDIT_FG_COLORREF: u32 = 0x00F9_F5F1;
+
+// Typography ink tokens (WCAG AA/AAA verified)
+pub const INK_PRIMARY: [u8; 4] = [241, 245, 249, 255];   // #F1F5F9 (16.38:1 on BG_SURFACE)
+pub const INK_SECONDARY: [u8; 4] = [148, 163, 184, 255]; // #94A3B8 (7.00:1 on BG_SURFACE)
+/// FROZEN WCAG AA >= 4.5:1 muted ink (`#8896AE`: 6.00:1 on `#121721`, 5.75:1 on `#171B26`).
 pub const INK_MUTED: [u8; 4] = [136, 150, 174, 255];
+/// High-contrast dark ink on cyan CTA `#22D3EE` (10.41:1).
+pub const INK_ON_ACCENT: [u8; 4] = [6, 19, 26, 255];     // #06131A
 
-/// Single vivid Primary CTA accent (1-Primary-Glow discipline).
-pub const ACCENT_TOP: [u8; 4] = [75, 143, 248, 255];
-pub const ACCENT_BOT: [u8; 4] = [37, 99, 235, 255];
-pub const ACCENT_RGB: [u8; 3] = [59, 130, 246];
-pub const ACCENT_SOFT_BG: [u8; 4] = [56, 98, 168, 44];
-pub const ACCENT_SOFT_HOV: [u8; 4] = [56, 98, 168, 66];
-pub const ACCENT_SOFT_FG: [u8; 4] = [164, 198, 245, 255];
-pub const ACCENT_RING: [u8; 4] = [88, 138, 214, 130];
-pub const TOGGLE_ON_BG: [u8; 4] = [62, 102, 168, 235];
+// Unified PRTS Cyan interactive accent (eliminates #2563EB vs #38BDF8 conflict)
+pub const ACCENT_PRTS: [u8; 4] = [34, 211, 238, 255];    // #22D3EE (9.93:1 on BG_SURFACE)
+pub const ACCENT_PRTS_HOV: [u8; 4] = [56, 189, 248, 255]; // #38BDF8
+pub const ACCENT_TOP: [u8; 4] = ACCENT_PRTS;
+pub const ACCENT_BOT: [u8; 4] = [20, 184, 212, 255];     // #14B8D4
+pub const ACCENT_RGB: [u8; 3] = [34, 211, 238];
+pub const ACCENT_SOFT_BG: [u8; 4] = [34, 211, 238, 33];
+pub const ACCENT_SOFT_HOV: [u8; 4] = [34, 211, 238, 54];
+pub const ACCENT_SOFT_FG: [u8; 4] = ACCENT_PRTS;
+pub const ACCENT_RING: [u8; 4] = [34, 211, 238, 108];
+pub const TOGGLE_ON_BG: [u8; 4] = ACCENT_PRTS;
 
-pub const OK_SOFT_BG: [u8; 4] = [44, 118, 82, 42];
-pub const OK_FG: [u8; 4] = [126, 206, 158, 255];
-pub const WARN_FG: [u8; 4] = [250, 204, 21, 255];
-pub const ERR_BG: [u8; 4] = [127, 29, 29, 242];
+// Semantic status tokens (never used as neutral toggle/CTA background)
+pub const STATUS_OK: [u8; 4] = [52, 211, 153, 255];      // #34D399 (9.33:1 on BG_SURFACE)
+pub const STATUS_OK_BORDER: [u8; 4] = [52, 211, 153, 108];
+pub const OK_SOFT_BG: [u8; 4] = [52, 211, 153, 33];
+pub const OK_FG: [u8; 4] = STATUS_OK;
+
+pub const ACCENT_AMBER: [u8; 4] = [251, 191, 36, 255];   // #FBBF24 (10.75:1 on BG_SURFACE)
+#[allow(dead_code)]
+pub const AMBER_SOFT_BG: [u8; 4] = [251, 191, 36, 33];
+#[allow(dead_code)]
+pub const AMBER_BORDER: [u8; 4] = [251, 191, 36, 115];
+pub const WARN_FG: [u8; 4] = ACCENT_AMBER;
+
+pub const STATUS_DANGER: [u8; 4] = [248, 113, 113, 255]; // #F87171 (6.49:1 on BG_SURFACE)
+pub const DANGER_SOFT_BG: [u8; 4] = [248, 113, 113, 33];
+pub const DANGER_BORDER: [u8; 4] = [248, 113, 113, 122];
+pub const ERR_BG: [u8; 4] = [127, 29, 29, 235];
 pub const ERR_FG: [u8; 4] = [254, 226, 226, 255];
 
-pub const HAIRLINE: [u8; 4] = [255, 255, 255, 14];
-pub const BORDER_INSET: [u8; 4] = [255, 255, 255, 22];
-pub const TOP_RIM: [u8; 4] = [255, 255, 255, 22];
-pub const TOP_RIM_CTA: [u8; 4] = [255, 255, 255, 48];
+// Structural 1px borders & dividers
+pub const BORDER_SUBTLE: [u8; 4] = [35, 45, 63, 255];    // #232D3F
+pub const BORDER_CONTROL: [u8; 4] = [86, 104, 130, 255]; // #566882 (3.16:1 UI AA)
+#[allow(dead_code)]
+pub const BORDER_CONTROL_HI: [u8; 4] = [104, 125, 156, 255]; // #687D9C
+pub const HAIRLINE: [u8; 4] = BORDER_SUBTLE;
+pub const BORDER_INSET: [u8; 4] = BORDER_SUBTLE;
+pub const TOP_RIM: [u8; 4] = [255, 255, 255, 18];
+pub const TOP_RIM_CTA: [u8; 4] = [255, 255, 255, 56];
 
-// Rhodes Obsidian v2 semantic & interactive tokens
+// PRTS Rhodes Tactical aliases
+pub const PRTS_CYAN: [u8; 4] = ACCENT_PRTS;
+pub const PRTS_CYAN_RING: [u8; 4] = ACCENT_RING;
+pub const PRTS_CYAN_SOFT: [u8; 4] = ACCENT_SOFT_BG;
+pub const PRTS_DOT_MATRIX: [u8; 4] = [148, 163, 184, 16];
+
+// Semantic & interactive tokens
 #[allow(dead_code)]
-pub const FOCUS_RING: [u8; 4] = [96, 165, 250, 255];         // #60A5FA
+pub const FOCUS_RING: [u8; 4] = ACCENT_PRTS_HOV;
 #[allow(dead_code)]
-pub const SEMANTIC_DANGER: [u8; 4] = [252, 165, 165, 255]; // #FCA5A5
+pub const SEMANTIC_DANGER: [u8; 4] = STATUS_DANGER;
 #[allow(dead_code)]
-pub const DANGER_BAR: [u8; 4] = [239, 68, 68, 255];        // #EF4444
+pub const DANGER_BAR: [u8; 4] = STATUS_DANGER;
 #[allow(dead_code)]
-pub const WARN_BAR: [u8; 4] = [245, 158, 11, 255];
+pub const WARN_BAR: [u8; 4] = ACCENT_AMBER;
 #[allow(dead_code)]
-pub const OK_BAR: [u8; 4] = [52, 211, 153, 240];
+pub const OK_BAR: [u8; 4] = STATUS_OK;
 #[allow(dead_code)]
-pub const SUCCESS_BANNER_BG: [u8; 4] = [20, 48, 36, 244];
+pub const SUCCESS_BANNER_BG: [u8; 4] = [16, 42, 34, 244];
 #[allow(dead_code)]
 pub const HOVER_ROW_BG: [u8; 4] = [255, 255, 255, 10];
 #[allow(dead_code)]
 pub const STATUS_OFFLINE_DOT: [u8; 4] = [98, 109, 130, 245];
 #[allow(dead_code)]
-pub const AVATAR_RING_BG: [u8; 4] = [18, 23, 36, 255];
+pub const AVATAR_RING_BG: [u8; 4] = BG_ELEVATED;
 
 // Rarity signature colors
 #[allow(dead_code)]
-pub const RARITY_6: [u8; 4] = [245, 158, 11, 255];
+pub const RARITY_6: [u8; 4] = [245, 158, 11, 255];      // #F59E0B
 #[allow(dead_code)]
-pub const RARITY_5: [u8; 4] = [253, 230, 138, 255];
+pub const RARITY_5: [u8; 4] = [253, 224, 71, 255];      // #FDE047
 #[allow(dead_code)]
-pub const RARITY_4: [u8; 4] = [167, 139, 250, 255];
+pub const RARITY_4: [u8; 4] = [167, 139, 250, 255];     // #A78BFA
 #[allow(dead_code)]
 pub const RARITY_LOW: [u8; 4] = [148, 163, 184, 255];
 #[allow(dead_code)]
-pub const RARITY_BOSS: [u8; 4] = [248, 113, 113, 255];
+pub const RARITY_BOSS: [u8; 4] = STATUS_DANGER;
 
-// Corner radii
+// Reaction particle RGB tokens
+pub const PARTICLE_HEART_RGB: [u8; 3] = [244, 114, 182];
+pub const PARTICLE_SPARKLE_RGB: [u8; 3] = [250, 204, 21];
+pub const PARTICLE_MUSIC_NOTE_RGB: [u8; 3] = [167, 139, 250];
+pub const PARTICLE_ELLIPSIS_RGB: [u8; 3] = [166, 178, 198];
+pub const PARTICLE_SWEAT_DROP_RGB: [u8; 3] = [125, 211, 252];
+pub const PARTICLE_SWEAT_HIGHLIGHT_RGB: [u8; 3] = [255, 255, 255];
+pub const PARTICLE_ANGER_MARK_RGB: [u8; 3] = [248, 113, 113];
+pub const PARTICLE_EXCLAIM_RGB: [u8; 3] = [251, 191, 36];
+pub const PARTICLE_TECH_PULSE_RGB: [u8; 3] = [56, 189, 248];
+pub const PARTICLE_DARK_SIGIL_OUTER_RGB: [u8; 3] = [192, 132, 252];
+pub const PARTICLE_DARK_SIGIL_INNER_RGB: [u8; 3] = [239, 68, 68];
+
+// Corner radii (PRTS sharp technical cuts)
 #[allow(dead_code)]
-pub const RAD_WINDOW: f32 = 12.0;
+pub const RAD_WINDOW: f32 = 5.0;
 #[allow(dead_code)]
-pub const RAD_CARD: f32 = 10.0;
+pub const RAD_CARD: f32 = 4.0;
 #[allow(dead_code)]
-pub const RAD_CTRL: f32 = 7.0;
+pub const RAD_CTRL: f32 = 3.0;
 #[allow(dead_code)]
 pub const RAD_PILL: f32 = 999.0;
 

@@ -94,19 +94,14 @@ impl QuickChatWindow {
     pub(super) fn idle_status_for(&self, mode: ChatTargetMode) -> &'static str {
         match mode {
             ChatTargetMode::PetChat => self.tr(
-                "Trả lời ngay trong khung · WinHTTP",
-                "Direct in-drawer reply · WinHTTP",
-                "弹窗内直接回复 · WinHTTP",
+                "Trả lời trực tiếp · Gõ / để dùng lệnh",
+                "Direct reply · Type / for commands",
+                "直接回复 · 输入 / 查看命令",
             ),
             ChatTargetMode::AntigravityCode => self.tr(
                 "Enter để gửi · Shift+Enter xuống dòng",
                 "Enter to send · Shift+Enter newline",
                 "Enter 发送 · Shift+Enter 换行",
-            ),
-            ChatTargetMode::GeminiApp => self.tr(
-                "Copy prompt & mở Google Gemini App",
-                "Copy prompt & open Google Gemini App",
-                "复制提示词并打开 Google Gemini App",
             ),
         }
     }
@@ -305,7 +300,6 @@ mod tests {
         assert_eq!(win.agy_messages.len(), 2);
         assert_eq!(win.pet_messages.len(), 2);
 
-        win.switch_mode(ChatTargetMode::GeminiApp);
         assert_eq!(win.active_messages().len(), 2);
         win.clear_active_feed();
         assert!(win.agy_messages.is_empty());

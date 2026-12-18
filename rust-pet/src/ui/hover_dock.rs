@@ -278,8 +278,15 @@ impl HoverDockOverlay {
                     &mut *self.inner as *mut HoverDockInner as isize,
                 );
                 self.hwnd = hwnd;
+                crate::platform::desktop_ctl::capture::set_exclude_from_capture(hwnd, true);
             }
         }
+    }
+
+    /// Toggles WDA_EXCLUDEFROMCAPTURE (default: excluded at creation).
+    #[allow(dead_code)]
+    pub fn set_capture_excluded(&self, exclude: bool) {
+        crate::platform::desktop_ctl::capture::set_exclude_from_capture(self.hwnd, exclude);
     }
 
     fn render_dock(&mut self) {

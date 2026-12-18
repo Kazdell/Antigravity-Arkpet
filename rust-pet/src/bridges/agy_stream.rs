@@ -202,6 +202,7 @@ pub fn spawn_agy_stream(
                 return;
             }
         };
+        let _job = crate::platform::sys::attach_child_kill_on_close(&child);
 
         if pump_child_stdout(&mut child, &cancel_cl, &tx, notify_ptr, notify_msg) {
             return;
@@ -324,6 +325,7 @@ pub fn run_agy_prompt_blocking(
     let agy_exe = find_agy_executable().ok_or_else(|| "agy.exe executable not found".to_string())?;
     let mut cmd = build_agy_command(&agy_exe, prompt, conversation_id, cwd);
     let child = cmd.spawn().map_err(|e| format!("Failed to spawn agy: {e}"))?;
+    let _job = crate::platform::sys::attach_child_kill_on_close(&child);
     let timeout = std::time::Duration::from_secs(timeout_secs.clamp(10, 90));
     let (out_conv_id, reply, truncated) = collect_child_output(child, timeout)?;
     let final_conv = if out_conv_id.is_empty() {

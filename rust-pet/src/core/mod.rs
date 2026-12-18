@@ -1,6 +1,8 @@
 pub mod affinity;
 pub mod approval_queue;
 pub mod assistant;
+pub mod constants;
+pub mod desktop_control;
 pub mod i18n;
 pub mod persona;
 pub mod settings;
@@ -19,6 +21,16 @@ use serde_json::Value;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static DIAG_SEQ: AtomicU64 = AtomicU64::new(0);
+static HOTKEY_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_hotkey_registered_ok(ok: bool) {
+    HOTKEY_OK.store(ok, Ordering::Relaxed);
+    DIAG_SEQ.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn hotkey_registered_ok() -> bool {
+    HOTKEY_OK.load(Ordering::Relaxed)
+}
 static DIAG_LOGS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static DIAG_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static DIAG_FILE_LOCK: Mutex<()> = Mutex::new(());
@@ -112,28 +124,54 @@ pub fn write_json_atomic(path: &Path, data: &Value, pretty: bool) -> bool {
             return false;
         }
     };
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-    match std::fs::write(&tmp, &txt) {
-        Ok(()) => {
-            if let Err(rename_err) = std::fs::rename(&tmp, path) {
-                if let Err(write_err) = std::fs::write(path, &txt) {
-                    record_diagnostic(
-                        "persist",
-                        &format!("write {} failed after rename err ({rename_err}): {write_err}", path.display()),
-                    );
-                    let _ = std::fs::remove_file(&tmp);
-                    return false;
-                }
-                let _ = std::fs::remove_file(&tmp);
-            }
-            true
-        }
+    match write_bytes_atomic(path, txt.as_bytes()) {
+        Ok(()) => true,
         Err(e) => {
-            record_diagnostic("persist", &format!("write temp {} failed: {e}", tmp.display()));
+            record_diagnostic("persist", &format!("atomic write {} failed: {e}", path.display()));
             false
         }
     }
+}
+
+/// Durable atomic write: tmp file -> write_all -> sync_all -> rename with retry backoff.
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    const BACKOFF_MS: [u64; 4] = [10, 20, 40, 80];
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write tmp {} failed: {e}", tmp.display()));
+    }
+    let mut last_err = None;
+    for (attempt, delay) in BACKOFF_MS.iter().enumerate() {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < BACKOFF_MS.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(*delay));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(format!(
+        "rename {} -> {} failed after {} attempts: {}",
+        tmp.display(),
+        path.display(),
+        BACKOFF_MS.len(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }
 
 #[cfg(test)]

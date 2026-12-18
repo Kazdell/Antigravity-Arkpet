@@ -9,6 +9,7 @@ use crate::app::{AppState, HOTKEY_ID_QUICK_CHAT};
 use crate::core::settings::{
     load_settings, patch_settings_atomic, PetSettings, SnapshotMetrics,
 };
+use crate::platform::desktop_ctl::capture::set_exclude_from_capture;
 use crate::platform::sys::{register_global_hotkey, unregister_global_hotkey};
 
 impl AppState {
@@ -63,8 +64,15 @@ impl AppState {
         self.toggle_favorite(target);
     }
 
+    pub(crate) fn apply_snapshot_metrics(&mut self, metrics: SnapshotMetrics) {
+        self.metrics = metrics;
+        self.push_mcp_pet_status();
+        self.broadcast_state_sync();
+    }
+
     pub(crate) fn apply_snapshot_result(&mut self, metrics: SnapshotMetrics, merged_st: PetSettings) {
-        let prev_pet = self.metrics.pet_id.clone();
+        let prev_metrics_pet = self.metrics.pet_id.clone();
+        let prev_active_pet = self.settings.pet_id.clone();
         let prev_top = self.settings.always_on_top;
         let prev_hud = self.settings.desktop_hud_style.clone();
         let prev_sz = self.pet_size;
@@ -76,8 +84,12 @@ impl AppState {
         if prev_top != self.settings.always_on_top {
             self.apply_topmost();
         }
-        if !self.metrics.pet_id.is_empty()
-            && self.metrics.pet_id != prev_pet
+        if self.settings.pet_id != prev_active_pet {
+            let pid = self.settings.pet_id.clone();
+            let dname = self.resolve_pet_display(&pid);
+            self.switch_pet_by_id(&pid, &dname, false);
+        } else if !self.metrics.pet_id.is_empty()
+            && self.metrics.pet_id != prev_metrics_pet
             && self.metrics.pet_id != self.settings.pet_id
         {
             let pid = self.metrics.pet_id.clone();
@@ -89,6 +101,7 @@ impl AppState {
     }
 
     pub(crate) fn apply_hot_settings(&mut self) {
+        let prev_pet = self.settings.pet_id.clone();
         let prev_top = self.settings.always_on_top;
         let prev_sz = self.pet_size;
         let prev_hud = self.settings.desktop_hud_style.clone();
@@ -100,12 +113,49 @@ impl AppState {
         if self.settings.always_on_top != prev_top {
             self.apply_topmost();
         }
+        if self.settings.pet_id != prev_pet {
+            let pid = self.settings.pet_id.clone();
+            let dname = self.resolve_pet_display(&pid);
+            self.switch_pet_by_id(&pid, &dname, false);
+        }
         if self.settings.global_hotkey != prev_hk {
             unregister_global_hotkey(self.hwnd, HOTKEY_ID_QUICK_CHAT);
-            register_global_hotkey(self.hwnd, HOTKEY_ID_QUICK_CHAT, &self.settings.global_hotkey);
+            let hk = self.settings.global_hotkey.trim();
+            let disabled = hk.is_empty() || hk.eq_ignore_ascii_case("off") || hk.eq_ignore_ascii_case("none");
+            let ok = if disabled {
+                true
+            } else {
+                register_global_hotkey(self.hwnd, HOTKEY_ID_QUICK_CHAT, hk)
+            };
+            if !ok {
+                crate::core::record_diagnostic("hotkey", &format!("register_global_hotkey failed for '{hk}'"));
+            }
+            crate::core::set_hotkey_registered_ok(ok);
+            self.hotkey_ok = ok;
             self.registered_hotkey = self.settings.global_hotkey.clone();
         }
+        self.sync_desktop_control_settings();
         self.broadcast_state_sync();
+    }
+
+    fn sync_desktop_control_settings(&mut self) {
+        self.desktop_ctl.set_remote_enabled(self.settings.desktop_control_enabled);
+        let exclude = self.settings.capture_exclude_pet;
+        set_exclude_from_capture(self.hwnd, exclude);
+        self.approval_card.set_capture_excluded(true);
+        self.hover_dock.set_capture_excluded(exclude);
+        self.companions.sync_capture_excluded(exclude);
+    }
+
+    pub(crate) fn stop_desktop_control(&mut self) {
+        let msg = match self.desktop_ctl.stop() {
+            Ok(()) => "Desktop Control: STOPPED".to_string(),
+            Err(e) => {
+                crate::core::record_diagnostic("desktop_ctl", &format!("stop failed: {e}"));
+                format!("Desktop Control: STOP ERROR ({})", e.code())
+            }
+        };
+        self.local_bubble = Some((msg, std::time::Instant::now() + std::time::Duration::from_secs_f32(3.0)));
     }
 
     fn save_companions(&mut self) {
@@ -114,13 +164,16 @@ impl AppState {
         self.companions.sync_desired(
             &self.settings,
             &self.metrics,
-            &self.catalog_entries,
+            &self.catalog,
             &self.settings.language,
         );
     }
 
     pub(crate) fn add_companion_pet(&mut self, opt_pid: Option<String>) {
-        let max_c = self.settings.swarm_max_companions.clamp(1, 5) as usize;
+        let max_c = self
+            .settings
+            .swarm_max_companions
+            .clamp(1, crate::core::constants::MAX_COMPANIONS as i32) as usize;
         if self.settings.companion_pets.len() >= max_c {
             return;
         }
@@ -177,7 +230,7 @@ impl AppState {
     pub(super) fn shuffle_swarm_and_save(&mut self) {
         let main_pid = self.settings.pet_id.clone();
         if self.companions.shuffle_swarm_models(
-            &self.catalog_entries,
+            &self.catalog,
             &main_pid,
             &mut self.settings,
         ) {

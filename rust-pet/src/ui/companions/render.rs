@@ -210,6 +210,7 @@ pub struct SlotRenderCtx<'a> {
     pub win_size: (i32, i32),
     pub win_pos: (i32, i32),
     pub pet_size: i32,
+    pub sprite_size: (usize, usize),
     pub foot_off: i32,
     pub sprite_y: i32,
     pub altitude: f32,
@@ -232,7 +233,7 @@ pub fn render_companion_frame(
 ) {
     let (ww, wh) = ctx.win_size;
     let (cw, ch) = (ww as usize, wh as usize);
-    let side = ctx.pet_size as usize;
+    let (sw, sh) = ctx.sprite_size;
     canvas_rgba.fill(0);
 
     if ctx.show_shadow {
@@ -246,12 +247,12 @@ pub fn render_companion_frame(
         );
     }
 
-    let sprite_x = (ww - side as i32) / 2;
+    let sprite_x = (ww - sw as i32) / 2;
     blit_rgba_premul_with_halo(
         canvas_rgba,
         (cw, ch),
         sprite_rgba,
-        (side, side),
+        (sw, sh),
         (sprite_x, ctx.sprite_y),
         ctx.halo_rgb,
     );

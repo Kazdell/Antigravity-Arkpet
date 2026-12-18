@@ -2,14 +2,15 @@ use std::time::Instant;
 
 use crate::core::i18n::I18nStore;
 use crate::platform::gfx::{
-    draw_line, fill_circle, fill_rr, fill_rr_shadow, stroke_rr, stroke_top_rim, RectI,
+    draw_divider_1px, draw_prts_panel, fill_circle, fill_rr, fill_rr_border, fill_rr_shadow,
+    stroke_rr, stroke_top_rim, RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_TOP, BG_BTN_HOV, BG_CANVAS, BG_CARD, BG_CARD_SEL,
-    BG_INSET, BG_RAIL, BORDER_INSET, ERR_BG, ERR_FG, HAIRLINE, HOVER_ROW_BG, INK_MUTED,
-    INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, SUCCESS_BANNER_BG, TOGGLE_ON_BG,
-    TOP_RIM,
+    ACCENT_PRTS, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN_HOV, BG_CANVAS, BG_ELEVATED, BG_INSET,
+    BG_RAIL, BG_SURFACE, BORDER_CONTROL, BORDER_INSET, BORDER_SUBTLE, ERR_BG, ERR_FG, HAIRLINE,
+    HOVER_ROW_BG, INK_MUTED, INK_ON_ACCENT, INK_PRIMARY, INK_SECONDARY, OK_FG, PRTS_CYAN,
+    PRTS_CYAN_SOFT, RAD_CARD, RAD_CTRL, SUCCESS_BANNER_BG, TOGGLE_ON_BG, TOP_RIM,
 };
 
 use super::layout::ShellLayout;
@@ -28,8 +29,8 @@ impl StudioWindow {
             fill_rr(pm, (0.0, 0.0, ww as f32, wh as f32), 0.0, BG_CANVAS);
             fill_rr(pm, (shell.sidebar.x as f32, shell.sidebar.y as f32, shell.sidebar.w as f32, shell.sidebar.h as f32), 0.0, BG_RAIL);
             let rail_x = shell.sidebar.w as f32;
-            draw_line(pm, (rail_x, 0.0), (rail_x, wh as f32), 1.0, HAIRLINE);
-            draw_line(pm, (rail_x, shell.header.h as f32), (ww as f32, shell.header.h as f32), 1.0, HAIRLINE);
+            draw_divider_1px(pm, (rail_x, 0.0), (rail_x, wh as f32), BORDER_SUBTLE);
+            draw_divider_1px(pm, (rail_x, shell.header.h as f32), (ww as f32, shell.header.h as f32), BORDER_SUBTLE);
             stroke_rr(pm, (0.5, 0.5, ww as f32 - 1.0, wh as f32 - 1.0), 0.0, 1.0, BORDER_INSET);
         });
 
@@ -39,6 +40,7 @@ impl StudioWindow {
         match self.tab {
             StudioTab::Catalog => self.draw_tab_catalog(shell.content),
             StudioTab::Assistant => self.draw_tab_assistant(shell.content),
+            StudioTab::Mcp => self.draw_tab_mcp(shell.content),
             StudioTab::Workspaces => self.draw_tab_workspaces(shell.content),
             StudioTab::Companions => self.draw_tab_companions(shell.content),
             StudioTab::Quota => self.draw_tab_quota(shell.content),
@@ -77,17 +79,135 @@ impl StudioWindow {
 
     fn draw_header(&mut self, shell: &ShellLayout) {
         let s = self.dpi_scale;
-        let title = match self.tab {
-            StudioTab::Catalog => self.tr("Kho Nhân Vật", "Character Catalog", "角色库"),
-            StudioTab::Assistant => self.tr("Trợ Lý & Gemini MCP", "Assistant & Gemini MCP", "助手与 Gemini MCP"),
-            StudioTab::Workspaces => self.tr("Workspaces & Quyền MCP", "Workspaces & MCP Permissions", "工作区与 MCP 权限"),
-            StudioTab::Companions => self.tr("Pet Phụ & Swarm", "Companions & Swarm", "副宠与 Swarm"),
-            StudioTab::Quota => self.tr("Quota & Thống Kê", "Quota & Usage Stats", "配额与统计"),
-            StudioTab::Settings => self.tr("Cài Đặt Desktop Pet", "Desktop Pet Settings", "桌面宠物设置"),
+        let (title, prts_tag) = match self.tab {
+            StudioTab::Catalog => (
+                self.tr("Kho Nhân Vật", "Character Catalog", "角色库"),
+                "PRTS // OPERATOR_INDEX",
+            ),
+            StudioTab::Assistant => (
+                self.tr("Trợ Lý & Ghi Chú", "Assistant & Notes", "助手与笔记"),
+                "PRTS // PERSONAL_OPS",
+            ),
+            StudioTab::Mcp => (
+                self.tr("MCP & Điều Khiển Desktop", "MCP & Desktop Control", "MCP 与桌面控制"),
+                "PRTS // NEURAL_LINK",
+            ),
+            StudioTab::Workspaces => (
+                self.tr("Workspaces & Quyền MCP", "Workspaces & MCP Permissions", "工作区与 MCP 权限"),
+                "PRTS // ACCESS_CTRL",
+            ),
+            StudioTab::Companions => (
+                self.tr("Pet Phụ & Swarm", "Companions & Swarm", "副宠与 Swarm"),
+                "PRTS // SQUAD_DEPLOY",
+            ),
+            StudioTab::Quota => (
+                self.tr("Quota & Thống Kê", "Quota & Usage Stats", "配额与统计"),
+                "PRTS // TELEMETRY",
+            ),
+            StudioTab::Settings => (
+                self.tr("Cài Đặt Desktop Pet", "Desktop Pet Settings", "桌面宠物设置"),
+                "PRTS // SYSTEM_CFG",
+            ),
         };
-        self.draw_text(self.font_h1, title, shell.header.x + s.dp(18), s.dp(14), INK_PRIMARY);
+        let tx = shell.header.x + s.dp(18);
+        self.draw_text(self.font_h1, title, tx, s.dp(14), INK_PRIMARY);
+        let (tw, _) = self.measure(self.font_h1, title);
+        let tag_x = tx + tw + s.dp(10);
+        let (tag_w, tag_h) = self.measure(self.font_mono, prts_tag);
+        let tag_r = RectI::new(tag_x, s.dp(15), tag_w + s.dp(14), tag_h + s.dp(6));
+        if tag_r.x + tag_r.w + s.dp(16) < shell.btn_min.x {
+            self.with_pm(|pm| {
+                fill_rr(pm, (tag_r.x as f32, tag_r.y as f32, tag_r.w as f32, tag_r.h as f32), s.dpf(4.0), PRTS_CYAN_SOFT);
+            });
+            self.draw_text(self.font_mono, prts_tag, tag_r.x + s.dp(7), tag_r.y + s.dp(3), PRTS_CYAN);
+        }
 
         let (min_r, max_r, cls_r) = (shell.btn_min, shell.btn_max, shell.btn_close);
+        let total_ready = self
+            .catalog
+            .as_ref()
+            .map(|c| c.operator_groups.len() + c.boss_groups.len())
+            .unwrap_or(0);
+        let search_prompt = format!(
+            "{} ({total_ready})...",
+            self.tr("Tìm nhân vật", "Search catalog", "搜索角色")
+        );
+        let kbd_lbl = "Ctrl+K";
+        let (kw, kh) = self.measure(self.font_mono, kbd_lbl);
+        let desired_w = s.dp(248);
+        let avail_w = (min_r.x - (tag_r.x + tag_r.w + s.dp(28))).max(0);
+        let trigger_w = desired_w.min(avail_w);
+        if trigger_w >= kw + s.dp(90) {
+            let trig_h = s.dp(28);
+            let trig_r = RectI::new(min_r.x - trigger_w - s.dp(12), s.dp(9), trigger_w, trig_h);
+            let thov = trig_r.contains(self.hover_pt.0, self.hover_pt.1);
+            let trad = s.dpf(RAD_CTRL);
+            self.with_pm(|pm| {
+                fill_rr_border(
+                    pm,
+                    (trig_r.x as f32, trig_r.y as f32, trig_r.w as f32, trig_r.h as f32),
+                    trad,
+                    if thov { BG_ELEVATED } else { BG_INSET },
+                    if thov { BORDER_CONTROL } else { BORDER_SUBTLE },
+                );
+                draw_icon(
+                    pm,
+                    IconKind::Search,
+                    trig_r.x as f32 + s.dpf(14.0),
+                    trig_r.y as f32 + trig_r.h as f32 * 0.5,
+                    s.dpf(12.5),
+                    INK_MUTED,
+                );
+            });
+            let kchip_w = kw + s.dp(10);
+            let kchip_h = kh + s.dp(4);
+            let kchip_r = RectI::new(
+                trig_r.x + trig_r.w - kchip_w - s.dp(5),
+                trig_r.y + (trig_r.h - kchip_h) / 2,
+                kchip_w,
+                kchip_h,
+            );
+            self.with_pm(|pm| {
+                fill_rr_border(
+                    pm,
+                    (kchip_r.x as f32, kchip_r.y as f32, kchip_r.w as f32, kchip_r.h as f32),
+                    s.dpf(2.5),
+                    BG_SURFACE,
+                    BORDER_SUBTLE,
+                );
+            });
+            self.draw_text(
+                self.font_mono,
+                kbd_lbl,
+                kchip_r.x + s.dp(5),
+                kchip_r.y + s.dp(2),
+                INK_SECONDARY,
+            );
+            let p_trunc = self.truncate(
+                self.font_small,
+                &search_prompt,
+                (kchip_r.x - trig_r.x - s.dp(32)).max(40),
+            );
+            let (_, ph) = self.measure(self.font_small, &p_trunc);
+            self.draw_text_clipped(
+                self.font_small,
+                &p_trunc,
+                trig_r.x + s.dp(26),
+                trig_r.y + (trig_r.h - ph) / 2,
+                INK_MUTED,
+                trig_r,
+            );
+            self.zone(trig_r, HitCmd::FocusEdit(0));
+        } else {
+            let kbd_r = RectI::new(min_r.x - kw - s.dp(22), min_r.y + s.dp(3), kw + s.dp(12), kh + s.dp(6));
+            if kbd_r.x > tag_r.x + tag_r.w + s.dp(10) {
+                self.with_pm(|pm| {
+                    fill_rr_border(pm, (kbd_r.x as f32, kbd_r.y as f32, kbd_r.w as f32, kbd_r.h as f32), s.dpf(RAD_CTRL), BG_INSET, BORDER_SUBTLE);
+                });
+                self.draw_text(self.font_mono, kbd_lbl, kbd_r.x + s.dp(6), kbd_r.y + s.dp(3), INK_MUTED);
+                self.zone(kbd_r, HitCmd::FocusEdit(0));
+            }
+        }
         let mh = min_r.contains(self.hover_pt.0, self.hover_pt.1);
         let xh = max_r.contains(self.hover_pt.0, self.hover_pt.1);
         let ch = cls_r.contains(self.hover_pt.0, self.hover_pt.1);
@@ -121,16 +241,72 @@ impl StudioWindow {
 
     fn draw_sidebar_active_card(&mut self, sw: i32) {
         let s = self.dpi_scale;
-        let card = (s.dpf(12.0), s.dpf(62.0), (sw - s.dp(24)) as f32, s.dpf(90.0));
+        let card_x = s.dp(10);
+        let card_y = s.dp(60);
+        let card_w = sw - s.dp(20);
+        let card_h = s.dp(98);
+        let card = (card_x as f32, card_y as f32, card_w as f32, card_h as f32);
         let rad = s.dpf(RAD_CARD);
         self.with_pm(|pm| {
-            fill_rr(pm, card, rad, BG_CARD);
-            stroke_top_rim(pm, card, rad, TOP_RIM);
+            draw_prts_panel(pm, card, rad, s, BG_SURFACE, BORDER_SUBTLE, ACCENT_PRTS);
         });
-        let active_name = self.catalog.as_ref().and_then(|c| c.by_id.get(&self.settings.pet_id)).map(|v| v.name.clone())
+
+        let av_side = s.dp(40);
+        let av_r = RectI::new(card_x + s.dp(10), card_y + s.dp(9), av_side, av_side);
+        self.with_pm(|pm| {
+            fill_rr_border(
+                pm,
+                (av_r.x as f32, av_r.y as f32, av_r.w as f32, av_r.h as f32),
+                s.dpf(RAD_CTRL),
+                BG_INSET,
+                BORDER_CONTROL,
+            );
+        });
+
+        let active_variant = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.by_id.get(&self.settings.pet_id))
+            .cloned();
+        let active_name = active_variant
+            .as_ref()
+            .map(|v| v.name.clone())
             .unwrap_or_else(|| self.settings.pet_id.strip_prefix("ark:").unwrap_or(&self.settings.pet_id).to_string());
-        let name_tr = self.truncate(self.font_h2, &active_name, sw - s.dp(46));
-        self.draw_text(self.font_h2, &name_tr, s.dp(22), s.dp(71), INK_PRIMARY);
+
+        let inner_av = (av_side - 4).max(16) as usize;
+        let av_thumb = active_variant
+            .as_ref()
+            .and_then(|v| self.load_catalog_thumb(v, inner_av));
+        if let Some(th) = av_thumb {
+            let sw_img = inner_av;
+            let sh_img = th.len() / (sw_img * 4).max(1);
+            if sw_img > 0 && sh_img > 0 && th.len() >= sw_img * sh_img * 4 {
+                self.blit_rgba_clipped(
+                    &th,
+                    sw_img,
+                    sh_img,
+                    av_r.x + (av_r.w - sw_img as i32) / 2,
+                    av_r.y + (av_r.h - sh_img as i32) / 2,
+                    RectI::new(av_r.x + 1, av_r.y + 1, av_r.w - 2, av_r.h - 2),
+                );
+            }
+        } else {
+            let init: String = active_name.chars().take(2).collect();
+            let (iw, ih) = self.measure(self.font_mono, &init);
+            self.draw_text_clipped(
+                self.font_mono,
+                &init,
+                av_r.x + (av_r.w - iw) / 2,
+                av_r.y + (av_r.h - ih) / 2,
+                ACCENT_PRTS,
+                av_r,
+            );
+        }
+
+        let meta_x = av_r.x + av_r.w + s.dp(9);
+        let meta_w = (card_x + card_w - meta_x - s.dp(8)).max(40);
+        let name_tr = self.truncate(self.font_h2, &active_name, meta_w);
+        self.draw_text_clipped(self.font_h2, &name_tr, meta_x, card_y + s.dp(11), INK_PRIMARY, RectI::new(meta_x, card_y, meta_w, s.dp(24)));
 
         let st_txt = if self.antigravity_open {
             self.tr("Online · Đồng bộ", "Online · Synced", "在线 · 已同步")
@@ -138,15 +314,16 @@ impl StudioWindow {
             self.tr("Offline · Desktop", "Offline · Desktop", "离线 · 仅桌面")
         };
         let st_col = if self.antigravity_open { OK_FG } else { INK_MUTED };
-        self.with_pm(|pm| fill_circle(pm, s.dpf(26.0), s.dpf(96.0), s.dpf(3.2), st_col));
-        self.draw_text(self.font_small, st_txt, s.dp(34), s.dp(90), st_col);
+        self.with_pm(|pm| fill_circle(pm, meta_x as f32 + s.dpf(4.0), card_y as f32 + s.dpf(38.0), s.dpf(3.0), st_col));
+        let st_tr = self.truncate(self.font_small, st_txt, (meta_w - s.dp(12)).max(24));
+        self.draw_text_clipped(self.font_small, &st_tr, meta_x + s.dp(11), card_y + s.dp(31), st_col, RectI::new(meta_x, card_y + s.dp(28), meta_w, s.dp(20)));
 
         let gap = s.dp(6);
-        let bw = (sw - s.dp(40) - gap) / 2;
-        let by = s.dp(116);
-        let bh = s.dp(26);
-        let vis_r = RectI::new(s.dp(20), by, bw, bh);
-        let chat_r = RectI::new(s.dp(20) + bw + gap, by, bw, bh);
+        let bw = (card_w - s.dp(20) - gap) / 2;
+        let by = card_y + s.dp(60);
+        let bh = s.dp(27);
+        let vis_r = RectI::new(card_x + s.dp(10), by, bw, bh);
+        let chat_r = RectI::new(card_x + s.dp(10) + bw + gap, by, bw, bh);
         let vis_lbl = if self.pet_visible {
             self.tr("Ẩn Pet", "Hide Pet", "隐藏")
         } else {
@@ -173,12 +350,12 @@ impl StudioWindow {
         let rad = s.dpf(RAD_CTRL);
         self.with_pm(|pm| {
             if active {
-                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, ACCENT_SOFT_BG);
-                fill_rr(pm, (r.x as f32 + s.dpf(2.0), r.y as f32 + s.dpf(6.0), s.dpf(3.0), r.h as f32 - s.dpf(12.0)), s.dpf(1.5), ACCENT_TOP);
+                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, PRTS_CYAN_SOFT);
+                fill_rr(pm, (r.x as f32 + s.dpf(2.0), r.y as f32 + s.dpf(6.0), s.dpf(3.0), r.h as f32 - s.dpf(12.0)), s.dpf(1.5), PRTS_CYAN);
             } else if hov {
                 fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, HOVER_ROW_BG);
             }
-            let icol = if active { ACCENT_SOFT_FG } else { INK_SECONDARY };
+            let icol = if active { PRTS_CYAN } else { INK_SECONDARY };
             draw_icon(pm, ico, r.x as f32 + s.dpf(18.0), r.y as f32 + r.h as f32 * 0.5, s.dpf(14.5), icol);
         });
         let (_, lh) = self.measure(self.font_body, lbl);
@@ -198,9 +375,17 @@ impl StudioWindow {
             (StudioTab::Catalog, IconKind::Grid, self.tr("Kho Nhân Vật", "Catalog", "角色库"), format!("{total_ready}")),
             (StudioTab::Companions, IconKind::Users, self.tr("Pet Phụ & Swarm", "Swarm Pets", "副宠与 Swarm"), format!("{}/{}", self.settings.companion_pets.len(), self.settings.swarm_max_companions.clamp(1, 5))),
         ];
+        let mcp_badge = if self.desktop_session_active() {
+            "RUN".to_string()
+        } else if self.mcp.is_running() {
+            "ON".to_string()
+        } else {
+            "OFF".to_string()
+        };
         let g2 = [
             (StudioTab::Quota, IconKind::Activity, self.tr("Quota & Thống Kê", "Quota & Stats", "配额与统计"), self.metrics.quota_pct.map(|q| format!("{q:.0}%")).unwrap_or_else(|| "—".into())),
-            (StudioTab::Assistant, IconKind::Bot, self.tr("Trợ Lý & MCP", "Assistant & MCP", "助手与 MCP"), format!("{}", self.assistant.pending_count())),
+            (StudioTab::Assistant, IconKind::Bot, self.tr("Trợ Lý & Ghi Chú", "Assistant & Notes", "助手与笔记"), format!("{}", self.assistant.pending_count())),
+            (StudioTab::Mcp, IconKind::Target, self.tr("MCP & Điều Khiển", "MCP & Desktop", "MCP 与控制"), mcp_badge),
             (StudioTab::Workspaces, IconKind::FolderPlus, self.tr("Workspaces", "Workspaces", "工作区"), format!("{ws_count}")),
             (StudioTab::Settings, IconKind::Sliders, self.tr("Cài Đặt", "Settings", "设置"), String::new()),
         ];
@@ -209,19 +394,19 @@ impl StudioWindow {
             (self.tr("TRỢ LÝ & HỆ THỐNG", "ASSISTANT & SYSTEM", "助手与系统"), g2.as_slice()),
         ];
 
-        let mut ny = s.dp(164);
-        let item_h = s.dp(32);
-        let item_step = s.dp(36);
-        let grp_hdr_h = s.dp(18);
+        let mut ny = s.dp(168);
+        let item_h = s.dp(31);
+        let item_step = s.dp(34);
+        let grp_hdr_h = s.dp(17);
         let grp_gap = s.dp(8);
         for (gi, (grp_lbl, items)) in groups.iter().enumerate() {
             if gi > 0 {
                 ny += grp_gap;
             }
-            self.draw_text(self.font_badge, grp_lbl, s.dp(16), ny, INK_MUTED);
+            self.draw_text(self.font_badge, grp_lbl, s.dp(14), ny, INK_MUTED);
             ny += grp_hdr_h;
             for (tab, ico, lbl, badge) in *items {
-                self.draw_sidebar_nav_item(RectI::new(s.dp(12), ny, sw - s.dp(24), item_h), *tab, *ico, lbl, badge);
+                self.draw_sidebar_nav_item(RectI::new(s.dp(10), ny, sw - s.dp(20), item_h), *tab, *ico, lbl, badge);
                 ny += item_step;
             }
         }
@@ -229,19 +414,35 @@ impl StudioWindow {
 
     fn draw_sidebar_lang(&mut self, sw: i32) {
         let s = self.dpi_scale;
-        let ly = self.win_h - s.dp(44);
-        let track = RectI::new(s.dp(12), ly, sw - s.dp(24), s.dp(30));
-        self.with_pm(|pm| fill_rr(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), s.dpf(RAD_CTRL), BG_INSET));
-        let lw = (track.w - s.dp(8)) / 3;
+        let ly = self.win_h - s.dp(38);
+        let track = RectI::new(s.dp(10), ly, sw - s.dp(20), s.dp(26));
+        self.with_pm(|pm| {
+            draw_divider_1px(pm, (track.x as f32, ly as f32 - s.dpf(7.0)), ((track.x + track.w) as f32, ly as f32 - s.dpf(7.0)), BORDER_SUBTLE);
+            fill_rr_border(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), s.dpf(RAD_CTRL), BG_SURFACE, BORDER_SUBTLE);
+        });
+        let lw = (track.w - s.dp(6)) / 3;
         for (i, (code, lbl)) in [("vi", "VI"), ("en", "EN"), ("zh", "中文")].iter().enumerate() {
-            let lr = RectI::new(track.x + s.dp(3) + i as i32 * (lw + 1), ly + s.dp(3), lw, s.dp(24));
+            let lr = RectI::new(track.x + s.dp(2) + i as i32 * (lw + 1), ly + s.dp(2), lw, s.dp(22));
             let active = I18nStore::normalize_lang(&self.settings.language) == *code;
             let hov = lr.contains(self.hover_pt.0, self.hover_pt.1);
             if active || hov {
-                self.with_pm(|pm| fill_rr(pm, (lr.x as f32, lr.y as f32, lr.w as f32, lr.h as f32), s.dpf(6.0), if active { BG_CARD_SEL } else { BG_BTN_HOV }));
+                self.with_pm(|pm| {
+                    fill_rr(
+                        pm,
+                        (lr.x as f32, lr.y as f32, lr.w as f32, lr.h as f32),
+                        s.dpf(RAD_CTRL),
+                        if active { ACCENT_SOFT_BG } else { BG_BTN_HOV },
+                    );
+                });
             }
             let (tw, th) = self.measure(self.font_small, lbl);
-            self.draw_text(self.font_small, lbl, lr.x + (lr.w - tw) / 2, lr.y + (lr.h - th) / 2, if active { INK_PRIMARY } else { INK_SECONDARY });
+            self.draw_text(
+                self.font_small,
+                lbl,
+                lr.x + (lr.w - tw) / 2,
+                lr.y + (lr.h - th) / 2,
+                if active { ACCENT_PRTS } else { INK_SECONDARY },
+            );
             self.zone(lr, HitCmd::Lang((*code).to_string()));
         }
     }
@@ -253,13 +454,13 @@ impl StudioWindow {
         let lbl_tr = self.truncate(self.font_small, label, (cw - sw - 28).max(90));
         self.draw_text_clipped(self.font_small, &lbl_tr, x0 + 14, y + 7, INK_PRIMARY, clip);
         let sx = x0 + cw - sw - 12;
-        self.with_pm(|pm| fill_rr(pm, (sx as f32, y as f32, sw as f32, 28.0), 7.0, BG_INSET));
+        self.with_pm(|pm| fill_rr_border(pm, (sx as f32, y as f32, sw as f32, 28.0), RAD_CTRL, BG_INSET, BORDER_SUBTLE));
         let iw = (sw - 6) / items.len().max(1) as i32;
         for (i, (lbl, active, cmd)) in items.iter().enumerate() {
             let r = RectI::new(sx + 2 + i as i32 * (iw + 1), y + 2, iw, 24);
             let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
             if *active || hov {
-                self.with_pm(|pm| fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), 5.0, if *active { ACCENT_SOFT_BG } else { BG_BTN_HOV }));
+                self.with_pm(|pm| fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), RAD_CTRL, if *active { ACCENT_SOFT_BG } else { BG_BTN_HOV }));
             }
             let (tw, th) = self.measure(self.font_badge, lbl);
             self.draw_text_clipped(self.font_badge, lbl, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2, if *active { ACCENT_SOFT_FG } else { INK_SECONDARY }, clip);
@@ -275,19 +476,23 @@ impl StudioWindow {
         let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
         self.with_pm(|pm| {
             if !clean {
-                draw_line(pm, (r.x as f32 + 8.0, r.y as f32), ((r.x + r.w - 8) as f32, r.y as f32), 1.0, HAIRLINE);
+                draw_divider_1px(pm, (r.x as f32 + 8.0, r.y as f32), ((r.x + r.w - 8) as f32, r.y as f32), HAIRLINE);
             }
             if hov {
-                let (hy, hh, rad) = if clean { (r.y as f32, r.h as f32, RAD_CTRL) } else { (r.y as f32 + 1.0, r.h as f32 - 2.0, 6.0) };
-                fill_rr(pm, (r.x as f32, hy, r.w as f32, hh), rad, HOVER_ROW_BG);
+                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), RAD_CTRL, HOVER_ROW_BG);
             }
             let (sw_x, sw_y, sw_w, knob_r, on_dx) = if clean {
                 ((r.x + r.w - 44) as f32, (r.y + 7) as f32, 32.0, 5.2, 24.0)
             } else {
                 ((r.x + r.w - 46) as f32, (r.y + 8) as f32, 34.0, 5.5, 26.0)
             };
-            fill_rr(pm, (sw_x, sw_y, sw_w, 16.0), 8.0, if val { TOGGLE_ON_BG } else { BG_BTN_HOV });
-            fill_circle(pm, if val { sw_x + on_dx } else { sw_x + 8.0 }, sw_y + 8.0, knob_r, INK_PRIMARY);
+            if val {
+                fill_rr(pm, (sw_x, sw_y, sw_w, 16.0), 8.0, TOGGLE_ON_BG);
+                fill_circle(pm, sw_x + on_dx, sw_y + 8.0, knob_r, INK_ON_ACCENT);
+            } else {
+                fill_rr_border(pm, (sw_x, sw_y, sw_w, 16.0), 8.0, BG_INSET, BORDER_CONTROL);
+                fill_circle(pm, sw_x + 8.0, sw_y + 8.0, knob_r, INK_SECONDARY);
+            }
         });
         if clean {
             let lbl = self.truncate(self.font_small, label, (r.w - 64).max(80));

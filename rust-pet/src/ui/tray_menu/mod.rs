@@ -37,6 +37,7 @@ pub enum TrayAction {
     ToggleCurrentFavorite,
     RandomModel,
     SelectPet(String, String),
+    SetPetAction(Option<String>),
     AddRandomCompanion,
     GatherCompanions,
     ShuffleSwarmModels,
@@ -48,9 +49,13 @@ pub enum TrayAction {
     ToggleGhost,
     ToggleTopmost,
     ToggleFullscreenHide,
+    ToggleCaptureExclude,
     ToggleStartup,
     SetSize(i32),
     SetHudStyle(String),
+    PauseDesktopControl,
+    ResumeDesktopControl,
+    StopDesktopControl,
     Quit,
 }
 
@@ -58,6 +63,14 @@ pub enum TrayAction {
 pub struct TrayPetItem {
     pub id: String,
     pub label: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrayActionItem {
+    pub clip: String,
+    pub label: String,
+    pub duration_sec: f32,
     pub active: bool,
 }
 
@@ -74,7 +87,8 @@ pub struct TrayMenuSnapshot {
     pub all_models_count: usize,
     pub current_is_favorite: bool,
     pub favorites: Vec<TrayPetItem>,
-    pub profiles: Vec<TrayPetItem>,
+    pub pinned_action: Option<String>,
+    pub actions: Vec<TrayActionItem>,
     pub companions: Vec<TrayPetItem>,
     pub max_companions: usize,
     pub free_roam: bool,
@@ -83,11 +97,14 @@ pub struct TrayMenuSnapshot {
     pub ghost_mode: bool,
     pub always_on_top: bool,
     pub auto_hide_fullscreen: bool,
+    pub capture_exclude_pet: bool,
     pub windows_startup: bool,
     pub pet_size: i32,
     pub hud_style: String,
     pub avatar_rgba: Vec<u8>,
     pub avatar_side: usize,
+    /// "running" | "reviewing" | "paused" while a PRTS-Dive session is live.
+    pub desktop_ctl_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +112,7 @@ pub(super) enum MenuPage {
     Main,
     MeetingDnd,
     Favorites,
-    Profiles,
+    Actions,
     Companions,
     Settings,
 }
@@ -112,7 +129,7 @@ pub(super) struct HitZone {
     pub action: HitAction,
 }
 
-const LOGICAL_MENU_W: i32 = 312;
+const LOGICAL_MENU_W: i32 = 348;
 
 fn make_tray_fonts(scale: DpiScale) -> TrayFonts {
     TrayFonts {
@@ -185,7 +202,7 @@ impl MenuInner {
             anchor_pt: POINT { x: 0, y: 0 },
             canvas: Vec::new(),
             surf: None,
-            tmask: GdiTextMask::new(scale.dp(340), scale.dp(40)),
+            tmask: GdiTextMask::new(scale.dp(380), scale.dp(40)),
             fonts: make_tray_fonts(scale),
             visible: false,
         }
@@ -199,7 +216,7 @@ impl MenuInner {
         self.win_w = next.dp(LOGICAL_MENU_W);
         destroy_tray_fonts(&mut self.fonts);
         self.fonts = make_tray_fonts(next);
-        self.tmask = GdiTextMask::new(next.dp(340), next.dp(40));
+        self.tmask = GdiTextMask::new(next.dp(380), next.dp(40));
         self.surf = None;
     }
 
@@ -241,25 +258,22 @@ impl MenuInner {
         };
         let raw_h = match self.page {
             MenuPage::Main => {
-                if snap.dnd_remaining_min.is_some() {
-                    sc.dp(534)
-                } else {
-                    sc.dp(530)
-                }
+                let base = if snap.dnd_remaining_min.is_some() { 534 } else { 530 };
+                sc.dp(base + if snap.desktop_ctl_state.is_some() { 66 } else { 0 })
             }
             MenuPage::MeetingDnd => {
                 let rows = if snap.dnd_remaining_min.is_some() { 4 } else { 3 };
                 sc.dp(52 + rows * 32 + 16)
             }
             MenuPage::Favorites => sc.dp(50 + 40 + (snap.favorites.len().max(1) as i32) * 32 + 12),
-            MenuPage::Profiles => sc.dp(50 + (snap.profiles.len().max(1) as i32) * 32 + 12),
+            MenuPage::Actions => sc.dp(50 + 40 + (snap.actions.len().max(1) as i32) * 32 + 12),
             MenuPage::Companions => sc.dp(50 + 132 + (snap.companions.len() as i32) * 32 + 12),
-            MenuPage::Settings => sc.dp(50 + 7 * 32 + 92 + 12),
+            MenuPage::Settings => sc.dp(50 + 8 * 32 + 92 + 12),
         };
         let rc = self.work_rect();
         let margin = sc.dp(10);
         let work_cap = (rc.bottom - rc.top - margin * 2).max(sc.dp(160));
-        let max_h = sc.dp(560).min(work_cap);
+        let max_h = sc.dp(600).min(work_cap);
         let clamped = raw_h.clamp(sc.dp(160), max_h);
         (clamped, (raw_h - clamped).max(0))
     }
@@ -307,12 +321,7 @@ impl MenuInner {
             MenuPage::Main => self.build_main_zones(&snap),
             MenuPage::MeetingDnd => self.build_meeting_dnd_zones(&snap),
             MenuPage::Favorites => self.build_favorites_zones(&snap),
-            MenuPage::Profiles => self.build_pet_list_zones(
-                &snap,
-                Self::tr(&snap, "Nhân vật Custom Pose", "Custom Pose Characters", "自定义动作角色"),
-                &snap.profiles,
-                Self::tr(&snap, "Chưa có profile Custom Pose", "No Custom Pose profiles yet", "暂无自定义动作配置"),
-            ),
+            MenuPage::Actions => self.build_actions_zones(&snap),
             MenuPage::Companions => self.build_companions_zones(&snap),
             MenuPage::Settings => self.build_settings_zones(&snap),
         }
@@ -442,6 +451,31 @@ impl TrayMenuWindow {
             if !ptr.is_null() {
                 (*ptr).hide();
             }
+        }
+    }
+
+    pub fn dump_snapshot_png(&self, snap: TrayMenuSnapshot, out_path: &std::path::Path) -> Result<(), String> {
+        unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut MenuInner;
+            if ptr.is_null() {
+                return Err("tray_menu inner is null".into());
+            }
+            let st = &mut *ptr;
+            st.snap = Some(snap);
+            st.page = MenuPage::Main;
+            st.scroll_y = 0;
+            st.hover_idx = None;
+            st.render();
+            let png = crate::platform::desktop_ctl::capture::encode_rgba_png(
+                &st.canvas,
+                st.win_w as u32,
+                st.win_h as u32,
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(p) = out_path.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            std::fs::write(out_path, png).map_err(|e| e.to_string())
         }
     }
 }

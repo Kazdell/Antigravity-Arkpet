@@ -53,9 +53,9 @@ pub struct CustomClipSpec {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CustomProfile {
-    pub label: Option<String>,
     pub extends: Option<String>,
     pub clips: Option<HashMap<String, CustomClipSpec>>,
+    pub transitions: Option<HashMap<String, Vec<String>>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -76,16 +76,6 @@ impl CustomPoseStore {
         Self {
             profiles: parsed.profiles.unwrap_or_default(),
         }
-    }
-
-    pub fn profile_keys(&self) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = self
-            .profiles
-            .iter()
-            .map(|(k, v)| (k.clone(), v.label.clone().unwrap_or_else(|| k.clone())))
-            .collect();
-        out.sort_by(|a, b| a.1.cmp(&b.1));
-        out
     }
 
     fn merge_clip_spec(
@@ -150,6 +140,28 @@ impl CustomPoseStore {
         }
         merged
     }
+
+    pub fn transitions_for(&self, ark_key: &str) -> HashMap<String, Vec<String>> {
+        let skey = safe_ark_key(ark_key);
+        let Some(prof) = self.profiles.get(ark_key).or_else(|| self.profiles.get(&skey)) else {
+            return HashMap::new();
+        };
+        let mut merged = HashMap::new();
+        if let Some(ptrans) = prof
+            .extends
+            .as_ref()
+            .and_then(|pk| self.profiles.get(pk))
+            .and_then(|p| p.transitions.as_ref())
+        {
+            merged.extend(ptrans.clone());
+        }
+        if let Some(trans) = &prof.transitions {
+            for (k, v) in trans {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        merged
+    }
 }
 
 #[cfg(test)]
@@ -205,9 +217,9 @@ mod tests {
         profiles.insert(
             "base_sit".to_string(),
             CustomProfile {
-                label: None,
                 extends: None,
                 clips: Some(parent_clips),
+                transitions: None,
             },
         );
 
@@ -236,9 +248,9 @@ mod tests {
         profiles.insert(
             "child_op".to_string(),
             CustomProfile {
-                label: None,
                 extends: Some("base_sit".to_string()),
                 clips: Some(child_clips),
+                transitions: None,
             },
         );
 
@@ -300,5 +312,61 @@ mod tests {
         assert_eq!(sit.base_time_speed, Some(0.5));
         assert_eq!(sit.duration, Some(1.8));
         assert_eq!(sit.ik_mix.as_ref().and_then(|m| m.get("ik_a")).copied(), Some(0.4));
+    }
+
+    #[test]
+    fn test_transitions_for_merges_extends_and_handles_missing_field() {
+        let legacy_json = r#"{
+            "profiles": {
+                "legacy_op": {
+                    "clips": {
+                        "sit": { "baseAnim": "Relax" }
+                    }
+                }
+            }
+        }"#;
+        let parsed: CustomPosesFile = serde_json::from_str(legacy_json).expect("legacy json");
+        let legacy_store = CustomPoseStore {
+            profiles: parsed.profiles.unwrap_or_default(),
+        };
+        assert!(legacy_store.transitions_for("legacy_op").is_empty());
+
+        let trans_json = r#"{
+            "profiles": {
+                "base_boss": {
+                    "transitions": {
+                        "Skill_Begin": ["Skill_Begin", "Skill_Loop", "Skill_End"],
+                        "Sleep": ["Sleep", "Sleep_End"]
+                    }
+                },
+                "child_boss": {
+                    "extends": "base_boss",
+                    "transitions": {
+                        "Skill_Begin": ["Skill_Begin", "Skill_End"],
+                        "Interact": ["Interact"]
+                    }
+                }
+            }
+        }"#;
+        let parsed_t: CustomPosesFile = serde_json::from_str(trans_json).expect("transitions json");
+        let store = CustomPoseStore {
+            profiles: parsed_t.profiles.unwrap_or_default(),
+        };
+        let merged = store.transitions_for("child_boss");
+        assert_eq!(
+            merged.get("Skill_Begin"),
+            Some(&vec![
+                "Skill_Begin".to_string(),
+                "Skill_End".to_string()
+            ])
+        );
+        assert_eq!(
+            merged.get("Sleep"),
+            Some(&vec!["Sleep".to_string(), "Sleep_End".to_string()])
+        );
+        assert_eq!(
+            merged.get("Interact"),
+            Some(&vec!["Interact".to_string()])
+        );
     }
 }

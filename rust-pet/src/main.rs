@@ -8,7 +8,7 @@ mod platform;
 mod ui;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
@@ -16,7 +16,7 @@ use serde_json::json;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture};
-use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD, NIM_DELETE};
+use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
@@ -30,26 +30,38 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use app::tray_bridge::{add_tray_icon, load_app_icon};
 use app::{
-    list_all_cached_models, AppState, HOTKEY_ID_QUICK_CHAT, TIMER_FRAME, TIMER_SYNC, WM_AGY_EVENT,
+    list_all_cached_models, AppState, McpApprovalPrompter, OverlayAdapter, HOTKEY_ID_QUICK_CHAT,
+    TIMER_FRAME, TIMER_SYNC, WM_AGY_EVENT,
 };
+use core::desktop_control::{ControlConfig, DesktopController, Win32Backend};
+use platform::desktop_ctl::capture::set_exclude_from_capture;
+use ui::overlay::AnnotationOverlayHandle;
 use bridges::agy_stream::AgyStreamEvent;
 use bridges::ipc::{start_ipc_server, try_send_existing_instance};
 use bridges::mcp_server::McpServerHandle;
 use bridges::pet_chat::PetChatEvent;
 use core::affinity::AffinityStore;
 use core::assistant::AssistantStore;
+use core::constants::{
+    APP_TITLE, DEFAULT_FOCUS_MINS, DEFAULT_PET_KEY, DEFAULT_RIG_DATA_DIR,
+    DRAG_THROW_MAX_VEL_PX_SEC, FRAME_TIMER_ACTIVE_MS, LOCAL_BUBBLE_SECS, SYNC_TIMER_ONLINE_MS,
+};
 use core::i18n::{find_app_root, I18nStore};
 use core::persona::{ParticleKind, PersonaStore};
 use core::settings::{load_settings, runtime_dir, PetSettings, SnapshotMetrics};
 use core::social_director::SocialDirector;
-use engine::catalog::{load_catalog, CatalogVariant};
-use engine::physics::{enumerate_window_barriers, query_screen_metrics, PetPhysics, ScreenMetrics};
+use engine::catalog::load_catalog;
+use engine::physics::{
+    enumerate_window_barriers, query_screen_metrics, PetPhysics, ScreenMetrics,
+    CLICK_STREAK_ESCALATE_THRESHOLD, CLICK_STREAK_WINDOW_SECS,
+};
 use engine::poses::CustomPoseStore;
 use engine::spine::SpinePlayer;
 use engine::PetPlayer;
 use platform::gfx::{wide_null, DibSurface};
 use platform::sys::{
-    enable_per_monitor_dpi, is_antigravity_running, register_global_hotkey, unregister_global_hotkey,
+    enable_per_monitor_dpi, is_antigravity_running, register_global_hotkey,
+    sync_windows_startup_on_launch, unregister_global_hotkey, SingleInstanceGuard,
 };
 use ui::approval::ApprovalCardWindow;
 use ui::companions::CompanionManager;
@@ -66,7 +78,7 @@ const WM_TRAY_ACTION: u32 = WM_APP + 6;
 const WM_STUDIO_UI_ACT: u32 = WM_APP + 7;
 
 fn find_rig_data_root() -> PathBuf {
-    let default_d = PathBuf::from(r"D:\DesktopPet\rig-data");
+    let default_d = PathBuf::from(DEFAULT_RIG_DATA_DIR);
     if default_d.is_dir() {
         return default_d;
     }
@@ -227,8 +239,10 @@ unsafe fn handle_mouse_drag(hwnd: HWND, app_ptr: *mut AppState, msg: u32) {
             }
             let now = Instant::now();
             let dt = (now - app.last_cursor_t).as_secs_f32().max(0.005);
-            let vx = ((pt.x - app.last_cursor.x) as f32 / dt).clamp(-900.0, 900.0);
-            let vy = ((pt.y - app.last_cursor.y) as f32 / dt).clamp(-900.0, 900.0);
+            let vx = ((pt.x - app.last_cursor.x) as f32 / dt)
+                .clamp(-DRAG_THROW_MAX_VEL_PX_SEC, DRAG_THROW_MAX_VEL_PX_SEC);
+            let vy = ((pt.y - app.last_cursor.y) as f32 / dt)
+                .clamp(-DRAG_THROW_MAX_VEL_PX_SEC, DRAG_THROW_MAX_VEL_PX_SEC);
             app.phys.vx = app.phys.vx * 0.5 + vx * 0.5;
             app.phys.vy = app.phys.vy * 0.5 + vy * 0.5;
             app.last_cursor = pt;
@@ -250,9 +264,18 @@ unsafe fn handle_mouse_drag(hwnd: HWND, app_ptr: *mut AppState, msg: u32) {
                 let cx = app.phys.x.round() as i32 + app.win_w / 2;
                 let cy = app.phys.y.round() as i32 + app.win_h / 2;
                 app.scr = query_screen_metrics(cx, cy, app.settings.multi_monitor);
+                if app.settings.window_physics {
+                    app.barriers = crate::engine::physics::enumerate_window_barriers(app.hwnd);
+                } else {
+                    app.barriers.clear();
+                }
+                let foot_off = app.foot_offset();
                 app.phys.airborne = true;
                 app.phys.standing_hwnd = 0;
                 app.phys.standing_bar = None;
+                if app.settings.window_physics {
+                    app.phys.try_snap_drop_to_window(&app.barriers, app.win_w, app.pet_size, foot_off);
+                }
                 return;
             }
             app.settings.pet_count += 1;
@@ -260,7 +283,7 @@ unsafe fn handle_mouse_drag(hwnd: HWND, app_ptr: *mut AppState, msg: u32) {
             let now = Instant::now();
             if app
                 .last_click_at
-                .is_some_and(|t| now.duration_since(t).as_secs_f32() <= 3.5)
+                .is_some_and(|t| now.duration_since(t).as_secs_f32() <= CLICK_STREAK_WINDOW_SECS)
             {
                 app.click_streak = app.click_streak.saturating_add(1);
             } else {
@@ -269,28 +292,21 @@ unsafe fn handle_mouse_drag(hwnd: HWND, app_ptr: *mut AppState, msg: u32) {
             app.last_click_at = Some(now);
             let spec = app.current_persona();
             let hx = (app.win_w as f32) * 0.5 + (app.phys.next_rand_f32() - 0.5) * 32.0;
-            let (q, kind, clip) = if app.click_streak >= 4 {
+            let (q, kind, clip) = if app.click_streak >= CLICK_STREAK_ESCALATE_THRESHOLD {
                 let q = app.pick_pet_quote("clickCombo", app.click_streak, None);
-                let clip = if app.player.has_clip("attack") && app.phys.next_rand_f32() < 0.5 {
-                    "attack"
-                } else {
-                    "special"
-                };
+                let clip = app.player.pick_touch_clip(true, app.phys.next_rand_f32());
                 (q, ParticleKind::escalated_for(spec.archetype), clip)
             } else {
                 let q = app.pick_pet_quote("clickIdle", app.click_streak, None);
-                let clip = if app.phys.next_rand_f32() < 0.7 {
-                    "interact"
-                } else {
-                    "special"
-                };
+                let clip = app.player.pick_touch_clip(false, app.phys.next_rand_f32());
                 (q, spec.particle, clip)
             };
-            app.phys.oneshot_clip = Some(clip);
-            app.phys.oneshot_timer = 1.8;
+            app.phys
+                .set_oneshot_sequence(app.player.resolve_transition_chain(&clip));
             app.push_pet_particle(hx, 76.0, kind);
             if !q.is_empty() {
-                app.local_bubble = Some((q, now + std::time::Duration::from_secs_f32(2.6)));
+                app.local_bubble =
+                    Some((q, now + std::time::Duration::from_secs_f32(LOCAL_BUBBLE_SECS)));
             }
         }
         _ => {}
@@ -360,7 +376,7 @@ fn load_initial_player(
     let mut initial_key = settings
         .pet_id
         .strip_prefix("ark:")
-        .unwrap_or("2013_cerber")
+        .unwrap_or(DEFAULT_PET_KEY)
         .to_string();
     for pair in args.windows(2) {
         if pair[0] == "--model" {
@@ -368,7 +384,7 @@ fn load_initial_player(
         }
     }
     SpinePlayer::load(cache_root, &initial_key, poses)
-        .or_else(|_| SpinePlayer::load(cache_root, "2013_cerber", poses))
+        .or_else(|_| SpinePlayer::load(cache_root, DEFAULT_PET_KEY, poses))
         .or_else(|_| {
             all_models
                 .first()
@@ -406,7 +422,10 @@ fn compute_initial_window_pos(
     (init_x, init_y)
 }
 
+static PANIC_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
 unsafe fn cleanup_app_state(hwnd: HWND, state: &mut AppState) {
+    PANIC_TRAY_HWND.store(0, Ordering::SeqCst);
     unregister_global_hotkey(hwnd, HOTKEY_ID_QUICK_CHAT);
     if let Some(c) = state.agy_cancel.take() {
         c.store(true, Ordering::Relaxed);
@@ -431,7 +450,21 @@ fn main() {
     crate::core::init_diagnostic_log(&rt_dir.join("diagnostics.log"));
     let panic_log = rt_dir.join("rust-pet-panic.log");
     std::panic::set_hook(Box::new(move |info| {
-        let _ = std::fs::write(&panic_log, format!("{info}\n"));
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        crate::core::append_rotating_log(&panic_log, &format!("[{secs}] PANIC: {info}"), 64 * 1024);
+        let th = PANIC_TRAY_HWND.swap(0, Ordering::SeqCst);
+        if th != 0 {
+            let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = th as HWND;
+            nid.uID = 1;
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+        }
     }));
     let cache_root = rig_data.join("ark-models").join("cache");
     let poses_path = rig_data.join("spine").join("custom_poses.json");
@@ -441,16 +474,43 @@ fn main() {
         return;
     }
 
+    let _instance_guard = if args.iter().any(|a| a == "--allow-multi") {
+        None
+    } else {
+        match SingleInstanceGuard::acquire("Local\\AntigravityDesktopPetInstance") {
+            Ok(guard) => Some(guard),
+            Err(true) => {
+                let init_cmd = if args.iter().any(|a| a == "--quick-chat") {
+                    "quick_chat"
+                } else {
+                    "show"
+                };
+                for attempt in 0..15 {
+                    if try_send_existing_instance(&rt_dir, init_cmd) {
+                        break;
+                    }
+                    if attempt < 14 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+                return;
+            }
+            Err(false) => {
+                crate::core::record_diagnostic("startup", "SingleInstanceGuard::acquire failed");
+                None
+            }
+        }
+    };
+
     let settings = load_settings(&rt_dir);
+    sync_windows_startup_on_launch(settings.windows_startup);
     let poses = Arc::new(CustomPoseStore::load(&poses_path));
     let personas = Arc::new(PersonaStore::load(&rig_data));
-    let affinity = AffinityStore::load(&rig_data);
+    let affinity = Arc::new(AffinityStore::load(&rig_data));
     let i18n = I18nStore::load(&app_root);
     let hud = HudRenderer::new();
     let assistant = Arc::new(AssistantStore::load(&rt_dir));
     let catalog = Arc::new(load_catalog(&rig_data, &app_root, &settings.language));
-    let catalog_entries: Vec<CatalogVariant> = catalog.by_id.values().cloned().collect();
-    let profile_list = poses.profile_keys();
     let all_models = list_all_cached_models(&cache_root);
     let active_player = load_initial_player(&cache_root, &all_models, &settings, &args, &poses);
 
@@ -463,11 +523,13 @@ fn main() {
         let hinst: HINSTANCE = GetModuleHandleW(std::ptr::null());
         let hwnd = create_pet_window(hinst, &settings, init_x as i32, init_y as i32, win_w, win_h);
         if hwnd.is_null() {
+            crate::core::record_diagnostic("startup", "create_pet_window returned null");
             return;
         }
         let hwnd_raw = hwnd as isize;
 
         let (mcp_wake_tx, mcp_rx) = relay_channel(hwnd_raw, WM_MCP_CMD);
+        let approval_tx = mcp_wake_tx.clone();
         let mcp_enabled = assistant
             .get_mcp_config()
             .get("enabled")
@@ -480,9 +542,21 @@ fn main() {
             json!({ "petId": settings.pet_id }),
             mcp_enabled,
         ));
+        let prts_overlay = Arc::new(AnnotationOverlayHandle::spawn());
+        let desktop_ctl = Arc::new(DesktopController::new(
+            Box::new(Win32Backend::default()),
+            Arc::new(OverlayAdapter(Arc::clone(&prts_overlay))),
+            Arc::new(McpApprovalPrompter { tx: approval_tx }),
+            ControlConfig { remote_enabled: settings.desktop_control_enabled, ..Default::default() },
+        ));
+        mcp.set_desktop_controller(Arc::clone(&desktop_ctl));
+        set_exclude_from_capture(hwnd, settings.capture_exclude_pet);
         let (ipc, ipc_rx) = match start_ipc_server(rt_dir.clone(), hwnd, WM_IPC_EVENT) {
             Ok((h, rx)) => (Some(h), rx),
-            Err(_) => (None, mpsc::channel().1),
+            Err(e) => {
+                crate::core::record_diagnostic("ipc", &format!("start_ipc_server failed: {e}"));
+                (None, mpsc::channel().1)
+            }
         };
         let init_online = is_antigravity_running();
         let (agy_tx, agy_rx) = mpsc::channel::<AgyStreamEvent>();
@@ -492,14 +566,26 @@ fn main() {
 
         let tb_msg = RegisterWindowMessageW(wide_null("TaskbarCreated").as_ptr());
         let reg_hk = settings.global_hotkey.clone();
-        register_global_hotkey(hwnd, HOTKEY_ID_QUICK_CHAT, &reg_hk);
+        let hk_disabled = reg_hk.trim().is_empty()
+            || reg_hk.eq_ignore_ascii_case("off")
+            || reg_hk.eq_ignore_ascii_case("none");
+        let hotkey_ok = if hk_disabled {
+            true
+        } else {
+            register_global_hotkey(hwnd, HOTKEY_ID_QUICK_CHAT, &reg_hk)
+        };
+        if !hotkey_ok {
+            crate::core::record_diagnostic("hotkey", &format!("register_global_hotkey failed for '{reg_hk}'"));
+        }
+        crate::core::set_hotkey_registered_ok(hotkey_ok);
 
         let init_hicon = load_app_icon(hinst, 32);
         if !init_hicon.is_null() {
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, init_hicon as isize);
             SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, init_hicon as isize);
         }
-        let nid = add_tray_icon(hwnd, init_hicon, "Antigravity Pet", WM_TRAYICON);
+        let nid = add_tray_icon(hwnd, init_hicon, APP_TITLE, WM_TRAYICON);
+        PANIC_TRAY_HWND.store(hwnd as isize, Ordering::SeqCst);
 
         let now = Instant::now();
         let mut state = Box::new(AppState {
@@ -509,8 +595,8 @@ fn main() {
             rt_dir: rt_dir.clone(),
             cache_root: cache_root.clone(),
             poses: Arc::clone(&poses),
-            personas,
-            affinity,
+            personas: Arc::clone(&personas),
+            affinity: Arc::clone(&affinity),
             social: SocialDirector::new(),
             social_main_dir: None,
             social_main_bubble: None,
@@ -519,6 +605,8 @@ fn main() {
             assistant: Arc::clone(&assistant),
             mcp: Arc::clone(&mcp),
             mcp_rx,
+            desktop_ctl: Arc::clone(&desktop_ctl),
+            prts_overlay,
             ipc,
             ipc_rx,
             quick_chat: QuickChatWindow::new(hinst, hwnd),
@@ -534,15 +622,21 @@ fn main() {
             hover_leave_start: None,
             tray_menu: TrayMenuWindow::new(hinst, tray_wake_tx),
             tray_rx,
-            studio_win: StudioWindow::new(
-                hinst,
-                rig_data,
-                assistant,
-                mcp,
-                st_wake_tx,
-                poses,
-                Arc::clone(&catalog),
-            ),
+            studio_win: {
+                let mut win = StudioWindow::new(
+                    hinst,
+                    rig_data,
+                    assistant,
+                    mcp,
+                    st_wake_tx,
+                    poses,
+                    Arc::clone(&catalog),
+                    Arc::clone(&affinity),
+                    Arc::clone(&personas),
+                );
+                win.set_desktop_controller(Arc::clone(&desktop_ctl));
+                win
+            },
             studio_ui_rx,
             tray_nid: nid,
             tray_hicon: init_hicon,
@@ -550,9 +644,8 @@ fn main() {
             last_tray_tip: String::new(),
             last_mcp_status_fp: 0,
             catalog,
-            catalog_entries,
-            profile_list,
             all_models,
+            pinned_action: None,
             settings,
             metrics: SnapshotMetrics::default(),
             last_snap_mtime: None,
@@ -592,15 +685,18 @@ fn main() {
             last_sync_check: now - std::time::Duration::from_secs(5),
             last_card_check: now,
             focus_until: None,
-            focus_mins: 25,
+            focus_mins: DEFAULT_FOCUS_MINS,
             meeting_dnd_until: None,
             registered_hotkey: reg_hk,
+            hotkey_ok,
             pet_count_dirty: false,
             smooth_vis_bot: 0.0,
             in_menu: false,
             topmost_tick: 0,
-            frame_timer_ms: 16,
-            sync_timer_ms: 500,
+            frame_timer_ms: FRAME_TIMER_ACTIVE_MS,
+            sync_timer_ms: SYNC_TIMER_ONLINE_MS,
+            static_render_sig: None,
+            static_vis_bounds: (0, 0),
         });
 
         state.poll_antigravity_sync();
@@ -608,10 +704,32 @@ fn main() {
         state.companions.sync_desired(
             &state.settings,
             &state.metrics,
-            &state.catalog_entries,
+            &state.catalog,
             &state.settings.language,
         );
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut AppState as isize);
+        if let Some(idx) = args.iter().position(|a| a == "--dump-studio-tabs") {
+            let dir_str = args.get(idx + 1).map(|s| s.as_str()).unwrap_or("scratch/ui_dump");
+            let out_dir = PathBuf::from(dir_str);
+            for tab in ["catalog", "companions", "quota", "assistant", "mcp", "workspaces", "settings"] {
+                if let Err(e) = state.studio_win.dump_tab_png(
+                    tab,
+                    &state.settings,
+                    &state.metrics,
+                    state.antigravity_open,
+                    state.user_visible,
+                    &out_dir.join(format!("studio_{tab}.png")),
+                ) {
+                    crate::core::record_diagnostic("dump_ui", &format!("studio_{tab}: {e}"));
+                }
+            }
+            let snap = state.build_tray_snapshot();
+            if let Err(e) = state.tray_menu.dump_snapshot_png(snap, &out_dir.join("tray_menu.png")) {
+                crate::core::record_diagnostic("dump_ui", &format!("tray_menu: {e}"));
+            }
+            cleanup_app_state(hwnd, &mut state);
+            return;
+        }
         state.render_and_present();
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         state.apply_topmost();
@@ -620,8 +738,8 @@ fn main() {
             state.open_native_studio();
             state.studio_win.set_tab_by_name(tab_name);
         }
-        SetTimer(hwnd, TIMER_FRAME, 16, None);
-        SetTimer(hwnd, TIMER_SYNC, 500, None);
+        SetTimer(hwnd, TIMER_FRAME, FRAME_TIMER_ACTIVE_MS, None);
+        SetTimer(hwnd, TIMER_SYNC, SYNC_TIMER_ONLINE_MS, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

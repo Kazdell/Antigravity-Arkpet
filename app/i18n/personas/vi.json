@@ -519,26 +519,26 @@
   },
   "boss_imposing": {
     "greetSelect": [
-      "{name} đã giáng lâm. {user}, ngươi có xứng đáng để ta ra tay không?",
+      "{name} đã giáng lâm. Liệu {user} có xứng đáng để ta ra tay không?",
       "Đứng trước mặt ta, hãy giữ lấy sự tỉnh táo của ngươi.",
       "Ta nghe thấy tiếng gọi. Nói đi, tham vọng của ngươi là gì?",
       "Mọi chướng ngại trước mắt sẽ bị nghiền nát. Bắt đầu thôi."
     ],
     "clickIdle": [
       "Ngươi cả gan chạm vào ta sao?",
-      "Cẩn thận thái độ của ngươi đấy, {user}.",
+      "Cẩn thận thái độ của {user} đấy.",
       "Ta không có thời gian cho những cử chỉ vô nghĩa.",
       "Nếu có việc, hãy trình bày cho ra lẽ."
     ],
     "clickCombo": [
-      "{combo} lần... Ngươi đang thử thách giới hạn của ta đấy à, {user}?",
+      "{combo} lần... {user} đang thử thách giới hạn của ta đấy à?",
       "Dừng bàn tay ngươi lại! {combo} lần chạm là quá đủ sự xấc xược rồi.",
       "Hừm. Tới {combo} lần vẫn chưa biết sợ sao?",
       "Thêm một lần sau {combo} lần này nữa, ta sẽ không nương tay đâu."
     ],
     "grabbed": [
       "Buông tay! Kẻ nào cho phép ngươi nhấc ta lên?!",
-      "Một hành động ngu xuẩn đến nực cười, {user}.",
+      "Thật là một hành động ngu xuẩn đến nực cười.",
       "Đặt ta xuống ngay, trước khi mặt đất này sụp đổ.",
       "Ngươi nghĩ mình có thể khống chế được ta sao?"
     ],
@@ -550,7 +550,7 @@
     ],
     "landedHard": [
       "Hừ... Chút va chạm này không mảy may làm ta suy chuyển.",
-      "Ngươi sẽ phải trả giá cho sự vô lễ vừa rồi, {user}.",
+      "{user} sẽ phải trả giá cho sự vô lễ vừa rồi.",
       "Mặt đất nứt vỡ rồi kia kìa... Lần sau đừng có liều lĩnh.",
       "Tch. Bụi bặm tầm thường."
     ],
@@ -574,7 +574,7 @@
     ],
     "done": [
       "Hoàn tất. Một kết quả tất yếu.",
-      "Ta đã dọn sạch mọi trở ngại cho ngươi rồi đấy, {user}.",
+      "Ta đã dọn sạch mọi trở ngại cho {user} rồi đấy.",
       "Hãy ghi nhớ khoảnh khắc hoàn hảo này.",
       "Chiến thắng đã được định đoạt từ trước."
     ],
@@ -587,7 +587,7 @@
     "ambientIdle": [
       "Sự tĩnh lặng trước cơn bão luôn mang một vẻ đẹp tàn khốc.",
       "Ngai vàng không dành cho những kẻ chần chừ.",
-      "Ta đang quan sát xem ngươi sẽ đi được bao xa, {user}.",
+      "Ta đang quan sát xem {user} sẽ đi được bao xa.",
       "Thời gian sẽ chứng minh ai là kẻ đứng vững sau cùng."
     ]
   },

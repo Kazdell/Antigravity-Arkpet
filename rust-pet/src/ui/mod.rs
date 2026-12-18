@@ -3,6 +3,7 @@ pub mod companions;
 pub mod hover_dock;
 pub mod hud;
 pub mod icons;
+pub mod overlay;
 pub mod particles;
 pub mod quick_chat;
 pub mod studio;

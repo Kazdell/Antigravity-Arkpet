@@ -20,7 +20,7 @@ use crate::engine::catalog::CatalogGroup;
 use crate::engine::PetPlayer;
 use crate::platform::gfx::DibSurface;
 use crate::platform::sys::{
-    handoff_prompt_to_gemini, pick_folder_dialog, read_clipboard_text, write_clipboard_text,
+    handoff_prompt_to_gemini_opts, pick_folder_dialog, read_clipboard_text, write_clipboard_text,
 };
 
 use super::{StudioAction, StudioTab, StudioWindow, TIMER_PREVIEW, WM_APP_MODELS_READY};
@@ -79,6 +79,63 @@ impl StudioWindow {
             self.selected_variant_id = first.variants.first().map(|v| v.id.clone()).unwrap_or_default();
             self.ensure_preview_loaded();
         }
+    }
+
+    /// Selects a variant (e.g. from "Gần đây") in the Catalog grid + Inspector, switching tabs/filters if needed.
+    pub(super) fn select_pet_in_studio(&mut self, pid: &str) {
+        self.settings.pet_id = pid.to_string();
+        let in_filtered = self
+            .filtered_groups
+            .iter()
+            .position(|g| g.variants.iter().any(|v| v.id == pid));
+        let idx = if let Some(i) = in_filtered {
+            Some(i)
+        } else {
+            let target_cat = self.catalog.as_ref().and_then(|c| {
+                if c.operator_groups.iter().any(|g| g.variants.iter().any(|v| v.id == pid)) {
+                    Some(CatFilter::Arknights)
+                } else if c.boss_groups.iter().any(|g| g.variants.iter().any(|v| v.id == pid)) {
+                    Some(CatFilter::Bosses)
+                } else {
+                    None
+                }
+            });
+            if let Some(cf) = target_cat {
+                self.cat_filter = cf;
+                self.rarity_filter = 0;
+                self.persona_filter = None;
+                self.search_query.clear();
+                self.clear_edit(self.edit_search);
+                self.rebuild_filtered_groups();
+                self.filtered_groups
+                    .iter()
+                    .position(|g| g.variants.iter().any(|v| v.id == pid))
+            } else {
+                None
+            }
+        };
+        if let Some(i) = idx {
+            self.selected_group_idx = i;
+            self.skin_scroll = 0;
+            self.selected_variant_id = pid.to_string();
+            let l = self.layouts().catalog;
+            let top_h = self.catalog_top_strip_height();
+            let cards_area = crate::platform::gfx::RectI::new(
+                l.grid_area.x,
+                l.grid_area.y + top_h,
+                l.grid_area.w,
+                (l.grid_area.h - top_h).max(40),
+            );
+            let (cols, card_h, _, _) = self.catalog_grid_metrics(cards_area);
+            let gap = self.dpi_scale.dp(10);
+            let row_y = (i / cols) as i32 * (card_h + gap);
+            if row_y < self.grid_scroll || row_y + card_h > self.grid_scroll + cards_area.h {
+                self.grid_scroll = (row_y - gap).max(0);
+            }
+            self.flash_card_until = Some((i, std::time::Instant::now() + std::time::Duration::from_millis(550)));
+            self.ensure_preview_loaded();
+        }
+        self.invalidate();
     }
 
     pub(super) fn rebuild_filtered_groups(&mut self) {
@@ -194,7 +251,7 @@ impl StudioWindow {
         }
         if self.tab == StudioTab::Catalog && (self.preview_player.is_some() || need_preview) {
             self.invalidate_preview_only();
-        } else if self.tab == StudioTab::Assistant || self.tab == StudioTab::Workspaces {
+        } else if matches!(self.tab, StudioTab::Assistant | StudioTab::Mcp | StudioTab::Workspaces) {
             self.assist_tick = self.assist_tick.wrapping_add(1);
             if self.assist_tick.is_multiple_of(16) {
                 let fp = self.compute_assist_ui_fp();
@@ -345,36 +402,6 @@ impl StudioWindow {
         }
     }
 
-    #[allow(dead_code)]
-    pub(super) fn handle_cycle_pet_chat_model(&mut self) {
-        let rt_dir = self.assistant.rt_dir();
-        let mut cfg = load_pet_chat_config(&rt_dir);
-        let next_model = match cfg.provider {
-            PetChatProvider::GeminiApi => {
-                if cfg.gemini_models.is_empty() { self.trigger_check_pet_chat_models(); return; }
-                let idx = cfg.gemini_models.iter().position(|m| m == &cfg.gemini_model).map(|i| (i + 1) % cfg.gemini_models.len()).unwrap_or(0);
-                cfg.gemini_model = cfg.gemini_models[idx].clone();
-                cfg.gemini_model.clone()
-            }
-            PetChatProvider::Ollama => {
-                if cfg.ollama_models.is_empty() { self.trigger_check_pet_chat_models(); return; }
-                let idx = cfg.ollama_models.iter().position(|m| m == &cfg.ollama_model).map(|i| (i + 1) % cfg.ollama_models.len()).unwrap_or(0);
-                cfg.ollama_model = cfg.ollama_models[idx].clone();
-                cfg.ollama_model.clone()
-            }
-        };
-        if save_pet_chat_config(&rt_dir, &cfg) {
-            let msg = match self.lang_code() {
-                "en" => format!("Pet Chat Model: {next_model}"),
-                "zh" => format!("Pet Chat 模型: {next_model}"),
-                _ => format!("Model Pet Chat: {next_model}"),
-            };
-            self.set_banner(msg, true);
-        } else {
-            self.set_banner(self.tr("Không thể lưu cấu hình Pet Chat.", "Failed to save Pet Chat settings.", "无法保存 Pet Chat 配置。"), false);
-        }
-    }
-
     pub(super) fn handle_paste_pet_chat_key(&mut self) {
         let Some(txt) = read_clipboard_text() else {
             self.set_banner(self.tr("Clipboard trống hoặc không có văn bản.", "Clipboard is empty or has no text.", "剪贴板为空或无文本。"), false);
@@ -415,9 +442,19 @@ impl StudioWindow {
         if txt.is_empty() {
             return;
         }
-        if handoff_prompt_to_gemini(&txt).0 {
+        let (ok, detail) =
+            handoff_prompt_to_gemini_opts(&txt, self.settings.gemini_auto_paste, self.settings.gemini_auto_submit);
+        if ok {
             self.clear_edit(self.edit_gemini);
-            self.set_banner(self.tr("Đã copy câu hỏi & mở Gemini App — nhấn Ctrl+V!", "Copied prompt & opened Gemini App — press Ctrl+V!", "已复制问题并打开 Gemini App — 请按 Ctrl+V！"), true);
+            let pasted = self.settings.gemini_auto_paste && !detail.starts_with("NOT_PASTED");
+            let msg = if pasted {
+                self.tr("Đã dán thẳng sang Gemini!", "Pasted straight into Gemini!", "已直接粘贴到 Gemini！")
+            } else if self.settings.gemini_auto_paste {
+                self.tr("Chưa dán được — đã copy vào clipboard, nhấn Ctrl+V trong Gemini!", "Couldn't paste — copied to clipboard, press Ctrl+V in Gemini!", "无法自动粘贴 — 已复制到剪贴板，请在 Gemini 中按 Ctrl+V！")
+            } else {
+                self.tr("Đã copy câu hỏi & mở Gemini App — nhấn Ctrl+V!", "Copied prompt & opened Gemini App — press Ctrl+V!", "已复制问题并打开 Gemini App — 请按 Ctrl+V！")
+            };
+            self.set_banner(msg, pasted || !self.settings.gemini_auto_paste);
         } else {
             self.set_banner(self.tr("Không tìm thấy Google Gemini App.", "Google Gemini App not found.", "未找到 Google Gemini App。"), false);
         }
@@ -466,7 +503,7 @@ impl StudioWindow {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn filter_catalog_groups(
     source: &[&CatalogGroup],
     query_lc: &str,

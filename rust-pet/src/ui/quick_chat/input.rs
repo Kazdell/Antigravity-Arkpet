@@ -10,7 +10,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::platform::gfx::wide_null;
 use crate::platform::sys::{
-    call_orig_wnd_proc, open_or_focus_gemini_app, read_clipboard_text,
+    call_orig_wnd_proc, read_clipboard_text,
     restore_and_drop_edit_subclass, wake_or_focus_antigravity,
 };
 
@@ -31,7 +31,7 @@ pub(super) struct EditSubclassState {
 
 fn is_local_command(raw: &str) -> bool {
     let low = raw.trim().to_ascii_lowercase();
-    ["/timer", "/note", "/notes", "/remind", "/reminders", "/gemini"]
+    ["/timer", "/note", "/notes", "/remind", "/reminders"]
         .iter()
         .any(|p| low == *p || low.starts_with(&format!("{p} ")))
 }
@@ -236,11 +236,6 @@ impl QuickChatWindow {
                     prompt,
                 });
             }
-            ChatTargetMode::GeminiApp => {
-                self.has_local_feed = true;
-                self.status_text = self.tr("Đã copy & mở Gemini App", "Copied & opening Gemini App", "已复制并打开 Gemini App").to_string();
-                self.actions.push_back(QuickChatAction::HandoffGemini { prompt });
-            }
             ChatTargetMode::AntigravityCode => {
                 let conv_id = match self.selected_conv_id.as_str() {
                     "__auto__" => self.active_conv_id.clone(),
@@ -278,7 +273,7 @@ impl QuickChatWindow {
 
     pub(super) fn handle_extra1_chip(&mut self) {
         match self.mode {
-            ChatTargetMode::PetChat | ChatTargetMode::GeminiApp => {
+            ChatTargetMode::PetChat => {
                 self.set_edit_text("/note ");
             }
             ChatTargetMode::AntigravityCode => {
@@ -292,16 +287,6 @@ impl QuickChatWindow {
         match self.mode {
             ChatTargetMode::PetChat => {
                 self.set_edit_text("/remind 15m ");
-            }
-            ChatTargetMode::GeminiApp => {
-                let (ok, _) = open_or_focus_gemini_app();
-                self.status_text = if ok {
-                    self.tr("Đã mở Google Gemini App!", "Opened Google Gemini App!", "已打开 Google Gemini App！")
-                } else {
-                    self.tr("Không thể mở Gemini App", "Could not open Gemini App", "无法打开 Gemini App")
-                }
-                .to_string();
-                self.layout_and_repaint();
             }
             ChatTargetMode::AntigravityCode => {
                 self.set_edit_text(self.tr("Tiếp tục", "Continue", "继续"));
@@ -352,10 +337,6 @@ impl QuickChatWindow {
         }
         if self.rects.mode_code.contains(x, y) {
             self.switch_mode(ChatTargetMode::AntigravityCode);
-            return true;
-        }
-        if self.rects.mode_gemini.contains(x, y) {
-            self.switch_mode(ChatTargetMode::GeminiApp);
             return true;
         }
         false
@@ -428,7 +409,7 @@ impl QuickChatWindow {
     fn hover_sig(&self, x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
         let fixed = [
             self.rects.copy, self.rects.open_ide, self.rects.close,
-            self.rects.mode_pet, self.rects.mode_code, self.rects.mode_gemini,
+            self.rects.mode_pet, self.rects.mode_code,
             self.rects.chip_attach, self.rects.chip_clip, self.rects.chip_clear,
             self.rects.chip_save_note, self.rects.chip_extra1, self.rects.chip_extra2,
             self.rects.send,
@@ -479,11 +460,11 @@ mod tests {
             "/notes",
             "/remind 15m standup",
             "/reminders",
-            "/gemini explain this",
         ] {
             assert!(is_local_command(cmd));
         }
         assert!(!is_local_command("/compact"));
+        assert!(!is_local_command("/gemini explain this"));
         assert!(!is_local_command("hello"));
     }
 }

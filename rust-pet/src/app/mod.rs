@@ -3,9 +3,11 @@ pub mod render_loop;
 pub mod tray_bridge;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::json;
 
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::Shell::NOTIFYICONDATAW;
@@ -37,12 +39,17 @@ use crate::bridges::ipc::{IpcEvent, LocalIpcHandle};
 use crate::bridges::mcp_server::{McpPetCommand, McpServerHandle};
 use crate::bridges::pet_chat::PetChatEvent;
 use crate::core::affinity::AffinityStore;
-use crate::core::assistant::AssistantStore;
+use crate::core::assistant::{new_id, now_epoch_f64, AssistantStore};
+use crate::core::desktop_control::{
+    ApprovalPrompter, DesktopController, OverlayShape, OverlaySink,
+};
+use crate::platform::desktop_ctl::CaptureRect;
+use crate::ui::overlay::{AnnotationOverlayHandle, OverlayGraphic};
 use crate::core::i18n::I18nStore;
 use crate::core::persona::{ParticleKind, PersonaSpec, PersonaStore, ReactionParticle};
 use crate::core::settings::{PetSettings, SnapshotMetrics};
 use crate::core::social_director::{ActorDirective, SocialDirector};
-use crate::engine::catalog::{CatalogVariant, PublicCatalog};
+use crate::engine::catalog::PublicCatalog;
 use crate::engine::physics::{PetPhysics, ScreenMetrics, WindowBarrier};
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::PetPlayer;
@@ -63,7 +70,7 @@ pub(crate) struct AppState {
     pub(crate) cache_root: PathBuf,
     pub(crate) poses: Arc<CustomPoseStore>,
     pub(crate) personas: Arc<PersonaStore>,
-    pub(crate) affinity: AffinityStore,
+    pub(crate) affinity: Arc<AffinityStore>,
     pub(crate) social: SocialDirector,
     pub(crate) social_main_dir: Option<ActorDirective>,
     pub(crate) social_main_bubble: Option<String>,
@@ -72,6 +79,9 @@ pub(crate) struct AppState {
     pub(crate) assistant: Arc<AssistantStore>,
     pub(crate) mcp: Arc<McpServerHandle>,
     pub(crate) mcp_rx: mpsc::Receiver<McpPetCommand>,
+    pub(crate) desktop_ctl: Arc<DesktopController>,
+    #[allow(dead_code)] // keeps the overlay window thread alive
+    pub(crate) prts_overlay: Arc<AnnotationOverlayHandle>,
     pub(crate) ipc: Option<LocalIpcHandle>,
     pub(crate) ipc_rx: mpsc::Receiver<IpcEvent>,
     pub(crate) quick_chat: QuickChatWindow,
@@ -95,9 +105,8 @@ pub(crate) struct AppState {
     pub(crate) last_tray_tip: String,
     pub(crate) last_mcp_status_fp: u64,
     pub(crate) catalog: Arc<PublicCatalog>,
-    pub(crate) catalog_entries: Vec<CatalogVariant>,
-    pub(crate) profile_list: Vec<(String, String)>,
     pub(crate) all_models: Vec<String>,
+    pub(crate) pinned_action: Option<String>,
     pub(crate) settings: PetSettings,
     pub(crate) metrics: SnapshotMetrics,
     pub(crate) last_snap_mtime: Option<SystemTime>,
@@ -140,12 +149,15 @@ pub(crate) struct AppState {
     pub(crate) focus_mins: u64,
     pub(crate) meeting_dnd_until: Option<Option<Instant>>,
     pub(crate) registered_hotkey: String,
+    pub(crate) hotkey_ok: bool,
     pub(crate) pet_count_dirty: bool,
     pub(crate) smooth_vis_bot: f32,
     pub(crate) in_menu: bool,
     pub(crate) topmost_tick: u32,
     pub(crate) frame_timer_ms: u32,
     pub(crate) sync_timer_ms: u32,
+    pub(crate) static_render_sig: Option<u64>,
+    pub(crate) static_vis_bounds: (usize, usize),
 }
 
 impl AppState {
@@ -189,7 +201,7 @@ impl AppState {
         let lang = self.settings.language.as_str();
         let hero = self.personas.hero_quotes(&self.settings.pet_id, event_key, lang);
         self.i18n
-            .pick_persona_quote(lang, &spec, event_key, &name, combo, target, hero)
+            .pick_persona_quote(lang, &spec, event_key, &name, combo, target, hero, &self.settings.user_title)
     }
 
     pub(crate) fn push_pet_particle(&mut self, x: f32, y: f32, kind: ParticleKind) {
@@ -208,11 +220,98 @@ impl AppState {
         self.companions.sync_desired(
             &self.settings,
             &self.metrics,
-            &self.catalog_entries,
+            &self.catalog,
             &self.settings.language,
         );
         self.quick_chat
             .sync_snapshot(&self.metrics, &self.settings, &self.settings.language);
         self.sync_studio_shared();
+    }
+}
+
+/// Maps desktop-control overlay shapes onto the PRTS annotation overlay window.
+pub(crate) struct OverlayAdapter(pub(crate) Arc<AnnotationOverlayHandle>);
+
+fn to_graphic(shape: &OverlayShape) -> OverlayGraphic {
+    let lbl = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    match shape {
+        OverlayShape::Box { x, y, w, h, label } => {
+            OverlayGraphic::Box { x: *x as f32, y: *y as f32, w: *w as f32, h: *h as f32, label: lbl(label) }
+        }
+        OverlayShape::Circle { x, y, radius_px, label } => OverlayGraphic::Circle {
+            x: *x as f32,
+            y: *y as f32,
+            radius_px: *radius_px as f32,
+            label: lbl(label),
+        },
+        OverlayShape::Arrow { from_x, from_y, to_x, to_y } => OverlayGraphic::Arrow {
+            from_x: *from_x as f32,
+            from_y: *from_y as f32,
+            to_x: *to_x as f32,
+            to_y: *to_y as f32,
+        },
+        OverlayShape::Label { x, y, text } => {
+            OverlayGraphic::Label { x: *x as f32, y: *y as f32, text: text.clone() }
+        }
+    }
+}
+
+impl OverlaySink for OverlayAdapter {
+    fn show(&self, bounds: CaptureRect, shapes: &[OverlayShape], ttl_ms: u64) {
+        self.0.show(bounds, shapes.iter().map(to_graphic).collect(), ttl_ms);
+    }
+    fn clear(&self) {
+        self.0.clear();
+    }
+    fn set_hidden_for_capture(&self, hidden: bool) {
+        self.0.set_hidden_for_capture(hidden);
+    }
+}
+
+/// Routes desktop-control approvals through the pet approval card (always prompts, even in `off` mode).
+pub(crate) struct McpApprovalPrompter {
+    pub(crate) tx: mpsc::Sender<McpPetCommand>,
+}
+
+impl ApprovalPrompter for McpApprovalPrompter {
+    fn request_approval(
+        &self,
+        summary: &str,
+        detail: &str,
+        target: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::channel::<String>();
+        let now = now_epoch_f64();
+        let payload = json!({
+            "id": new_id("dive_appr"),
+            "tool": "desktop_control",
+            "target": target,
+            "detail": detail,
+            "summary": summary,
+            "kind": "risky",
+            "source": "mcp",
+            "forcePrompt": true,
+            "createdAt": now * 1000.0,
+            "expiresAt": (now + 25.0) * 1000.0,
+        });
+        self.tx
+            .send(McpPetCommand::RequestApproval { payload, reply_tx })
+            .map_err(|_| "Approval channel unavailable".to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("ACCESS_DENIED: cancelled".to_string());
+            }
+            match reply_rx.recv_timeout(Duration::from_millis(150)) {
+                Ok(dec) if matches!(dec.as_str(), "allow" | "allow_always" | "allow_folder") => return Ok(()),
+                Ok(_) => return Err("ACCESS_DENIED: user denied the request".to_string()),
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err("APPROVAL_PENDING: waiting for local approval on Desktop Pet (click Allow or Resume in Tray/Studio)".to_string())
+                }
+                Err(_) => return Err("ACCESS_DENIED: approval timed out".to_string()),
+            }
+        }
     }
 }

@@ -10,8 +10,8 @@ use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     DpiScale, ACCENT_BOT, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV, ACCENT_TOP,
     AVATAR_RING_BG, BG_BTN, BG_BTN_HOV, BG_CARD, BG_CARD_SEL, BG_INSET, ERR_BG, FOCUS_RING,
-    HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL,
-    RARITY_BOSS, SEMANTIC_DANGER, STATUS_OFFLINE_DOT, TOGGLE_ON_BG, TOP_RIM, TOP_RIM_CTA,
+    HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_ON_ACCENT, INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD,
+    RAD_CTRL, RARITY_BOSS, SEMANTIC_DANGER, STATUS_OFFLINE_DOT, TOGGLE_ON_BG, TOP_RIM, TOP_RIM_CTA,
     WARN_FG,
 };
 
@@ -102,7 +102,7 @@ impl<'a> TrayRenderCtx<'a> {
             let bot = if hovered { ACCENT_TOP } else { ACCENT_BOT };
             fill_rr_vgrad(pm, r, rad, top, bot);
             stroke_top_rim(pm, r, rad, TOP_RIM_CTA);
-            draw_icon(pm, icon, ix, iy, icon_sz, with_alpha(INK_PRIMARY, 240));
+            draw_icon(pm, icon, ix, iy, icon_sz, with_alpha(INK_ON_ACCENT, 245));
             return;
         }
         let bg = if hovered { with_alpha(BG_BTN_HOV, 250) } else { with_alpha(BG_BTN, 245) };
@@ -128,7 +128,7 @@ impl<'a> TrayRenderCtx<'a> {
             Self::draw_header_pill_bg(&mut pm, rect, icon, is_accent, hovered, scale);
         }
         let txt = self.tmask.truncate(self.fonts.sub, label, rect.w - self.dp(28));
-        let txt_col = if is_accent { INK_PRIMARY } else { with_alpha(INK_PRIMARY, 245) };
+        let txt_col = if is_accent { INK_ON_ACCENT } else { with_alpha(INK_PRIMARY, 245) };
         self.draw_text(self.fonts.sub, &txt, (rect.x + self.dp(25), rect.y + self.dp(7)), txt_col);
         self.zones.push(HitZone { rect, action });
     }
@@ -340,7 +340,8 @@ impl<'a> TrayRenderCtx<'a> {
         self.draw_text(self.fonts.item, &txt, (sc.dp(34), y + sc.dp(7)), col);
         if !badge.is_empty() {
             let (bw, _) = self.tmask.measure(self.fonts.badge, badge);
-            self.draw_text(self.fonts.badge, badge, (self.win_w - sc.dp(20) - bw, y + sc.dp(9)), OK_FG);
+            let bcol = if active { OK_FG } else { with_alpha(INK_MUTED, 230) };
+            self.draw_text(self.fonts.badge, badge, (self.win_w - sc.dp(20) - bw, y + sc.dp(9)), bcol);
         }
         self.zones.push(HitZone {
             rect: RectI::new(sc.dp(10), y, self.win_w - sc.dp(20), row_h),
@@ -367,7 +368,7 @@ impl<'a> TrayRenderCtx<'a> {
             let track_col = if on { TOGGLE_ON_BG } else { with_alpha(BG_CARD_SEL, 240) };
             fill_rr(&mut pm, (sw_x, sw_y, sc.dpf(32.0), sc.dpf(16.0)), sc.dpf(8.0), track_col);
             let knob_cx = if on { sw_x + sc.dpf(24.0) } else { sw_x + sc.dpf(8.0) };
-            fill_circle(&mut pm, knob_cx, sw_y + sc.dpf(8.0), sc.dpf(5.5), INK_PRIMARY);
+            fill_circle(&mut pm, knob_cx, sw_y + sc.dpf(8.0), sc.dpf(5.5), if on { INK_ON_ACCENT } else { INK_SECONDARY });
         }
         let txt = self.tmask.truncate(self.fonts.item, label, self.win_w - sc.dp(76));
         self.draw_text(self.fonts.item, &txt, (sc.dp(18), y + sc.dp(7)), with_alpha(INK_PRIMARY, 245));

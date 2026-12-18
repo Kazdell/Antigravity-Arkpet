@@ -129,6 +129,25 @@ impl McpState {
         self.bump_status_seq();
     }
 
+    /// Queue a JSON-RPC notification for all connected SSE streams (cap 64) and wake them.
+    pub(super) fn push_sse_event(&self, event_name: &str, payload: Value) {
+        let frame = json!({ "jsonrpc": "2.0", "method": event_name, "params": payload });
+        let seq = self.sse_event_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut q = lock_mutex(&self.sse_events);
+            while q.len() >= 64 {
+                q.pop_front();
+            }
+            q.push_back((seq, frame.to_string()));
+        }
+        let _g = lock_mutex(&self.sse_wake_lock);
+        self.sse_wake_cv.notify_all();
+    }
+
+    pub(super) fn desktop_ctrl(&self) -> Option<Arc<crate::core::desktop_control::DesktopController>> {
+        lock_mutex(&self.desktop_ctl).clone()
+    }
+
     #[cfg(test)]
     pub(super) fn new_for_test(store: Arc<AssistantStore>, cmd_tx: mpsc::Sender<McpPetCommand>) -> Self {
         let status_seq = Arc::new(AtomicU64::new(1));
@@ -137,6 +156,7 @@ impl McpState {
             store,
             cmd_tx,
             pet_status: Mutex::new(json!({ "petId": "amiya" })),
+            pet_catalog: Mutex::new(json!([])),
             csrf_nonces: Mutex::new(HashMap::new()),
             active_sessions: Mutex::new(HashMap::new()),
             auth_fail_state: Mutex::new((0, 0.0)),
@@ -147,6 +167,9 @@ impl McpState {
             sse_streams: AtomicUsize::new(0),
             sse_wake_lock: Mutex::new(()),
             sse_wake_cv: Condvar::new(),
+            sse_events: Mutex::new(VecDeque::new()),
+            sse_event_seq: AtomicU64::new(0),
+            desktop_ctl: Mutex::new(None),
             access_logs: Mutex::new(VecDeque::with_capacity(40)),
             tool_logs: Mutex::new(VecDeque::with_capacity(40)),
             bound_port: AtomicU16::new(DEFAULT_MCP_PORT),
@@ -187,7 +210,7 @@ impl McpServerHandle {
         let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq));
         let persisted_sessions = store.load_mcp_sessions();
         let state = Arc::new(McpState {
-            store, cmd_tx, pet_status: Mutex::new(initial_pet_status), tunnel,
+            store, cmd_tx, pet_status: Mutex::new(initial_pet_status), pet_catalog: Mutex::new(json!([])), tunnel,
             csrf_nonces: Mutex::new(HashMap::new()),
             active_sessions: Mutex::new(persisted_sessions),
             auth_fail_state: Mutex::new((0, 0.0)),
@@ -198,6 +221,9 @@ impl McpServerHandle {
             sse_streams: AtomicUsize::new(0),
             sse_wake_lock: Mutex::new(()),
             sse_wake_cv: Condvar::new(),
+            sse_events: Mutex::new(VecDeque::new()),
+            sse_event_seq: AtomicU64::new(0),
+            desktop_ctl: Mutex::new(None),
             access_logs: Mutex::new(VecDeque::with_capacity(40)),
             tool_logs: Mutex::new(VecDeque::with_capacity(40)),
             bound_port: AtomicU16::new(0),
@@ -259,9 +285,24 @@ impl McpServerHandle {
                 thread::sleep(Duration::from_millis(60));
             }
         }
-        let Some(srv) = bound.or_else(|| Server::http(("127.0.0.1", 0)).ok()) else {
-            self.state.running.store(false, Ordering::SeqCst);
-            return false;
+        let srv = match bound {
+            Some(s) => s,
+            None => {
+                let Ok(s) = Server::http(("127.0.0.1", 0)) else {
+                    self.state.running.store(false, Ordering::SeqCst);
+                    crate::core::record_diagnostic(
+                        "mcp",
+                        &format!("failed to bind preferred port {pref_port} and fallback 127.0.0.1:0"),
+                    );
+                    return false;
+                };
+                let fb_port = s.server_addr().to_ip().map(|a| a.port()).unwrap_or(0);
+                crate::core::record_diagnostic(
+                    "mcp",
+                    &format!("preferred port {pref_port} unavailable; fell back to 127.0.0.1:{fb_port}"),
+                );
+                s
+            }
         };
         let actual_port = srv.server_addr().to_ip().map(|a| a.port()).unwrap_or(pref_port);
         let srv_arc = Arc::new(srv);
@@ -288,7 +329,13 @@ impl McpServerHandle {
         true
     }
 
+    pub fn set_desktop_controller(&self, ctrl: Arc<crate::core::desktop_control::DesktopController>) {
+        *lock_mutex(&self.state.desktop_ctl) = Some(ctrl);
+    }
+
     pub fn set_pet_status(&self, status: Value) { *lock_mutex(&self.state.pet_status) = status; }
+    /// Compact catalog `[{id,name,series,rarity}]` served by the `list_pets` tool.
+    pub fn set_pet_catalog(&self, pets: Value) { *lock_mutex(&self.state.pet_catalog) = pets; }
 
     pub fn status_seq(&self) -> u64 { self.state.status_seq.load(Ordering::Relaxed) }
 
@@ -412,7 +459,39 @@ impl McpServerHandle {
         self.state.sse_wake_cv.notify_all();
         if let Some(srv) = lock_mutex(&self.state.server_ref).take() { srv.unblock(); }
         let handles: Vec<JoinHandle<()>> = lock_mutex(&self.state.threads).drain(..).collect();
-        for h in handles { let _ = h.join(); }
+        if !handles.is_empty() {
+            let total = handles.len();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let _ = thread::Builder::new()
+                .name("McpShutdownJoiner".into())
+                .spawn(move || {
+                    for h in handles {
+                        let _ = h.join();
+                        let _ = done_tx.send(());
+                    }
+                });
+            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+            let mut joined = 0usize;
+            while joined < total {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                if done_rx.recv_timeout(rem).is_err() {
+                    break;
+                }
+                joined += 1;
+            }
+            if joined < total {
+                crate::core::record_diagnostic(
+                    "mcp",
+                    &format!(
+                        "shutdown_listener timed out after 1.5s; {}/{} worker threads detached",
+                        total - joined,
+                        total
+                    ),
+                );
+            }
+        }
         self.state.bound_port.store(0, Ordering::SeqCst);
         self.state.bump_status_seq();
     }

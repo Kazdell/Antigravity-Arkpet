@@ -5,8 +5,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
-#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 use serde_json::{json, Map, Value};
@@ -49,62 +47,6 @@ pub(super) fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(mut reader: R)
     (jh, buf)
 }
 
-#[cfg(windows)]
-struct ChildJobGuard {
-    handle: windows_sys::Win32::Foundation::HANDLE,
-}
-
-#[cfg(windows)]
-impl ChildJobGuard {
-    /// Creates a Windows Job Object configured to kill all descendant processes on close.
-    fn attach(child: &std::process::Child) -> Option<Self> {
-        use std::mem::size_of;
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return None;
-            }
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let ok_info = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as *const _,
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
-            let proc_handle = child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
-            if ok_info == 0 || AssignProcessToJobObject(job, proc_handle) == 0 {
-                CloseHandle(job);
-                return None;
-            }
-            Some(Self { handle: job })
-        }
-    }
-
-    fn terminate(&self) {
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        unsafe {
-            let _ = TerminateJobObject(self.handle, 1);
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ChildJobGuard {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        unsafe {
-            let _ = CloseHandle(self.handle);
-        }
-    }
-}
-
 pub(super) fn run_powershell_bounded(
     cmd_str: &str,
     exec_cwd: &Path,
@@ -127,7 +69,7 @@ pub(super) fn run_powershell_bounded(
     };
 
     #[cfg(windows)]
-    let job_guard = ChildJobGuard::attach(&child);
+    let job_guard = crate::platform::sys::attach_child_kill_on_close(&child);
     #[cfg(windows)]
     if job_guard.is_none() {
         crate::core::record_diagnostic("ws_cmd", "JobObject attach failed");
@@ -229,6 +171,8 @@ pub(super) fn tool_ws_run_command(state: &McpState, args: &Map<String, Value>) -
         Some(rest) => PathBuf::from(rest),
         None => resolved_cwd,
     };
-    let (res, final_verdict) = run_powershell_bounded(cmd_str, &exec_cwd, &cwd_str, timeout_secs, auth_verdict);
+    // `authorize_command` above saw the canonical path; the JSON reports the clean (non-`\\?\`) one.
+    let display_cwd = exec_cwd.to_string_lossy().to_string();
+    let (res, final_verdict) = run_powershell_bounded(cmd_str, &exec_cwd, &display_cwd, timeout_secs, auth_verdict);
     (res, log_target, final_verdict)
 }

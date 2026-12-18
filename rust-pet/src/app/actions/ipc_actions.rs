@@ -20,6 +20,11 @@ impl AppState {
                 }
                 IpcEvent::HookEvent(v) => self.apply_hook_event(&v),
                 IpcEvent::ApprovalRequest { payload, reply_tx } => {
+                    let loud = payload.get("tool").and_then(|v| v.as_str()) == Some("desktop_control")
+                        || payload.get("kind").and_then(|v| v.as_str()) == Some("risky");
+                    if loud && self.settings.sound_alert {
+                        play_subtle_chime();
+                    }
                     self.approval_card.enqueue_ipc_request(payload, reply_tx);
                 }
                 IpcEvent::Command { cmd, args } => self.handle_ipc_command(&cmd, &args),
@@ -138,17 +143,19 @@ impl AppState {
     fn handle_mcp_switch_pet(&mut self, pet_id: &str, mode: &str) {
         let q = pet_id.trim();
         let q_lc = q.to_ascii_lowercase();
-        let matched = self
-            .catalog_entries
-            .iter()
-            .find(|v| v.id.eq_ignore_ascii_case(q))
-            .or_else(|| self.catalog_entries.iter().find(|v| v.name.eq_ignore_ascii_case(q)))
-            .or_else(|| {
-                self.catalog_entries.iter().find(|v| {
-                    v.id.to_ascii_lowercase().contains(&q_lc)
-                        || v.name.to_ascii_lowercase().contains(&q_lc)
+        let matched = self.catalog.find_variant(q).or_else(|| {
+            let by_id = &self.catalog.by_id;
+            by_id
+                .values()
+                .find(|v| v.id.eq_ignore_ascii_case(q))
+                .or_else(|| by_id.values().find(|v| v.name.eq_ignore_ascii_case(q)))
+                .or_else(|| {
+                    by_id.values().find(|v| {
+                        v.id.to_ascii_lowercase().contains(&q_lc)
+                            || v.name.to_ascii_lowercase().contains(&q_lc)
+                    })
                 })
-            });
+        });
         let (resolved_id, resolved_name) = match matched {
             Some(v) => (v.id.clone(), self.resolve_pet_display(&v.id)),
             None => (q.to_string(), self.resolve_pet_display(q)),
@@ -172,8 +179,8 @@ impl AppState {
                         clean.to_string(),
                         Instant::now() + Duration::from_secs_f32(5.2),
                     ));
-                    self.phys.oneshot_clip = Some("interact");
-                    self.phys.oneshot_timer = 1.6;
+                    let dur = self.player.clip_duration("interact");
+                    self.phys.set_oneshot("interact", dur);
                     if self.settings.sound_alert && kind != "silent" {
                         play_subtle_chime();
                     }
@@ -182,9 +189,14 @@ impl AppState {
                     self.handle_mcp_switch_pet(&pet_id, &mode);
                 }
                 McpPetCommand::RequestApproval { payload, reply_tx } => {
+                    let loud = payload.get("tool").and_then(|v| v.as_str()) == Some("desktop_control")
+                        || payload.get("kind").and_then(|v| v.as_str()) == Some("risky");
+                    if loud && self.settings.sound_alert {
+                        play_subtle_chime();
+                    }
                     self.approval_card.enqueue_ipc_request(payload, reply_tx);
-                    self.phys.oneshot_clip = Some("work");
-                    self.phys.oneshot_timer = 1.6;
+                    let dur = self.player.clip_duration("work");
+                    self.phys.set_oneshot("work", dur);
                 }
             }
         }

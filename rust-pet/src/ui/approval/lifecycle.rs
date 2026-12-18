@@ -124,12 +124,19 @@ impl ApprovalCardWindow {
                 0
             }
             WM_LBUTTONDOWN => {
+                // Never let our own synthetic SendInput click an approval.
+                if crate::platform::desktop_ctl::input::is_own_input() {
+                    return 0;
+                }
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 this.handle_lbutton_down(x, y);
                 0
             }
             WM_KEYDOWN => {
+                if crate::platform::desktop_ctl::input::is_own_input() {
+                    return 0;
+                }
                 this.handle_key_down(wparam as u32);
                 0
             }

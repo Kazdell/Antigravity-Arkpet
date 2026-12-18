@@ -1,9 +1,13 @@
 use crate::core::affinity::bond_badge_label;
-use crate::platform::gfx::{fill_rr, fill_rr_border, stroke_top_rim, RectI};
-use crate::ui::icons::{draw_icon, IconKind};
+use crate::platform::gfx::{
+    draw_divider_1px, draw_prts_panel, fill_circle, fill_rr, fill_rr_border, stroke_rr_dashed,
+    RectI,
+};
+use crate::ui::icons::IconKind;
 use crate::ui::theme::{
-    ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_CARD, BG_INSET, BORDER_INSET, HAIRLINE,
-    HOVER_ROW_BG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, OK_SOFT_BG, RAD_CARD, RAD_CTRL,
+    ACCENT_AMBER, ACCENT_PRTS, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_ELEVATED, BG_INSET,
+    BG_SURFACE, BORDER_CONTROL, BORDER_SUBTLE, HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY,
+    INK_SECONDARY, OK_FG, OK_SOFT_BG, RAD_CARD, RAD_CTRL, RARITY_6,
 };
 
 use super::widgets::BtnTone;
@@ -62,7 +66,7 @@ impl StudioWindow {
         self.draw_pill_btn(
             &b_clr,
             self.tr("Gỡ tất cả", "Clear All", "全部移除"),
-            BtnTone::Secondary,
+            BtnTone::StopAction,
             None,
         );
         self.draw_pill_btn(
@@ -77,28 +81,7 @@ impl StudioWindow {
 
         for (i, slot) in l.slots.iter().take(l.slot_count).enumerate() {
             let slot_hov = slot.contains(self.hover_pt.0, self.hover_pt.1);
-            self.with_pm(|pm| {
-                fill_rr(
-                    pm,
-                    (slot.x as f32, slot.y as f32, slot.w as f32, slot.h as f32),
-                    RAD_CARD,
-                    BG_CARD,
-                );
-                stroke_top_rim(
-                    pm,
-                    (slot.x as f32, slot.y as f32, slot.w as f32, slot.h as f32),
-                    RAD_CARD,
-                    HAIRLINE,
-                );
-            });
-            self.draw_text(
-                self.font_mono,
-                &format!("SLOT {}", i + 1),
-                slot.x + sc.dp(10),
-                slot.y + sc.dp(6),
-                INK_MUTED,
-            );
-
+            let slot_code = format!("0{}", i + 1);
             if let Some(pid) = self.settings.companion_pets.get(i).cloned() {
                 let variant_opt = self
                     .catalog
@@ -106,21 +89,42 @@ impl StudioWindow {
                     .and_then(|c| c.by_id.get(&pid))
                     .cloned();
                 let (nm, _, _) = self.resolve_pet_display_and_persona(&pid);
+                self.with_pm(|pm| {
+                    let sr = (slot.x as f32, slot.y as f32, slot.w as f32, slot.h as f32);
+                    fill_rr_border(
+                        pm,
+                        sr,
+                        sc.dpf(RAD_CARD),
+                        if slot_hov { BG_ELEVATED } else { BG_SURFACE },
+                        if slot_hov { BORDER_CONTROL } else { BORDER_SUBTLE },
+                    );
+                    fill_rr(
+                        pm,
+                        (slot.x as f32, (slot.y + slot.h - sc.dp(3)) as f32, slot.w as f32, sc.dpf(3.0)),
+                        0.0,
+                        RARITY_6,
+                    );
+                    fill_circle(pm, slot.x as f32 + slot.w as f32 - sc.dpf(14.0), slot.y as f32 + sc.dpf(13.0), sc.dpf(3.0), OK_FG);
+                });
+                self.draw_text_clipped(
+                    self.font_mono,
+                    &slot_code,
+                    slot.x + sc.dp(10),
+                    slot.y + sc.dp(7),
+                    INK_MUTED,
+                    *slot,
+                );
 
-                let thumb_side = sc.dp(34).min((slot.h - sc.dp(48)).max(24));
-                let thumb_r = RectI::new(slot.x + sc.dp(10), slot.y + sc.dp(23), thumb_side, thumb_side);
+                let thumb_side = sc.dp(66).min((slot.w - sc.dp(24)).max(36));
+                let thumb_x = slot.x + (slot.w - thumb_side) / 2;
+                let thumb_y = slot.y + sc.dp(28);
                 self.with_pm(|pm| {
                     fill_rr_border(
                         pm,
-                        (
-                            thumb_r.x as f32,
-                            thumb_r.y as f32,
-                            thumb_r.w as f32,
-                            thumb_r.h as f32,
-                        ),
-                        RAD_CTRL,
+                        (thumb_x as f32, thumb_y as f32, thumb_side as f32, thumb_side as f32),
+                        sc.dpf(RAD_CTRL),
                         BG_INSET,
-                        BORDER_INSET,
+                        BORDER_SUBTLE,
                     );
                 });
                 if let Some(ref v) = variant_opt {
@@ -129,85 +133,100 @@ impl StudioWindow {
                             &thumb,
                             thumb_side as usize,
                             thumb_side as usize,
-                            thumb_r.x,
-                            thumb_r.y,
+                            thumb_x,
+                            thumb_y,
                             *slot,
                         );
                     }
                 }
 
-                let tx = thumb_r.x + thumb_side + sc.dp(8);
-                let avail_w = (slot.x + slot.w - tx - sc.dp(10)).max(40);
-                let tr = self.truncate(self.font_h2, &nm, avail_w);
-                let (_, th) = self.measure(self.font_h2, &tr);
-                let name_y = thumb_r.y + ((thumb_side - th) / 2).max(1);
-                self.draw_text_clipped(self.font_h2, &tr, tx, name_y, INK_PRIMARY, *slot);
+                let tr = self.truncate(self.font_h2, &nm, (slot.w - sc.dp(16)).max(40));
+                let (nw, _) = self.measure(self.font_h2, &tr);
+                let name_x = slot.x + ((slot.w - nw) / 2).max(sc.dp(6));
+                let name_y = thumb_y + thumb_side + sc.dp(8);
+                self.draw_text_clipped(self.font_h2, &tr, name_x, name_y, INK_PRIMARY, *slot);
+
+                let sub_st = self.tr("Follow", "Follow", "跟随");
+                let (sw, _) = self.measure(self.font_mono, sub_st);
+                self.draw_text_clipped(
+                    self.font_mono,
+                    sub_st,
+                    slot.x + ((slot.w - sw) / 2).max(sc.dp(6)),
+                    name_y + sc.dp(19),
+                    ACCENT_AMBER,
+                    *slot,
+                );
 
                 let btn_gap = sc.dp(6);
-                let slot_btn_h = sc.dp(22).max(22);
-                let by = slot.y + slot.h - slot_btn_h - sc.dp(6);
-                let inner_bw = slot.w - sc.dp(20);
-                let swap_w = ((inner_bw - btn_gap) / 2).max(52);
-                let rem_w = (inner_bw - btn_gap - swap_w).max(52);
-                let swap_r = RectI::new(slot.x + sc.dp(10), by, swap_w, slot_btn_h);
+                let slot_btn_h = sc.dp(24).max(22);
+                let by = slot.y + slot.h - slot_btn_h - sc.dp(9);
+                let inner_bw = slot.w - sc.dp(18);
+                let swap_w = ((inner_bw - btn_gap) / 2).max(40);
+                let rem_w = (inner_bw - btn_gap - swap_w).max(40);
+                let swap_r = RectI::new(slot.x + sc.dp(9), by, swap_w, slot_btn_h);
                 let rem_r = RectI::new(swap_r.x + swap_w + btn_gap, by, rem_w, slot_btn_h);
                 self.draw_pill_btn(
                     &swap_r,
                     self.tr("Đổi", "Swap", "更换"),
                     BtnTone::Secondary,
-                    Some(IconKind::Shuffle),
+                    None,
                 );
                 self.draw_pill_btn(
                     &rem_r,
                     self.tr("Gỡ", "Remove", "移除"),
-                    BtnTone::Secondary,
-                    Some(IconKind::Trash),
+                    BtnTone::StopAction,
+                    None,
                 );
                 self.zone(swap_r, HitCmd::PickCompanionForSlot(i));
                 self.zone(rem_r, HitCmd::RemoveCompanion(pid));
             } else {
-                let prompt_r = RectI::new(
-                    slot.x + sc.dp(10),
-                    slot.y + sc.dp(23),
-                    slot.w - sc.dp(20),
-                    (slot.h - sc.dp(30)).max(32),
-                );
+                // Flat empty vertical Squad slot: dashed 1px border, zero inner nested card
                 self.with_pm(|pm| {
-                    fill_rr_border(
+                    let sr = (slot.x as f32, slot.y as f32, slot.w as f32, slot.h as f32);
+                    fill_rr(
                         pm,
-                        (
-                            prompt_r.x as f32,
-                            prompt_r.y as f32,
-                            prompt_r.w as f32,
-                            prompt_r.h as f32,
-                        ),
-                        RAD_CTRL,
-                        BG_INSET,
-                        if slot_hov { ACCENT_RING } else { BORDER_INSET },
+                        sr,
+                        sc.dpf(RAD_CARD),
+                        if slot_hov { BG_ELEVATED } else { BG_SURFACE },
                     );
-                    draw_icon(
+                    stroke_rr_dashed(
                         pm,
-                        IconKind::Paw,
-                        prompt_r.x as f32 + prompt_r.w as f32 * 0.5,
-                        prompt_r.y as f32 + prompt_r.h as f32 * 0.36,
-                        sc.dpf(14.0),
-                        if slot_hov { ACCENT_SOFT_FG } else { INK_MUTED },
+                        sr,
+                        sc.dpf(RAD_CARD),
+                        1.0,
+                        if slot_hov { ACCENT_PRTS } else { BORDER_CONTROL },
+                        sc.dpf(5.0),
+                        sc.dpf(4.0),
                     );
+                    let cx = slot.x as f32 + slot.w as f32 * 0.5;
+                    let cy = slot.y as f32 + slot.h as f32 * 0.44;
+                    draw_divider_1px(pm, (cx - sc.dpf(8.0), cy), (cx + sc.dpf(8.0), cy), ACCENT_PRTS);
+                    draw_divider_1px(pm, (cx, cy - sc.dpf(8.0)), (cx, cy + sc.dpf(8.0)), ACCENT_PRTS);
                 });
-                let prompt_lbl = match lang {
-                    "en" => format!("Pick Pet for Slot {}", i + 1),
-                    "zh" => format!("为槽位 {} 选择宠物", i + 1),
-                    _ => format!("Chọn Pet cho Slot {}", i + 1),
-                };
-                let tr = self.truncate(self.font_small, &prompt_lbl, prompt_r.w - sc.dp(16));
-                let (tw, _) = self.measure(self.font_small, &tr);
+                let empty_tag = self.tr("TRỐNG", "EMPTY", "空");
+                let (ew, _) = self.measure(self.font_mono, empty_tag);
+                self.draw_text_clipped(self.font_mono, &slot_code, slot.x + sc.dp(10), slot.y + sc.dp(8), INK_MUTED, *slot);
+                self.draw_text_clipped(self.font_mono, empty_tag, slot.x + slot.w - ew - sc.dp(10), slot.y + sc.dp(8), INK_MUTED, *slot);
+
+                let lbl1 = self.tr("Triệu hồi Pet", "Summon Pet", "部署干员");
+                let (w1, _) = self.measure(self.font_small, lbl1);
                 self.draw_text_clipped(
                     self.font_small,
-                    &tr,
-                    prompt_r.x + ((prompt_r.w - tw) / 2).max(6),
-                    prompt_r.y + (prompt_r.h * 58 / 100),
-                    if slot_hov { INK_PRIMARY } else { INK_MUTED },
-                    prompt_r,
+                    lbl1,
+                    slot.x + ((slot.w - w1) / 2).max(sc.dp(6)),
+                    slot.y + (slot.h * 58 / 100),
+                    if slot_hov { INK_PRIMARY } else { INK_SECONDARY },
+                    *slot,
+                );
+                let lbl2 = self.tr("Bấm để gán", "Click to assign", "点击指定");
+                let (w2, _) = self.measure(self.font_badge, lbl2);
+                self.draw_text_clipped(
+                    self.font_badge,
+                    lbl2,
+                    slot.x + ((slot.w - w2) / 2).max(sc.dp(6)),
+                    slot.y + slot.h - sc.dp(24),
+                    INK_MUTED,
+                    *slot,
                 );
                 self.zone(*slot, HitCmd::PickCompanionForSlot(i));
             }
@@ -259,9 +278,12 @@ impl StudioWindow {
         self.with_pm(|pm| {
             let r_f = (vis_r.x as f32, vis_r.y as f32, vis_r.w as f32, vis_r.h as f32);
             if is_circle {
-                fill_rr_border(pm, r_f, RAD_CTRL, ACCENT_SOFT_BG, if hov { ACCENT_RING } else { HAIRLINE });
+                fill_rr_border(pm, r_f, RAD_CTRL, ACCENT_SOFT_BG, if hov { ACCENT_RING } else { BORDER_SUBTLE });
             } else {
-                fill_rr(pm, r_f, RAD_CTRL, if hov { HOVER_ROW_BG } else { BG_INSET });
+                if hov {
+                    fill_rr(pm, r_f, RAD_CTRL, HOVER_ROW_BG);
+                }
+                draw_divider_1px(pm, (vis_r.x as f32, (vis_r.y + vis_r.h) as f32), ((vis_r.x + vis_r.w) as f32, (vis_r.y + vis_r.h) as f32), HAIRLINE);
             }
         });
 
@@ -326,17 +348,14 @@ impl StudioWindow {
     fn draw_squad_chemistry_card(&mut self, card: RectI, lang: &str) {
         let sc = self.dpi_scale;
         self.with_pm(|pm| {
-            fill_rr(
+            draw_prts_panel(
                 pm,
                 (card.x as f32, card.y as f32, card.w as f32, card.h as f32),
-                RAD_CARD,
-                BG_CARD,
-            );
-            stroke_top_rim(
-                pm,
-                (card.x as f32, card.y as f32, card.w as f32, card.h as f32),
-                RAD_CARD,
-                HAIRLINE,
+                sc.dpf(RAD_CARD),
+                sc,
+                BG_SURFACE,
+                BORDER_SUBTLE,
+                ACCENT_PRTS,
             );
         });
 
@@ -402,15 +421,32 @@ impl StudioWindow {
                 "No special bonds active between Main & Companions yet. Try classic pairs like Amiya + Kal'tsit or Texas + Lappland!",
                 "当前主宠与副宠之间暂无特殊羁绊。可尝试阿米娅 + 凯尔希或德克萨斯 + 拉普兰德！",
             );
-            let tr = self.truncate(self.font_small, empty_msg, card.w - sc.dp(32));
-            self.draw_text_clipped(
-                self.font_small,
-                &tr,
-                card.x + sc.dp(16),
-                card.y + sc.dp(48),
-                INK_MUTED,
-                card,
-            );
+            let max_w = (card.w - sc.dp(32)).min(sc.dp(620)).max(120);
+            let mut lines = Vec::new();
+            let mut cur = String::new();
+            for w in empty_msg.split_whitespace() {
+                let cand = if cur.is_empty() { w.to_string() } else { format!("{cur} {w}") };
+                if self.measure(self.font_small, &cand).0 <= max_w {
+                    cur = cand;
+                } else {
+                    if !cur.is_empty() {
+                        lines.push(cur);
+                        if lines.len() >= 2 { cur = String::new(); break; }
+                    }
+                    cur = w.to_string();
+                }
+            }
+            if !cur.is_empty() && lines.len() < 2 { lines.push(cur); }
+            for (li, ltxt) in lines.iter().enumerate() {
+                self.draw_text_clipped(
+                    self.font_small,
+                    ltxt,
+                    card.x + sc.dp(16),
+                    card.y + sc.dp(46) + li as i32 * sc.dp(18),
+                    INK_MUTED,
+                    card,
+                );
+            }
             return;
         }
 
@@ -498,17 +534,14 @@ impl StudioWindow {
     fn draw_swarm_options_card(&mut self, sw: RectI) {
         let sc = self.dpi_scale;
         self.with_pm(|pm| {
-            fill_rr(
+            draw_prts_panel(
                 pm,
                 (sw.x as f32, sw.y as f32, sw.w as f32, sw.h as f32),
-                RAD_CARD,
-                BG_CARD,
-            );
-            stroke_top_rim(
-                pm,
-                (sw.x as f32, sw.y as f32, sw.w as f32, sw.h as f32),
-                RAD_CARD,
-                HAIRLINE,
+                sc.dpf(RAD_CARD),
+                sc,
+                BG_SURFACE,
+                BORDER_SUBTLE,
+                ACCENT_PRTS,
             );
         });
         self.draw_text_clipped(
@@ -539,10 +572,12 @@ impl StudioWindow {
         );
 
         let top_btn_h = sc.dp(28).max(28);
-        let sw_w = sc.dp(98);
-        let shuf_w = sc.dp(142);
-        let sw_r = RectI::new(sw.x + sw.w - sw_w - sc.dp(14), sw.y + sc.dp(12), sw_w, top_btn_h);
-        let shuf_r = RectI::new(sw_r.x - shuf_w - sc.dp(8), sw.y + sc.dp(12), shuf_w, top_btn_h);
+        let act_w = sc.dp(88);
+        let pill_w = sc.dp(110);
+        let shuf_w = sc.dp(136);
+        let sw_r = RectI::new(sw.x + sw.w - act_w - sc.dp(14), sw.y + sc.dp(12), act_w, top_btn_h);
+        let st_r = RectI::new(sw_r.x - pill_w - sc.dp(8), sw.y + sc.dp(14), pill_w, sc.dp(24));
+        let shuf_r = RectI::new(st_r.x - shuf_w - sc.dp(8), sw.y + sc.dp(12), shuf_w, top_btn_h);
         self.draw_pill_btn(
             &shuf_r,
             self.tr("Đổi Skin Swarm", "Shuffle Skins", "随机更换皮肤"),
@@ -551,21 +586,33 @@ impl StudioWindow {
         );
         self.zone(shuf_r, HitCmd::ShuffleSwarmModels);
 
-        let sw_lbl = if self.settings.swarm_companions {
+        let swarm_on = self.settings.swarm_companions;
+        let st_pill_lbl = if swarm_on {
             self.tr("Swarm: BẬT", "Swarm: ON", "Swarm: 开启")
         } else {
             self.tr("Swarm: TẮT", "Swarm: OFF", "Swarm: 关闭")
         };
-        self.draw_pill_btn(
-            &sw_r,
-            sw_lbl,
-            if self.settings.swarm_companions {
-                BtnTone::SoftActive
-            } else {
-                BtnTone::Secondary
-            },
-            None,
+        self.with_pm(|pm| {
+            let bg = if swarm_on { crate::ui::theme::OK_SOFT_BG } else { crate::ui::theme::BG_INSET };
+            let br = if swarm_on { crate::ui::theme::STATUS_OK_BORDER } else { crate::ui::theme::BORDER_SUBTLE };
+            crate::platform::gfx::fill_rr_border(pm, (st_r.x as f32, st_r.y as f32, st_r.w as f32, st_r.h as f32), crate::ui::theme::RAD_CTRL, bg, br);
+            crate::platform::gfx::fill_circle(pm, st_r.x as f32 + sc.dpf(11.0), st_r.y as f32 + st_r.h as f32 * 0.5, sc.dpf(3.0), if swarm_on { crate::ui::theme::OK_FG } else { crate::ui::theme::INK_MUTED });
+        });
+        self.draw_text_clipped(
+            self.font_badge,
+            st_pill_lbl,
+            st_r.x + sc.dp(19),
+            st_r.y + sc.dp(5),
+            if swarm_on { crate::ui::theme::OK_FG } else { crate::ui::theme::INK_MUTED },
+            st_r,
         );
+
+        let (btn_lbl, btn_tone) = if self.settings.swarm_companions {
+            (self.tr("Tắt Swarm", "Disable", "停用"), BtnTone::StopAction)
+        } else {
+            (self.tr("Bật Swarm", "Enable", "启用"), BtnTone::PrimaryCta)
+        };
+        self.draw_pill_btn(&sw_r, btn_lbl, btn_tone, None);
         self.zone(sw_r, HitCmd::ToggleSwarmCompanions);
 
         let max_n = self.settings.swarm_max_companions;

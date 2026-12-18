@@ -5,11 +5,13 @@ mod preview;
 mod tab_assistant;
 mod tab_catalog;
 mod tab_companions;
+mod tab_mcp;
 mod tab_panels;
 mod tab_quota;
 mod tab_settings;
 mod tab_workspaces;
 mod widgets;
+pub(crate) use widgets::decode_scaled_png_rgba_fit;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -42,6 +44,7 @@ use crate::bridges::mcp_server::McpServerHandle;
 use crate::bridges::pet_chat::PetChatProvider;
 use crate::core::affinity::AffinityStore;
 use crate::core::assistant::AssistantStore;
+use crate::core::desktop_control::{DesktopController, SessionState};
 use crate::core::persona::{PersonaArchetype, PersonaStore, ReactionParticle};
 use crate::core::settings::{PetSettings, SnapshotMetrics};
 use crate::engine::catalog::{CatalogGroup, PublicCatalog};
@@ -52,9 +55,9 @@ use crate::platform::gfx::{
 };
 use crate::ui::theme::DpiScale;
 
-const DEFAULT_STUDIO_W: i32 = 1032;
-const DEFAULT_STUDIO_H: i32 = 668;
-const SIDEBAR_W: i32 = 212;
+const DEFAULT_STUDIO_W: i32 = 1220;
+const DEFAULT_STUDIO_H: i32 = 760;
+const SIDEBAR_W: i32 = 224;
 const HEADER_H: i32 = 46;
 const TIMER_PREVIEW: usize = 91;
 
@@ -73,11 +76,11 @@ pub enum StudioAction {
     TestChemPair(String, String), TestChemCircle([String; 3]),
     ToggleVisible, OpenQuickChat,
     ApplySettingsPatch(Map<String, Value>), SetSize(i32), SetLanguage(String),
-    SetWindowsStartup(bool), CatalogReloaded,
+    SetWindowsStartup(bool), CatalogReloaded, StopDesktopControl,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StudioTab { Catalog, Assistant, Workspaces, Companions, Quota, Settings }
+pub enum StudioTab { Catalog, Assistant, Mcp, Workspaces, Companions, Quota, Settings }
 
 pub(in crate::ui::studio) use live::{HitZone, ScrollDrag, ScrollTarget, ScrollbarHit};
 pub(in crate::ui::studio) use preview::{CatFilter, CatalogArtMode, CatalogViewMode};
@@ -88,7 +91,7 @@ pub(in crate::ui::studio) enum HitCmd {
     CatFilter(CatFilter), Rarity(i32), CatViewMode(CatalogViewMode), CatArtMode(CatalogArtMode),
     TogglePreviewFlip, TogglePreviewZoom, SelectGroup(usize), ToggleFav(String),
     SelectVariant(String), PreviewClip(&'static str), ApplyAsMain(String, String),
-    AddAsCompanion(String), ImportSpine, GeminiHandoff, OpenGemini, AddNote, AddReminder,
+    AddAsCompanion(String), ImportSpine, PauseDesktopControl, ResumeDesktopControl, StopDesktopControl, GeminiHandoff, OpenGemini, AddNote, AddReminder,
     PinNote(String), DelNote(String), DoneRem(String), DelRem(String),
     CopyBridgeTask(String), CloseBridgeTask(String), ToggleMcp, ToggleMcpCompact,
     CopyMcpToken, CopyMcpUrl, CopyMcpConfig, RotateMcpToken, RevokeMcpOauth,
@@ -116,6 +119,12 @@ pub(in crate::ui::studio) enum HitCmd {
     PlayChemEncounter,
     PlayChemPair(String, String),
     PlayChemCircle([String; 3]),
+    SaveUserTitle,
+    ResetUserTitle,
+    TestPrtsOverlay,
+    ToggleDiagExpand,
+    CopyDiag(String),
+    QuickReminder(&'static str),
 }
 
 pub struct StudioWindow {
@@ -125,14 +134,16 @@ pub struct StudioWindow {
     cache_root: PathBuf,
     pub(super) assistant: Arc<AssistantStore>,
     pub(super) mcp: Arc<McpServerHandle>,
-    pub(super) affinity: AffinityStore,
-    pub(super) personas: PersonaStore,
+    pub(super) affinity: Arc<AffinityStore>,
+    pub(super) personas: Arc<PersonaStore>,
     action_tx: Sender<StudioAction>,
+    desktop_ctl: Option<Arc<DesktopController>>,
 
     edit_search: HWND,
     edit_gemini: HWND,
     edit_note: HWND,
     edit_ws_name: HWND,
+    edit_user_title: HWND,
     edit_brush: HBRUSH,
 
     pub(super) tab: StudioTab,
@@ -164,6 +175,10 @@ pub struct StudioWindow {
     pub(super) skin_max_scroll: i32,
     pub(super) assist_scroll: i32,
     pub(super) assist_max_scroll: i32,
+    pub(super) bridge_scroll: i32,
+    pub(super) bridge_max_scroll: i32,
+    pub(super) mcp_log_scroll: i32,
+    pub(super) mcp_log_max_scroll: i32,
     pub(super) ws_scroll: i32,
     pub(super) ws_max_scroll: i32,
     pub(super) ws_list_scroll: i32,
@@ -197,6 +212,7 @@ pub struct StudioWindow {
     pub(super) flash_card_until: Option<(usize, Instant)>,
     pub(super) inspector_reaction_msg: Option<(String, Instant)>,
     pub(super) inspector_particles: Vec<ReactionParticle>,
+    pub(super) diag_expanded: bool,
 
     pub(super) win_w: i32,
     pub(super) win_h: i32,
@@ -241,6 +257,18 @@ impl Drop for StudioWindow {
 }
 
 impl StudioWindow {
+    pub fn set_desktop_controller(&mut self, ctl: Arc<DesktopController>) {
+        self.desktop_ctl = Some(ctl);
+    }
+
+    /// True while an AI desktop-control session is `Running` or `Paused`.
+    pub(super) fn desktop_session_active(&self) -> bool {
+        self.desktop_ctl
+            .as_ref()
+            .is_some_and(|c| matches!(c.status().state, SessionState::Running | SessionState::Reviewing | SessionState::Paused))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hinst: HINSTANCE,
         rig_data: PathBuf,
@@ -249,31 +277,31 @@ impl StudioWindow {
         action_tx: Sender<StudioAction>,
         poses: Arc<CustomPoseStore>,
         catalog: Arc<PublicCatalog>,
+        affinity: Arc<AffinityStore>,
+        personas: Arc<PersonaStore>,
     ) -> Box<Self> {
         let cache_root = rig_data.join("ark-models").join("cache");
-        let affinity = AffinityStore::load(&rig_data);
-        let personas = PersonaStore::load(&rig_data);
         let edit_brush = unsafe { CreateSolidBrush(crate::ui::theme::EDIT_BG_COLORREF) };
         let dpi_scale = DpiScale::DEFAULT;
 
         Box::new(Self {
-            hwnd: std::ptr::null_mut(), hinst, rig_data, cache_root, assistant, mcp, affinity, personas, action_tx,
-            edit_search: std::ptr::null_mut(), edit_gemini: std::ptr::null_mut(), edit_note: std::ptr::null_mut(), edit_ws_name: std::ptr::null_mut(), edit_brush,
+            hwnd: std::ptr::null_mut(), hinst, rig_data, cache_root, assistant, mcp, affinity, personas, action_tx, desktop_ctl: None,
+            edit_search: std::ptr::null_mut(), edit_gemini: std::ptr::null_mut(), edit_note: std::ptr::null_mut(), edit_ws_name: std::ptr::null_mut(), edit_user_title: std::ptr::null_mut(), edit_brush,
             tab: StudioTab::Catalog, cat_filter: CatFilter::Arknights, rarity_filter: 0,
             cat_view_mode: CatalogViewMode::Gallery, cat_art_mode: CatalogArtMode::Portrait, search_query: String::new(),
             catalog: Some(catalog), filtered_groups: Vec::new(), selected_group_idx: 0, selected_variant_id: String::new(),
             preview_clip: "idle", preview_flip: false, preview_zoom: false, preview_key: String::new(),
             preview_player: None, preview_rgba: Vec::new(), preview_zoom_buf: Vec::new(), last_preview_t: Instant::now(), poses,
-            thumb_cache: HashMap::new(), pending_chibi: HashSet::new(), chibi_tx: None, grid_scroll: 0, grid_max_scroll: 0, skin_scroll: 0, skin_max_scroll: 0, assist_scroll: 0, assist_max_scroll: 0, ws_scroll: 0, ws_max_scroll: 0, ws_list_scroll: 0, ws_list_max_scroll: 0, selected_ws_id: String::new(), checking_pet_chat_models: false, pet_chat_models_rx: None, quota_scroll: 0, quota_max_scroll: 0, set_scroll: 0, set_max_scroll: 0, chem_scroll: 0, chem_max_scroll: 0, assist_tick: 0, last_assist_fp: 0,
+            thumb_cache: HashMap::new(), pending_chibi: HashSet::new(), chibi_tx: None, grid_scroll: 0, grid_max_scroll: 0, skin_scroll: 0, skin_max_scroll: 0, assist_scroll: 0, assist_max_scroll: 0, bridge_scroll: 0, bridge_max_scroll: 0, mcp_log_scroll: 0, mcp_log_max_scroll: 0, ws_scroll: 0, ws_max_scroll: 0, ws_list_scroll: 0, ws_list_max_scroll: 0, selected_ws_id: String::new(), checking_pet_chat_models: false, pet_chat_models_rx: None, quota_scroll: 0, quota_max_scroll: 0, set_scroll: 0, set_max_scroll: 0, chem_scroll: 0, chem_max_scroll: 0, assist_tick: 0, last_assist_fp: 0,
             settings: PetSettings::default(), metrics: SnapshotMetrics::default(), antigravity_open: false, pet_visible: true, banner_msg: None,
             focused_edit: None, keyboard_card_focus: false, persona_filter: None, picking_companion_slot: None, ctx_menu: None,
             model_popover_open: false, model_popover_rect: RectI::default(), hotkey_capture_active: false, flash_card_until: None,
-            inspector_reaction_msg: None, inspector_particles: Vec::new(),
+            inspector_reaction_msg: None, inspector_particles: Vec::new(), diag_expanded: false,
             win_w: DEFAULT_STUDIO_W, win_h: DEFAULT_STUDIO_H, maximized: false,
             restore_rc: RECT { left: 160, top: 100, right: 160 + DEFAULT_STUDIO_W, bottom: 100 + DEFAULT_STUDIO_H },
             dragging: false, drag_off: POINT { x: 0, y: 0 }, scroll_drag: None, scrollbar_tracks: Vec::new(), layout_cache: layout::StudioLayoutCache::default(), hover_pt: (-1, -1), last_hover_sig: None, last_live_fp: 0, full_dirty: true, preview_dirty: false, has_full_frame: false, zones: Vec::new(),
             canvas: Vec::new(),
-            surf: DibSurface::empty(), tmask: GdiTextMask::new(720, 38),
+            surf: DibSurface::empty(), tmask: GdiTextMask::new(1120, 44),
             dpi_scale,
             font_h1: make_role_font(FontRole::Display, dpi_scale.dp(16), true),
             font_h2: make_role_font(FontRole::Text, dpi_scale.dp(13), true),
@@ -283,6 +311,10 @@ impl StudioWindow {
             font_mono: make_role_font(FontRole::Mono, dpi_scale.dp(12), true),
             visible: false,
         })
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -321,7 +353,7 @@ impl StudioWindow {
         self.font_badge = make_role_font(FontRole::Text, s.dp(11), true);
         self.font_mono = make_role_font(FontRole::Mono, s.dp(12), true);
         unsafe {
-            for eh in [self.edit_search, self.edit_gemini, self.edit_note, self.edit_ws_name] {
+            for eh in [self.edit_search, self.edit_gemini, self.edit_note, self.edit_ws_name, self.edit_user_title] {
                 if !eh.is_null() {
                     SendMessageW(eh, WM_SETFONT, self.font_small as usize, 1);
                 }
@@ -357,9 +389,15 @@ impl StudioWindow {
             let hmon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
             let mut mi: MONITORINFO = std::mem::zeroed();
             mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            let (sx, sy) = if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            let has_mon = !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0;
+            if has_mon {
                 let w = mi.rcWork;
-                (w.left + ((w.right - w.left - self.win_w) / 2).max(16), w.top + ((w.bottom - w.top - self.win_h) / 2).max(16))
+                self.win_w = self.win_w.min((w.right - w.left - 24).max(760));
+                self.win_h = self.win_h.min((w.bottom - w.top - 24).max(520));
+            }
+            let (mut sx, mut sy) = if has_mon {
+                let w = mi.rcWork;
+                (w.left + ((w.right - w.left - self.win_w) / 2).max(12), w.top + ((w.bottom - w.top - self.win_h) / 2).max(12))
             } else {
                 (200, 120)
             };
@@ -379,14 +417,23 @@ impl StudioWindow {
             if init_scale != self.dpi_scale {
                 self.dpi_scale = init_scale;
                 self.rebuild_fonts();
-                self.win_w = init_scale.dp(DEFAULT_STUDIO_W);
-                self.win_h = init_scale.dp(DEFAULT_STUDIO_H);
+                let mut nw = init_scale.dp(DEFAULT_STUDIO_W);
+                let mut nh = init_scale.dp(DEFAULT_STUDIO_H);
+                if has_mon {
+                    let w = mi.rcWork;
+                    nw = nw.min((w.right - w.left - 24).max(760));
+                    nh = nh.min((w.bottom - w.top - 24).max(520));
+                    sx = w.left + ((w.right - w.left - nw) / 2).max(12);
+                    sy = w.top + ((w.bottom - w.top - nh) / 2).max(12);
+                }
+                self.win_w = nw;
+                self.win_h = nh;
                 SetWindowPos(self.hwnd, std::ptr::null_mut(), sx, sy, self.win_w, self.win_h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             self.restore_rc = RECT { left: sx, top: sy, right: sx + self.win_w, bottom: sy + self.win_h };
             let dark_mode: u32 = 1;
             let _ = DwmSetWindowAttribute(self.hwnd, 20, &dark_mode as *const u32 as *const _, std::mem::size_of::<u32>() as u32);
-            let round_pref: u32 = 2;
+            let round_pref: u32 = 3; // DWMWCP_ROUNDSMALL (~4px matching RAD_WINDOW)
             let _ = DwmSetWindowAttribute(self.hwnd, 33, &round_pref as *const u32 as *const _, std::mem::size_of::<u32>() as u32);
 
             let layouts = self.layouts();
@@ -397,6 +444,8 @@ impl StudioWindow {
             self.edit_gemini = self.spawn_edit(ast_l.gemini_edit, 1);
             self.edit_note = self.spawn_edit(ast_l.note_edit, 2);
             self.edit_ws_name = self.spawn_edit(ws_l.name_edit, 3);
+            self.edit_user_title = self.spawn_edit(RectI::new(0, 0, 10, 10), 4);
+            self.sync_user_title_edit();
             self.sync_child_edits();
         }
     }
@@ -412,7 +461,8 @@ impl StudioWindow {
 
     pub fn set_tab_by_name(&mut self, name: &str) {
         self.tab = match name.trim().to_ascii_lowercase().as_str() {
-            "assistant" | "mcp" => StudioTab::Assistant,
+            "assistant" | "notes" => StudioTab::Assistant,
+            "mcp" | "control" | "desktop" => StudioTab::Mcp,
             "workspaces" | "workspace" | "projects" => StudioTab::Workspaces,
             "companions" | "swarm" => StudioTab::Companions,
             "quota" | "stats" => StudioTab::Quota,
@@ -423,6 +473,37 @@ impl StudioWindow {
         self.invalidate();
     }
 
+    pub fn dump_tab_png(
+        &mut self,
+        tab_name: &str,
+        settings: &PetSettings,
+        metrics: &SnapshotMetrics,
+        online: bool,
+        visible: bool,
+        out_path: &std::path::Path,
+    ) -> Result<(), String> {
+        self.ensure_window();
+        self.settings = settings.clone();
+        self.metrics = metrics.clone();
+        self.antigravity_open = online;
+        self.pet_visible = visible;
+        self.rebuild_filtered_groups();
+        self.inspect_current_pet();
+        self.set_tab_by_name(tab_name);
+        self.ensure_surface_buffers();
+        self.render_canvas();
+        let png = crate::platform::desktop_ctl::capture::encode_rgba_png(
+            &self.canvas,
+            self.win_w as u32,
+            self.win_h as u32,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(p) = out_path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        std::fs::write(out_path, png).map_err(|e| e.to_string())
+    }
+
     pub fn open(&mut self, settings: &PetSettings, metrics: &SnapshotMetrics, online: bool, visible: bool) {
         self.ensure_window();
         self.settings = settings.clone();
@@ -431,6 +512,7 @@ impl StudioWindow {
         self.pet_visible = visible;
         self.rebuild_filtered_groups();
         self.inspect_current_pet();
+        self.sync_user_title_edit();
         self.sync_child_edits();
         self.ensure_surface_buffers();
         self.visible = true;
@@ -457,6 +539,7 @@ impl StudioWindow {
         self.metrics = metrics.clone();
         self.antigravity_open = online;
         self.pet_visible = visible;
+        self.sync_user_title_edit();
         if self.visible && fp != self.last_live_fp {
             self.last_live_fp = fp;
             if self.cat_filter == CatFilter::Favorites {

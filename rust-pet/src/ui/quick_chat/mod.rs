@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CAPTURECHANGED, WM_CLOSE,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 pub use crate::bridges::agy_stream::*;
@@ -46,14 +46,12 @@ const EM_SETRECT: u32 = 0x00B3;
 pub enum ChatTargetMode {
     PetChat,
     AntigravityCode,
-    GeminiApp,
 }
 
 #[derive(Debug, Clone)]
 pub enum QuickChatAction {
     SendPrompt { mode: ChatTargetMode, prompt: String },
     SendToAgy { prompt: String, conversation_id: String },
-    HandoffGemini { prompt: String },
     LocalCommand { raw: String },
     SaveLastNote(String),
     PickAttachment,
@@ -181,7 +179,7 @@ impl QuickChatWindow {
             slash_open: false,
             busy: false,
             has_local_feed: false,
-            status_text: "Trả lời ngay trong khung · WinHTTP".to_string(),
+            status_text: "Trả lời trực tiếp · Gõ / để dùng lệnh".to_string(),
             feed_scroll: 0,
             hover_pt: (-1, -1),
             last_hover_sig: None,
@@ -314,7 +312,6 @@ impl QuickChatWindow {
             let empty = wide_null("");
             let style = WS_CHILD
                 | WS_VISIBLE
-                | WS_VSCROLL
                 | (ES_MULTILINE as u32)
                 | (ES_AUTOVSCROLL as u32)
                 | (ES_WANTRETURN as u32);

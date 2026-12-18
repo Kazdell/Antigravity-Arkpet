@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::core::persona::{render_quote_template, PersonaSpec};
+use crate::core::persona::{render_quote_template_with_user, PersonaSpec};
 
 pub struct I18nStore {
     locales: HashMap<String, Value>,
@@ -168,6 +168,7 @@ impl I18nStore {
         combo: u32,
         target: Option<&str>,
         hero_quotes: Option<&[String]>,
+        user_title: &str,
     ) -> String {
         let lc = Self::normalize_lang(lang);
         let arch_key = spec.archetype.as_str();
@@ -192,7 +193,15 @@ impl I18nStore {
         if tmpl.is_empty() {
             return String::new();
         }
-        render_quote_template(&tmpl, name, spec.register, lc, combo, target)
+        render_quote_template_with_user(
+            &tmpl,
+            name,
+            spec.register,
+            lc,
+            combo,
+            target,
+            Some(user_title),
+        )
     }
 }
 
@@ -203,7 +212,7 @@ pub fn find_app_root(rig_data: &Path) -> PathBuf {
             return cand;
         }
     }
-    PathBuf::from(r"D:\DesktopPet\app")
+    PathBuf::from(crate::core::constants::DEFAULT_APP_DIR)
 }
 
 /// Shorthand for `I18nStore::tr`.
@@ -266,21 +275,21 @@ mod tests {
             "{self} hero 1 ({combo})".to_string(),
             "{self} hero 2 ({target})".to_string(),
         ];
-        let q1 = store.pick_persona_quote("vi", &spec, "greet", "Amiya", 2, Some("đầu"), Some(&hero));
-        let q2 = store.pick_persona_quote("vi", &spec, "greet", "Amiya", 2, Some("đầu"), Some(&hero));
+        let q1 = store.pick_persona_quote("vi", &spec, "greet", "Amiya", 2, Some("đầu"), Some(&hero), "Doctor");
+        let q2 = store.pick_persona_quote("vi", &spec, "greet", "Amiya", 2, Some("đầu"), Some(&hero), "Doctor");
         assert_ne!(q1, q2);
         assert!(q1.starts_with("Em hero "));
 
         // 2. Persona lang match
-        let q_vi = store.pick_persona_quote("vi", &spec, "greet", "Amiya", 1, None, None);
-        assert_eq!(q_vi, "Em chào bạn từ vi!");
+        let q_vi = store.pick_persona_quote("vi", &spec, "greet", "Amiya", 1, None, None, "Doctor");
+        assert_eq!(q_vi, "Em chào Doctor từ vi!");
 
         // 3. Fallback to en persona when vi missing
-        let q_en_fb = store.pick_persona_quote("vi", &spec, "en_only", "Amiya", 1, None, None);
-        assert_eq!(q_en_fb, "Em greet bạn from en!");
+        let q_en_fb = store.pick_persona_quote("vi", &spec, "en_only", "Amiya", 1, None, None, "Doctor");
+        assert_eq!(q_en_fb, "Em greet Doctor from en!");
 
         // 4. Fallback to locales[lang].bubble.<event_key>
-        let q_loc = store.pick_persona_quote("vi", &spec, "fallback_evt", "Amiya", 1, None, None);
+        let q_loc = store.pick_persona_quote("vi", &spec, "fallback_evt", "Amiya", 1, None, None, "Doctor");
         assert_eq!(q_loc, "Amiya nói fallback!");
 
         let _ = std::fs::remove_dir_all(&dir);

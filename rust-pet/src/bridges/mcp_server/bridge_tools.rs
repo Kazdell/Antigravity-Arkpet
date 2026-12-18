@@ -77,7 +77,7 @@ pub(super) fn bridge_tools_schema() -> Value {
         },
         {
             "name": "bridge_reply_task",
-            "description": "Post a reply to an existing cross-agent bridge task.",
+            "description": "Set the reply of an existing cross-agent bridge task. Idempotent: a new reply OVERWRITES the previous one (no history is kept).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -251,6 +251,10 @@ fn tool_bridge_post_task(state: &McpState, args: &Map<String, Value>) -> (Value,
                 message: format!("Bridge task for {to}: {title}"),
                 kind: "alert".to_string(),
             });
+            state.push_sse_event(
+                "notifications/bridge_updated",
+                json!({ "action": "post_task", "to": to, "title": title }),
+            );
             (json!({ "ok": true, "task": task }), to.to_string())
         }
         Err(e) => (json!({ "ok": false, "error": e }), to.to_string()),
@@ -295,6 +299,10 @@ fn tool_bridge_reply_task(state: &McpState, args: &Map<String, Value>) -> (Value
                 message: format!("Bridge reply posted for {id}"),
                 kind: "happy".to_string(),
             });
+            state.push_sse_event(
+                "notifications/bridge_updated",
+                json!({ "action": "reply_task", "id": id }),
+            );
             (json!({ "ok": true, "task": task }), id.to_string())
         }
         Err(e) => (json!({ "ok": false, "error": e }), id.to_string()),

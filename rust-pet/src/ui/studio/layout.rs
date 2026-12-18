@@ -321,22 +321,6 @@ fn try_compute_assistant(c: RectI, scale: DpiScale) -> Option<AssistantLayout> {
         &[g_in, g_s, g_o],
     ).ok()?;
 
-    let n_in = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(row_h) }, ..Default::default() }).ok()?;
-    let n_a = t.new_leaf(Style { size: Size { width: length(scale.dp(134) as f32), height: length(row_h) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
-    let r_a = t.new_leaf(Style { size: Size { width: length(scale.dp(144) as f32), height: length(row_h) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
-    let n_card = t.new_with_children(
-        Style {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::FLEX_END,
-            size: Size { width: percent(1.0), height: length(card_h) },
-            padding: Rect { left: length(scale.dp(14) as f32), right: length(scale.dp(14) as f32), top: length(scale.dp(12) as f32), bottom: length(scale.dp(12) as f32) },
-            gap: Size { width: length(scale.dp(8) as f32), height: length(0.0) },
-            flex_shrink: 0.0,
-            ..Default::default()
-        },
-        &[n_in, n_a, r_a],
-    ).ok()?;
-
     let col_l = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: percent(1.0) }, ..Default::default() }).ok()?;
     let col_r = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: percent(1.0) }, ..Default::default() }).ok()?;
     let cols = t.new_with_children(
@@ -358,17 +342,28 @@ fn try_compute_assistant(c: RectI, scale: DpiScale) -> Option<AssistantLayout> {
             gap: Size { width: length(0.0), height: length(scale.dp(12) as f32) },
             ..Default::default()
         },
-        &[g_card, n_card, cols],
+        &[g_card, cols],
     ).ok()?;
 
     t.compute_layout(root, Size::MAX_CONTENT).ok()?;
     let (ox, oy) = (c.x as f32, c.y as f32);
     let gc_l = t.layout(g_card).ok()?;
-    let nc_l = t.layout(n_card).ok()?;
     let cs_l = t.layout(cols).ok()?;
 
     let gemini_box = rect_of(&t, g_in, ox + gc_l.location.x, oy + gc_l.location.y);
-    let note_box = rect_of(&t, n_in, ox + nc_l.location.x, oy + nc_l.location.y);
+    let col_left = rect_of(&t, col_l, ox + cs_l.location.x, oy + cs_l.location.y);
+    let col_right = rect_of(&t, col_r, ox + cs_l.location.x, oy + cs_l.location.y);
+
+    // Merged note/reminder input row directly inside top of col_left
+    let ny = col_left.y + scale.dp(42);
+    let nh = scale.dp(30);
+    let n_add_w = scale.dp(92);
+    let r_add_w = scale.dp(106);
+    let gap = scale.dp(6);
+    let rem_add = RectI::new(col_left.x + col_left.w - scale.dp(14) - r_add_w, ny, r_add_w, nh);
+    let note_add = RectI::new(rem_add.x - gap - n_add_w, ny, n_add_w, nh);
+    let note_box_w = (note_add.x - gap - (col_left.x + scale.dp(14))).max(80);
+    let note_box = RectI::new(col_left.x + scale.dp(14), ny, note_box_w, nh);
 
     Some(AssistantLayout {
         gemini_card: rect_of(&t, g_card, ox, oy),
@@ -376,13 +371,13 @@ fn try_compute_assistant(c: RectI, scale: DpiScale) -> Option<AssistantLayout> {
         gemini_edit: RectI::new(gemini_box.x + scale.dp(10), gemini_box.y + scale.dp(6), (gemini_box.w - scale.dp(20)).max(40), scale.dp(20)),
         gemini_send: rect_of(&t, g_s, ox + gc_l.location.x, oy + gc_l.location.y),
         gemini_open: rect_of(&t, g_o, ox + gc_l.location.x, oy + gc_l.location.y),
-        note_card: rect_of(&t, n_card, ox, oy),
+        note_card: col_left,
         note_box,
-        note_edit: RectI::new(note_box.x + scale.dp(10), note_box.y + scale.dp(6), (note_box.w - scale.dp(20)).max(40), scale.dp(20)),
-        note_add: rect_of(&t, n_a, ox + nc_l.location.x, oy + nc_l.location.y),
-        rem_add: rect_of(&t, r_a, ox + nc_l.location.x, oy + nc_l.location.y),
-        col_left: rect_of(&t, col_l, ox + cs_l.location.x, oy + cs_l.location.y),
-        col_right: rect_of(&t, col_r, ox + cs_l.location.x, oy + cs_l.location.y),
+        note_edit: RectI::new(note_box.x + scale.dp(10), note_box.y + scale.dp(5), (note_box.w - scale.dp(20)).max(40), scale.dp(20)),
+        note_add,
+        rem_add,
+        col_left,
+        col_right,
     })
 }
 
@@ -393,18 +388,15 @@ pub fn compute_assistant(c: RectI, scale: DpiScale) -> AssistantLayout {
 fn try_compute_companions(c: RectI, scale: DpiScale, comp_max: usize) -> Option<CompanionsLayout> {
     let slot_count = comp_max.clamp(1, 5);
     let mut t: TaffyTree<()> = TaffyTree::new();
-    let two_rows = slot_count > 3;
-    let slot_h = if two_rows { scale.dp(86) } else { scale.dp(118) } as f32;
-    let row_gap = scale.dp(8) as f32;
+    let slot_h = scale.dp(178) as f32;
     let col_gap = scale.dp(10) as f32;
 
     let act_n = t.new_leaf(Style { size: Size { width: percent(1.0), height: length(scale.dp(54) as f32) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
-    let row1_n = slot_count.min(3);
-    let mut row1_nodes = Vec::with_capacity(row1_n);
-    for _ in 0..row1_n {
-        row1_nodes.push(t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(slot_h) }, ..Default::default() }).ok()?);
+    let mut slot_nodes = Vec::with_capacity(slot_count);
+    for _ in 0..slot_count {
+        slot_nodes.push(t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(slot_h) }, ..Default::default() }).ok()?);
     }
-    let slots_row1 = t.new_with_children(
+    let slots_block = t.new_with_children(
         Style {
             flex_direction: FlexDirection::Row,
             size: Size { width: percent(1.0), height: length(slot_h) },
@@ -412,43 +404,8 @@ fn try_compute_companions(c: RectI, scale: DpiScale, comp_max: usize) -> Option<
             flex_shrink: 0.0,
             ..Default::default()
         },
-        &row1_nodes,
+        &slot_nodes,
     ).ok()?;
-
-    let mut row2_nodes = Vec::new();
-    let slots_row2 = if two_rows {
-        let row2_n = slot_count - 3;
-        for _ in 0..row2_n {
-            row2_nodes.push(t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(slot_h) }, ..Default::default() }).ok()?);
-        }
-        Some(t.new_with_children(
-            Style {
-                flex_direction: FlexDirection::Row,
-                size: Size { width: percent(1.0), height: length(slot_h) },
-                gap: Size { width: length(col_gap), height: length(0.0) },
-                flex_shrink: 0.0,
-                ..Default::default()
-            },
-            &row2_nodes,
-        ).ok()?)
-    } else {
-        None
-    };
-
-    let slots_block = if let Some(r2) = slots_row2 {
-        t.new_with_children(
-            Style {
-                flex_direction: FlexDirection::Column,
-                size: Size { width: percent(1.0), height: length(slot_h * 2.0 + row_gap) },
-                gap: Size { width: length(0.0), height: length(row_gap) },
-                flex_shrink: 0.0,
-                ..Default::default()
-            },
-            &[slots_row1, r2],
-        ).ok()?
-    } else {
-        slots_row1
-    };
 
     let sw_n = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: percent(1.0), height: auto() }, min_size: Size { width: auto(), height: length(scale.dp(200) as f32) }, ..Default::default() }).ok()?;
     let root = t.new_with_children(
@@ -464,21 +421,12 @@ fn try_compute_companions(c: RectI, scale: DpiScale, comp_max: usize) -> Option<
     t.compute_layout(root, Size::MAX_CONTENT).ok()?;
     let (ox, oy) = (c.x as f32, c.y as f32);
     let sb_l = t.layout(slots_block).ok()?;
-    let r1_l = if slots_row2.is_some() { t.layout(slots_row1).ok()? } else { sb_l };
-    let r1_ox = ox + if slots_row2.is_some() { sb_l.location.x + r1_l.location.x } else { sb_l.location.x };
-    let r1_oy = oy + if slots_row2.is_some() { sb_l.location.y + r1_l.location.y } else { sb_l.location.y };
+    let s_ox = ox + sb_l.location.x;
+    let s_oy = oy + sb_l.location.y;
 
     let mut slots = [RectI::default(); 5];
-    for (idx, n) in row1_nodes.iter().enumerate() {
-        slots[idx] = rect_of(&t, *n, r1_ox, r1_oy);
-    }
-    if let Some(r2) = slots_row2 {
-        let r2_l = t.layout(r2).ok()?;
-        let r2_ox = ox + sb_l.location.x + r2_l.location.x;
-        let r2_oy = oy + sb_l.location.y + r2_l.location.y;
-        for (idx, n) in row2_nodes.iter().enumerate() {
-            slots[3 + idx] = rect_of(&t, *n, r2_ox, r2_oy);
-        }
+    for (idx, n) in slot_nodes.iter().enumerate() {
+        slots[idx] = rect_of(&t, *n, s_ox, s_oy);
     }
 
     Some(CompanionsLayout {

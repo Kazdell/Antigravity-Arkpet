@@ -5,13 +5,15 @@ use windows_sys::Win32::Graphics::Gdi::HFONT;
 
 use crate::core::settings::ChatFeedMsg;
 use crate::platform::gfx::{
-    fill_rr, fill_rr_vgrad, stroke_focus_ring, stroke_rr, stroke_top_rim, RectI,
+    draw_divider_1px, draw_prts_panel, fill_circle, fill_rr, fill_rr_border, stroke_focus_ring,
+    stroke_rr, RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    ACCENT_BOT, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN,
-    BG_BTN_HOV, BG_CANVAS, BG_CARD, BG_INSET, BG_RAIL, BORDER_INSET, ERR_BG, INK_MUTED,
-    INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, RAD_WINDOW, TOP_RIM, TOP_RIM_CTA,
+    ACCENT_AMBER, ACCENT_PRTS, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV,
+    BG_BTN, BG_BTN_HOV, BG_CANVAS, BG_CARD, BG_INSET, BG_SURFACE, BORDER_CONTROL, BORDER_INSET,
+    BORDER_SUBTLE, ERR_BG, ERR_FG, INK_MUTED, INK_ON_ACCENT, INK_PRIMARY, INK_SECONDARY, OK_FG,
+    RAD_CARD, RAD_CTRL, RAD_WINDOW,
 };
 
 use super::{ChatTargetMode, QuickChatWindow};
@@ -24,7 +26,6 @@ pub(super) struct HitRects {
     pub conv: RectI,
     pub mode_pet: RectI,
     pub mode_code: RectI,
-    pub mode_gemini: RectI,
     pub feed: RectI,
     pub chip_attach: RectI,
     pub chip_clip: RectI,
@@ -126,14 +127,12 @@ impl QuickChatWindow {
             self.dp(28),
             self.dp(6),
         );
-        let avail = (win_w - pad * 2 - gap * 2).max(self.dp(180));
-        let w_pet = avail * 30 / 100;
-        let w_code = avail * 36 / 100;
-        let w_gem = avail - w_pet - w_code;
-        (self.rects.mode_pet, self.rects.mode_code, self.rects.mode_gemini) = (
+        let avail = (win_w - pad * 2 - gap).max(self.dp(180));
+        let w_pet = avail * 46 / 100;
+        let w_code = avail - w_pet;
+        (self.rects.mode_pet, self.rects.mode_code) = (
             RectI::new(pad, tab_y, w_pet, tab_h),
             RectI::new(pad + w_pet + gap, tab_y, w_code, tab_h),
-            RectI::new(pad + w_pet + gap + w_code + gap, tab_y, w_gem, tab_h),
         );
         let rad = self.dpf(RAD_CTRL);
         let ico_off_x = self.dpf(14.0);
@@ -141,18 +140,23 @@ impl QuickChatWindow {
         for (rect, active, ico) in [
             (self.rects.mode_pet, self.mode == ChatTargetMode::PetChat, IconKind::Paw),
             (self.rects.mode_code, self.mode == ChatTargetMode::AntigravityCode, IconKind::Code),
-            (self.rects.mode_gemini, self.mode == ChatTargetMode::GeminiApp, IconKind::Bot),
         ] {
             let bg = if active {
-                ACCENT_SOFT_BG
+                BG_CARD
             } else if rect.contains(self.hover_pt.0, self.hover_pt.1) {
                 BG_BTN_HOV
             } else {
                 BG_BTN
             };
-            fill_rr(pm, (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32), rad, bg);
+            let br = if active { ACCENT_PRTS } else { BORDER_SUBTLE };
+            fill_rr_border(pm, (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32), rad, bg, br);
             if active {
-                stroke_top_rim(pm, (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32), rad, TOP_RIM);
+                fill_rr(
+                    pm,
+                    (rect.x as f32 + self.dpf(6.0), (rect.y + rect.h - self.dp(2)) as f32, (rect.w - self.dp(12)) as f32, self.dpf(2.0)),
+                    0.0,
+                    ACCENT_PRTS,
+                );
             }
             draw_icon(
                 pm,
@@ -160,7 +164,7 @@ impl QuickChatWindow {
                 rect.x as f32 + ico_off_x,
                 rect.y as f32 + rect.h as f32 * 0.5,
                 ico_sz,
-                if active { ACCENT_SOFT_FG } else { INK_SECONDARY },
+                if active { ACCENT_PRTS } else { INK_SECONDARY },
             );
         }
     }
@@ -175,17 +179,18 @@ impl QuickChatWindow {
             1.0,
             BORDER_INSET,
         );
-        fill_rr(
+        fill_circle(
             pm,
-            (pad as f32, self.dpf(20.0), self.dpf(8.0), self.dpf(8.0)),
+            (pad + self.dp(5)) as f32,
+            self.dpf(24.0),
             self.dpf(4.0),
-            if self.busy { ACCENT_TOP } else { OK_FG },
+            if self.busy { ACCENT_AMBER } else { OK_FG },
         );
         self.render_chrome_top_buttons(pm);
-        let conv_x = self.dp(28);
+        let conv_x = self.dp(30);
         let conv_w = (self.rects.copy.x - self.dp(8) - conv_x).max(self.dp(100));
         self.rects.conv = RectI::new(conv_x, self.dp(10), conv_w, self.dp(28));
-        fill_rr(
+        fill_rr_border(
             pm,
             (
                 self.rects.conv.x as f32,
@@ -194,13 +199,25 @@ impl QuickChatWindow {
                 self.rects.conv.h as f32,
             ),
             self.dpf(RAD_CTRL),
-            BG_RAIL,
+            BG_INSET,
+            BORDER_SUBTLE,
+        );
+        fill_rr(
+            pm,
+            (
+                self.rects.conv.x as f32,
+                (self.rects.conv.y + self.dp(6)) as f32,
+                self.dpf(2.0),
+                self.dpf(16.0),
+            ),
+            0.0,
+            ACCENT_PRTS,
         );
         self.render_chrome_mode_tabs(pm);
         let feed_y = self.dp(80);
-        let feed_h = self.dp(if self.slash_open { 132 } else { 248 });
+        let feed_h = self.dp(if self.slash_open { 142 } else { 258 });
         self.rects.feed = RectI::new(pad, feed_y, win_w - pad * 2, feed_h);
-        fill_rr(
+        draw_prts_panel(
             pm,
             (
                 self.rects.feed.x as f32,
@@ -209,7 +226,10 @@ impl QuickChatWindow {
                 self.rects.feed.h as f32,
             ),
             self.dpf(RAD_CARD),
-            BG_CARD,
+            crate::ui::theme::DpiScale(self.dpf(1.0)),
+            BG_SURFACE,
+            BORDER_SUBTLE,
+            ACCENT_PRTS,
         );
     }
 
@@ -244,7 +264,7 @@ impl QuickChatWindow {
             self.rects.chip_extra2,
         ] {
             let bg = if r.contains(self.hover_pt.0, self.hover_pt.1) { BG_BTN_HOV } else { BG_BTN };
-            fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, bg);
+            fill_rr_border(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, bg, BORDER_SUBTLE);
         }
     }
 
@@ -296,23 +316,23 @@ impl QuickChatWindow {
 
     fn render_composer_and_popups(&mut self, pm: &mut PixmapMut<'_>) {
         let (win_w, win_h, pad) = (self.win_w(), self.win_h(), self.dp(14));
-        let chip_y = self.rects.feed.y + self.rects.feed.h + self.dp(8);
-        self.render_composer_chips(pm, chip_y);
-        self.render_attach_pills(pm, chip_y + self.dp(30));
         let edit_h = self.dp(if self.slash_open { 64 } else { 78 });
         let edit_y = win_h - self.dp(46) - edit_h - self.dp(6);
+        let chip_y = (edit_y - self.dp(34)).max(self.rects.feed.y + self.rects.feed.h + self.dp(6));
+        self.render_composer_chips(pm, chip_y);
+        self.render_attach_pills(pm, self.rects.feed.y + self.rects.feed.h + self.dp(6));
         let comp_r = (
             pad as f32,
             (edit_y - self.dp(2)) as f32,
             (win_w - pad * 2) as f32,
             (edit_h + self.dp(4)) as f32,
         );
-        let comp_rad = self.dpf(RAD_CARD);
+        let comp_rad = self.dpf(RAD_CTRL);
         fill_rr(pm, comp_r, comp_rad, BG_INSET);
         if self.edit_focused {
             stroke_focus_ring(pm, comp_r, comp_rad, self.dpi_scale);
         } else {
-            stroke_rr(pm, comp_r, comp_rad, 1.0, BORDER_INSET);
+            stroke_rr(pm, comp_r, comp_rad, 1.0, BORDER_CONTROL);
         }
         self.render_skill_popup(pm, edit_y);
         let (send_w, send_h) = (self.dp(108), self.dp(30));
@@ -325,10 +345,9 @@ impl QuickChatWindow {
         );
         let btn_rad = self.dpf(RAD_CTRL);
         if self.busy {
-            fill_rr(pm, sr, btn_rad, ERR_BG);
+            fill_rr_border(pm, sr, btn_rad, ERR_BG, ERR_FG);
         } else {
-            fill_rr_vgrad(pm, sr, btn_rad, ACCENT_TOP, ACCENT_BOT);
-            stroke_top_rim(pm, sr, btn_rad, TOP_RIM_CTA);
+            fill_rr(pm, sr, btn_rad, ACCENT_PRTS);
         }
     }
 
@@ -338,33 +357,32 @@ impl QuickChatWindow {
         let conv_label = if self.selected_conv_id == "__new__" {
             self.tr("Hội thoại mới", "New chat", "新对话").to_string()
         } else if let Some(c) = self.recent_conversations.iter().find(|c| c.id == self.active_conv_id) {
-            self.scratch.truncate(self.font_title, &c.title, max_conv_w)
+            let clean = sanitize_display_title(&c.title);
+            let stripped = clean
+                .strip_prefix("TASK:")
+                .or_else(|| clean.strip_prefix("TASK :"))
+                .map(str::trim_start)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&clean);
+            self.scratch.truncate(self.font_title, stripped, max_conv_w)
         } else {
             "Antigravity Quick Chat".to_string()
         };
-        let open_gemini_lbl = self.tr("Mở Gemini", "Open Gemini", "打开 Gemini");
         let tab_y = self.rects.mode_pet.y + self.dp(6);
         let ico_pad = self.dp(24);
         for (font, txt, pos, col) in [
-            (self.font_mono, "⋮⋮", (self.rects.conv.x + self.dp(5), self.rects.conv.y + self.dp(6)), INK_MUTED),
-            (self.font_title, conv_label.as_str(), (self.rects.conv.x + self.dp(20), self.rects.conv.y + self.dp(5)), INK_PRIMARY),
+            (self.font_title, conv_label.as_str(), (self.rects.conv.x + self.dp(10), self.rects.conv.y + self.dp(5)), INK_PRIMARY),
             (
                 self.font_small,
                 "Pet Chat",
                 (self.rects.mode_pet.x + ico_pad, tab_y),
-                if self.mode == ChatTargetMode::PetChat { ACCENT_SOFT_FG } else { INK_SECONDARY },
+                if self.mode == ChatTargetMode::PetChat { ACCENT_PRTS } else { INK_SECONDARY },
             ),
             (
                 self.font_small,
                 "Antigravity",
                 (self.rects.mode_code.x + ico_pad, tab_y),
-                if self.mode == ChatTargetMode::AntigravityCode { ACCENT_SOFT_FG } else { INK_SECONDARY },
-            ),
-            (
-                self.font_small,
-                open_gemini_lbl,
-                (self.rects.mode_gemini.x + ico_pad, tab_y),
-                if self.mode == ChatTargetMode::GeminiApp { ACCENT_SOFT_FG } else { INK_SECONDARY },
+                if self.mode == ChatTargetMode::AntigravityCode { ACCENT_PRTS } else { INK_SECONDARY },
             ),
         ] {
             self.scratch.draw_text(&mut self.rgba, cs, font, txt, pos, col);
@@ -404,6 +422,19 @@ impl QuickChatWindow {
             self.draw_feed_line_if_visible(cs, fr, self.font_body, line, *fy, INK_PRIMARY);
             *fy += line_step;
         }
+        *fy += self.dp(4);
+        let div_y = *fy;
+        if div_y >= fr.y + self.dp(6) && div_y < fr.y + fr.h - self.dp(6) {
+            let (win_w, win_h, pad10) = (self.win_w() as u32, self.win_h() as u32, self.dp(10));
+            if let Some(mut pm) = PixmapMut::from_bytes(&mut self.rgba, win_w, win_h) {
+                draw_divider_1px(
+                    &mut pm,
+                    ((fr.x + pad10) as f32, div_y as f32),
+                    ((fr.x + fr.w - pad10) as f32, div_y as f32),
+                    BORDER_SUBTLE,
+                );
+            }
+        }
         *fy += self.dp(6);
     }
 
@@ -411,6 +442,28 @@ impl QuickChatWindow {
         let (cs, fr) = ((self.win_w() as usize, self.win_h() as usize), self.rects.feed);
         let mut fy = fr.y + self.dp(8) - self.feed_scroll;
         let msgs = self.active_messages().to_vec();
+        if msgs.is_empty() {
+            let (l1, l2) = if self.mode == ChatTargetMode::PetChat {
+                (
+                    self.tr("Nhập tin nhắn hoặc gõ /note, /remind, /timer", "Type a message or use /note, /remind, /timer", "输入消息或使用 /note, /remind, /timer"),
+                    self.tr("Enter để gửi · Shift+Enter xuống dòng", "Enter to send · Shift+Enter for newline", "Enter 发送 · Shift+Enter 换行"),
+                )
+            } else {
+                (
+                    self.tr("Enter để gửi tới Antigravity · gõ / chọn skill", "Enter to send to Antigravity · type / for skills", "Enter 发送给 Antigravity · 输入 / 选择技能"),
+                    self.tr("Đính kèm file bằng nút ghim", "Attach files with the clip button", "使用回形针按钮添加附件"),
+                )
+            };
+            let step = self.dp(20);
+            let y0 = fr.y + fr.h / 2 - step;
+            for (i, t) in [l1, l2].into_iter().enumerate() {
+                let s = self.scratch.truncate(self.font_small, t, fr.w - self.dp(16));
+                let w = self.scratch.measure(self.font_small, &s).0;
+                let x = fr.x + ((fr.w - w) / 2).max(self.dp(8));
+                self.scratch.draw_text(&mut self.rgba, cs, self.font_small, &s, (x, y0 + step * i as i32), INK_MUTED);
+            }
+            return;
+        }
         for msg in msgs.iter().rev().take(8).rev() {
             self.render_feed_message(cs, fr, msg, &mut fy);
         }
@@ -445,13 +498,12 @@ impl QuickChatWindow {
         let cs = (win_w as usize, win_h as usize);
         let cy = self.rects.chip_attach.y + self.dp(6);
         let (e1_lbl, e1_mono) = match self.mode {
-            ChatTargetMode::PetChat | ChatTargetMode::GeminiApp => ("/note", true),
+            ChatTargetMode::PetChat => ("/note", true),
             ChatTargetMode::AntigravityCode => ("/compact", true),
         };
         let (e2_lbl, e2_mono) = match self.mode {
             ChatTargetMode::PetChat => ("/remind", true),
             ChatTargetMode::AntigravityCode => (self.tr("Tiếp tục", "Continue", "继续"), false),
-            ChatTargetMode::GeminiApp => (self.tr("Mở Gemini", "Gemini", "打开 Gemini"), false),
         };
         for (font, txt, rect) in [
             (self.font_small, "+ File", self.rects.chip_attach),
@@ -469,7 +521,12 @@ impl QuickChatWindow {
         if self.slash_open {
             self.render_skill_row_labels(cs);
         }
-        let st_lbl = self.scratch.truncate(self.font_small, &self.status_text, win_w - self.dp(146));
+        let raw_st = if self.status_text.trim().is_empty() {
+            if self.busy { "PRTS // STREAMING..." } else { "PRTS // READY" }
+        } else {
+            self.status_text.as_str()
+        };
+        let st_lbl = self.scratch.truncate(self.font_small, raw_st, win_w - self.dp(146));
         let (st_x, st_y) = (self.dp(14), win_h - self.dp(30));
         self.scratch.draw_text(&mut self.rgba, cs, self.font_small, &st_lbl, (st_x, st_y), INK_MUTED);
         let send_lbl = if self.busy {
@@ -478,19 +535,19 @@ impl QuickChatWindow {
             match self.mode {
                 ChatTargetMode::PetChat => self.tr("Gửi Pet", "Ask Pet", "问宠物"),
                 ChatTargetMode::AntigravityCode => self.tr("Gửi Code", "Send Code", "发送指令"),
-                ChatTargetMode::GeminiApp => self.tr("Mở Gemini", "Open Gemini", "打开 Gemini"),
             }
         };
         let (sw, _) = self.scratch.measure(self.font_small, send_lbl);
         let send_off_x = ((self.rects.send.w - sw) / 2).max(self.dp(6));
         let send_off_y = self.dp(7);
+        let send_fg = if self.busy { ERR_FG } else { INK_ON_ACCENT };
         self.scratch.draw_text(
             &mut self.rgba,
             cs,
             self.font_small,
             send_lbl,
             (self.rects.send.x + send_off_x, self.rects.send.y + send_off_y),
-            INK_PRIMARY,
+            send_fg,
         );
     }
 
@@ -511,5 +568,46 @@ impl QuickChatWindow {
         self.render_feed_text();
         self.render_chips_and_footer_text();
         self.surface.present_rgba(&self.rgba);
+    }
+}
+
+fn sanitize_display_title(raw: &str) -> String {
+    let is_junk = |c: char| {
+        let u = c as u32;
+        c == '\u{FFFD}'
+            || c == '\u{200D}'
+            || (0xFE00..=0xFE0F).contains(&u)
+            || (u >= 0x2600
+                && !(0x4E00..=0x9FFF).contains(&u)
+                && !(0x3000..=0x303F).contains(&u)
+                && !(0xFF00..=0xFFEF).contains(&u))
+    };
+    let t = raw.trim_start_matches(|c: char| is_junk(c) || c.is_whitespace()).trim();
+    if t.is_empty() {
+        "Antigravity Quick Chat".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_display_title;
+
+    #[test]
+    fn strips_emoji_and_tofu_prefix() {
+        assert_eq!(sanitize_display_title("📌 đọc c:\\x"), "đọc c:\\x");
+        assert_eq!(sanitize_display_title("\u{FFFD}\u{FE0F} hello "), "hello");
+    }
+
+    #[test]
+    fn keeps_vietnamese_and_cjk() {
+        assert_eq!(sanitize_display_title("Đặt lịch họp"), "Đặt lịch họp");
+        assert_eq!(sanitize_display_title("你好，世界"), "你好，世界");
+    }
+
+    #[test]
+    fn empty_falls_back() {
+        assert_eq!(sanitize_display_title("📌🔥 "), "Antigravity Quick Chat");
     }
 }

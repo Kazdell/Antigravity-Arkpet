@@ -10,7 +10,6 @@ pub enum IconKind {
     Bot,
     Code,
     Shuffle,
-    Layers,
     Users,
     Activity,
     Sliders,
@@ -113,12 +112,6 @@ fn build_nav_icon(pb: &mut PathBuilder, g: IconGeom, kind: IconKind) -> bool {
             g.polyline(pb, &[(10.5, 4.2), (13.5, 4.5), (13.0, 7.5)], false);
             g.line(pb, (2.5, 4.5), (13.5, 11.5));
             g.polyline(pb, &[(10.5, 11.8), (13.5, 11.5), (13.0, 8.5)], false);
-        }
-        IconKind::Layers => {
-            g.polyline(pb, &[(8.0, 2.2), (13.8, 5.4), (8.0, 8.6), (2.2, 5.4)], true);
-            for dy in [3.0, 5.8] {
-                g.polyline(pb, &[(2.2, 5.4 + dy), (8.0, 8.6 + dy), (13.8, 5.4 + dy)], false);
-            }
         }
         IconKind::Back => g.polyline(pb, &[(10.2, 3.2), (5.4, 8.0), (10.2, 12.8)], false),
         IconKind::Minimize => g.line(pb, (3.5, 8.5), (12.5, 8.5)),

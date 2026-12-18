@@ -1,122 +1,31 @@
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::UI::Controls::WC_EDITW;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetCapture, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, KillTimer,
-    PostMessageW, SendMessageW, SetWindowPos, ShowWindow, ES_AUTOHSCROLL, GWLP_USERDATA,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOW, WM_CHAR, WM_DESTROY,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SETFOCUS, WNDPROC, WS_CHILD, WS_VISIBLE,
+    GetCursorPos, GetWindowRect, KillTimer, SetWindowPos, SetWindowTextW, ShowWindow,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOW,
 };
 
-use crate::platform::sys::is_windows_startup_pointing_here;
 use crate::platform::gfx::{wide_null, DibSurface, RectI};
 use crate::platform::sys::{
-    call_orig_wnd_proc, install_edit_subclass, open_external_url, open_or_focus_gemini_app,
-    restore_and_drop_edit_subclass,
+    is_windows_startup_pointing_here, open_external_url, open_or_focus_gemini_app,
 };
 
 use super::{
     HitCmd, ScrollDrag, ScrollTarget, StudioAction, StudioTab, StudioWindow,
-    TIMER_PREVIEW, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_SEARCH_CHG,
+    TIMER_PREVIEW,
 };
 
-struct EditHookState {
-    orig_proc: WNDPROC,
-    parent: HWND,
-    kind: u8,
-}
-
-unsafe fn handle_edit_key(st: &EditHookState, msg: u32, wparam: WPARAM) -> Option<LRESULT> {
-    let is_enter_or_esc = wparam == 0x0D || wparam == 0x1B;
-    if msg == WM_KEYDOWN && is_enter_or_esc {
-        let (app_msg, wp) = if wparam == 0x0D {
-            (WM_APP_EDIT_ENTER, st.kind as WPARAM)
-        } else {
-            (WM_APP_EDIT_ESC, 0)
-        };
-        PostMessageW(st.parent, app_msg, wp, 0);
-        return Some(0);
-    }
-    if msg == WM_CHAR && is_enter_or_esc {
-        return Some(0);
-    }
-    if msg == WM_KEYUP && st.kind == 0 {
-        PostMessageW(st.parent, WM_APP_SEARCH_CHG, 0, 0);
-    }
-    None
-}
-
-unsafe extern "system" fn edit_sub_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditHookState;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let st = &*ptr;
-    let orig = st.orig_proc;
-    if msg == WM_DESTROY {
-        return restore_and_drop_edit_subclass(hwnd, msg, wparam, lparam, ptr, orig);
-    }
-    if let Some(handled) = handle_edit_key(st, msg, wparam) {
-        return handled;
-    }
-    let res = call_orig_wnd_proc(orig, hwnd, msg, wparam, lparam);
-    if st.kind == 0 && msg == WM_CHAR {
-        PostMessageW(st.parent, WM_APP_SEARCH_CHG, 0, 0);
-    } else if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
-        let studio_ptr = GetWindowLongPtrW(st.parent, GWLP_USERDATA) as *mut StudioWindow;
-        if !studio_ptr.is_null() {
-            let studio = &mut *studio_ptr;
-            if msg == WM_SETFOCUS {
-                studio.focused_edit = Some(st.kind);
-            } else if studio.focused_edit == Some(st.kind) {
-                studio.focused_edit = None;
-            }
-        }
-        PostMessageW(st.parent, WM_APP_SEARCH_CHG, 1, 0);
-    }
-    res
-}
-
 impl StudioWindow {
-    pub(super) unsafe fn spawn_edit(&self, r: RectI, kind: u8) -> HWND {
-        let empty = wide_null("");
-        let eh = CreateWindowExW(
-            0,
-            WC_EDITW,
-            empty.as_ptr(),
-            WS_CHILD | WS_VISIBLE | (ES_AUTOHSCROLL as u32),
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            self.hwnd,
-            std::ptr::null_mut(),
-            self.hinst,
-            std::ptr::null(),
-        );
-        SendMessageW(eh, 0x0030, self.font_body as WPARAM, 1);
-        let parent = self.hwnd;
-        install_edit_subclass(eh, Some(edit_sub_proc), move |orig_proc| EditHookState {
-            orig_proc,
-            parent,
-            kind,
-        });
-        eh
-    }
-
     pub(super) fn apply_scroll_value(&mut self, target: ScrollTarget, val: i32) {
         match target {
             ScrollTarget::CatalogGrid => self.grid_scroll = val.clamp(0, self.grid_max_scroll.max(0)),
             ScrollTarget::CatalogSkins => self.skin_scroll = val.clamp(0, self.skin_max_scroll.max(0)),
             ScrollTarget::Assistant => self.assist_scroll = val.clamp(0, self.assist_max_scroll.max(0)),
+            ScrollTarget::BridgeRelay => self.bridge_scroll = val.clamp(0, self.bridge_max_scroll.max(0)),
+            ScrollTarget::McpLogs => self.mcp_log_scroll = val.clamp(0, self.mcp_log_max_scroll.max(0)),
             ScrollTarget::WorkspaceList => {
                 self.ws_list_scroll = val.clamp(0, self.ws_list_max_scroll.max(0))
             }
@@ -153,7 +62,7 @@ impl StudioWindow {
             self.dispatch_cmd(HitCmd::Close);
             return true;
         }
-        if (ctrl_down && vk == 0x46) || (!ctrl_down && vk == 0xBF && self.focused_edit.is_none()) {
+        if (ctrl_down && (vk == 0x46 || vk == 0x4B)) || (!ctrl_down && vk == 0xBF && self.focused_edit.is_none()) {
             self.tab = StudioTab::Catalog;
             self.sync_child_edits();
             if !self.edit_search.is_null() {
@@ -166,13 +75,14 @@ impl StudioWindow {
             return true;
         }
         if ctrl_down {
-            if let 0x31..=0x36 = vk {
+            if let 0x31..=0x37 = vk {
                 let target = match vk {
                     0x31 => StudioTab::Catalog,
-                    0x32 => StudioTab::Assistant,
-                    0x33 => StudioTab::Workspaces,
-                    0x34 => StudioTab::Companions,
-                    0x35 => StudioTab::Quota,
+                    0x32 => StudioTab::Companions,
+                    0x33 => StudioTab::Quota,
+                    0x34 => StudioTab::Assistant,
+                    0x35 => StudioTab::Mcp,
+                    0x36 => StudioTab::Workspaces,
                     _ => StudioTab::Settings,
                 };
                 self.dispatch_cmd(HitCmd::Tab(target));
@@ -230,7 +140,7 @@ impl StudioWindow {
                 true
             }
             0x20 => {
-                const CLIPS: [&str; 5] = ["idle", "move", "interact", "grab", "fall"];
+                const CLIPS: [&str; 6] = ["idle", "move", "interact", "special", "grab", "fall"];
                 let pos = CLIPS.iter().position(|c| *c == self.preview_clip).unwrap_or(0);
                 self.preview_clip = CLIPS[(pos + 1) % CLIPS.len()];
                 self.invalidate();
@@ -359,6 +269,20 @@ impl StudioWindow {
         }
     }
 
+    fn apply_user_title(&mut self, title: String, ok_msg_save: bool) {
+        self.settings.user_title = title.clone();
+        if !self.edit_user_title.is_null() {
+            unsafe { SetWindowTextW(self.edit_user_title, wide_null(&title).as_ptr()) };
+        }
+        self.patch_setting("userTitle", Value::from(title.clone()));
+        let msg = if ok_msg_save {
+            format!("{}: {}", self.tr("Đã lưu xưng hô", "Title saved", "称呼已保存"), title)
+        } else {
+            format!("{}: {}", self.tr("Đã đặt lại xưng hô", "Title reset", "称呼已重置"), title)
+        };
+        self.set_banner(msg, true);
+    }
+
     fn patch_setting(&self, key: &str, val: Value) {
         let mut m = Map::new();
         m.insert(key.to_string(), val);
@@ -387,6 +311,10 @@ impl StudioWindow {
             "swarmLockInteractWhenWorking" => { self.settings.swarm_lock_interact_when_working = !self.settings.swarm_lock_interact_when_working; self.settings.swarm_lock_interact_when_working }
             "swarmShowBadges" => { self.settings.swarm_show_badges = !self.settings.swarm_show_badges; self.settings.swarm_show_badges }
             "swarmSyncMainPhase" => { self.settings.swarm_sync_main_phase = !self.settings.swarm_sync_main_phase; self.settings.swarm_sync_main_phase }
+            "desktopControlEnabled" => { self.settings.desktop_control_enabled = !self.settings.desktop_control_enabled; self.settings.desktop_control_enabled }
+            "captureExcludePet" => { self.settings.capture_exclude_pet = !self.settings.capture_exclude_pet; self.settings.capture_exclude_pet }
+            "geminiAutoPaste" => { self.settings.gemini_auto_paste = !self.settings.gemini_auto_paste; self.settings.gemini_auto_paste }
+            "geminiAutoSubmit" => { self.settings.gemini_auto_submit = !self.settings.gemini_auto_submit; self.settings.gemini_auto_submit }
             _ => return,
         };
         self.patch_setting(k, Value::from(val));
@@ -397,6 +325,7 @@ impl StudioWindow {
             1 => self.edit_gemini,
             2 => self.edit_note,
             3 => self.edit_ws_name,
+            4 => self.edit_user_title,
             _ => self.edit_search,
         };
         if !eh.is_null() {
@@ -433,8 +362,16 @@ impl StudioWindow {
             HitCmd::Tab(t) => {
                 self.tab = t;
                 self.last_assist_fp = 0;
+                self.sync_user_title_edit();
                 self.sync_child_edits();
                 self.invalidate();
+            }
+            HitCmd::SaveUserTitle => {
+                let title = crate::core::settings::normalize_user_title(&self.read_edit(self.edit_user_title));
+                self.apply_user_title(title, true);
+            }
+            HitCmd::ResetUserTitle => {
+                self.apply_user_title(crate::core::constants::DEFAULT_USER_TITLE.to_string(), false);
             }
             HitCmd::ToggleVisible => { let _ = self.action_tx.send(StudioAction::ToggleVisible); }
             HitCmd::QuickChat => { let _ = self.action_tx.send(StudioAction::OpenQuickChat); }
@@ -482,6 +419,7 @@ impl StudioWindow {
             HitCmd::PreviewClip(ck) => { self.preview_clip = ck; self.invalidate(); }
             HitCmd::ApplyAsMain(pid, name) => {
                 self.ctx_menu = None;
+                self.select_pet_in_studio(&pid);
                 let _ = self.action_tx.send(StudioAction::SelectPet(pid, name.clone()));
                 let msg = match self.lang_code() {
                     "en" => format!("Selected {name} as Main Pet!"),
@@ -500,9 +438,70 @@ impl StudioWindow {
             }
             HitCmd::ImportSpine => self.handle_import_spine(),
             HitCmd::GeminiHandoff => self.handle_gemini_handoff(),
+            HitCmd::PauseDesktopControl => {
+                if let Some(ctl) = &self.desktop_ctl {
+                    let _ = ctl.pause();
+                }
+                self.invalidate();
+            }
+            HitCmd::ResumeDesktopControl => {
+                if let Some(ctl) = &self.desktop_ctl {
+                    match ctl.status().state {
+                        crate::core::desktop_control::SessionState::Paused => { let _ = ctl.resume(); }
+                        crate::core::desktop_control::SessionState::Stopped => { let _ = ctl.reset(); }
+                        _ => {}
+                    }
+                }
+                self.invalidate();
+            }
+            HitCmd::StopDesktopControl => { let _ = self.action_tx.send(StudioAction::StopDesktopControl); self.invalidate(); }
+            HitCmd::TestPrtsOverlay => {
+                if let Some(ctl) = &self.desktop_ctl {
+                    let bounds = crate::platform::desktop_ctl::dpi::enum_monitors()
+                        .ok()
+                        .and_then(|ms| ms.iter().find(|m| m.primary).or_else(|| ms.first()).map(|m| m.bounds))
+                        .unwrap_or_else(|| crate::platform::desktop_ctl::CaptureRect::new(0, 0, 1920, 1080));
+                    let shapes = [
+                        crate::core::desktop_control::OverlayShape::Box {
+                            x: 0.32,
+                            y: 0.28,
+                            w: 0.36,
+                            h: 0.36,
+                            label: "PRTS-Dive // OVERLAY TEST".into(),
+                        },
+                        crate::core::desktop_control::OverlayShape::Circle {
+                            x: 0.50,
+                            y: 0.46,
+                            radius_px: 26.0,
+                            label: "TARGET RETICLE".into(),
+                        },
+                        crate::core::desktop_control::OverlayShape::Arrow {
+                            from_x: 0.22,
+                            from_y: 0.58,
+                            to_x: 0.47,
+                            to_y: 0.47,
+                        },
+                    ];
+                    ctl.show_preview_overlay(bounds, &shapes, 2800);
+                    self.set_banner(
+                        self.tr(
+                            "Đang hiển thị PRTS Overlay trên màn hình (tự ẩn sau 2.8s)!",
+                            "Showing PRTS Overlay on screen (auto-hides in 2.8s)!",
+                            "已在屏幕上显示 PRTS 叠加层（2.8 秒后自动隐藏）！",
+                        ),
+                        true,
+                    );
+                }
+            }
             HitCmd::OpenGemini => { std::thread::spawn(|| { let _ = open_or_focus_gemini_app(); }); }
             HitCmd::AddNote => self.handle_add_note(),
             HitCmd::AddReminder => self.handle_add_reminder(),
+            HitCmd::QuickReminder(spec) => {
+                if self.assistant.add_reminder_from_spec(spec).is_ok() {
+                    self.set_banner(self.tr("Đã đặt nhắc nhở!", "Reminder set!", "已设置提醒！"), true);
+                    self.invalidate();
+                }
+            }
             HitCmd::PinNote(id) => { let _ = self.assistant.toggle_pin_note(&id); self.invalidate(); }
             HitCmd::DelNote(id) => { let _ = self.assistant.delete_note(&id); self.invalidate(); }
             HitCmd::DoneRem(id) => { let _ = self.assistant.complete_reminder(&id, true); self.invalidate(); }
@@ -514,6 +513,18 @@ impl StudioWindow {
             }
             HitCmd::ToggleMcp => self.handle_toggle_mcp(),
             HitCmd::ToggleMcpCompact => self.handle_toggle_mcp_compact(),
+            HitCmd::ToggleDiagExpand => {
+                self.diag_expanded = !self.diag_expanded;
+                self.invalidate();
+            }
+            HitCmd::CopyDiag(msg) => {
+                if crate::platform::sys::write_clipboard_text(&msg) {
+                    self.set_banner(
+                        self.tr("Đã copy thông báo lỗi DIAG!", "Copied DIAG error message!", "已复制 DIAG 错误信息！"),
+                        true,
+                    );
+                }
+            }
             HitCmd::CopyMcpToken => self.handle_copy_mcp_token(),
             HitCmd::CopyMcpUrl => self.handle_copy_mcp_url(),
             HitCmd::CopyMcpConfig => self.handle_copy_mcp_config(),
@@ -614,6 +625,9 @@ impl StudioWindow {
             let avail = (sd.track.h - sd.thumb_h).max(1) as f32;
             let ratio = ((my - sd.grab_off_y - sd.track.y) as f32 / avail).clamp(0.0, 1.0);
             self.apply_scroll_value(sd.target, (ratio * sd.max_scroll as f32).round() as i32);
+            if sd.target == ScrollTarget::Settings {
+                self.sync_child_edits();
+            }
             self.hover_pt = (mx, my);
             self.invalidate();
             return;
@@ -655,7 +669,16 @@ impl StudioWindow {
                 self.grid_scroll = (self.grid_scroll + step).clamp(0, self.grid_max_scroll.max(0));
             }
             StudioTab::Assistant => {
-                self.assist_scroll = (self.assist_scroll + step).clamp(0, self.assist_max_scroll.max(0));
+                let ast_l = layouts.assistant;
+                let mx = cur.x - rc.left;
+                if mx >= ast_l.col_right.x {
+                    self.bridge_scroll = (self.bridge_scroll + step).clamp(0, self.bridge_max_scroll.max(0));
+                } else {
+                    self.assist_scroll = (self.assist_scroll + step).clamp(0, self.assist_max_scroll.max(0));
+                }
+            }
+            StudioTab::Mcp => {
+                self.mcp_log_scroll = (self.mcp_log_scroll + step).clamp(0, self.mcp_log_max_scroll.max(0));
             }
             StudioTab::Workspaces => {
                 let ws_l = layouts.workspaces;
@@ -671,6 +694,7 @@ impl StudioWindow {
             }
             StudioTab::Settings => {
                 self.set_scroll = (self.set_scroll + step).clamp(0, self.set_max_scroll.max(0));
+                self.sync_child_edits();
             }
             StudioTab::Companions => {
                 let chem_card = self.squad_chem_card_rect();
@@ -699,6 +723,7 @@ impl StudioWindow {
             1 => self.dispatch_cmd(HitCmd::GeminiHandoff),
             2 => self.dispatch_cmd(HitCmd::AddNote),
             3 => self.dispatch_cmd(HitCmd::CreateWorkspace),
+            4 => self.dispatch_cmd(HitCmd::SaveUserTitle),
             _ => {
                 if let Some(v0) = self.filtered_groups.first().and_then(|g| g.variants.first()).cloned() {
                     self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id, v0.name));

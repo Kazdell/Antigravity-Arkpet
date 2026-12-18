@@ -236,7 +236,7 @@ pub(super) fn workspace_tools_schema() -> Value {
         },
         {
             "name": "ws_run_command",
-            "description": "Execute a PowerShell command in a working directory (timeout <= 90s, output <= 16 KB).",
+            "description": "Execute a command with Windows PowerShell 5.1 (powershell.exe, not pwsh 7: no && / ?: / ?? operators) in a working directory (timeout <= 90s, output <= 16 KB). cwd defaults to the active workspace's first root unless overridden.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

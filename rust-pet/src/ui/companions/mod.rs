@@ -9,20 +9,21 @@ use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 
+use crate::core::constants::{HARD_LANDING_IMPACT_MIN_VEL, MAX_COMPANIONS};
 use crate::core::persona::{PersonaStore, ReactionParticle};
 use crate::core::settings::{PetSettings, SnapshotMetrics};
 use crate::core::social_director::{apply_social_directive, ActorDirective, SocialActorSnapshot};
-use crate::engine::catalog::CatalogVariant as CatalogEntry;
+use crate::engine::catalog::PublicCatalog;
 use crate::engine::physics::{query_screen_metrics, RoamMode, ScreenMetrics, StepCtx, WindowBarrier};
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::spine::{find_rig_files, list_cached_rig_keys};
 use crate::engine::PetPlayer;
-use crate::platform::gfx::{make_font, GdiTextMask};
+use crate::platform::gfx::{make_role_font, window_dpi_scale, FontRole, GdiTextMask};
 use slot::{
     is_active_swarm_status, CompanionRole, CompanionSlot, DesiredSlot,
 };
 
-const MAX_PINNED_COMPANIONS: usize = 5;
+const MAX_PINNED_COMPANIONS: usize = MAX_COMPANIONS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanionInteraction {
@@ -31,10 +32,11 @@ pub struct CompanionInteraction {
     pub pet_increment: u64,
 }
 
-fn collect_available_ark_models(catalog: &[CatalogEntry], rig_cache: &Path) -> Vec<String> {
+fn collect_available_ark_models(catalog: &PublicCatalog, rig_cache: &Path) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out: Vec<String> = catalog
-        .iter()
+        .by_id
+        .values()
         .filter(|e| e.id.starts_with("ark:") && seen.insert(e.id.clone()))
         .filter(|e| find_rig_files(rig_cache, &e.ark_key).is_some())
         .map(|e| e.id.clone())
@@ -82,7 +84,7 @@ fn compute_desired_slots(
         .collect();
     let pool = if fallback.is_empty() { available_models } else { fallback.as_slice() };
 
-    let max_swarm = settings.swarm_max_companions.clamp(1, 5) as usize;
+    let max_swarm = settings.swarm_max_companions.clamp(1, MAX_COMPANIONS as i32) as usize;
     let mut swarm_idx = 0usize;
     for ag in &snap.active_agents {
         if swarm_idx >= max_swarm {
@@ -152,14 +154,15 @@ struct SlotStepEnv<'a> {
 }
 
 impl CompanionManager {
-    pub fn new(hinstance: HINSTANCE, _owner: HWND, rig_cache: PathBuf) -> Self {
+    pub fn new(hinstance: HINSTANCE, owner: HWND, rig_cache: PathBuf) -> Self {
+        let anchor_scale = window_dpi_scale(owner);
         Self {
             hinstance,
             rig_cache,
             slots: Vec::new(),
             bubble: bubble::SocialBubbleOverlay::new(hinstance),
             scratch: GdiTextMask::new(220, 32),
-            font_badge: make_font(11, true),
+            font_badge: make_role_font(FontRole::Text, anchor_scale.dp(11), true),
             spawn_seq: 0,
             anchor_scr: query_screen_metrics(1200, 600, true),
             topmost_tick: 0,
@@ -168,13 +171,32 @@ impl CompanionManager {
         }
     }
 
-    fn cached_available_ark_models(&mut self, catalog: &[CatalogEntry]) -> &[String] {
-        if self.available_ark_models.is_none() || self.cached_catalog_len != catalog.len() {
+    fn cached_available_ark_models(&mut self, catalog: &PublicCatalog) -> &[String] {
+        if self.available_ark_models.is_none() || self.cached_catalog_len != catalog.by_id.len() {
             self.available_ark_models =
                 Some(collect_available_ark_models(catalog, &self.rig_cache));
-            self.cached_catalog_len = catalog.len();
+            self.cached_catalog_len = catalog.by_id.len();
         }
         self.available_ark_models.as_deref().unwrap_or(&[])
+    }
+
+    pub fn has_active_motion(&self) -> bool {
+        self.slots.iter().any(|s| {
+            s.visible_now
+                && !s.needs_load
+                && ((s.input.dragging && s.input.drag_moved)
+                    || s.phys.airborne
+                    || !s.particles.is_empty()
+                    || s.phys.oneshot_clip.is_some()
+                    || s.phys.vx.abs() > 0.1
+                    || s.phys.vy.abs() > 0.1)
+        })
+    }
+
+    pub fn sync_capture_excluded(&mut self, exclude: bool) {
+        for slot in &mut self.slots {
+            slot.sync_capture_excluded(exclude);
+        }
     }
 
     pub fn sync_topmost(&mut self, always_on_top: bool) {
@@ -190,7 +212,7 @@ impl CompanionManager {
         &mut self,
         settings: &PetSettings,
         snap: &SnapshotMetrics,
-        catalog: &[CatalogEntry],
+        catalog: &PublicCatalog,
         _lang: &str,
     ) {
         let _ = self.cached_available_ark_models(catalog);
@@ -263,17 +285,24 @@ impl CompanionManager {
         ) {
             return;
         }
+        slot.sync_capture_excluded(ctx.settings.capture_exclude_pet);
         slot.drain_input(ctx.personas, interactions);
 
         let is_swarm_working = slot.is_swarm_working();
-        let lock_roam = is_swarm_working && ctx.settings.swarm_stand_still_when_working;
-        if lock_roam {
-            slot.phys.pause_walk();
-        }
+        let lock_roam = (is_swarm_working && ctx.settings.swarm_stand_still_when_working)
+            || slot.player.is_finishing_action();
         let social_locks_roam = slot
             .social_dir
             .as_ref()
             .is_some_and(|d| d.hold_roam || d.target_x.is_some() || d.clip_override.is_some());
+        let social_freezes_walk = slot.social_dir.as_ref().is_some_and(|d| {
+            (d.hold_roam || d.clip_override.is_some())
+                && d.target_x.is_none()
+                && d.roam_mode_hint.is_none()
+        });
+        if lock_roam || social_freezes_walk || !ctx.settings.free_roam {
+            slot.phys.pause_walk();
+        }
         let foot_off = slot.foot_offset();
         let phase = if ctx.settings.swarm_sync_main_phase {
             slot.swarm_phase()
@@ -293,6 +322,10 @@ impl CompanionManager {
             is_grabbed,
             phase,
         });
+        if slot.phys.just_landed && slot.phys.just_landed_impact >= HARD_LANDING_IMPACT_MIN_VEL {
+            let dur = slot.player.clip_duration("interact");
+            slot.phys.set_oneshot("interact", dur);
+        }
         if !is_grabbed {
             slot.phys.clamp_to_screen(&slot_scr, slot.win_w, foot_off);
         }
@@ -339,7 +372,7 @@ impl CompanionManager {
 
     pub fn collect_social_snapshots(
         &self,
-        catalog: &[CatalogEntry],
+        catalog: &PublicCatalog,
         personas: &PersonaStore,
     ) -> Vec<SocialActorSnapshot> {
         let mut out = Vec::with_capacity(self.slots.len());
@@ -353,8 +386,9 @@ impl CompanionManager {
             }
             let short = slot.pet_id.strip_prefix("ark:").unwrap_or(&slot.pet_id);
             let entry = catalog
-                .iter()
-                .find(|e| e.id == slot.pet_id || e.ark_key == short);
+                .by_id
+                .get(&slot.pet_id)
+                .or_else(|| catalog.by_id.get(&format!("ark:{short}")));
             let (display_name, series, rarity) = if let Some(e) = entry {
                 let name = if e.name.trim().is_empty() {
                     short.to_string()
@@ -451,7 +485,7 @@ impl CompanionManager {
         main_x: f32,
         main_bar: Option<WindowBarrier>,
         scr: &ScreenMetrics,
-        catalog: &[CatalogEntry],
+        catalog: &PublicCatalog,
         personas: &PersonaStore,
     ) {
         let use_bar = main_bar.filter(|b| (b.right - b.left) >= 240);
@@ -478,14 +512,11 @@ impl CompanionManager {
             slot.phys.altitude = 0.0;
             slot.phys.standing_hwnd = bar_hwnd;
             slot.phys.standing_bar = bar_opt;
-            slot.phys.oneshot_clip = None;
-            slot.phys.oneshot_timer = 0.0;
+            slot.phys.clear_oneshot();
             slot.phys.set_social_stance(sign > 0.0, RoamMode::Idle, 1.8);
             slot.social_dir = None;
-            let short = slot.pet_id.strip_prefix("ark:").unwrap_or(&slot.pet_id);
             let (dname, series, rarity) = catalog
-                .iter()
-                .find(|e| e.id == slot.pet_id || e.ark_key == short)
+                .find_variant(&slot.pet_id)
                 .map_or(("", "", 4), |e| (e.name.as_str(), e.series.as_str(), e.rarity));
             let spec = personas.resolve(&slot.pet_id, dname, series, rarity);
             let jitter = (slot.phys.next_rand_f32() - 0.5) * 20.0;
@@ -498,13 +529,14 @@ impl CompanionManager {
         }
     }
 
-    fn build_shuffled_model_pool(&mut self, catalog: &[CatalogEntry], main_pet_id: &str) -> Vec<String> {
+    fn build_shuffled_model_pool(&mut self, catalog: &PublicCatalog, main_pet_id: &str) -> Vec<String> {
         let cached = self.cached_available_ark_models(catalog);
         let mut models: Vec<String> = cached.to_vec();
         if models.is_empty() {
             let mut seen = HashSet::new();
             models = catalog
-                .iter()
+                .by_id
+                .values()
                 .filter(|e| e.id.starts_with("ark:") && seen.insert(e.id.clone()))
                 .map(|e| e.id.clone())
                 .collect();
@@ -551,7 +583,7 @@ impl CompanionManager {
 
     pub fn shuffle_swarm_models(
         &mut self,
-        catalog: &[CatalogEntry],
+        catalog: &PublicCatalog,
         main_pet_id: &str,
         settings: &mut PetSettings,
     ) -> bool {
@@ -562,7 +594,7 @@ impl CompanionManager {
         if pool.len() > 1 && settings.swarm_pet_models.first() == pool.first() {
             pool.rotate_left(1);
         }
-        let target_count = settings.swarm_max_companions.clamp(1, 5) as usize;
+        let target_count = settings.swarm_max_companions.clamp(1, MAX_COMPANIONS as i32) as usize;
         let next_models: Vec<String> = (0..target_count).map(|i| pool[i % pool.len()].clone()).collect();
         let changed = settings.swarm_pet_models != next_models;
         settings.swarm_pet_models = next_models;

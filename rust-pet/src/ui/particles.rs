@@ -2,6 +2,17 @@ use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMu
 
 use crate::core::persona::{ParticleKind, ReactionParticle};
 use crate::platform::gfx::fill_circle;
+use crate::ui::theme::{
+    PARTICLE_ANGER_MARK_RGB, PARTICLE_DARK_SIGIL_INNER_RGB, PARTICLE_DARK_SIGIL_OUTER_RGB,
+    PARTICLE_ELLIPSIS_RGB, PARTICLE_EXCLAIM_RGB, PARTICLE_HEART_RGB, PARTICLE_MUSIC_NOTE_RGB,
+    PARTICLE_SPARKLE_RGB, PARTICLE_SWEAT_DROP_RGB, PARTICLE_SWEAT_HIGHLIGHT_RGB,
+    PARTICLE_TECH_PULSE_RGB,
+};
+
+#[inline]
+const fn rgba_with_alpha(rgb: [u8; 3], alpha: u8) -> [u8; 4] {
+    [rgb[0], rgb[1], rgb[2], alpha]
+}
 
 pub fn draw_reaction_particles(
     rgba: &mut [u8],
@@ -100,22 +111,27 @@ fn draw_particle_icon(
                 cy - 1.8 * s,
             );
             pb.close();
-            fill_path_color(pm, pb, [244, 114, 182, a]);
+            fill_path_color(pm, pb, rgba_with_alpha(PARTICLE_HEART_RGB, a));
         }
         ParticleKind::Sparkle => {
             let r_out = 7.4 * s;
-            let r_in = 1.6 * s;
+            let r_in = 3.1 * s;
             let mut pb = PathBuilder::new();
-            pb.move_to(cx, cy - r_out);
-            pb.quad_to(cx + r_in, cy - r_in, cx + r_out, cy);
-            pb.quad_to(cx + r_in, cy + r_in, cx, cy + r_out);
-            pb.quad_to(cx - r_in, cy + r_in, cx - r_out, cy);
-            pb.quad_to(cx - r_in, cy - r_in, cx, cy - r_out);
+            for i in 0..10 {
+                let r = if i % 2 == 0 { r_out } else { r_in };
+                let ang = -90.0f32.to_radians() + i as f32 * 36.0f32.to_radians();
+                let (px, py) = (cx + r * ang.cos(), cy + r * ang.sin());
+                if i == 0 {
+                    pb.move_to(px, py);
+                } else {
+                    pb.line_to(px, py);
+                }
+            }
             pb.close();
-            fill_path_color(pm, pb, [250, 204, 21, a]);
+            fill_path_color(pm, pb, rgba_with_alpha(PARTICLE_SPARKLE_RGB, a));
         }
         ParticleKind::MusicNote => {
-            let col = [167, 139, 250, a];
+            let col = rgba_with_alpha(PARTICLE_MUSIC_NOTE_RGB, a);
             fill_circle(pm, cx - 2.2 * s, cy + 3.6 * s, 2.6 * s, col);
             let mut pb = PathBuilder::new();
             pb.move_to(cx + 0.1 * s, cy + 3.4 * s);
@@ -124,7 +140,7 @@ fn draw_particle_icon(
             stroke_path_color(pm, pb, 1.8 * s, col);
         }
         ParticleKind::Ellipsis => {
-            let col = [166, 178, 198, a];
+            let col = rgba_with_alpha(PARTICLE_ELLIPSIS_RGB, a);
             for dx in [-4.4, 0.0, 4.4] {
                 fill_circle(pm, cx + dx * s, cy, 1.65 * s, col);
             }
@@ -165,9 +181,15 @@ fn draw_particle_icon(
                 cy - 6.8 * s,
             );
             pb.close();
-            fill_path_color(pm, pb, [125, 211, 252, a]);
+            fill_path_color(pm, pb, rgba_with_alpha(PARTICLE_SWEAT_DROP_RGB, a));
             let hi_a = (a_f * 165.0).round() as u8;
-            fill_circle(pm, cx - 1.4 * s, cy + 2.4 * s, 1.1 * s, [255, 255, 255, hi_a]);
+            fill_circle(
+                pm,
+                cx - 1.4 * s,
+                cy + 2.4 * s,
+                1.1 * s,
+                rgba_with_alpha(PARTICLE_SWEAT_HIGHLIGHT_RGB, hi_a),
+            );
         }
         ParticleKind::AngerMark => {
             let mut pb = PathBuilder::new();
@@ -179,10 +201,10 @@ fn draw_particle_icon(
             pb.quad_to(cx + 1.6 * s, cy + 1.6 * s, cx + 1.8 * s, cy + 5.8 * s);
             pb.move_to(cx - 1.8 * s, cy + 5.8 * s);
             pb.quad_to(cx - 1.6 * s, cy + 1.6 * s, cx - 5.8 * s, cy + 1.8 * s);
-            stroke_path_color(pm, pb, 1.9 * s, [248, 113, 113, a]);
+            stroke_path_color(pm, pb, 1.9 * s, rgba_with_alpha(PARTICLE_ANGER_MARK_RGB, a));
         }
         ParticleKind::Exclaim => {
-            let col = [251, 191, 36, a];
+            let col = rgba_with_alpha(PARTICLE_EXCLAIM_RGB, a);
             let mut pb = PathBuilder::new();
             pb.move_to(cx - 1.5 * s, cy - 6.2 * s);
             pb.line_to(cx + 1.5 * s, cy - 6.2 * s);
@@ -193,7 +215,7 @@ fn draw_particle_icon(
             fill_circle(pm, cx, cy + 4.8 * s, 1.55 * s, col);
         }
         ParticleKind::TechPulse => {
-            let col = [56, 189, 248, a];
+            let col = rgba_with_alpha(PARTICLE_TECH_PULSE_RGB, a);
             let r = 6.8 * s;
             let mut hex = PathBuilder::new();
             for i in 0..6 {
@@ -223,7 +245,7 @@ fn draw_particle_icon(
             outer.line_to(cx, cy + 7.0 * s);
             outer.line_to(cx - 5.8 * s, cy);
             outer.close();
-            stroke_path_color(pm, outer, 1.5 * s, [192, 132, 252, a]);
+            stroke_path_color(pm, outer, 1.5 * s, rgba_with_alpha(PARTICLE_DARK_SIGIL_OUTER_RGB, a));
 
             let mut inner = PathBuilder::new();
             inner.move_to(cx, cy - 3.5 * s);
@@ -231,7 +253,7 @@ fn draw_particle_icon(
             inner.line_to(cx, cy + 3.5 * s);
             inner.line_to(cx - 2.9 * s, cy);
             inner.close();
-            fill_path_color(pm, inner, [239, 68, 68, a]);
+            fill_path_color(pm, inner, rgba_with_alpha(PARTICLE_DARK_SIGIL_INNER_RGB, a));
         }
     }
 }

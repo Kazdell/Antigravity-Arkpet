@@ -118,11 +118,14 @@ fn test_swarm_stand_still_and_lock_interact_when_working() {
         visible_now: false,
         topmost_now: false,
         ghost_now: false,
+        capture_excluded_now: false,
         cached_badge: None,
         cached_scr: scr,
         scr_tick: 0,
         last_head_screen_y: 324,
         social_dir: None,
+        static_render_sig: None,
+        static_head_offset_y: 24,
     };
 
     assert!(slot.is_swarm_working());
@@ -199,7 +202,7 @@ fn test_swarm_companion_roams_and_varies_clips_by_phase() {
             phase: phase_for_swarm_status("coding"),
         });
         max_dx = max_dx.max((phys.x - start_x).abs());
-        seen_clips.insert(phys.active_clip(false, true, true, false));
+        seen_clips.insert(phys.active_clip(false, true, true, false).to_string());
     }
 
     assert!(max_dx > 20.0, "expected swarm companion to walk horizontally, max_dx={max_dx}");

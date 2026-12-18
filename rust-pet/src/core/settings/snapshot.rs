@@ -60,13 +60,6 @@ pub struct SnapshotMetrics {
     pub cwd: String,
 }
 
-pub fn parse_snapshot_merged(rt_dir: &Path, prev: &PetSettings) -> Option<(SnapshotMetrics, PetSettings)> {
-    let path = rt_dir.join("snapshot.json");
-    let txt = std::fs::read_to_string(&path).ok()?;
-    let v: Value = serde_json::from_str(&txt).ok()?;
-    Some(parse_snapshot_value_merged(rt_dir, &v, prev))
-}
-
 pub fn parse_snapshot_value_merged(rt_dir: &Path, v: &Value, prev: &PetSettings) -> (SnapshotMetrics, PetSettings) {
     let (m, _) = parse_snapshot_value(v);
     let merged = merge_settings_from_snapshot(rt_dir, v, prev);
@@ -129,7 +122,9 @@ pub fn merge_settings_from_snapshot(rt_dir: &Path, snap_val: &Value, prev: &PetS
             }
         }
     }
-    serde_json::from_value(Value::Object(merged)).unwrap_or(disk)
+    let mut st: PetSettings = serde_json::from_value(Value::Object(merged)).unwrap_or(disk);
+    st.user_title = super::normalize_user_title(&st.user_title);
+    st
 }
 
 fn parse_snapshot_activity(v: &Value, m: &mut SnapshotMetrics) {
