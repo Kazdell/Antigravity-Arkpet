@@ -20,6 +20,58 @@ pub struct AgyBlockingResult {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgyInvokeOptions<'a> {
+    pub conversation_id: &'a str,
+    pub cwd: &'a str,
+    pub model: &'a str,
+    pub effort: &'a str,
+    pub mode: &'a str,
+}
+
+pub fn validate_agy_model(model: &str) -> Result<&str, String> {
+    let m = model.trim();
+    if m.is_empty() {
+        return Ok("");
+    }
+    if m.len() > 64
+        || m.starts_with('-')
+        || !m
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(
+            "INVALID_ARG: model must contain only [A-Za-z0-9._-] (max 64 chars)".to_string(),
+        );
+    }
+    Ok(m)
+}
+
+pub fn validate_agy_effort(effort: &str) -> Result<&'static str, String> {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(""),
+        "none" => Ok("none"),
+        "low" => Ok("low"),
+        "medium" => Ok("medium"),
+        "high" => Ok("high"),
+        "xhigh" => Ok("xhigh"),
+        "max" => Ok("max"),
+        _ => Err(
+            "INVALID_ARG: effort must be one of none, low, medium, high, xhigh, max".to_string(),
+        ),
+    }
+}
+
+pub fn validate_agy_mode(mode: &str) -> Result<&'static str, String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(""),
+        "plan" => Ok("plan"),
+        "accept-edits" => Ok("accept-edits"),
+        "auto" => Ok("auto"),
+        _ => Err("INVALID_ARG: mode must be one of plan, accept-edits, auto".to_string()),
+    }
+}
+
 /// Truncate `s` to at most `max_bytes` along a valid UTF-8 character boundary.
 pub fn cap_reply_utf8(s: &str, max_bytes: usize) -> (String, bool) {
     if s.len() <= max_bytes {
@@ -88,16 +140,33 @@ fn send_and_notify(
     }
 }
 
-fn build_agy_command(agy_exe: &Path, prompt: &str, conversation_id: &str, cwd: &str) -> Command {
+pub fn build_agy_args(prompt: &str, opts: AgyInvokeOptions<'_>) -> Vec<String> {
     let mut args = Vec::new();
-    if !conversation_id.trim().is_empty() {
+    if !opts.conversation_id.trim().is_empty() {
         args.push("--conversation".to_string());
-        args.push(conversation_id.to_string());
+        args.push(opts.conversation_id.trim().to_string());
+    }
+    if !opts.model.trim().is_empty() {
+        args.push("--model".to_string());
+        args.push(opts.model.trim().to_string());
+    }
+    if !opts.effort.trim().is_empty() {
+        args.push("--effort".to_string());
+        args.push(opts.effort.trim().to_string());
+    }
+    if !opts.mode.trim().is_empty() {
+        args.push("--mode".to_string());
+        args.push(opts.mode.trim().to_string());
     }
     args.push("-p".to_string());
     args.push(prompt.to_string());
     args.push("--output-format".to_string());
     args.push("stream-json".to_string());
+    args
+}
+
+fn build_agy_command(agy_exe: &Path, prompt: &str, opts: AgyInvokeOptions<'_>) -> Command {
+    let args = build_agy_args(prompt, opts);
 
     let mut cmd = Command::new(agy_exe);
     cmd.args(&args)
@@ -106,7 +175,8 @@ fn build_agy_command(agy_exe: &Path, prompt: &str, conversation_id: &str, cwd: &
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
-    if !cwd.trim().is_empty() && Path::new(cwd).is_dir() {
+    let cwd = opts.cwd.trim();
+    if !cwd.is_empty() && Path::new(cwd).is_dir() {
         cmd.current_dir(cwd);
     }
     cmd
@@ -194,7 +264,12 @@ pub fn spawn_agy_stream(
     let notify_ptr = notify_hwnd as usize;
 
     std::thread::spawn(move || {
-        let mut cmd = build_agy_command(&agy_exe, &prompt, &conversation_id, &cwd);
+        let opts = AgyInvokeOptions {
+            conversation_id: &conversation_id,
+            cwd: &cwd,
+            ..Default::default()
+        };
+        let mut cmd = build_agy_command(&agy_exe, &prompt, opts);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -315,21 +390,30 @@ fn collect_child_output(mut child: Child, timeout: std::time::Duration) -> Resul
     Ok((out_conv_id, reply, truncated))
 }
 
-/// Runs `agy.exe` synchronously with a bounded timeout and UTF-8 output cap.
-pub fn run_agy_prompt_blocking(
+/// Runs `agy.exe` synchronously with validated options, a bounded timeout, and UTF-8 output cap.
+pub fn run_agy_prompt_blocking_with_opts(
     prompt: &str,
-    conversation_id: &str,
-    cwd: &str,
+    opts: AgyInvokeOptions<'_>,
     timeout_secs: u64,
 ) -> Result<AgyBlockingResult, String> {
+    let model = validate_agy_model(opts.model)?;
+    let effort = validate_agy_effort(opts.effort)?;
+    let mode = validate_agy_mode(opts.mode)?;
+    let clean_opts = AgyInvokeOptions {
+        conversation_id: opts.conversation_id.trim(),
+        cwd: opts.cwd.trim(),
+        model,
+        effort,
+        mode,
+    };
     let agy_exe = find_agy_executable().ok_or_else(|| "agy.exe executable not found".to_string())?;
-    let mut cmd = build_agy_command(&agy_exe, prompt, conversation_id, cwd);
+    let mut cmd = build_agy_command(&agy_exe, prompt, clean_opts);
     let child = cmd.spawn().map_err(|e| format!("Failed to spawn agy: {e}"))?;
     let _job = crate::platform::sys::attach_child_kill_on_close(&child);
     let timeout = std::time::Duration::from_secs(timeout_secs.clamp(10, 90));
     let (out_conv_id, reply, truncated) = collect_child_output(child, timeout)?;
     let final_conv = if out_conv_id.is_empty() {
-        conversation_id.trim().to_string()
+        clean_opts.conversation_id.to_string()
     } else {
         out_conv_id
     };
@@ -377,5 +461,72 @@ mod tests {
         let child = cmd.spawn().expect("spawn ping");
         let err = collect_child_output(child, std::time::Duration::from_millis(120)).unwrap_err();
         assert!(err.contains("timed out"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn test_validate_agy_model() {
+        assert_eq!(validate_agy_model("").unwrap(), "");
+        assert_eq!(validate_agy_model("   ").unwrap(), "");
+        assert_eq!(validate_agy_model(" gemini-2.5_pro.1 ").unwrap(), "gemini-2.5_pro.1");
+        assert!(validate_agy_model("-bad").is_err());
+        assert!(validate_agy_model("bad model").is_err());
+        assert!(validate_agy_model("bad;rm").is_err());
+        let long = "a".repeat(65);
+        assert!(validate_agy_model(&long).is_err());
+    }
+
+    #[test]
+    fn test_validate_agy_effort() {
+        assert_eq!(validate_agy_effort("").unwrap(), "");
+        assert_eq!(validate_agy_effort(" NONE ").unwrap(), "none");
+        assert_eq!(validate_agy_effort("Low").unwrap(), "low");
+        assert_eq!(validate_agy_effort("medium").unwrap(), "medium");
+        assert_eq!(validate_agy_effort("high").unwrap(), "high");
+        assert_eq!(validate_agy_effort("xhigh").unwrap(), "xhigh");
+        assert_eq!(validate_agy_effort("MAX").unwrap(), "max");
+        assert!(validate_agy_effort("ultra").is_err());
+    }
+
+    #[test]
+    fn test_validate_agy_mode() {
+        assert_eq!(validate_agy_mode("").unwrap(), "");
+        assert_eq!(validate_agy_mode(" PLAN ").unwrap(), "plan");
+        assert_eq!(validate_agy_mode("Accept-Edits").unwrap(), "accept-edits");
+        assert_eq!(validate_agy_mode("auto").unwrap(), "auto");
+        assert!(validate_agy_mode("yolo").is_err());
+    }
+
+    #[test]
+    fn test_build_agy_args() {
+        let default_args = build_agy_args("hi", AgyInvokeOptions::default());
+        assert_eq!(default_args, vec!["-p", "hi", "--output-format", "stream-json"]);
+
+        let full_args = build_agy_args(
+            "hi",
+            AgyInvokeOptions {
+                conversation_id: " conv-1 ",
+                cwd: "D:\\DesktopPet",
+                model: " gemini-2.5-pro ",
+                effort: " high ",
+                mode: " plan ",
+            },
+        );
+        assert_eq!(
+            full_args,
+            vec![
+                "--conversation",
+                "conv-1",
+                "--model",
+                "gemini-2.5-pro",
+                "--effort",
+                "high",
+                "--mode",
+                "plan",
+                "-p",
+                "hi",
+                "--output-format",
+                "stream-json",
+            ]
+        );
     }
 }

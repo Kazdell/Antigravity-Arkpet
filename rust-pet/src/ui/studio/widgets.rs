@@ -11,15 +11,15 @@ use crate::engine::catalog::CatalogVariant;
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{
-    blit_rgba_premul_clipped, fill_rr, fill_rr_border, fill_rr_vgrad, stroke_focus_ring,
-    stroke_top_rim, RectI,
+    blit_rgba_premul_clipped, fill_rr, fill_rr_border, stroke_focus_ring, RectI,
 };
 
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    ACCENT_BOT, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN,
-    BG_BTN_HOV, BG_ELEVATED, BG_INSET, BORDER_CONTROL, FOCUS_RING, INK_MUTED, INK_ON_ACCENT,
-    INK_PRIMARY, INK_SECONDARY, OK_FG, OK_SOFT_BG, RAD_CARD, RAD_CTRL, STATUS_DANGER, TOP_RIM_CTA,
+    ACCENT_PRTS, ACCENT_PRTS_HOV, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV,
+    ACCENT_TOP, BG_BTN, BG_BTN_HOV, BG_ELEVATED, BG_INSET, BORDER_CONTROL, BORDER_SUBTLE,
+    DANGER_SOFT_BG, INK_MUTED, INK_ON_ACCENT, INK_PRIMARY, INK_SECONDARY, RAD_CARD, RAD_CTRL,
+    STATUS_DANGER,
 };
 use super::{CatalogArtMode, HitCmd, HitZone, ScrollTarget, ScrollbarHit, StudioWindow, WM_APP_THUMB_READY};
 
@@ -28,7 +28,6 @@ pub(super) enum BtnTone {
     PrimaryCta,
     AccentOutline,
     SoftActive,
-    SoftSuccess,
     StopAction,
     Secondary,
 }
@@ -70,24 +69,25 @@ impl StudioWindow {
         max_scroll: i32,
         view_h: i32,
     ) {
-        if max_scroll <= 0 || area.h < 40 {
+        if max_scroll <= 0 || area.h < self.dpi_scale.dp(40) {
             return;
         }
-        let track = RectI::new(area.x + area.w - 10, area.y + 4, 6, area.h - 8);
+        let sc = self.dpi_scale;
+        let track = RectI::new(area.x + area.w - sc.dp(10), area.y + sc.dp(4), sc.dp(6), area.h - sc.dp(8));
         let total_h = (view_h + max_scroll).max(1) as f32;
-        let thumb_h = ((view_h as f32 / total_h) * track.h as f32).clamp(28.0, track.h as f32);
+        let thumb_h = ((view_h as f32 / total_h) * track.h as f32).clamp(sc.dpf(28.0).min(track.h as f32), track.h as f32);
         let avail = (track.h as f32 - thumb_h).max(1.0);
         let frac = (scroll.clamp(0, max_scroll) as f32) / (max_scroll.max(1) as f32);
         let thumb_y = track.y as f32 + frac * avail;
         let thumb = RectI::new(
-            track.x - 2,
+            track.x - sc.dp(2),
             thumb_y.round() as i32,
-            track.w + 4,
+            track.w + sc.dp(4),
             thumb_h.round() as i32,
         );
         let is_drag = self.scroll_drag.is_some_and(|sd| sd.target == target);
         let hov = thumb.contains(self.hover_pt.0, self.hover_pt.1)
-            || RectI::new(track.x - 4, track.y, track.w + 8, track.h)
+            || RectI::new(track.x - sc.dp(4), track.y, track.w + sc.dp(8), track.h)
                 .contains(self.hover_pt.0, self.hover_pt.1);
         let thumb_col = if is_drag {
             ACCENT_TOP
@@ -96,9 +96,10 @@ impl StudioWindow {
         } else {
             INK_MUTED
         };
+        let srad = sc.dpf(RAD_CTRL);
         self.with_pm(|pm| {
-            fill_rr(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), 3.0, BG_INSET);
-            fill_rr(pm, (track.x as f32, thumb_y, track.w as f32, thumb_h), 3.0, thumb_col);
+            fill_rr(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), srad, BG_INSET);
+            fill_rr(pm, (track.x as f32, thumb_y, track.w as f32, thumb_h), srad, thumb_col);
         });
         self.scrollbar_tracks.push(ScrollbarHit {
             target,
@@ -264,16 +265,17 @@ impl StudioWindow {
 
     pub(super) fn draw_icon_btn(&mut self, r: &RectI, ico: IconKind, col: [u8; 4]) {
         let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
+        let sc = self.dpi_scale;
         self.with_pm(|pm| {
             if hov {
-                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), 5.0, BG_BTN_HOV);
+                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), sc.dpf(RAD_CTRL), BG_BTN_HOV);
             }
             draw_icon(
                 pm,
                 ico,
                 r.x as f32 + r.w as f32 * 0.5,
                 r.y as f32 + r.h as f32 * 0.5,
-                12.5,
+                sc.dpf(12.5),
                 col,
             );
         });
@@ -281,45 +283,38 @@ impl StudioWindow {
 
     fn draw_pill_btn_bg(&mut self, r: &RectI, tone: BtnTone, hov: bool) -> [u8; 4] {
         let rect_f = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
-        let rad_card = RAD_CARD.min(RAD_CTRL + 1.0);
+        let rad_card = self.dpi_scale.dpf(RAD_CARD);
+        let rad_ctrl = self.dpi_scale.dpf(RAD_CTRL);
         self.with_pm(|pm| match tone {
             BtnTone::PrimaryCta => {
-                let top = if hov { FOCUS_RING } else { ACCENT_TOP };
-                let bot = if hov { ACCENT_TOP } else { ACCENT_BOT };
-                fill_rr_vgrad(pm, rect_f, rad_card, top, bot);
-                stroke_top_rim(pm, rect_f, rad_card, TOP_RIM_CTA);
+                fill_rr(pm, rect_f, rad_card, if hov { ACCENT_PRTS_HOV } else { ACCENT_PRTS });
             }
             BtnTone::AccentOutline => {
                 let bg = if hov { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG };
-                let brd = if hov { FOCUS_RING } else { ACCENT_RING };
+                let brd = if hov { ACCENT_PRTS_HOV } else { ACCENT_RING };
                 fill_rr_border(pm, rect_f, rad_card, bg, brd);
-                stroke_top_rim(pm, rect_f, rad_card, TOP_RIM_CTA);
             }
             BtnTone::SoftActive => {
-                fill_rr(pm, rect_f, RAD_CTRL, if hov { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG });
-            }
-            BtnTone::SoftSuccess => {
-                fill_rr(pm, rect_f, rad_card, OK_SOFT_BG);
+                fill_rr_border(pm, rect_f, rad_ctrl, if hov { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG }, ACCENT_RING);
             }
             BtnTone::StopAction => {
                 let brd = if hov { STATUS_DANGER } else { BORDER_CONTROL };
-                fill_rr_border(pm, rect_f, RAD_CTRL, BG_ELEVATED, brd);
+                fill_rr_border(pm, rect_f, rad_ctrl, if hov { DANGER_SOFT_BG } else { BG_ELEVATED }, brd);
             }
             BtnTone::Secondary => {
                 fill_rr_border(
                     pm,
                     rect_f,
-                    RAD_CTRL,
+                    rad_ctrl,
                     if hov { BG_BTN_HOV } else { BG_BTN },
-                    if hov { BORDER_CONTROL } else { [35, 45, 63, 255] },
+                    if hov { BORDER_CONTROL } else { BORDER_SUBTLE },
                 );
             }
         });
         match tone {
             BtnTone::PrimaryCta => INK_ON_ACCENT,
-            BtnTone::AccentOutline => INK_PRIMARY,
+            BtnTone::AccentOutline => ACCENT_SOFT_FG,
             BtnTone::SoftActive => ACCENT_SOFT_FG,
-            BtnTone::SoftSuccess => OK_FG,
             BtnTone::StopAction => if hov { STATUS_DANGER } else { INK_SECONDARY },
             BtnTone::Secondary => if hov { INK_PRIMARY } else { INK_SECONDARY },
         }
@@ -333,20 +328,21 @@ impl StudioWindow {
         ico: Option<IconKind>,
     ) {
         let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
+        let sc = self.dpi_scale;
         let fg = self.draw_pill_btn_bg(r, tone, hov);
-        let ico_gap = if ico.is_some() { 18 } else { 0 };
-        let trunc = self.truncate(self.font_small, label, (r.w - ico_gap - 12).max(16));
+        let ico_gap = if ico.is_some() { sc.dp(18) } else { 0 };
+        let trunc = self.truncate(self.font_small, label, (r.w - ico_gap - sc.dp(12)).max(sc.dp(16)));
         let (tw, th) = self.measure(self.font_small, &trunc);
         let total_w = tw + ico_gap;
-        let start_x = r.x + ((r.w - total_w) / 2).max(6);
+        let start_x = r.x + ((r.w - total_w) / 2).max(sc.dp(6));
         if let Some(ic) = ico {
             self.with_pm(|pm| {
                 draw_icon(
                     pm,
                     ic,
-                    start_x as f32 + 7.0,
+                    start_x as f32 + sc.dpf(7.0),
                     r.y as f32 + r.h as f32 * 0.5,
-                    13.0,
+                    sc.dpf(13.0),
                     fg,
                 )
             });

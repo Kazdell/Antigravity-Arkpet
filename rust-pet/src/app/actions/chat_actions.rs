@@ -248,6 +248,7 @@ impl AppState {
                 let _ = wake_or_focus_antigravity();
             }
             QuickChatAction::LocalCommand { raw } => self.handle_local_chat_command(&raw),
+            QuickChatAction::SelectConversation(id) => self.set_pinned_conversation(id),
             QuickChatAction::SaveLastNote(text) => {
                 let clean = text.trim();
                 if clean.is_empty() {

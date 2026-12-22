@@ -53,6 +53,8 @@ pub struct SnapshotMetrics {
     pub usage_today: UsageWindowStats,
     pub usage_week: UsageWindowStats,
     pub active_conv_title: String,
+    pub active_conv_id: String,
+    pub is_conv_pinned: bool,
     pub active_swarms: Vec<(String, String, String)>, // (id, label, status)
     pub active_agents: Vec<ActiveAgentInfo>,
     pub recent_conversations: Vec<ConversationItem>,
@@ -302,6 +304,12 @@ fn parse_snapshot_analytics_speed_usage(v: &Value, m: &mut SnapshotMetrics) {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
+    m.active_conv_id = v
+        .get("activeConversationId")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    m.is_conv_pinned = v.get("isConversationPinned").and_then(|x| x.as_bool()).unwrap_or(false);
 }
 
 fn parse_snapshot_swarms(v: &Value, m: &mut SnapshotMetrics) {

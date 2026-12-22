@@ -1,5 +1,4 @@
 mod snapshot;
-mod startup;
 mod storage;
 
 #[allow(unused_imports)]
@@ -7,7 +6,6 @@ pub use snapshot::{
     merge_settings_from_snapshot, parse_snapshot_value, parse_snapshot_value_merged,
     SnapshotMetrics,
 };
-pub use startup::file_mtime;
 pub use storage::{load_settings, patch_settings_atomic, runtime_dir};
 
 use serde::{Deserialize, Serialize};

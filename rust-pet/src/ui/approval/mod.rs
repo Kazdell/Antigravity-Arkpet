@@ -208,9 +208,8 @@ impl ApprovalCardWindow {
     fn active_is_mcp_readonly(&self) -> bool {
         self.active_req.as_ref().is_some_and(|req| {
             Self::is_mcp_source(req)
-                && matches!(
+                && crate::core::assistant::tool_supports_folder_rule(
                     req.get("tool").and_then(|x| x.as_str()).unwrap_or(""),
-                    "ws_list_dir" | "ws_read_file" | "ws_search_text"
                 )
         })
     }

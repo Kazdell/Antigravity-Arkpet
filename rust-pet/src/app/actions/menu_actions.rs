@@ -169,10 +169,12 @@ impl AppState {
                     self.apply_hot_settings();
                 }
                 StudioAction::StopDesktopControl => self.stop_desktop_control(),
+                StudioAction::SetPinnedConversation(id) => self.set_pinned_conversation(id),
                 StudioAction::SetSize(sz) => self.apply_size(sz, true),
                 StudioAction::SetLanguage(lc) => {
                     self.settings.language = lc.clone();
                     self.patch_setting("language", Value::from(lc.clone()));
+                    self.sync_telemetry_prefs();
                     let cat = std::sync::Arc::new(load_catalog(&self.rig_data, &self.app_root, &lc));
                     self.catalog = cat;
                     self.companions.sync_desired(

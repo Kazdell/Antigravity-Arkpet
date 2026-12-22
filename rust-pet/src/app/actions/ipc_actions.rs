@@ -85,6 +85,22 @@ impl AppState {
                     Err(e) => json!({ "ok": false, "error": e }),
                 }
             }
+            "mcp_status" => {
+                let cfg = self.assistant.get_mcp_config();
+                let running = self.mcp.is_running();
+                let bound = self.mcp.bound_port();
+                let pref_port = cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(37918) as u16;
+                let port = if running && bound > 0 { bound } else { pref_port };
+                let remote = self.desktop_ctl.status().remote_enabled;
+                json!({
+                    "ok": true,
+                    "running": running,
+                    "enabled": cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "port": port,
+                    "compactTools": cfg.get("mcpCompactTools").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "remoteEnabled": remote,
+                })
+            }
             _ => json!({ "ok": false, "error": format!("Unknown bridge command: {cmd}") }),
         };
         let _ = reply_tx.send(resp);

@@ -18,7 +18,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL,
     ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -54,6 +55,7 @@ pub enum QuickChatAction {
     SendToAgy { prompt: String, conversation_id: String },
     LocalCommand { raw: String },
     SaveLastNote(String),
+    SelectConversation(String),
     PickAttachment,
     Moved { x: i32, y: i32 },
     ResetPosition,
@@ -120,6 +122,7 @@ pub struct QuickChatWindow {
     pub(super) cwd: String,
     pub(super) active_conv_id: String,
     pub(super) selected_conv_id: String,
+    pub(super) conv_open: bool,
     pub(super) recent_conversations: Vec<ConversationItem>,
     pub(super) pet_messages: Vec<ChatFeedMsg>,
     pub(super) agy_messages: Vec<ChatFeedMsg>,
@@ -168,6 +171,7 @@ impl QuickChatWindow {
             cwd: String::new(),
             active_conv_id: String::new(),
             selected_conv_id: "__auto__".to_string(),
+            conv_open: false,
             recent_conversations: Vec::new(),
             pet_messages: Vec::new(),
             agy_messages: Vec::new(),
@@ -306,7 +310,7 @@ impl QuickChatWindow {
             );
             self.hwnd = hwnd;
             self.dpi_scale = window_dpi_scale(hwnd);
-            let pref: u32 = 2;
+            let pref: u32 = 3;
             let _ = DwmSetWindowAttribute(hwnd, 33, &pref as *const u32 as *const std::ffi::c_void, 4);
 
             let empty = wide_null("");
@@ -384,6 +388,8 @@ impl QuickChatWindow {
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         }
         self.visible = false;
+        self.conv_open = false;
+        self.slash_open = false;
         self.actions.push_back(QuickChatAction::Closed);
     }
 
@@ -526,6 +532,7 @@ impl QuickChatWindow {
             }
             WM_APP_EDIT_SUBMIT => { this.submit_prompt(); 0 }
             WM_APP_EDIT_ESC => { this.handle_edit_esc(wparam); 0 }
+            WM_KEYDOWN if wparam == 0x1B => { this.handle_edit_esc(0); 0 }
             WM_APP_EDIT_TAB => { this.accept_selected_skill(); 0 }
             WM_APP_EDIT_NAV => { this.handle_edit_nav(wparam); 0 }
             WM_APP_EDIT_CHANGED => {

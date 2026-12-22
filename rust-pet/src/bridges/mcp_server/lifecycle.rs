@@ -395,6 +395,10 @@ impl McpServerHandle {
 
     pub fn is_running(&self) -> bool { self.state.running.load(Ordering::SeqCst) }
 
+    pub fn bound_port(&self) -> u16 {
+        self.state.bound_port.load(Ordering::Relaxed)
+    }
+
     pub fn status_json(&self) -> Value {
         let cfg = self.state.store.get_mcp_config();
         let running = self.is_running();

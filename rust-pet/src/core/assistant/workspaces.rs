@@ -46,6 +46,47 @@ fn normalize_win_str(p: &Path) -> String {
     s
 }
 
+/// `AppData\Local` holds browser profiles (Cookies/Login Data SQLite), `Packages` and local CLI tokens.
+/// Only the user temp dir (`AppData\Local\Temp`) stays reachable.
+fn is_appdata_local_denied(norm: &str) -> bool {
+    const NEEDLE: &str = r"\appdata\local";
+    let Some(pos) = norm.find(NEEDLE) else {
+        return false;
+    };
+    let rest = &norm[pos + NEEDLE.len()..];
+    if !(rest.is_empty() || rest.starts_with('\\')) {
+        return false;
+    }
+    let after = rest.trim_start_matches('\\');
+    !(after == "temp" || after.starts_with(r"temp\"))
+}
+
+/// Classifies writes to git metadata that can execute code or redirect remotes.
+pub fn path_git_write_guard(p: &Path) -> Option<&'static str> {
+    let s = normalize_win_str(p);
+    if s.contains(r"\.git\hooks\") || s.ends_with(r"\.git\hooks") {
+        return Some("git_hooks");
+    }
+    if s.ends_with(r"\.git\config") || s.contains(r"\.git\config\") {
+        return Some("git_config");
+    }
+    None
+}
+
+/// Tools whose saved allow rules may use a `folder\*` prefix (never shell commands).
+pub fn tool_supports_folder_rule(tool: &str) -> bool {
+    matches!(
+        tool.trim().to_ascii_lowercase().as_str(),
+        "ws_list_dir"
+            | "ws_read_file"
+            | "ws_search_text"
+            | "ws_read_batch"
+            | "ws_write_file"
+            | "ws_edit_file"
+            | "ws_write_batch"
+    )
+}
+
 /// Hard-deny sensitive system/credential paths regardless of workspace roots.
 pub fn path_is_hard_denied(p: &Path) -> bool {
     let raw_norm = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
@@ -68,6 +109,7 @@ pub fn path_is_hard_denied(p: &Path) -> bool {
 
     if stripped.contains(r"\.git\credentials")
         || stripped.contains(r"\appdata\roaming")
+        || is_appdata_local_denied(stripped)
         || stripped.contains(r"\windows\")
         || stripped.ends_with(r"\windows")
         || stripped.contains(r"\program files")
@@ -480,10 +522,7 @@ impl AssistantStore {
         ws.saved_allow_rules.iter().any(|r| {
             let tool_ok = r.tool.eq_ignore_ascii_case(tool_t);
             let rt = r.target.trim();
-            let prefix_allowed = matches!(
-                tool_t.to_ascii_lowercase().as_str(),
-                "ws_list_dir" | "ws_read_file" | "ws_search_text"
-            );
+            let prefix_allowed = tool_supports_folder_rule(tool_t);
             let folder_match = if prefix_allowed {
                 rt.strip_suffix("\\*")
                     .or_else(|| rt.strip_suffix("/*"))
@@ -643,6 +682,26 @@ mod tests {
     }
 
     #[test]
+    fn test_appdata_local_git_guard_and_folder_rule_tools() {
+        assert!(path_is_hard_denied(Path::new(r"C:\Users\me\AppData\Local\Google\Chrome\User Data\Default\Cookies")));
+        assert!(path_is_hard_denied(Path::new(r"C:\Users\me\AppData\Local")));
+        assert!(path_is_hard_denied(Path::new(r"C:\Users\me\AppData\Local\Packages\x")));
+        assert!(!path_is_hard_denied(Path::new(r"C:\Users\me\AppData\Local\Temp\proj\a.txt")));
+        assert!(!path_is_hard_denied(Path::new(r"C:\Users\me\AppData\Local\Temp")));
+        assert!(!path_is_hard_denied(Path::new(r"C:\Users\me\AppData\LocalLow\x")));
+
+        assert_eq!(path_git_write_guard(Path::new(r"D:\p\.git\hooks\pre-commit")), Some("git_hooks"));
+        assert_eq!(path_git_write_guard(Path::new(r"D:\p\.GIT\hooks")), Some("git_hooks"));
+        assert_eq!(path_git_write_guard(Path::new(r"D:\p\.git\config")), Some("git_config"));
+        assert_eq!(path_git_write_guard(Path::new(r"D:\p\src\main.rs")), None);
+
+        for t in ["ws_read_batch", "ws_write_file", "ws_edit_file", "ws_write_batch", "ws_list_dir"] {
+            assert!(tool_supports_folder_rule(t), "{t}");
+        }
+        assert!(!tool_supports_folder_rule("ws_run_command"));
+    }
+
+    #[test]
     fn test_saved_allow_folder_prefix_boundary() {
         let rt = temp_dir("prefix_boundary");
         let store = AssistantStore::load(&rt);
@@ -658,7 +717,13 @@ mod tests {
         assert!(store.matches_saved_allow(&ws.id, "ws_read_file", r"D:\Temp\a.txt", ""));
         assert!(store.matches_saved_allow(&ws.id, "ws_read_file", r"D:\Temp\sub\b.txt", ""));
         assert!(!store.matches_saved_allow(&ws.id, "ws_read_file", r"D:\Temp2\a.txt", ""));
-        assert!(!store.matches_saved_allow(&ws.id, "ws_write_file", r"D:\Temp\a.txt", ""));
+        store
+            .add_saved_allow_rule(&ws.id, "ws_edit_file", r"D:\Temp\*", "")
+            .unwrap();
+        assert!(store.matches_saved_allow(&ws.id, "ws_write_file", r"D:\Temp\a.txt", ""));
+        assert!(store.matches_saved_allow(&ws.id, "ws_edit_file", r"D:\Temp\sub\b.txt", ""));
+        assert!(!store.matches_saved_allow(&ws.id, "ws_write_file", r"D:\Temp2\a.txt", ""));
+        assert!(!store.matches_saved_allow(&ws.id, "ws_run_command", r"D:\Temp\a.txt", r"D:\Temp"));
 
         assert!(store.disable_active_workspace());
         assert_eq!(store.active_workspace_id(), "");

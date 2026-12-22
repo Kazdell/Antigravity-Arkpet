@@ -10,12 +10,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::engine::physics::ScreenMetrics;
 use crate::platform::gfx::{
-    fill_circle, fill_rr, fill_rr_shadow, present_layered_surface, stroke_top_rim, wide_null,
-    window_dpi_scale, DibSurface,
+    draw_prts_panel, fill_rr, fill_rr_border, present_layered_surface, wide_null, window_dpi_scale,
+    DibSurface,
 };
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    DpiScale, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN_HOV, BG_CARD, INK_SECONDARY, RAD_PILL, TOP_RIM,
+    DpiScale, ACCENT_PRTS, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN_HOV, BG_SURFACE,
+    BORDER_CONTROL, INK_SECONDARY, RAD_CARD, RAD_CTRL,
 };
 
 const DOCK_PILL_W_DP: i32 = 136;
@@ -23,7 +24,7 @@ const DOCK_PILL_H_DP: i32 = 36;
 const DOCK_BTN_DP: i32 = 28;
 const DOCK_GAP_DP: i32 = 4;
 const DOCK_PAD_X_DP: i32 = 6;
-const SHADOW_PAD_DP: i32 = 6;
+const SHADOW_PAD_DP: i32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoverDockCmd {
@@ -59,12 +60,7 @@ impl HoverDockInner {
         let fy = ly as f32;
         for i in 0..4 {
             let (bx, by, bw, bh) = self.btn_rect(i);
-            let cx = bx + bw * 0.5;
-            let cy = by + bh * 0.5;
-            let r = bw * 0.5;
-            let dx = fx - cx;
-            let dy = fy - cy;
-            if dx * dx + dy * dy <= r * r {
+            if fx >= bx && fx <= bx + bw && fy >= by && fy <= by + bh {
                 return Some(i);
             }
         }
@@ -78,6 +74,7 @@ pub struct HoverDockOverlay {
     surface: DibSurface,
     rgba: Vec<u8>,
     visible: bool,
+    capture_excluded: bool,
     last_pos: (i32, i32),
     inner: Box<HoverDockInner>,
 }
@@ -95,7 +92,7 @@ impl Drop for HoverDockOverlay {
 }
 
 impl HoverDockOverlay {
-    pub fn new(hinstance: HINSTANCE) -> Self {
+    pub fn new(hinstance: HINSTANCE, capture_excluded: bool) -> Self {
         let scale = DpiScale::DEFAULT;
         let w = scale.dp(DOCK_PILL_W_DP + SHADOW_PAD_DP * 2);
         let h = scale.dp(DOCK_PILL_H_DP + SHADOW_PAD_DP * 2);
@@ -105,6 +102,7 @@ impl HoverDockOverlay {
             surface: DibSurface::new(w, h),
             rgba: vec![0u8; (w as usize) * (h as usize) * 4],
             visible: false,
+            capture_excluded,
             last_pos: (i32::MIN, i32::MIN),
             inner: Box::new(HoverDockInner {
                 scale,
@@ -278,15 +276,17 @@ impl HoverDockOverlay {
                     &mut *self.inner as *mut HoverDockInner as isize,
                 );
                 self.hwnd = hwnd;
-                crate::platform::desktop_ctl::capture::set_exclude_from_capture(hwnd, true);
+                crate::platform::desktop_ctl::capture::set_exclude_from_capture(hwnd, self.capture_excluded);
             }
         }
     }
 
-    /// Toggles WDA_EXCLUDEFROMCAPTURE (default: excluded at creation).
-    #[allow(dead_code)]
-    pub fn set_capture_excluded(&self, exclude: bool) {
-        crate::platform::desktop_ctl::capture::set_exclude_from_capture(self.hwnd, exclude);
+    /// Toggles WDA_EXCLUDEFROMCAPTURE following the `captureExcludePet` setting.
+    pub fn set_capture_excluded(&mut self, exclude: bool) {
+        self.capture_excluded = exclude;
+        if !self.hwnd.is_null() {
+            crate::platform::desktop_ctl::capture::set_exclude_from_capture(self.hwnd, exclude);
+        }
     }
 
     fn render_dock(&mut self) {
@@ -298,12 +298,9 @@ impl HoverDockOverlay {
             let pad = scale.dpf(SHADOW_PAD_DP as f32);
             let pill_w = scale.dpf(DOCK_PILL_W_DP as f32);
             let pill_h = scale.dpf(DOCK_PILL_H_DP as f32);
-            let pill_r = RAD_PILL.min(pill_h * 0.5);
             let pill_rect = (pad, pad, pill_w, pill_h);
 
-            fill_rr_shadow(&mut pm, pill_rect, pill_r, 110);
-            fill_rr(&mut pm, pill_rect, pill_r, [BG_CARD[0], BG_CARD[1], BG_CARD[2], 242]);
-            stroke_top_rim(&mut pm, pill_rect, pill_r, TOP_RIM);
+            draw_prts_panel(&mut pm, pill_rect, scale.dpf(RAD_CARD), scale, BG_SURFACE, BORDER_CONTROL, ACCENT_PRTS);
 
             let icons = [
                 IconKind::Chat,
@@ -318,11 +315,13 @@ impl HoverDockOverlay {
                 let cy = by + bh * 0.5;
                 let hovered = self.inner.hover_idx == Some(i);
                 let active_ghost = i == 2 && self.inner.ghost_mode;
+                let brect = (bx, by, bw, bh);
+                let brad = scale.dpf(RAD_CTRL);
 
                 if hovered {
-                    fill_circle(&mut pm, cx, cy, bw * 0.5, BG_BTN_HOV);
+                    fill_rr(&mut pm, brect, brad, BG_BTN_HOV);
                 } else if active_ghost {
-                    fill_circle(&mut pm, cx, cy, bw * 0.5, ACCENT_SOFT_BG);
+                    fill_rr_border(&mut pm, brect, brad, ACCENT_SOFT_BG, ACCENT_RING);
                 }
 
                 let fg = if hovered || active_ghost {

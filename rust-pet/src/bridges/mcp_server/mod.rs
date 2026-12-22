@@ -208,6 +208,23 @@ mod tests {
     }
 
     #[test]
+    fn test_authenticated_mcp_body_limit_is_2mb() {
+        use super::http_router::{read_bounded_body_with_limit, MAX_MCP_AUTH_BODY_BYTES};
+        let mid = vec![b'a'; 512 * 1024];
+        assert_eq!(read_bounded_body_from_reader(&mid[..], "").unwrap_err().0, 413);
+        assert_eq!(read_bounded_body_with_limit(&mid[..], "", MAX_MCP_AUTH_BODY_BYTES).unwrap().len(), mid.len());
+
+        let over = vec![b'a'; MAX_MCP_AUTH_BODY_BYTES + 1];
+        assert_eq!(read_bounded_body_with_limit(&over[..], "", MAX_MCP_AUTH_BODY_BYTES).unwrap_err().0, 413);
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&vec![b'x'; MAX_MCP_AUTH_BODY_BYTES + 1024]).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert!(compressed.len() < MAX_MCP_AUTH_BODY_BYTES);
+        assert_eq!(read_bounded_body_with_limit(&compressed[..], "gzip", MAX_MCP_AUTH_BODY_BYTES).unwrap_err().0, 413);
+    }
+
+    #[test]
     fn test_jsonrpc_tools_list_has_9_tools() {
         let dir = std::env::temp_dir().join(format!("rust_pet_mcp_test_{}", crate::core::assistant::new_id("m")));
         let _ = std::fs::create_dir_all(&dir);

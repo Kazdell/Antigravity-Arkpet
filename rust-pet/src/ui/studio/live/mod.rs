@@ -102,7 +102,7 @@ impl StudioWindow {
         let sc = self.dpi_scale;
         let content = self.layouts().shell.content;
         let clip = RectI::new(content.x + sc.dp(18), content.y + sc.dp(10), content.w - sc.dp(36), content.h - sc.dp(20));
-        let inner_w = clip.w - sc.dp(14);
+        let inner_w = clip.w - sc.dp(18);
         let left_w = (inner_w - sc.dp(12)) / 2;
         let row_h = sc.dp(28).max(28);
         let cy = clip.y - self.set_scroll + sc.dp(42);
@@ -220,6 +220,13 @@ impl StudioWindow {
         }
         metrics.recent_conversations.len().hash(&mut h);
         metrics.active_conv_title.hash(&mut h);
+        metrics.active_conv_id.hash(&mut h);
+        metrics.is_conv_pinned.hash(&mut h);
+        settings.pinned_conversation_id.hash(&mut h);
+        for c in metrics.recent_conversations.iter().take(8) {
+            c.id.hash(&mut h);
+            c.title.hash(&mut h);
+        }
         h.finish()
     }
 
@@ -446,6 +453,26 @@ impl StudioWindow {
                 self.invalidate();
                 true
             }
+            HitCmd::ToggleConvPopover => {
+                self.conv_popover_open = !self.conv_popover_open;
+                self.invalidate();
+                true
+            }
+            HitCmd::SelectPinnedConv(id) => {
+                self.conv_popover_open = false;
+                self.settings.pinned_conversation_id = id.clone();
+                let pinned = !id.is_empty();
+                let _ = self.action_tx.send(StudioAction::SetPinnedConversation(id));
+                self.set_banner(
+                    if pinned {
+                        self.tr("Đã ghim phiên theo dõi.", "Session pinned.", "已固定会话。")
+                    } else {
+                        self.tr("Đã chuyển về Tự động theo dõi phiên active.", "Auto-following the active session.", "已切换为自动跟随活动会话。")
+                    },
+                    true,
+                );
+                true
+            }
             HitCmd::SelectPetChatModel(model) => {
                 let rt_dir = self.assistant.rt_dir();
                 let mut cfg = load_pet_chat_config(&rt_dir);
@@ -476,6 +503,21 @@ impl StudioWindow {
             HitCmd::StartHotkeyCapture => {
                 self.hotkey_capture_active = true;
                 self.model_popover_open = false;
+                self.invalidate();
+                true
+            }
+            HitCmd::SetGlobalHotkey(combo) => {
+                self.hotkey_capture_active = false;
+                self.settings.global_hotkey = combo.to_string();
+                let mut m = Map::new();
+                m.insert("globalHotkey".to_string(), Value::from(combo));
+                let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(m));
+                let msg = match self.lang_code() {
+                    "en" => format!("Quick Chat Hotkey updated: {combo}"),
+                    "zh" => format!("Quick Chat 快捷键已更新：{combo}"),
+                    _ => format!("Đã đặt phím tắt Quick Chat: {combo}"),
+                };
+                self.set_banner(msg, true);
                 self.invalidate();
                 true
             }

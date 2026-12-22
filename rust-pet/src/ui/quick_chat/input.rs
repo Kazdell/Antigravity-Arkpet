@@ -313,12 +313,24 @@ impl QuickChatWindow {
             self.slash_open = false;
             self.sync_edit_slash_flag();
             self.layout_and_repaint();
+        } else if self.conv_open {
+            self.conv_open = false;
+            self.layout_and_repaint();
         } else {
             self.close();
         }
     }
 
     fn handle_header_click(&mut self, x: i32, y: i32) -> bool {
+        if self.rects.conv.contains(x, y) {
+            self.conv_open = !self.conv_open;
+            if self.conv_open {
+                self.slash_open = false;
+                self.sync_edit_slash_flag();
+            }
+            self.layout_and_repaint();
+            return true;
+        }
         if self.rects.close.contains(x, y) {
             self.close();
             return true;
@@ -388,7 +400,35 @@ impl QuickChatWindow {
         false
     }
 
+    fn select_conversation(&mut self, id: String) {
+        self.conv_open = false;
+        self.selected_conv_id = id.clone();
+        match id.as_str() {
+            "__new__" => {
+                self.agy_messages.clear();
+                self.has_local_feed = true;
+            }
+            other => {
+                self.has_local_feed = false;
+                let pin = if other == "__auto__" { String::new() } else { other.to_string() };
+                self.actions.push_back(QuickChatAction::SelectConversation(pin));
+            }
+        }
+        self.layout_and_repaint();
+    }
+
     pub(super) fn handle_click(&mut self, x: i32, y: i32) {
+        if self.conv_open {
+            if let Some((_, id)) = self.rects.conv_rows.iter().find(|(r, _)| r.contains(x, y)).cloned() {
+                self.select_conversation(id);
+                return;
+            }
+            if !self.rects.conv.contains(x, y) {
+                self.conv_open = false;
+                self.layout_and_repaint();
+                return;
+            }
+        }
         if self.handle_header_click(x, y)
             || self.handle_chip_click(x, y)
             || self.handle_list_click(x, y)
@@ -407,19 +447,7 @@ impl QuickChatWindow {
     }
 
     fn hover_sig(&self, x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
-        let fixed = [
-            self.rects.copy, self.rects.open_ide, self.rects.close,
-            self.rects.mode_pet, self.rects.mode_code,
-            self.rects.chip_attach, self.rects.chip_clip, self.rects.chip_clear,
-            self.rects.chip_save_note, self.rects.chip_extra1, self.rects.chip_extra2,
-            self.rects.send,
-        ];
-        fixed
-            .into_iter()
-            .chain(self.rects.attach_pills.iter().copied())
-            .chain(self.rects.skill_rows.iter().copied())
-            .find(|r| r.contains(x, y))
-            .map(|r| (r.x, r.y, r.w, r.h))
+        resolve_hover_rect(self.conv_open, self.slash_open, &self.rects, x, y)
     }
 
     pub(super) fn handle_mouse_move(&mut self, hwnd: HWND, lparam: LPARAM) {
@@ -448,9 +476,69 @@ impl QuickChatWindow {
     }
 }
 
+fn resolve_hover_rect(
+    conv_open: bool,
+    slash_open: bool,
+    rects: &super::render::HitRects,
+    x: i32,
+    y: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if conv_open {
+        if let Some(r) = rects
+            .conv_rows
+            .iter()
+            .map(|(r, _)| *r)
+            .chain(std::iter::once(rects.conv))
+            .find(|r| r.contains(x, y))
+        {
+            return Some((r.x, r.y, r.w, r.h));
+        }
+    }
+    if slash_open {
+        if let Some(r) = rects.skill_rows.iter().copied().find(|r| r.contains(x, y)) {
+            return Some((r.x, r.y, r.w, r.h));
+        }
+    }
+    let fixed = [
+        rects.conv,
+        rects.copy,
+        rects.open_ide,
+        rects.close,
+        rects.mode_pet,
+        rects.mode_code,
+        rects.chip_attach,
+        rects.chip_clip,
+        rects.chip_clear,
+        rects.chip_save_note,
+        rects.chip_extra1,
+        rects.chip_extra2,
+        rects.send,
+    ];
+    fixed
+        .into_iter()
+        .chain(rects.attach_pills.iter().copied())
+        .find(|r| r.contains(x, y))
+        .map(|r| (r.x, r.y, r.w, r.h))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_local_command;
+    use super::{is_local_command, resolve_hover_rect};
+    use crate::platform::gfx::RectI;
+    use crate::ui::quick_chat::render::HitRects;
+
+    #[test]
+    fn test_resolve_hover_rect_popover_precedence() {
+        let rects = HitRects {
+            mode_pet: RectI::new(14, 44, 100, 28),
+            conv_rows: vec![(RectI::new(30, 42, 200, 26), "__auto__".to_string())],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hover_rect(true, false, &rects, 40, 52),
+            Some((30, 42, 200, 26))
+        );
+    }
 
     #[test]
     fn test_is_local_command() {

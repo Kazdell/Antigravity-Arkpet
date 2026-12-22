@@ -1,10 +1,33 @@
 use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Map, Value};
 
 use super::super::McpState;
 use super::safety::{authorize_path_tool, ensure_path_and_parent_safe};
 use super::{auth_err_verdict, MAX_READ_FILE_BYTES};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Writes `bytes` to a sibling temp file then renames it over `path`, so an interrupted write never truncates the target.
+pub(super) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".arkpet_tmp_{}_{}", std::process::id(), seq));
+    let result = (|| {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
 
 pub(super) fn tool_ws_write_file(state: &McpState, args: &Map<String, Value>) -> (Value, String, &'static str) {
     let raw_path = args.get("path").and_then(|v| v.as_str());
@@ -34,7 +57,7 @@ pub(super) fn tool_ws_write_file(state: &McpState, args: &Map<String, Value>) ->
     if let Err(e) = ensure_path_and_parent_safe(&path) {
         return (json!({ "ok": false, "error": e }), path_str, "denied");
     }
-    match fs::write(&path, content.as_bytes()) {
+    match atomic_write_bytes(&path, content.as_bytes()) {
         Ok(()) => (
             json!({ "ok": true, "path": path_str, "bytesWritten": content.len() }),
             path.to_string_lossy().to_string(),
@@ -148,7 +171,7 @@ pub(super) fn tool_ws_edit_file(state: &McpState, args: &Map<String, Value>) -> 
     if let Err(e) = ensure_path_and_parent_safe(&path) {
         return (json!({ "ok": false, "error": e }), path_str, "denied");
     }
-    match fs::write(&path, updated.as_bytes()) {
+    match atomic_write_bytes(&path, updated.as_bytes()) {
         Ok(()) => (
             json!({
                 "ok": true,
@@ -230,4 +253,34 @@ pub(super) fn tool_ws_write_batch(state: &McpState, args: &Map<String, Value>) -
         target_label,
         final_verdict,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_atomic_write_bytes_overwrites_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("note.txt");
+
+        atomic_write_bytes(&target, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        atomic_write_bytes(&target, b"second-longer").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second-longer");
+
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".arkpet_tmp_"))
+            .count();
+        assert_eq!(leftovers, 0);
+
+        // Missing parent dir -> error and still no temp artifact.
+        let bad = dir.join("missing_dir").join("x.txt");
+        assert!(atomic_write_bytes(&bad, b"x").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

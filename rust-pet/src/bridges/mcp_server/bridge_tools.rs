@@ -6,6 +6,10 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+use crate::bridges::agy_stream::{
+    AgyInvokeOptions, run_agy_prompt_blocking_with_opts, validate_agy_effort, validate_agy_mode,
+    validate_agy_model,
+};
 use crate::core::assistant::{new_id, now_epoch_f64, resolve_safe_path, PathAccessVerdict};
 
 use super::{lock_mutex, McpPetCommand, McpState};
@@ -33,13 +37,16 @@ pub(super) fn bridge_tools_schema() -> Value {
         },
         {
             "name": "agy_ask",
-            "description": "Ask Antigravity CLI (`agy.exe`) a prompt synchronously (requires Desktop Pet user approval).",
+            "description": "Ask Antigravity CLI (`agy.exe`) a prompt synchronously with optional model, effort, and mode (requires Desktop Pet user approval).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "description": "Prompt to send to Antigravity." },
                     "conversation_id": { "type": "string", "description": "Optional conversation ID to continue." },
                     "cwd": { "type": "string", "description": "Optional working directory inside active workspace roots." },
+                    "model": { "type": "string", "description": "Optional CLI model ID (e.g. gemini-4-hydrogen-low)." },
+                    "effort": { "type": "string", "enum": ["none", "low", "medium", "high", "xhigh", "max"], "description": "Optional reasoning effort level." },
+                    "mode": { "type": "string", "enum": ["plan", "accept-edits", "auto"], "description": "Optional execution mode for non-interactive CLI subagent runs." },
                     "timeout_secs": { "type": "integer", "description": "Timeout in seconds (clamped 10..=90, default 60)." }
                 },
                 "required": ["prompt"],
@@ -91,19 +98,45 @@ pub(super) fn bridge_tools_schema() -> Value {
     ])
 }
 
+fn format_agy_approval_detail(
+    cwd: &str,
+    model: &str,
+    effort: &str,
+    mode: &str,
+    preview: &str,
+) -> String {
+    let mut tags = Vec::new();
+    if !cwd.is_empty() {
+        tags.push(format!("cwd: {cwd}"));
+    }
+    if !model.is_empty() {
+        tags.push(format!("model: {model}"));
+    }
+    if !effort.is_empty() {
+        tags.push(format!("effort: {effort}"));
+    }
+    if !mode.is_empty() {
+        tags.push(format!("mode: {mode}"));
+    }
+    if tags.is_empty() {
+        preview.to_string()
+    } else {
+        format!("[{}] {preview}", tags.join(", "))
+    }
+}
+
 fn request_agy_approval(
     state: &McpState,
     target: &str,
     cwd: &str,
+    model: &str,
+    effort: &str,
+    mode: &str,
     preview: &str,
 ) -> Result<(), String> {
     let (reply_tx, reply_rx) = std::sync::mpsc::channel::<String>();
     let now = now_epoch_f64();
-    let detail = if cwd.is_empty() {
-        preview.to_string()
-    } else {
-        format!("[cwd: {cwd}] {preview}")
-    };
+    let detail = format_agy_approval_detail(cwd, model, effort, mode, preview);
     let payload = json!({
         "id": new_id("mcp_appr"),
         "tool": "agy_ask",
@@ -167,8 +200,24 @@ fn tool_agy_ask(state: &McpState, args: &Map<String, Value>) -> (Value, String) 
 
     let conv_id = args.get("conversation_id").and_then(|v| v.as_str()).unwrap_or("").trim();
     let raw_cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let raw_model = args.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_effort = args.get("effort").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("");
     let timeout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(60);
     let target_label = if conv_id.is_empty() { "new" } else { conv_id }.to_string();
+
+    let model = match validate_agy_model(raw_model) {
+        Ok(v) => v,
+        Err(err) => return (json!({ "ok": false, "error": err }), target_label),
+    };
+    let effort = match validate_agy_effort(raw_effort) {
+        Ok(v) => v,
+        Err(err) => return (json!({ "ok": false, "error": err }), target_label),
+    };
+    let mode = match validate_agy_mode(raw_mode) {
+        Ok(v) => v,
+        Err(err) => return (json!({ "ok": false, "error": err }), target_label),
+    };
 
     let resolved_cwd = if raw_cwd.is_empty() {
         String::new()
@@ -208,14 +257,21 @@ fn tool_agy_ask(state: &McpState, args: &Map<String, Value>) -> (Value, String) 
     };
 
     let preview: String = prompt.chars().take(80).collect();
-    if let Err(err) = request_agy_approval(state, &target_label, &resolved_cwd, &preview) {
+    if let Err(err) =
+        request_agy_approval(state, &target_label, &resolved_cwd, model, effort, mode, &preview)
+    {
         return (json!({ "ok": false, "error": err }), target_label);
     }
 
-    let res = match crate::bridges::agy_stream::run_agy_prompt_blocking(
+    let res = match run_agy_prompt_blocking_with_opts(
         prompt,
-        conv_id,
-        &resolved_cwd,
+        AgyInvokeOptions {
+            conversation_id: conv_id,
+            cwd: &resolved_cwd,
+            model,
+            effort,
+            mode,
+        },
         timeout,
     ) {
         Ok(r) => json!({
@@ -223,6 +279,9 @@ fn tool_agy_ask(state: &McpState, args: &Map<String, Value>) -> (Value, String) 
             "conversationId": r.conversation_id,
             "reply": r.reply,
             "truncated": r.truncated,
+            "model": model,
+            "effort": effort,
+            "mode": mode,
         }),
         Err(e) => json!({ "ok": false, "error": e }),
     };
@@ -401,5 +460,57 @@ mod tests {
         assert!(res["error"].as_str().unwrap_or("").contains("BUSY"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bridge_tools_schema_exposes_agy_ask_opts() {
+        let schema = bridge_tools_schema();
+        let tools = schema.as_array().expect("schema array");
+        let agy_ask = tools
+            .iter()
+            .find(|t| t["name"] == "agy_ask")
+            .expect("agy_ask tool");
+        let props = &agy_ask["inputSchema"]["properties"];
+        assert!(props.get("model").is_some());
+        assert!(props.get("effort").is_some());
+        assert!(props.get("mode").is_some());
+    }
+
+    #[test]
+    fn test_agy_ask_rejects_invalid_args_before_approval() {
+        let (dir, state) = make_test_state("agy_invalid_args");
+
+        for (key, bad_val) in [("model", "--bad"), ("effort", "ultra"), ("mode", "yolo")] {
+            let mut args = Map::new();
+            args.insert("prompt".into(), json!("hello"));
+            args.insert(key.into(), json!(bad_val));
+            let res = execute_bridge_tool(&state, "agy_ask", &args);
+            assert_eq!(res["ok"], json!(false));
+            assert!(
+                res["error"].as_str().unwrap_or("").contains("INVALID_ARG"),
+                "expected INVALID_ARG for {key}={bad_val}, got {:?}",
+                res
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_agy_approval_detail() {
+        assert_eq!(
+            format_agy_approval_detail(
+                "D:\\DesktopPet",
+                "gemini-4-hydrogen-low",
+                "high",
+                "plan",
+                "check status"
+            ),
+            "[cwd: D:\\DesktopPet, model: gemini-4-hydrogen-low, effort: high, mode: plan] check status"
+        );
+        assert_eq!(
+            format_agy_approval_detail("", "", "", "", "check status"),
+            "check status"
+        );
     }
 }

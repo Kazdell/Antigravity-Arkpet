@@ -6,9 +6,9 @@ use crate::platform::gfx::{
 };
 use crate::platform::sys::is_windows_startup_pointing_here;
 use crate::ui::theme::{
-    ACCENT_PRTS, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN, BG_BTN_HOV, BG_CARD_HOV,
-    BG_INSET, BG_SURFACE, BORDER_CONTROL, BORDER_INSET, BORDER_SUBTLE, HOVER_ROW_BG, INK_MUTED,
-    INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL,
+    ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV, BG_BTN, BG_BTN_HOV,
+    BG_CARD_HOV, BG_INSET, BG_SURFACE, BORDER_CONTROL, BORDER_INSET, BORDER_SUBTLE, HOVER_ROW_BG,
+    INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL,
 };
 
 use super::widgets::BtnTone;
@@ -31,7 +31,7 @@ impl StudioWindow {
                 sc,
                 BG_SURFACE,
                 BORDER_SUBTLE,
-                ACCENT_PRTS,
+                BORDER_CONTROL,
             );
         });
         if card.y + sc.dp(12) >= clip.y && card.y + sc.dp(30) <= clip.y + clip.h {
@@ -40,7 +40,7 @@ impl StudioWindow {
                 title,
                 card.x + sc.dp(14),
                 card.y + sc.dp(12),
-                ACCENT_SOFT_FG,
+                INK_PRIMARY,
                 vr,
             );
         }
@@ -71,7 +71,7 @@ impl StudioWindow {
                 fill_rr_border(
                     pm,
                     (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32),
-                    RAD_CTRL,
+                    sc.dpf(RAD_CTRL),
                     BG_INSET,
                     if focused { ACCENT_RING } else { BORDER_INSET },
                 );
@@ -114,60 +114,34 @@ impl StudioWindow {
         );
         cy += sc.dp(34);
 
-        // Pet Size stepper row (96..=240px)
+        // Pet Size: single aligned row [-] [presets] [+] (right cluster = 236dp)
         let row_h = sc.dp(28).max(28);
         if cy >= vc.y + 2 && cy + row_h <= vc.y + vc.h - 2 {
-            let lbl = self.tr("Cỡ nhân vật (96–240)", "Pet Size (96–240)", "角色大小 (96–240)");
-            let step_w = sc.dp(46);
-            let val_w = sc.dp(66);
-            let gap = sc.dp(6);
-            let plus_r = RectI::new(lx + left_w - step_w - sc.dp(12), cy, step_w, row_h);
-            let val_r = RectI::new(plus_r.x - val_w - gap, cy, val_w, row_h);
-            let minus_r = RectI::new(val_r.x - step_w - gap, cy, step_w, row_h);
-
-            let lbl_tr = self.truncate(self.font_small, lbl, (minus_r.x - lx - sc.dp(20)).max(60));
-            self.draw_text_clipped(self.font_small, &lbl_tr, lx + sc.dp(14), cy + sc.dp(6), INK_PRIMARY, vc);
-
-            self.draw_pill_btn(&minus_r, "-8px", BtnTone::Secondary, None);
-            self.zone(minus_r, HitCmd::AdjustSizeDelta(-8));
-
-            self.with_pm(|pm| {
-                fill_rr_border(
-                    pm,
-                    (val_r.x as f32, val_r.y as f32, val_r.w as f32, val_r.h as f32),
-                    RAD_CTRL,
-                    BG_INSET,
-                    BORDER_INSET,
-                );
-            });
-            let sz_txt = format!("{}px", self.settings.desktop_size);
-            let (tw, th) = self.measure(self.font_mono, &sz_txt);
-            self.draw_text_clipped(
-                self.font_mono,
-                &sz_txt,
-                val_r.x + (val_r.w - tw) / 2,
-                val_r.y + (val_r.h - th) / 2,
-                INK_PRIMARY,
-                vc,
+            let lbl = format!(
+                "{} · {}px",
+                self.tr("Cỡ nhân vật", "Pet Size", "角色大小"),
+                self.settings.desktop_size
             );
+            let step_w = sc.dp(26);
+            let gap = sc.dp(4);
+            let presets: [i32; 5] = [96, 128, 152, 184, 224];
+            let strip_w = sc.dp(176);
+            let plus_r = RectI::new(lx + left_w - step_w - sc.dp(12), cy, step_w, row_h);
+            let strip_r = RectI::new(plus_r.x - gap - strip_w, cy, strip_w, row_h);
+            let minus_r = RectI::new(strip_r.x - gap - step_w, cy, step_w, row_h);
+            let lbl_tr = self.truncate(self.font_small, &lbl, (minus_r.x - lx - sc.dp(20)).max(60));
+            let (_, lh) = self.measure(self.font_small, &lbl_tr);
+            self.draw_text_clipped(self.font_small, &lbl_tr, lx + sc.dp(14), cy + (row_h - lh) / 2, INK_PRIMARY, vc);
 
-            self.draw_pill_btn(&plus_r, "+8px", BtnTone::Secondary, None);
+            self.draw_pill_btn(&minus_r, "-", BtnTone::Secondary, None);
+            self.zone(minus_r, HitCmd::AdjustSizeDelta(-8));
+            self.draw_pill_btn(&plus_r, "+", BtnTone::Secondary, None);
             self.zone(plus_r, HitCmd::AdjustSizeDelta(8));
-        }
-        cy += sc.dp(34);
 
-        // Compact presets row (96, 128, 152, 184, 224)
-        let presets: [i32; 5] = [96, 128, 152, 184, 224];
-        if cy >= vc.y + 2 && cy + row_h <= vc.y + vc.h - 2 {
-            let lbl = self.tr("Cỡ nhanh", "Size Presets", "快捷尺寸");
-            let seg_w = sc.dp(220).min((left_w - sc.dp(120)).max(150));
-            let lbl_tr = self.truncate(self.font_small, lbl, (left_w - seg_w - sc.dp(28)).max(60));
-            self.draw_text_clipped(self.font_small, &lbl_tr, lx + sc.dp(14), cy + sc.dp(6), INK_SECONDARY, vc);
-            let sx = lx + left_w - seg_w - sc.dp(12);
-            self.with_pm(|pm| fill_rr(pm, (sx as f32, cy as f32, seg_w as f32, row_h as f32), RAD_CTRL, BG_INSET));
-            let iw = (seg_w - 8) / presets.len() as i32;
+            self.with_pm(|pm| fill_rr_border(pm, (strip_r.x as f32, strip_r.y as f32, strip_r.w as f32, strip_r.h as f32), sc.dpf(RAD_CTRL), BG_INSET, BORDER_SUBTLE));
+            let iw = (strip_w - sc.dp(6)) / presets.len() as i32;
             for (i, sz) in presets.iter().enumerate() {
-                let r = RectI::new(sx + 2 + i as i32 * (iw + 1), cy + 2, iw, row_h - 4);
+                let r = RectI::new(strip_r.x + sc.dp(2) + i as i32 * (iw + sc.dp(1)), strip_r.y + sc.dp(2), iw, row_h - sc.dp(4));
                 let active = self.settings.desktop_size == *sz;
                 let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
                 if active || hov {
@@ -175,7 +149,7 @@ impl StudioWindow {
                         fill_rr(
                             pm,
                             (r.x as f32, r.y as f32, r.w as f32, r.h as f32),
-                            5.0,
+                            sc.dpf(RAD_CTRL),
                             if active { ACCENT_SOFT_BG } else { BG_BTN_HOV },
                         );
                     });
@@ -221,7 +195,7 @@ impl StudioWindow {
                 let txt = if *on { format!("✓ {clbl}") } else { (*clbl).to_string() };
                 self.with_pm(|pm| {
                     let bg = if *on { ACCENT_SOFT_BG } else if hov { BG_BTN_HOV } else { BG_INSET };
-                    let br = if *on { ACCENT_PRTS } else { BORDER_CONTROL };
+                    let br = if *on { ACCENT_RING } else { BORDER_CONTROL };
                     fill_rr_border(pm, (cr.x as f32, cr.y as f32, cr.w as f32, cr.h as f32), sc.dpf(RAD_CTRL), bg, br);
                 });
                 let (tw, th) = self.measure(self.font_badge, &txt);
@@ -230,7 +204,7 @@ impl StudioWindow {
                     &txt,
                     cr.x + (cr.w - tw) / 2,
                     cr.y + (cr.h - th) / 2,
-                    if *on { ACCENT_PRTS } else { INK_SECONDARY },
+                    if *on { ACCENT_SOFT_FG } else { INK_SECONDARY },
                     vc,
                 );
                 self.zone(cr, HitCmd::ToggleSetting(key));
@@ -309,13 +283,13 @@ impl StudioWindow {
             self.with_pm(|pm| {
                 let rf = (hk_r.x as f32, hk_r.y as f32, hk_r.w as f32, hk_r.h as f32);
                 if capturing {
-                    fill_rr(pm, rf, RAD_CTRL, BG_INSET);
-                    stroke_focus_ring(pm, rf, RAD_CTRL, sc);
+                    fill_rr(pm, rf, sc.dpf(RAD_CTRL), BG_INSET);
+                    stroke_focus_ring(pm, rf, sc.dpf(RAD_CTRL), sc);
                 } else {
                     fill_rr_border(
                         pm,
                         rf,
-                        RAD_CTRL,
+                        sc.dpf(RAD_CTRL),
                         if hov { BG_BTN_HOV } else { BG_INSET },
                         if hk_failed {
                             crate::ui::theme::WARN_FG
@@ -370,6 +344,34 @@ impl StudioWindow {
                 );
             }
             self.zone(hk_r, HitCmd::StartHotkeyCapture);
+            if hk_failed && !capturing {
+                let ry = cy + hk_h + sc.dp(4);
+                if ry + sc.dp(26) <= vc.y + vc.h - 2 {
+                    let hint = self.tr("Gợi ý đổi phím:", "Try preset:", "建议改用:");
+                    let (_, hh) = self.measure(self.font_badge, hint);
+                    self.draw_text_clipped(self.font_badge, hint, lx + sc.dp(14), ry + (sc.dp(26) - hh) / 2, INK_MUTED, vc);
+                    let mut cx = lx + left_w - sc.dp(12);
+                    for combo in ["Ctrl+Shift+Space", "Alt+Q"] {
+                        let cw = self.measure(self.font_mono, combo).0 + sc.dp(18);
+                        cx -= cw;
+                        let cr = RectI::new(cx, ry, cw, sc.dp(26));
+                        let chov = cr.contains(self.hover_pt.0, self.hover_pt.1);
+                        self.with_pm(|pm| {
+                            fill_rr_border(
+                                pm,
+                                (cr.x as f32, cr.y as f32, cr.w as f32, cr.h as f32),
+                                sc.dpf(RAD_CTRL),
+                                if chov { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG },
+                                ACCENT_RING,
+                            );
+                        });
+                        let (tw, th) = self.measure(self.font_mono, combo);
+                        self.draw_text_clipped(self.font_mono, combo, cr.x + (cr.w - tw) / 2, cr.y + (cr.h - th) / 2, ACCENT_SOFT_FG, vc);
+                        self.zone(cr, HitCmd::SetGlobalHotkey(if combo == "Alt+Q" { "Alt+Q" } else { "Ctrl+Shift+Space" }));
+                        cx -= sc.dp(6);
+                    }
+                }
+            }
         }
     }
 
@@ -532,8 +534,8 @@ impl StudioWindow {
 
         self.with_pm(|pm| {
             let rf = (pop.x as f32, pop.y as f32, pop.w as f32, pop.h as f32);
-            fill_rr_shadow(pm, rf, RAD_CARD, 96);
-            fill_rr_border(pm, rf, RAD_CARD, BG_CARD_HOV, ACCENT_RING);
+            fill_rr_shadow(pm, rf, sc.dpf(RAD_CARD), 96);
+            fill_rr_border(pm, rf, sc.dpf(RAD_CARD), BG_CARD_HOV, ACCENT_RING);
         });
 
         for (idx, m) in models.iter().take(max_items).enumerate() {
@@ -549,7 +551,7 @@ impl StudioWindow {
                     BG_BTN
                 };
                 self.with_pm(|pm| {
-                    fill_rr(pm, (ir.x as f32, ir.y as f32, ir.w as f32, ir.h as f32), RAD_CTRL, row_bg);
+                    fill_rr(pm, (ir.x as f32, ir.y as f32, ir.w as f32, ir.h as f32), sc.dpf(RAD_CTRL), row_bg);
                 });
             }
             let prefix = if is_active { "✓ " } else { "  " };
@@ -586,8 +588,9 @@ impl StudioWindow {
 
         let hdr_h = sc.dp(42);
         let pad_b = sc.dp(12);
-        let hud_h = hdr_h + sc.dp(34) * 3 + sc.dp(34) + sc.dp(32) + sc.dp(30) * 4 + pad_b;
-        let ide_h = hdr_h + sc.dp(36) + sc.dp(30) * 3 + sc.dp(36) + pad_b;
+        let hud_h = hdr_h + sc.dp(34) * 3 + sc.dp(32) + sc.dp(30) * 4 + pad_b;
+        let hk_failed = !crate::core::hotkey_registered_ok() && !self.hotkey_capture_active;
+        let ide_h = hdr_h + sc.dp(36) + sc.dp(30) * 3 + sc.dp(36) + pad_b + if hk_failed { sc.dp(32) } else { 0 };
         let phys_h = hdr_h + sc.dp(31) * 8 + pad_b;
         let pc_h = hdr_h + sc.dp(34) * 3 + sc.dp(30) + pad_b;
 

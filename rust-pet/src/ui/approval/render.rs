@@ -3,15 +3,15 @@ use tiny_skia::PixmapMut;
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 
 use crate::platform::gfx::{
-    fill_rr, fill_rr_border, fill_rr_shadow, fill_rr_vgrad, stroke_top_rim, DibSurface,
+    fill_rr, fill_rr_border, fill_rr_shadow, DibSurface,
     GdiTextMask, RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    DpiScale, ACCENT_AMBER, ACCENT_BOT, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG,
+    DpiScale, ACCENT_AMBER, ACCENT_PRTS, ACCENT_PRTS_HOV, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG,
     ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN, BG_BTN_HOV, BG_INSET, BG_SURFACE, BORDER_CONTROL,
-    BORDER_SUBTLE, DANGER_BAR, ERR_BG, ERR_FG, FOCUS_RING, HAIRLINE, INK_ON_ACCENT, INK_PRIMARY,
-    INK_SECONDARY, RAD_CARD, RAD_CTRL, RAD_WINDOW, SEMANTIC_DANGER, STATUS_DANGER, TOP_RIM_CTA,
+    BORDER_SUBTLE, DANGER_BAR, ERR_BG, ERR_FG, HAIRLINE, INK_ON_ACCENT, INK_PRIMARY,
+    INK_SECONDARY, RAD_CARD, RAD_CTRL, RAD_WINDOW, SEMANTIC_DANGER, STATUS_DANGER,
     WARN_BAR, WARN_FG,
 };
 
@@ -90,7 +90,7 @@ fn approval_card_title(lang: &str, is_risky: bool) -> &'static str {
 fn is_mcp_readonly(req: &Value) -> bool {
     let is_mcp = req.get("source").and_then(|x| x.as_str()) == Some("mcp");
     let tool = req.get("tool").and_then(|x| x.as_str()).unwrap_or("");
-    is_mcp && matches!(tool, "ws_list_dir" | "ws_read_file" | "ws_search_text")
+    is_mcp && crate::core::assistant::tool_supports_folder_rule(tool)
 }
 
 fn paint_header_buttons(
@@ -174,9 +174,7 @@ fn paint_action_buttons(pm: &mut PixmapMut<'_>, w: i32, rects: &mut CardRects, c
 
     let alw_hov = rects.allow.contains(ctx.hover_pt.0, ctx.hover_pt.1);
     let alw_rect = (rects.allow.x as f32, rects.allow.y as f32, rects.allow.w as f32, rects.allow.h as f32);
-    let (top, bot) = if alw_hov { (FOCUS_RING, ACCENT_TOP) } else { (ACCENT_TOP, ACCENT_BOT) };
-    fill_rr_vgrad(pm, alw_rect, rad, top, bot);
-    stroke_top_rim(pm, alw_rect, rad, TOP_RIM_CTA);
+    fill_rr(pm, alw_rect, rad, if alw_hov { ACCENT_PRTS_HOV } else { ACCENT_PRTS });
 }
 
 fn paint_approval_card_shapes(
@@ -360,8 +358,7 @@ pub fn draw_waiting_card(
         rects.dismiss = RectI::new(rects.focus.x - gap - dis_w, btn_y, dis_w, btn_h);
         fill_rr(&mut pm, (rects.dismiss.x as f32, rects.dismiss.y as f32, rects.dismiss.w as f32, rects.dismiss.h as f32), ctrl_rad, BG_BTN);
         let foc_rect = (rects.focus.x as f32, rects.focus.y as f32, rects.focus.w as f32, rects.focus.h as f32);
-        fill_rr_vgrad(&mut pm, foc_rect, ctrl_rad, ACCENT_TOP, ACCENT_BOT);
-        stroke_top_rim(&mut pm, foc_rect, ctrl_rad, TOP_RIM_CTA);
+        fill_rr(&mut pm, foc_rect, ctrl_rad, ACCENT_PRTS);
     } else {
         return (w, h);
     }

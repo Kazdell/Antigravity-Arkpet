@@ -460,7 +460,7 @@ function classifyGateableTool(toolName, args, mode, policy) {
   const isMcp = lower.startsWith('mcp_') || (raw.includes(':') && !raw.toLowerCase().startsWith('default_api:'));
   if (isMcp) {
     const tail = lower.split(/[:/]/).pop() || lower;
-    if (/^(get_|list_|read_|search_|find_|describe_|fetch_|check_|view_|inspect_)/.test(tail)) {
+    if (/^(get_|list_|read_|search_|find_|describe_|fetch_|check_|view_|inspect_|desktop_(status|windows|inspect_ui|observe)$)/.test(tail)) {
       return null;
     }
     const denyMcp = matchMcpGrant(raw, policy.deny);

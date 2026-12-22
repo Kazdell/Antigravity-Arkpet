@@ -85,10 +85,17 @@ pub fn stroke_rr(pm: &mut PixmapMut, rect: (f32, f32, f32, f32), r: f32, width: 
 
 pub fn fill_rr_border(pm: &mut PixmapMut, rect: (f32, f32, f32, f32), r: f32, bg: [u8; 4], brd: [u8; 4]) {
     fill_rr(pm, rect, r, bg);
-    stroke_rr(pm, rect, r, 1.0, brd);
+    let inset = (
+        rect.0.round() + 0.5,
+        rect.1.round() + 0.5,
+        (rect.2.round() - 1.0).max(1.0),
+        (rect.3.round() - 1.0).max(1.0),
+    );
+    stroke_rr(pm, inset, (r - 0.5).max(0.0), 1.0, brd);
 }
 
 /// Vertical linear-gradient rounded rect (used for primary CTA top-light elevation).
+#[allow(dead_code)]
 pub fn fill_rr_vgrad(
     pm: &mut PixmapMut,
     rect: (f32, f32, f32, f32),
@@ -162,6 +169,7 @@ pub fn fill_ambient_glow(
 }
 
 /// Subtle 1px top specular highlight along the top edge of an elevated card or button.
+#[allow(dead_code)]
 pub fn stroke_top_rim(pm: &mut PixmapMut, rect: (f32, f32, f32, f32), r: f32, col: [u8; 4]) {
     let pad = r.min(rect.2 * 0.45).max(2.0);
     draw_line(

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "pet": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp-stdio-bridge.mjs"
+      ]
+    }
+  }
+}

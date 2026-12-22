@@ -8,6 +8,7 @@ pub mod persona;
 pub mod settings;
 pub mod social_director;
 pub mod spine_import;
+pub mod telemetry;
 pub mod thumb_io;
 
 use std::collections::VecDeque;

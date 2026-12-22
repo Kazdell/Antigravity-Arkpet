@@ -29,6 +29,10 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+pub fn is_bridge_task_done(status: &str, title: &str) -> bool {
+    status == "replied" || title.to_ascii_uppercase().contains("DONE")
+}
+
 fn update_task_in_store(
     store: &AssistantStore,
     id: &str,
@@ -153,6 +157,29 @@ impl AssistantStore {
             task.updated_at = now_epoch_f64();
         })
     }
+    pub fn close_done_bridge_tasks(&self) -> usize {
+        let mut guard = self.lock_inner();
+        let arr = ensure_array_mut(&mut guard.data, "bridgeTasks");
+        let now = now_epoch_f64();
+        let mut closed = 0usize;
+        for item in arr.iter_mut() {
+            let Ok(mut task) = serde_json::from_value::<BridgeTask>(item.clone()) else {
+                continue;
+            };
+            if task.status != "closed" && is_bridge_task_done(&task.status, &task.title) {
+                task.status = "closed".to_string();
+                task.updated_at = now;
+                if let Ok(val) = serde_json::to_value(&task) {
+                    *item = val;
+                    closed += 1;
+                }
+            }
+        }
+        if closed > 0 {
+            guard.save();
+        }
+        closed
+    }
 }
 
 #[cfg(test)]
@@ -248,6 +275,36 @@ mod tests {
         assert!(!listed.iter().any(|t| t.id == ids[4]));
         assert!(listed.iter().any(|t| t.id == ids[5]));
         assert!(listed.iter().any(|t| t.id == ids[MAX_BRIDGE_TASKS + 4]));
+
+        let _ = fs::remove_dir_all(&rt);
+    }
+
+    #[test]
+    fn test_close_done_bridge_tasks() {
+        let rt = temp_dir("close_done");
+        let store = AssistantStore::load(&rt);
+
+        let t_pending = store
+            .create_bridge_task("antigravity", "gemini_web", "Pending task", "Body", "", "")
+            .unwrap();
+        let t_replied = store
+            .create_bridge_task("antigravity", "gemini_web", "Replied task", "Body", "", "")
+            .unwrap();
+        store.reply_bridge_task(&t_replied.id, "Ok").unwrap();
+        let t_title_done = store
+            .create_bridge_task("antigravity", "gemini_web", "[DONE] Title task", "Body", "", "")
+            .unwrap();
+
+        let closed = store.close_done_bridge_tasks();
+        assert_eq!(closed, 2);
+
+        let listed = store.list_bridge_tasks(None, None, 50);
+        let p = listed.iter().find(|t| t.id == t_pending.id).unwrap();
+        let r = listed.iter().find(|t| t.id == t_replied.id).unwrap();
+        let d = listed.iter().find(|t| t.id == t_title_done.id).unwrap();
+        assert_eq!(p.status, "pending");
+        assert_eq!(r.status, "closed");
+        assert_eq!(d.status, "closed");
 
         let _ = fs::remove_dir_all(&rt);
     }

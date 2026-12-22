@@ -5,15 +5,15 @@ use windows_sys::Win32::Graphics::Gdi::HFONT;
 
 use crate::core::settings::ChatFeedMsg;
 use crate::platform::gfx::{
-    draw_divider_1px, draw_prts_panel, fill_circle, fill_rr, fill_rr_border, stroke_focus_ring,
-    stroke_rr, RectI,
+    draw_divider_1px, draw_prts_panel, fill_circle, fill_rr, fill_rr_border, fill_rr_shadow,
+    stroke_focus_ring, stroke_rr, RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     ACCENT_AMBER, ACCENT_PRTS, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV,
-    BG_BTN, BG_BTN_HOV, BG_CANVAS, BG_CARD, BG_INSET, BG_SURFACE, BORDER_CONTROL, BORDER_INSET,
-    BORDER_SUBTLE, ERR_BG, ERR_FG, INK_MUTED, INK_ON_ACCENT, INK_PRIMARY, INK_SECONDARY, OK_FG,
-    RAD_CARD, RAD_CTRL, RAD_WINDOW,
+    BG_BTN, BG_BTN_HOV, BG_CANVAS, BG_CARD, BG_ELEVATED, BG_INSET, BG_SURFACE, BORDER_CONTROL,
+    BORDER_INSET, BORDER_SUBTLE, ERR_BG, ERR_FG, INK_MUTED, INK_ON_ACCENT, INK_PRIMARY,
+    INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, RAD_WINDOW,
 };
 
 use super::{ChatTargetMode, QuickChatWindow};
@@ -24,6 +24,7 @@ pub(super) struct HitRects {
     pub copy: RectI,
     pub open_ide: RectI,
     pub conv: RectI,
+    pub conv_rows: Vec<(RectI, String)>,
     pub mode_pet: RectI,
     pub mode_code: RectI,
     pub feed: RectI,
@@ -190,6 +191,8 @@ impl QuickChatWindow {
         let conv_x = self.dp(30);
         let conv_w = (self.rects.copy.x - self.dp(8) - conv_x).max(self.dp(100));
         self.rects.conv = RectI::new(conv_x, self.dp(10), conv_w, self.dp(28));
+        let conv_hov = self.rects.conv.contains(self.hover_pt.0, self.hover_pt.1);
+        let conv_brd = if self.conv_open || conv_hov { ACCENT_PRTS } else { BORDER_SUBTLE };
         fill_rr_border(
             pm,
             (
@@ -200,7 +203,15 @@ impl QuickChatWindow {
             ),
             self.dpf(RAD_CTRL),
             BG_INSET,
-            BORDER_SUBTLE,
+            conv_brd,
+        );
+        draw_icon(
+            pm,
+            IconKind::Chevron(self.conv_open),
+            (self.rects.conv.x + self.rects.conv.w) as f32 - self.dpf(12.0),
+            self.rects.conv.y as f32 + self.rects.conv.h as f32 * 0.5,
+            self.dpf(11.5),
+            if self.conv_open { ACCENT_PRTS } else { INK_SECONDARY },
         );
         fill_rr(
             pm,
@@ -351,23 +362,31 @@ impl QuickChatWindow {
         }
     }
 
+    fn conv_title_of(&self, id: &str) -> Option<String> {
+        let c = self.recent_conversations.iter().find(|c| c.id == id)?;
+        let clean = sanitize_display_title(&c.title);
+        let stripped = clean
+            .strip_prefix("TASK:")
+            .or_else(|| clean.strip_prefix("TASK :"))
+            .map(str::trim_start)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&clean);
+        Some(stripped.to_string())
+    }
+
     fn render_header_and_modes_text(&mut self) {
         let cs = (self.win_w() as usize, self.win_h() as usize);
-        let max_conv_w = (self.rects.conv.w - self.dp(28)).max(self.dp(80));
-        let conv_label = if self.selected_conv_id == "__new__" {
-            self.tr("Hội thoại mới", "New chat", "新对话").to_string()
-        } else if let Some(c) = self.recent_conversations.iter().find(|c| c.id == self.active_conv_id) {
-            let clean = sanitize_display_title(&c.title);
-            let stripped = clean
-                .strip_prefix("TASK:")
-                .or_else(|| clean.strip_prefix("TASK :"))
-                .map(str::trim_start)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&clean);
-            self.scratch.truncate(self.font_title, stripped, max_conv_w)
-        } else {
-            "Antigravity Quick Chat".to_string()
+        let max_conv_w = (self.rects.conv.w - self.dp(44)).max(self.dp(80));
+        let fallback = "Antigravity Quick Chat".to_string();
+        let raw_label = match self.selected_conv_id.as_str() {
+            "__new__" => format!("+ {}", self.tr("Hội thoại mới", "New chat", "新对话")),
+            "__auto__" => {
+                let t = self.conv_title_of(&self.active_conv_id).unwrap_or(fallback);
+                format!("Auto · {t}")
+            }
+            id => self.conv_title_of(id).unwrap_or(fallback),
         };
+        let conv_label = self.scratch.truncate(self.font_title, &raw_label, max_conv_w);
         let tab_y = self.rects.mode_pet.y + self.dp(6);
         let ico_pad = self.dp(24);
         for (font, txt, pos, col) in [
@@ -551,6 +570,53 @@ impl QuickChatWindow {
         );
     }
 
+    fn render_conv_dropdown(&mut self) {
+        self.rects.conv_rows.clear();
+        if !self.conv_open {
+            return;
+        }
+        let (win_w, win_h) = (self.win_w(), self.win_h());
+        let cs = (win_w as usize, win_h as usize);
+        let (item_h, pad) = (self.dp(26), self.dp(5));
+        let mut entries: Vec<(String, String)> = vec![
+            ("__auto__".into(), format!("● {}", self.tr("Tự động (phiên active)", "Auto (active session)", "自动（活动会话）"))),
+            ("__new__".into(), format!("+ {}", self.tr("Hội thoại mới", "New chat", "新对话"))),
+        ];
+        for c in self.recent_conversations.iter().take(6) {
+            let t = self.conv_title_of(&c.id).unwrap_or_else(|| c.title.clone());
+            entries.push((c.id.clone(), t));
+        }
+        let conv = self.rects.conv;
+        let pop = RectI::new(conv.x, conv.y + conv.h + self.dp(4), conv.w, entries.len() as i32 * item_h + pad * 2);
+        if let Some(mut pm) = PixmapMut::from_bytes(&mut self.rgba, win_w as u32, win_h as u32) {
+            let rf = (pop.x as f32, pop.y as f32, pop.w as f32, pop.h as f32);
+            let rad_card = self.dpi_scale.dpf(RAD_CARD);
+            fill_rr_shadow(&mut pm, rf, rad_card, 96);
+            fill_rr_border(&mut pm, rf, rad_card, BG_ELEVATED, ACCENT_RING);
+            for (i, (id, _)) in entries.iter().enumerate() {
+                let r = RectI::new(pop.x + pad, pop.y + pad + i as i32 * item_h, pop.w - pad * 2, item_h);
+                let sel = *id == self.selected_conv_id;
+                if sel || r.contains(self.hover_pt.0, self.hover_pt.1) {
+                    let bg = if sel { ACCENT_SOFT_BG } else { BG_BTN_HOV };
+                    fill_rr(&mut pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), self.dpi_scale.dpf(RAD_CTRL), bg);
+                }
+                if sel {
+                    let sc = self.dpi_scale;
+                    fill_rr(&mut pm, (r.x as f32, (r.y + sc.dp(4)) as f32, sc.dpf(2.0), (r.h - sc.dp(8)) as f32), 0.0, ACCENT_PRTS);
+                }
+            }
+        }
+        for (i, (id, label)) in entries.into_iter().enumerate() {
+            let r = RectI::new(pop.x + pad, pop.y + pad + i as i32 * item_h, pop.w - pad * 2, item_h);
+            let sel = id == self.selected_conv_id;
+            let txt = self.scratch.truncate(self.font_small, &label, r.w - self.dp(20));
+            let fg = if sel { INK_PRIMARY } else { INK_SECONDARY };
+            let (tx, ty) = (r.x + self.dp(10), r.y + self.dp(5));
+            self.scratch.draw_text(&mut self.rgba, cs, self.font_small, &txt, (tx, ty), fg);
+            self.rects.conv_rows.push((r, id));
+        }
+    }
+
     pub(super) fn render_canvas(&mut self) {
         let (win_w, win_h) = (self.win_w(), self.win_h());
         let expected_len = (win_w * win_h * 4) as usize;
@@ -567,6 +633,7 @@ impl QuickChatWindow {
         self.render_header_and_modes_text();
         self.render_feed_text();
         self.render_chips_and_footer_text();
+        self.render_conv_dropdown();
         self.surface.present_rgba(&self.rgba);
     }
 }

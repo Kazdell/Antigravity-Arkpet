@@ -1,11 +1,13 @@
 use crate::platform::gfx::{draw_divider_1px, draw_line, draw_prts_panel, fill_rr, fill_rr_border, RectI};
 
 use crate::ui::theme::{
-    ACCENT_PRTS, ACCENT_SOFT_FG, ACCENT_TOP, BG_INSET, BG_SURFACE, BORDER_SUBTLE, DANGER_BAR,
-    FOCUS_RING, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_BAR, OK_FG, RAD_CARD, RAD_CTRL, WARN_BAR,
-    WARN_FG,
+    ACCENT_AMBER, ACCENT_PRTS, ACCENT_TOP, BG_INSET, BG_SURFACE, BORDER_CONTROL, BORDER_SUBTLE,
+    DANGER_BAR, FOCUS_RING, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_BAR, OK_FG, RAD_CARD,
+    RAD_CTRL, STATUS_DANGER, WARN_BAR, WARN_FG,
 };
 use super::{ScrollTarget, StudioWindow};
+
+mod sessions;
 
 type StatStripCell<'a> = (&'a str, String, [u8; 4], Option<(String, [u8; 4])>);
 
@@ -40,6 +42,7 @@ impl StudioWindow {
         );
         self.quota_scroll = self.quota_scroll.clamp(0, self.quota_max_scroll.max(0));
         let start_y = clip.y - self.quota_scroll;
+        self.conv_popover_rect = RectI::default();
         let mut y = start_y;
         let inner_w = clip.w - sc.dp(14);
         let x0 = clip.x;
@@ -67,7 +70,7 @@ impl StudioWindow {
 
         // Row 4: Recent Conversations & Pet Activity
         let recent_h = sc.dp(68)
-            + (self.metrics.recent_conversations.len().clamp(1, 8) as i32) * sc.dp(24)
+            + (self.metrics.recent_conversations.len().clamp(1, 8) as i32) * sc.dp(28)
             + sc.dp(14);
         self.draw_recent_sessions_card(RectI::new(x0, y, inner_w, recent_h), clip);
         y += recent_h + sc.dp(8);
@@ -75,9 +78,22 @@ impl StudioWindow {
         self.quota_max_scroll = ((y - start_y) - clip.h).max(0);
         self.quota_scroll = self.quota_scroll.clamp(0, self.quota_max_scroll);
         self.draw_scrollbar(ScrollTarget::Quota, clip, self.quota_scroll, self.quota_max_scroll, clip.h);
+        self.draw_conv_popover_overlay(clip);
     }
 
     fn draw_card_box_clipped(&mut self, card: RectI, clip: RectI) -> Option<RectI> {
+        self.draw_card_box_bar(card, clip, BORDER_CONTROL)
+    }
+
+    fn ctx_bar_color(&self) -> [u8; 4] {
+        match self.metrics.ctx_color.as_str() {
+            "yellow" | "amber" | "orange" => ACCENT_AMBER,
+            "red" | "danger" => STATUS_DANGER,
+            _ => BORDER_CONTROL,
+        }
+    }
+
+    fn draw_card_box_bar(&mut self, card: RectI, clip: RectI, bar: [u8; 4]) -> Option<RectI> {
         let vy = card.y.max(clip.y);
         let vb = (card.y + card.h).min(clip.y + clip.h);
         if vb - vy <= 6 {
@@ -93,7 +109,7 @@ impl StudioWindow {
                 sc,
                 BG_SURFACE,
                 BORDER_SUBTLE,
-                ACCENT_PRTS,
+                bar,
             );
         });
         Some(vr)
@@ -219,7 +235,8 @@ impl StudioWindow {
     }
 
     fn draw_quota_context_card(&mut self, card: RectI, clip: RectI) {
-        let Some(vc) = self.draw_card_box_clipped(card, clip) else { return; };
+        let bar = self.ctx_bar_color();
+        let Some(vc) = self.draw_card_box_bar(card, clip, bar) else { return; };
         let sc = self.dpi_scale;
         let cap_lbl = if self.metrics.ctx_cap_label.is_empty() { "CTX".into() } else { self.metrics.ctx_cap_label.clone() };
         let title = format!("Context Window ({cap_lbl})");
@@ -243,7 +260,7 @@ impl StudioWindow {
             let b = RectI::new(card.x + card.w - bw - sc.dp(14), card.y + sc.dp(40), bw, sc.dp(20));
             let warn_bg = [WARN_FG[0], WARN_FG[1], WARN_FG[2], 28];
             let warn_brd = [WARN_FG[0], WARN_FG[1], WARN_FG[2], 95];
-            self.with_pm(|pm| fill_rr_border(pm, (b.x as f32, b.y as f32, b.w as f32, b.h as f32), RAD_CTRL, warn_bg, warn_brd));
+            self.with_pm(|pm| fill_rr_border(pm, (b.x as f32, b.y as f32, b.w as f32, b.h as f32), sc.dpf(RAD_CTRL), warn_bg, warn_brd));
             self.draw_text_clipped(self.font_badge, hint_lbl, b.x + sc.dp(7), b.y + sc.dp(4), WARN_FG, vc);
         }
         let sub_font = if self.metrics.context_limit > 0 { self.font_mono } else { self.font_badge };
@@ -335,7 +352,7 @@ impl StudioWindow {
             return;
         }
         let sc = self.dpi_scale;
-        self.with_pm(|pm| fill_rr(pm, (burn_r.x as f32, burn_r.y as f32, burn_r.w as f32, burn_r.h as f32), RAD_CTRL, BG_INSET));
+        self.with_pm(|pm| fill_rr(pm, (burn_r.x as f32, burn_r.y as f32, burn_r.w as f32, burn_r.h as f32), sc.dpf(RAD_CTRL), BG_INSET));
         let has_burn = self.metrics.burn_avg_delta > 0 || self.metrics.burn_tok_per_min > 0;
         let burn_txt = if has_burn {
             let d_str = format_compact_tokens(self.metrics.burn_avg_delta);
@@ -381,7 +398,8 @@ impl StudioWindow {
     }
 
     fn draw_context_detail_card(&mut self, card: RectI, clip: RectI) {
-        let Some(vc) = self.draw_card_box_clipped(card, clip) else { return; };
+        let bar = self.ctx_bar_color();
+        let Some(vc) = self.draw_card_box_bar(card, clip, bar) else { return; };
         let sc = self.dpi_scale;
         let x0 = card.x + sc.dp(16);
         let w_in = card.w - sc.dp(32);
@@ -390,7 +408,7 @@ impl StudioWindow {
             self.tr("CHI TIẾT CONTEXT WINDOW & BURN RATE", "CONTEXT WINDOW & BURN RATE", "上下文窗口与消耗速率"),
             x0,
             card.y + sc.dp(14),
-            ACCENT_SOFT_FG,
+            INK_PRIMARY,
             vc,
         );
 
@@ -399,17 +417,13 @@ impl StudioWindow {
         } else {
             format!("{} · {} steps", self.metrics.context_model, self.metrics.context_step_count)
         };
+        let model_lbl = self.truncate(self.font_small, &model_lbl, w_in - sc.dp(116));
         self.draw_text_clipped(self.font_small, &model_lbl, x0, card.y + sc.dp(40), INK_PRIMARY, vc);
-
-        if !self.metrics.active_conv_title.is_empty() {
-            let sess_lbl = self.tr("Phiên", "Session", "会话");
-            let conv = self.truncate(self.font_badge, &format!("{sess_lbl}: {}", self.metrics.active_conv_title), w_in);
-            self.draw_text_clipped(self.font_badge, &conv, x0, card.y + sc.dp(60), INK_MUTED, vc);
-        }
+        self.draw_session_controls(card, x0, w_in, vc);
 
         let limit = self.metrics.context_limit.max(200_000) as f32;
         let used_frac = (self.metrics.context_used as f32 / limit).clamp(0.0, 1.0);
-        let bar = RectI::new(x0, card.y + sc.dp(84), w_in, sc.dp(12));
+        let bar = RectI::new(x0, card.y + sc.dp(86), w_in, sc.dp(12));
         let col = tier_color_rgba(&self.metrics.ctx_color);
         self.draw_progress_bar_clipped(bar, used_frac, col, vc);
         self.draw_context_thresholds(bar, limit, vc);
@@ -487,7 +501,7 @@ impl StudioWindow {
             self.tr("TỐC ĐỘ STREAM & XU HƯỚNG CONTEXT", "STREAM SPEED & CONTEXT TREND", "流式速度与上下文趋势"),
             x0,
             card.y + sc.dp(14),
-            ACCENT_SOFT_FG,
+            INK_PRIMARY,
             vc,
         );
 
@@ -517,7 +531,7 @@ impl StudioWindow {
             self.tr("MỨC DÙNG & CHI PHÍ TOKEN", "TOKEN USAGE & COST", "用量监控与 Token 费用"),
             x0,
             card.y + sc.dp(14),
-            ACCENT_SOFT_FG,
+            INK_PRIMARY,
             vc,
         );
 
@@ -590,58 +604,6 @@ impl StudioWindow {
         }
     }
 
-    fn draw_recent_sessions_card(&mut self, card: RectI, clip: RectI) {
-        let Some(vc) = self.draw_card_box_clipped(card, clip) else { return; };
-        let sc = self.dpi_scale;
-        let pats = self.settings.pet_count;
-        let rems = self.assistant.pending_count();
-        let sws = self.active_swarm_workers().len();
-        let summary = match self.lang_code() {
-            "en" => format!("Headpats: {pats}   ·   Reminders: {rems}   ·   Active Swarms: {sws}"),
-            "zh" => format!("摸头次数: {pats}   ·   待办提醒: {rems}   ·   运行中 Swarm: {sws}"),
-            _ => format!("Lượt vỗ đầu: {pats}   ·   Nhắc nhở chờ: {rems}   ·   Swarm đang chạy: {sws}"),
-        };
-        self.draw_text_clipped(self.font_mono, &summary, card.x + sc.dp(16), card.y + sc.dp(14), INK_PRIMARY, vc);
-        self.draw_text_clipped(
-            self.font_badge,
-            self.tr("PHIÊN LÀM VIỆC GẦN ĐÂY", "RECENT SESSIONS", "近期会话"),
-            card.x + sc.dp(16),
-            card.y + sc.dp(44),
-            INK_MUTED,
-            vc,
-        );
-
-        let lines: Vec<String> = self
-            .metrics
-            .recent_conversations
-            .iter()
-            .take(8)
-            .map(|c| {
-                if c.used > 0 {
-                    format!("• {} ({} tok)", c.title, format_compact_tokens(c.used))
-                } else {
-                    format!("• {}", c.title)
-                }
-            })
-            .collect();
-        let mut cy = card.y + sc.dp(66);
-        for line in lines {
-            if cy + sc.dp(20) > vc.y + vc.h - 4 { break; }
-            let tr = self.truncate(self.font_small, &line, card.w - sc.dp(36));
-            self.draw_text_clipped(self.font_small, &tr, card.x + sc.dp(16), cy, INK_SECONDARY, vc);
-            cy += sc.dp(24);
-        }
-        if self.metrics.recent_conversations.is_empty() {
-            self.draw_text_clipped(
-                self.font_small,
-                self.tr("Chưa có dữ liệu phiên từ Antigravity snapshot.", "No session data from Antigravity snapshot yet.", "暂未获取到 Antigravity 会话快照。"),
-                card.x + sc.dp(16),
-                cy,
-                INK_MUTED,
-                vc,
-            );
-        }
-    }
 }
 
 #[cfg(test)]

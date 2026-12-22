@@ -27,6 +27,7 @@ pub enum IconKind {
     Pin(bool),
     Trash,
     Target,
+    Chevron(bool),
 }
 
 fn paint_solid(col: [u8; 4]) -> Paint<'static> {
@@ -121,6 +122,13 @@ fn build_nav_icon(pb: &mut PathBuilder, g: IconGeom, kind: IconKind) -> bool {
                 g.polyline(pb, &[(5.5, 3.5), (12.5, 3.5), (12.5, 10.5)], false);
             } else {
                 g.rect(pb, 3.5, 3.5, 9.0, 9.0);
+            }
+        }
+        IconKind::Chevron(up) => {
+            if up {
+                g.polyline(pb, &[(4.2, 9.8), (8.0, 6.0), (11.8, 9.8)], false);
+            } else {
+                g.polyline(pb, &[(4.2, 6.2), (8.0, 10.0), (11.8, 6.2)], false);
             }
         }
         _ => return false,

@@ -48,7 +48,7 @@ use core::constants::{
 };
 use core::i18n::{find_app_root, I18nStore};
 use core::persona::{ParticleKind, PersonaStore};
-use core::settings::{load_settings, runtime_dir, PetSettings, SnapshotMetrics};
+use core::settings::{load_settings, runtime_dir, PetSettings};
 use core::social_director::SocialDirector;
 use engine::catalog::load_catalog;
 use engine::physics::{
@@ -76,6 +76,7 @@ const WM_IPC_EVENT: u32 = WM_APP + 3;
 const WM_MCP_CMD: u32 = WM_APP + 4;
 const WM_TRAY_ACTION: u32 = WM_APP + 6;
 const WM_STUDIO_UI_ACT: u32 = WM_APP + 7;
+const WM_TELEMETRY_READY: u32 = WM_APP + 8;
 
 fn find_rig_data_root() -> PathBuf {
     let default_d = PathBuf::from(DEFAULT_RIG_DATA_DIR);
@@ -144,6 +145,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_STUDIO_UI_ACT => {
             app.drain_studio_ui_actions();
+            0
+        }
+        WM_TELEMETRY_READY => {
+            app.drain_telemetry_events();
             0
         }
         WM_HOTKEY if wparam as i32 == HOTKEY_ID_QUICK_CHAT => {
@@ -563,6 +568,14 @@ fn main() {
         let (pet_chat_tx, pet_chat_rx) = mpsc::channel::<PetChatEvent>();
         let (tray_wake_tx, tray_rx) = relay_channel(hwnd_raw, WM_TRAY_ACTION);
         let (st_wake_tx, studio_ui_rx) = relay_channel(hwnd_raw, WM_STUDIO_UI_ACT);
+        let (telem_tx, telemetry_rx) = relay_channel(hwnd_raw, WM_TELEMETRY_READY);
+        let (init_metrics, _) = crate::core::telemetry::collect_initial_metrics(&app_root, &rt_dir, &settings);
+        let telemetry = crate::core::telemetry::TelemetryHandle::spawn(
+            app_root.clone(),
+            rt_dir.clone(),
+            crate::core::telemetry::TelemetryPrefs::from_settings(&settings),
+            telem_tx,
+        );
 
         let tb_msg = RegisterWindowMessageW(wide_null("TaskbarCreated").as_ptr());
         let reg_hk = settings.global_hotkey.clone();
@@ -617,7 +630,7 @@ fn main() {
             pet_chat_rx,
             approval_card: ApprovalCardWindow::new(hinst, rt_dir),
             companions: CompanionManager::new(hinst, hwnd, cache_root),
-            hover_dock: HoverDockOverlay::new(hinst),
+            hover_dock: HoverDockOverlay::new(hinst, settings.capture_exclude_pet),
             hover_dwell_start: None,
             hover_leave_start: None,
             tray_menu: TrayMenuWindow::new(hinst, tray_wake_tx),
@@ -647,8 +660,9 @@ fn main() {
             all_models,
             pinned_action: None,
             settings,
-            metrics: SnapshotMetrics::default(),
-            last_snap_mtime: None,
+            metrics: init_metrics,
+            telemetry,
+            telemetry_rx,
             antigravity_open: init_online,
             user_visible: true,
             hidden_by_fullscreen: false,

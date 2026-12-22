@@ -17,9 +17,18 @@ impl QuickChatWindow {
         }
         if !snap.recent_conversations.is_empty() {
             self.recent_conversations = snap.recent_conversations.clone();
-            if self.active_conv_id.is_empty() {
-                self.active_conv_id = snap.recent_conversations[0].id.clone();
-            }
+        }
+        let live_id = if !snap.active_conv_id.is_empty() {
+            snap.active_conv_id.clone()
+        } else {
+            snap.recent_conversations.first().map(|c| c.id.clone()).unwrap_or_default()
+        };
+        if !live_id.is_empty() {
+            self.active_conv_id = live_id;
+        }
+        let sel = self.selected_conv_id.as_str();
+        if sel != "__auto__" && sel != "__new__" && !self.recent_conversations.iter().any(|c| c.id == sel) {
+            self.selected_conv_id = "__auto__".to_string();
         }
         if !self.busy
             && self.mode == ChatTargetMode::AntigravityCode

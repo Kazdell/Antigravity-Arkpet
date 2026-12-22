@@ -1,21 +1,35 @@
 use crate::platform::gfx::{draw_divider_1px, draw_prts_panel, fill_rr_border, RectI};
 use crate::ui::icons::IconKind;
 use crate::ui::theme::{
-    ACCENT_AMBER, ACCENT_PRTS, ACCENT_SOFT_FG, AMBER_BORDER, AMBER_SOFT_BG, BG_INSET, BG_SURFACE,
-    BORDER_SUBTLE, HAIRLINE, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL,
-    WARN_FG,
+    ACCENT_AMBER, ACCENT_PRTS, ACCENT_SOFT_FG, AMBER_BORDER, AMBER_SOFT_BG, BG_ELEVATED, BG_INSET,
+    BG_SURFACE, BORDER_CONTROL, BORDER_SUBTLE, HAIRLINE, INK_MUTED, INK_PRIMARY, INK_SECONDARY,
+    OK_FG, RAD_CARD, RAD_CTRL, WARN_FG,
 };
 
 use super::widgets::BtnTone;
 use super::{HitCmd, ScrollTarget, StudioTab, StudioWindow};
 
+fn bridge_task_is_done(status: &str, title: &str) -> bool {
+    status == "replied" || title.to_ascii_uppercase().contains("DONE")
+}
+
 impl StudioWindow {
     pub(super) fn draw_tab_assistant(&mut self, _content: RectI) {
         let l = self.layouts().assistant;
         let sc = self.dpi_scale;
+        let has_pending = self
+            .assistant
+            .list_bridge_tasks(None, None, 24)
+            .iter()
+            .any(|t| t.status != "closed" && !bridge_task_is_done(&t.status, &t.title));
         self.with_pm(|pm| {
             let r_card = sc.dpf(RAD_CARD);
-            for card in [l.gemini_card, l.col_left, l.col_right] {
+            let bars = [
+                (l.gemini_card, ACCENT_PRTS),
+                (l.col_left, BORDER_CONTROL),
+                (l.col_right, if has_pending { ACCENT_AMBER } else { BORDER_CONTROL }),
+            ];
+            for (card, bar) in bars {
                 draw_prts_panel(
                     pm,
                     (card.x as f32, card.y as f32, card.w as f32, card.h as f32),
@@ -23,17 +37,17 @@ impl StudioWindow {
                     sc,
                     BG_SURFACE,
                     BORDER_SUBTLE,
-                    ACCENT_PRTS,
+                    bar,
                 );
             }
             for ibox in [l.gemini_box, l.note_box] {
                 fill_rr_border(pm, (ibox.x as f32, ibox.y as f32, ibox.w as f32, ibox.h as f32), sc.dpf(RAD_CTRL), BG_INSET, BORDER_SUBTLE);
             }
         });
-        self.draw_text(self.font_h2, self.tr("Gửi nhanh sang Google Gemini App", "Quick Send to Google Gemini App", "快速发送至 Google Gemini App"), l.gemini_card.x + 14, l.gemini_card.y + 10, INK_PRIMARY);
+        self.draw_text(self.font_h2, self.tr("Gửi nhanh sang Google Gemini App", "Quick Send to Google Gemini App", "快速发送至 Google Gemini App"), l.gemini_card.x + sc.dp(14), l.gemini_card.y + sc.dp(10), INK_PRIMARY);
         if !self.edit_has_text(1) {
             let ph = self.tr("Nhập câu hỏi / prompt muốn gửi sang Gemini...", "Enter question / prompt for Gemini...", "输入要发送给 Gemini 的问题或提示词...");
-            self.draw_text_clipped(self.font_small, ph, l.gemini_box.x + 12, l.gemini_box.y + 8, INK_MUTED, l.gemini_box);
+            self.draw_text_clipped(self.font_small, ph, l.gemini_box.x + sc.dp(12), l.gemini_box.y + sc.dp(8), INK_MUTED, l.gemini_box);
         }
         self.zone(l.gemini_box, HitCmd::FocusEdit(1));
         let send_lbl = if self.settings.gemini_auto_paste {
@@ -49,11 +63,11 @@ impl StudioWindow {
 
         if !self.edit_has_text(2) {
             let ph = self.tr("vd: 15m Nghỉ mắt · 18:30 Review code...", "e.g. 15m Break · 18:30 Code review...", "例：15m 休息 · 18:30 代码审查...");
-            self.draw_text_clipped(self.font_small, ph, l.note_box.x + 10, l.note_box.y + 7, INK_MUTED, l.note_box);
+            self.draw_text_clipped(self.font_small, ph, l.note_box.x + sc.dp(10), l.note_box.y + sc.dp(7), INK_MUTED, l.note_box);
         }
         self.zone(l.note_box, HitCmd::FocusEdit(2));
         self.draw_pill_btn(&l.note_add, self.tr("+ Ghi chú", "+ Note", "+ 笔记"), BtnTone::Secondary, None);
-        self.draw_pill_btn(&l.rem_add, self.tr("+ Nhắc nhở", "+ Remind", "+ 提醒"), BtnTone::PrimaryCta, None);
+        self.draw_pill_btn(&l.rem_add, self.tr("+ Nhắc nhở", "+ Remind", "+ 提醒"), BtnTone::AccentOutline, None);
         self.zone(l.note_add, HitCmd::AddNote);
         self.zone(l.rem_add, HitCmd::AddReminder);
 
@@ -69,21 +83,23 @@ impl StudioWindow {
         row_right_pad: i32,
         ly: &mut i32,
     ) {
+        let sc = self.dpi_scale;
+        let rh = sc.dp(28);
         for r in rems {
             let rid = r.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let txt = r.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            if *ly >= list_clip.y && *ly + 28 <= list_clip.y + list_clip.h {
-                self.with_pm(|pm| crate::ui::icons::draw_icon(pm, IconKind::Clock, col.x as f32 + 21.0, *ly as f32 + 14.0, 13.0, WARN_FG));
-                let lbl = self.truncate(self.font_small, txt, col.w - 104 - row_right_pad);
-                self.draw_text_clipped(self.font_small, &lbl, col.x + 34, *ly + 7, WARN_FG, list_clip);
-                let ok_r = RectI::new(col.x + col.w - 64 - row_right_pad, *ly + 3, 24, 22);
-                let dl_r = RectI::new(col.x + col.w - 36 - row_right_pad, *ly + 3, 24, 22);
+            if *ly >= list_clip.y && *ly + rh <= list_clip.y + list_clip.h {
+                self.with_pm(|pm| crate::ui::icons::draw_icon(pm, IconKind::Clock, col.x as f32 + sc.dpf(21.0), *ly as f32 + sc.dpf(14.0), sc.dpf(13.0), WARN_FG));
+                let lbl = self.truncate(self.font_small, txt, col.w - sc.dp(104) - row_right_pad);
+                self.draw_text_clipped(self.font_small, &lbl, col.x + sc.dp(34), *ly + sc.dp(7), WARN_FG, list_clip);
+                let ok_r = RectI::new(col.x + col.w - sc.dp(64) - row_right_pad, *ly + sc.dp(3), sc.dp(24), sc.dp(22));
+                let dl_r = RectI::new(col.x + col.w - sc.dp(36) - row_right_pad, *ly + sc.dp(3), sc.dp(24), sc.dp(22));
                 self.draw_icon_btn(&ok_r, IconKind::Check, OK_FG);
                 self.draw_icon_btn(&dl_r, IconKind::Trash, INK_MUTED);
                 self.zone(ok_r, HitCmd::DoneRem(rid.clone()));
                 self.zone(dl_r, HitCmd::DelRem(rid));
             }
-            *ly += 28;
+            *ly += rh;
         }
     }
 
@@ -95,22 +111,24 @@ impl StudioWindow {
         row_right_pad: i32,
         ly: &mut i32,
     ) {
+        let sc = self.dpi_scale;
+        let rh = sc.dp(28);
         for n in notes {
             let nid = n.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let txt = n.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let pinned = n.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
-            if *ly >= list_clip.y && *ly + 28 <= list_clip.y + list_clip.h {
-                self.with_pm(|pm| crate::ui::icons::draw_icon(pm, IconKind::Pin(pinned), col.x as f32 + 21.0, *ly as f32 + 14.0, 12.5, if pinned { ACCENT_SOFT_FG } else { INK_MUTED }));
-                let lbl = self.truncate(self.font_small, txt, col.w - 104 - row_right_pad);
-                self.draw_text_clipped(self.font_small, &lbl, col.x + 34, *ly + 7, INK_SECONDARY, list_clip);
-                let pn_r = RectI::new(col.x + col.w - 64 - row_right_pad, *ly + 3, 24, 22);
-                let dl_r = RectI::new(col.x + col.w - 36 - row_right_pad, *ly + 3, 24, 22);
+            if *ly >= list_clip.y && *ly + rh <= list_clip.y + list_clip.h {
+                self.with_pm(|pm| crate::ui::icons::draw_icon(pm, IconKind::Pin(pinned), col.x as f32 + sc.dpf(21.0), *ly as f32 + sc.dpf(14.0), sc.dpf(12.5), if pinned { ACCENT_SOFT_FG } else { INK_MUTED }));
+                let lbl = self.truncate(self.font_small, txt, col.w - sc.dp(104) - row_right_pad);
+                self.draw_text_clipped(self.font_small, &lbl, col.x + sc.dp(34), *ly + sc.dp(7), INK_SECONDARY, list_clip);
+                let pn_r = RectI::new(col.x + col.w - sc.dp(64) - row_right_pad, *ly + sc.dp(3), sc.dp(24), sc.dp(22));
+                let dl_r = RectI::new(col.x + col.w - sc.dp(36) - row_right_pad, *ly + sc.dp(3), sc.dp(24), sc.dp(22));
                 self.draw_icon_btn(&pn_r, IconKind::Pin(pinned), if pinned { ACCENT_SOFT_FG } else { INK_MUTED });
                 self.draw_icon_btn(&dl_r, IconKind::Trash, INK_MUTED);
                 self.zone(pn_r, HitCmd::PinNote(nid.clone()));
                 self.zone(dl_r, HitCmd::DelNote(nid));
             }
-            *ly += 28;
+            *ly += rh;
         }
     }
 
@@ -123,12 +141,12 @@ impl StudioWindow {
             "zh" => format!("提醒 ({}) 与 笔记 ({})", rems.len(), notes.len()),
             _ => format!("Nhắc nhở ({}) & Ghi chú ({})", rems.len(), notes.len()),
         };
-        self.draw_text(self.font_h2, &hdr, col.x + 14, col.y + 12, INK_PRIMARY);
+        self.draw_text(self.font_h2, &hdr, col.x + sc.dp(14), col.y + sc.dp(12), INK_PRIMARY);
 
         // Input bar occupies col.y + 42..72; list starts at col.y + 82
         let list_top = col.y + sc.dp(82);
         let list_h = (col.y + col.h - list_top - sc.dp(10)).max(36);
-        let list_clip = RectI::new(col.x + 8, list_top, col.w - 16, list_h);
+        let list_clip = RectI::new(col.x + sc.dp(8), list_top, col.w - sc.dp(16), list_h);
         if rems.is_empty() && notes.is_empty() {
             self.assist_max_scroll = 0;
             self.assist_scroll = 0;
@@ -160,10 +178,10 @@ impl StudioWindow {
             );
             return;
         }
-        let total_items_h = ((rems.len() + notes.len()) as i32) * 28;
+        let total_items_h = ((rems.len() + notes.len()) as i32) * sc.dp(28);
         self.assist_max_scroll = (total_items_h - list_clip.h).max(0);
         self.assist_scroll = self.assist_scroll.clamp(0, self.assist_max_scroll);
-        let row_right_pad = if self.assist_max_scroll > 0 { 12 } else { 0 };
+        let row_right_pad = if self.assist_max_scroll > 0 { sc.dp(12) } else { 0 };
         let mut ly = list_clip.y - self.assist_scroll;
         self.draw_assistant_reminders(col, list_clip, &rems, row_right_pad, &mut ly);
         self.draw_assistant_notes(col, list_clip, &notes, row_right_pad, &mut ly);
@@ -172,17 +190,33 @@ impl StudioWindow {
 
     fn draw_assistant_bridge_col(&mut self, col: RectI) {
         let sc = self.dpi_scale;
-        let bridge_tasks: Vec<_> = self
+        let mut bridge_tasks: Vec<_> = self
             .assistant
             .list_bridge_tasks(None, None, 24)
             .into_iter()
             .filter(|t| t.status != "closed")
             .collect();
+        bridge_tasks.sort_by_key(|t| bridge_task_is_done(&t.status, &t.title));
+        let done_cnt = bridge_tasks.iter().filter(|t| bridge_task_is_done(&t.status, &t.title)).count();
         let open_mcp_lbl = self.tr("Mở tab MCP", "Open MCP", "打开 MCP");
         let mcp_btn_w = (self.measure(self.font_small, open_mcp_lbl).0 + sc.dp(34)).max(sc.dp(116));
         let mcp_btn = RectI::new(col.x + col.w - mcp_btn_w - sc.dp(14), col.y + sc.dp(8), mcp_btn_w, sc.dp(26));
+        let left_most_btn_x = if done_cnt > 0 {
+            let clr_lbl = match self.lang_code() {
+                "en" => format!("Clear DONE ({done_cnt})"),
+                "zh" => format!("清理已完成 ({done_cnt})"),
+                _ => format!("Dọn DONE ({done_cnt})"),
+            };
+            let clr_w = (self.measure(self.font_badge, &clr_lbl).0 + sc.dp(18)).max(sc.dp(92));
+            let clr_btn = RectI::new(mcp_btn.x - clr_w - sc.dp(6), col.y + sc.dp(8), clr_w, sc.dp(26));
+            self.draw_pill_btn(&clr_btn, &clr_lbl, BtnTone::StopAction, None);
+            self.zone(clr_btn, HitCmd::ClearDoneBridgeTasks);
+            clr_btn.x
+        } else {
+            mcp_btn.x
+        };
         let hdr = format!("Bridge Relay (AGY <-> Gemini) · {}", bridge_tasks.len());
-        let hdr_max_w = (mcp_btn.x - col.x - sc.dp(22)).max(60);
+        let hdr_max_w = (left_most_btn_x - col.x - sc.dp(22)).max(60);
         let hdr_tr = self.truncate(self.font_h2, &hdr, hdr_max_w);
         self.draw_text_clipped(self.font_h2, &hdr_tr, col.x + sc.dp(14), col.y + sc.dp(12), INK_PRIMARY, col);
         self.draw_pill_btn(&mcp_btn, open_mcp_lbl, BtnTone::Secondary, Some(IconKind::Target));
@@ -213,7 +247,7 @@ impl StudioWindow {
             let mut ry = list_clip.y - self.bridge_scroll;
             for t in &bridge_tasks {
                 if ry >= list_clip.y && ry + row_h <= list_clip.y + list_clip.h {
-                    let is_done = t.status == "replied" || t.title.to_ascii_uppercase().contains("DONE");
+                    let is_done = bridge_task_is_done(&t.status, &t.title);
                     let (tag, p_bg, p_br, p_fg, title_fg) = if is_done {
                         (
                             self.tr("DONE", "DONE", "已完成"),
@@ -251,7 +285,29 @@ impl StudioWindow {
                     let lbl = self.truncate(self.font_small, &summary, max_tw);
                     self.draw_text_clipped(self.font_small, &lbl, tx, ry + sc.dp(9), title_fg, list_clip);
 
-                    self.draw_pill_btn(&copy_r, copy_lbl, BtnTone::Secondary, None);
+                    if is_done {
+                        let chov = copy_r.contains(self.hover_pt.0, self.hover_pt.1);
+                        self.with_pm(|pm| {
+                            fill_rr_border(
+                                pm,
+                                (copy_r.x as f32, copy_r.y as f32, copy_r.w as f32, copy_r.h as f32),
+                                sc.dpf(RAD_CTRL),
+                                if chov { BG_ELEVATED } else { BG_INSET },
+                                BORDER_SUBTLE,
+                            );
+                        });
+                        let (cw2, ch2) = self.measure(self.font_small, copy_lbl);
+                        self.draw_text_clipped(
+                            self.font_small,
+                            copy_lbl,
+                            copy_r.x + (copy_r.w - cw2) / 2,
+                            copy_r.y + (copy_r.h - ch2) / 2,
+                            if chov { INK_SECONDARY } else { INK_MUTED },
+                            copy_r,
+                        );
+                    } else {
+                        self.draw_pill_btn(&copy_r, copy_lbl, BtnTone::Secondary, None);
+                    }
                     self.draw_icon_btn(&cls_r, IconKind::Close, INK_MUTED);
                     self.zone(copy_r, HitCmd::CopyBridgeTask(t.id.clone()));
                     self.zone(cls_r, HitCmd::CloseBridgeTask(t.id.clone()));

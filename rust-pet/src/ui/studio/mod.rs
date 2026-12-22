@@ -76,7 +76,7 @@ pub enum StudioAction {
     TestChemPair(String, String), TestChemCircle([String; 3]),
     ToggleVisible, OpenQuickChat,
     ApplySettingsPatch(Map<String, Value>), SetSize(i32), SetLanguage(String),
-    SetWindowsStartup(bool), CatalogReloaded, StopDesktopControl,
+    SetWindowsStartup(bool), CatalogReloaded, StopDesktopControl, SetPinnedConversation(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +93,7 @@ pub(in crate::ui::studio) enum HitCmd {
     SelectVariant(String), PreviewClip(&'static str), ApplyAsMain(String, String),
     AddAsCompanion(String), ImportSpine, PauseDesktopControl, ResumeDesktopControl, StopDesktopControl, GeminiHandoff, OpenGemini, AddNote, AddReminder,
     PinNote(String), DelNote(String), DoneRem(String), DelRem(String),
-    CopyBridgeTask(String), CloseBridgeTask(String), ToggleMcp, ToggleMcpCompact,
+    CopyBridgeTask(String), CloseBridgeTask(String), ClearDoneBridgeTasks, ToggleMcp, ToggleMcpCompact,
     CopyMcpToken, CopyMcpUrl, CopyMcpConfig, RotateMcpToken, RevokeMcpOauth,
     SelectTunnelProvider(&'static str), ToggleTunnel, OpenExternalUrl(String),
     CreateWorkspace, SelectWorkspace(String), ActivateWorkspace(String), DisableWorkspace,
@@ -113,6 +113,8 @@ pub(in crate::ui::studio) enum HitCmd {
     AssignCompanionSlot(usize, String),
     TestInspectorReaction,
     ToggleModelPopover,
+    ToggleConvPopover,
+    SelectPinnedConv(String),
     SelectPetChatModel(String),
     StartHotkeyCapture,
     AdjustSizeDelta(i32),
@@ -123,6 +125,7 @@ pub(in crate::ui::studio) enum HitCmd {
     ResetUserTitle,
     TestPrtsOverlay,
     ToggleDiagExpand,
+    SetGlobalHotkey(&'static str),
     CopyDiag(String),
     QuickReminder(&'static str),
 }
@@ -207,6 +210,8 @@ pub struct StudioWindow {
     pub(super) picking_companion_slot: Option<usize>,
     pub(super) ctx_menu: Option<(i32, i32, String, usize)>,
     pub(super) model_popover_open: bool,
+    pub(super) conv_popover_open: bool,
+    pub(super) conv_popover_rect: RectI,
     pub(super) model_popover_rect: RectI,
     pub(super) hotkey_capture_active: bool,
     pub(super) flash_card_until: Option<(usize, Instant)>,
@@ -295,7 +300,7 @@ impl StudioWindow {
             thumb_cache: HashMap::new(), pending_chibi: HashSet::new(), chibi_tx: None, grid_scroll: 0, grid_max_scroll: 0, skin_scroll: 0, skin_max_scroll: 0, assist_scroll: 0, assist_max_scroll: 0, bridge_scroll: 0, bridge_max_scroll: 0, mcp_log_scroll: 0, mcp_log_max_scroll: 0, ws_scroll: 0, ws_max_scroll: 0, ws_list_scroll: 0, ws_list_max_scroll: 0, selected_ws_id: String::new(), checking_pet_chat_models: false, pet_chat_models_rx: None, quota_scroll: 0, quota_max_scroll: 0, set_scroll: 0, set_max_scroll: 0, chem_scroll: 0, chem_max_scroll: 0, assist_tick: 0, last_assist_fp: 0,
             settings: PetSettings::default(), metrics: SnapshotMetrics::default(), antigravity_open: false, pet_visible: true, banner_msg: None,
             focused_edit: None, keyboard_card_focus: false, persona_filter: None, picking_companion_slot: None, ctx_menu: None,
-            model_popover_open: false, model_popover_rect: RectI::default(), hotkey_capture_active: false, flash_card_until: None,
+            model_popover_open: false, conv_popover_open: false, conv_popover_rect: RectI::default(), model_popover_rect: RectI::default(), hotkey_capture_active: false, flash_card_until: None,
             inspector_reaction_msg: None, inspector_particles: Vec::new(), diag_expanded: false,
             win_w: DEFAULT_STUDIO_W, win_h: DEFAULT_STUDIO_H, maximized: false,
             restore_rc: RECT { left: 160, top: 100, right: 160 + DEFAULT_STUDIO_W, bottom: 100 + DEFAULT_STUDIO_H },

@@ -64,10 +64,49 @@ impl AppState {
         self.toggle_favorite(target);
     }
 
-    pub(crate) fn apply_snapshot_metrics(&mut self, metrics: SnapshotMetrics) {
-        self.metrics = metrics;
+    pub(crate) fn drain_telemetry_events(&mut self) {
+        let mut latest = None;
+        while let Ok(item) = self.telemetry_rx.try_recv() {
+            latest = Some(item);
+        }
+        if let Some((tm, clear_pin)) = latest {
+            self.apply_telemetry_metrics(tm, clear_pin);
+        }
+    }
+
+    pub(crate) fn apply_telemetry_metrics(&mut self, mut tm: SnapshotMetrics, clear_stale_pin: bool) {
+        if clear_stale_pin && !self.settings.pinned_conversation_id.is_empty() {
+            self.settings.pinned_conversation_id.clear();
+            self.patch_setting("pinnedConversationId", Value::from(""));
+            self.sync_telemetry_prefs();
+        }
+        // Live hook/IPC fields are not produced by telemetry: carry them over.
+        let old = &self.metrics;
+        tm.phase = old.phase.clone();
+        tm.source = old.source.clone();
+        tm.ark_clip = old.ark_clip.clone();
+        tm.action = old.action.clone();
+        tm.bubble = old.bubble.clone();
+        tm.pet_id = old.pet_id.clone();
+        tm.pet_display_name = old.pet_display_name.clone();
+        tm.active_swarms = old.active_swarms.clone();
+        if tm.cwd.is_empty() {
+            tm.cwd = old.cwd.clone();
+        }
+        self.metrics = tm;
         self.push_mcp_pet_status();
         self.broadcast_state_sync();
+    }
+
+    pub(crate) fn sync_telemetry_prefs(&self) {
+        self.telemetry
+            .update_prefs(crate::core::telemetry::TelemetryPrefs::from_settings(&self.settings));
+    }
+
+    pub(crate) fn set_pinned_conversation(&mut self, conv_id: String) {
+        self.settings.pinned_conversation_id = conv_id.clone();
+        self.patch_setting("pinnedConversationId", Value::from(conv_id));
+        self.sync_telemetry_prefs();
     }
 
     pub(crate) fn apply_snapshot_result(&mut self, metrics: SnapshotMetrics, merged_st: PetSettings) {
@@ -135,6 +174,7 @@ impl AppState {
             self.registered_hotkey = self.settings.global_hotkey.clone();
         }
         self.sync_desktop_control_settings();
+        self.sync_telemetry_prefs();
         self.broadcast_state_sync();
     }
 

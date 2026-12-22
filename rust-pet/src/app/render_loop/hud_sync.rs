@@ -30,18 +30,7 @@ impl AppState {
             self.tick_slow_sync(now);
         }
 
-        let snap_path = self.rt_dir.join("snapshot.json");
-        let mt = file_mtime(&snap_path);
-        if mt.is_some() && mt != self.last_snap_mtime {
-            self.last_snap_mtime = mt;
-            if let Some(v) = std::fs::read_to_string(&snap_path)
-                .ok()
-                .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
-            {
-                let (metrics, _) = parse_snapshot_value(&v);
-                self.apply_snapshot_metrics(metrics);
-            }
-        }
+        self.drain_telemetry_events();
         self.drain_quick_chat_and_agy();
         self.sync_prts_overlay_banner();
         self.sync_timer_cadence();
@@ -109,6 +98,10 @@ impl AppState {
     pub(super) fn tick_slow_sync(&mut self, now: Instant) {
         self.antigravity_open = cached_antigravity_running();
         self.sync_fullscreen_visibility();
+        let pause_telem = (!self.user_visible || self.hidden_by_fullscreen || self.is_meeting_dnd())
+            && !self.studio_win.is_visible()
+            && !self.quick_chat.is_visible();
+        self.telemetry.set_paused(pause_telem);
         self.flush_pet_count();
         self.check_due_alarms(now);
         self.push_mcp_pet_status();

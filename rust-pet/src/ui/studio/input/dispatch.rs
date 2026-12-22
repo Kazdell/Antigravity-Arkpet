@@ -1,275 +1,22 @@
-use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetCapture, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, KillTimer, SetWindowPos, SetWindowTextW, ShowWindow,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOW,
+    KillTimer, SetWindowTextW, ShowWindow, SW_HIDE, SW_MINIMIZE, SW_SHOW,
 };
 
-use crate::platform::gfx::{wide_null, DibSurface, RectI};
+use crate::platform::gfx::{wide_null, DibSurface};
 use crate::platform::sys::{
     is_windows_startup_pointing_here, open_external_url, open_or_focus_gemini_app,
 };
 
-use super::{
-    HitCmd, ScrollDrag, ScrollTarget, StudioAction, StudioTab, StudioWindow,
+use super::super::{
+    HitCmd, StudioAction, StudioWindow,
     TIMER_PREVIEW,
 };
 
 impl StudioWindow {
-    pub(super) fn apply_scroll_value(&mut self, target: ScrollTarget, val: i32) {
-        match target {
-            ScrollTarget::CatalogGrid => self.grid_scroll = val.clamp(0, self.grid_max_scroll.max(0)),
-            ScrollTarget::CatalogSkins => self.skin_scroll = val.clamp(0, self.skin_max_scroll.max(0)),
-            ScrollTarget::Assistant => self.assist_scroll = val.clamp(0, self.assist_max_scroll.max(0)),
-            ScrollTarget::BridgeRelay => self.bridge_scroll = val.clamp(0, self.bridge_max_scroll.max(0)),
-            ScrollTarget::McpLogs => self.mcp_log_scroll = val.clamp(0, self.mcp_log_max_scroll.max(0)),
-            ScrollTarget::WorkspaceList => {
-                self.ws_list_scroll = val.clamp(0, self.ws_list_max_scroll.max(0))
-            }
-            ScrollTarget::WorkspaceRight => self.ws_scroll = val.clamp(0, self.ws_max_scroll.max(0)),
-            ScrollTarget::Quota => self.quota_scroll = val.clamp(0, self.quota_max_scroll.max(0)),
-            ScrollTarget::Settings => self.set_scroll = val.clamp(0, self.set_max_scroll.max(0)),
-            ScrollTarget::SquadChem => self.chem_scroll = val.clamp(0, self.chem_max_scroll.max(0)),
-        }
-    }
-
-    pub(super) fn handle_shortcut_key(&mut self, vk: usize) -> bool {
-        if self.handle_hotkey_capture_key(vk as u32) {
-            return true;
-        }
-        let ctrl_down = unsafe { (GetKeyState(0x11) as u16 & 0x8000) != 0 };
-        if vk == 0x1B {
-            if self.ctx_menu.take().is_some() {
-                self.invalidate();
-                return true;
-            }
-            if self.model_popover_open {
-                self.model_popover_open = false;
-                self.invalidate();
-                return true;
-            }
-            if self.picking_companion_slot.take().is_some() {
-                self.invalidate();
-                return true;
-            }
-            if self.tab == StudioTab::Catalog && !self.search_query.is_empty() {
-                self.dispatch_cmd(HitCmd::ClearSearch);
-                return true;
-            }
-            self.dispatch_cmd(HitCmd::Close);
-            return true;
-        }
-        if (ctrl_down && (vk == 0x46 || vk == 0x4B)) || (!ctrl_down && vk == 0xBF && self.focused_edit.is_none()) {
-            self.tab = StudioTab::Catalog;
-            self.sync_child_edits();
-            if !self.edit_search.is_null() {
-                unsafe {
-                    ShowWindow(self.edit_search, SW_SHOW);
-                    SetFocus(self.edit_search);
-                }
-            }
-            self.invalidate();
-            return true;
-        }
-        if ctrl_down {
-            if let 0x31..=0x37 = vk {
-                let target = match vk {
-                    0x31 => StudioTab::Catalog,
-                    0x32 => StudioTab::Companions,
-                    0x33 => StudioTab::Quota,
-                    0x34 => StudioTab::Assistant,
-                    0x35 => StudioTab::Mcp,
-                    0x36 => StudioTab::Workspaces,
-                    _ => StudioTab::Settings,
-                };
-                self.dispatch_cmd(HitCmd::Tab(target));
-                return true;
-            }
-            return false;
-        }
-        if self.tab != StudioTab::Catalog || self.focused_edit.is_some() {
-            return false;
-        }
-        let len = self.filtered_groups.len();
-        match vk {
-            0x25..=0x28 if len > 0 => {
-                let grid_area = self.layouts().catalog.grid_area;
-                let (cols, card_h, _, _) = self.catalog_grid_metrics(grid_area);
-                let cur = self.selected_group_idx.min(len - 1);
-                let next = match vk {
-                    0x25 => cur.saturating_sub(1),
-                    0x27 => (cur + 1).min(len - 1),
-                    0x26 => cur.saturating_sub(cols),
-                    _ => (cur + cols).min(len - 1),
-                };
-                self.keyboard_card_focus = true;
-                let header_h = self.catalog_top_strip_height();
-                let view_h = (grid_area.h - header_h).max(40);
-                let gap = self.dpi_scale.dp(10);
-                let row_top = (next / cols) as i32 * (card_h + gap);
-                let row_bot = row_top + card_h;
-                if row_top < self.grid_scroll {
-                    self.grid_scroll = row_top.max(0);
-                } else if row_bot > self.grid_scroll + view_h {
-                    self.grid_scroll = (row_bot - view_h).clamp(0, self.grid_max_scroll.max(0));
-                }
-                self.handle_select_group(next);
-                true
-            }
-            0x0D => {
-                if let Some(v0) = self
-                    .filtered_groups
-                    .get(self.selected_group_idx)
-                    .and_then(|g| g.variants.first())
-                    .cloned()
-                {
-                    if let Some(slot) = self.picking_companion_slot {
-                        self.dispatch_cmd(HitCmd::AssignCompanionSlot(slot, v0.id));
-                    } else {
-                        self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id, v0.name));
-                    }
-                    self.flash_card_until = Some((
-                        self.selected_group_idx,
-                        Instant::now() + Duration::from_millis(420),
-                    ));
-                    self.invalidate();
-                }
-                true
-            }
-            0x20 => {
-                const CLIPS: [&str; 6] = ["idle", "move", "interact", "special", "grab", "fall"];
-                let pos = CLIPS.iter().position(|c| *c == self.preview_clip).unwrap_or(0);
-                self.preview_clip = CLIPS[(pos + 1) % CLIPS.len()];
-                self.invalidate();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn handle_double_click(&mut self, x: i32, y: i32) {
-        let shell = self.layouts().shell;
-        if y <= shell.header.y + shell.header.h
-            && x > shell.sidebar.x + shell.sidebar.w
-            && x < shell.btn_min.x
-        {
-            self.toggle_maximize();
-            return;
-        }
-        if self.tab != StudioTab::Catalog {
-            return;
-        }
-        let Some(idx) = self.zones.iter().rev().find_map(|z| match z.cmd {
-            HitCmd::SelectGroup(i) if z.rect.contains(x, y) => Some(i),
-            HitCmd::AssignCompanionSlot(_, _) if z.rect.contains(x, y) => Some(self.selected_group_idx),
-            _ => None,
-        }) else {
-            return;
-        };
-        if let Some(v0) = self.filtered_groups.get(idx).and_then(|g| g.variants.first()).cloned() {
-            if let Some(slot) = self.picking_companion_slot {
-                self.dispatch_cmd(HitCmd::AssignCompanionSlot(slot, v0.id));
-            } else {
-                self.dispatch_cmd(HitCmd::SelectGroup(idx));
-                self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id, v0.name));
-            }
-            self.flash_card_until = Some((idx, Instant::now() + Duration::from_millis(420)));
-            self.invalidate();
-        }
-    }
-
-    pub(super) fn handle_right_click(&mut self, x: i32, y: i32) {
-        if self.tab != StudioTab::Catalog {
-            return;
-        }
-        let found = self.zones.iter().rev().find_map(|z| match z.cmd {
-            HitCmd::SelectGroup(i) if z.rect.contains(x, y) => Some(i),
-            _ => None,
-        });
-        if let Some(idx) = found {
-            if let Some(v0) = self.filtered_groups.get(idx).and_then(|g| g.variants.first()) {
-                self.ctx_menu = Some((x, y, v0.id.clone(), idx));
-                self.invalidate();
-                return;
-            }
-        }
-        if self.ctx_menu.take().is_some() {
-            self.invalidate();
-        }
-    }
-
-    pub(super) fn handle_click(&mut self, x: i32, y: i32) {
-        for sb in self.scrollbar_tracks.clone() {
-            let hit_track = RectI::new(sb.track.x - 4, sb.track.y, sb.track.w + 8, sb.track.h);
-            if sb.thumb.contains(x, y) {
-                let grab_off_y = y - sb.thumb.y;
-                self.scroll_drag = Some(ScrollDrag {
-                    target: sb.target,
-                    track: sb.track,
-                    thumb_h: sb.thumb.h,
-                    grab_off_y,
-                    max_scroll: sb.max_scroll,
-                });
-                unsafe { SetCapture(self.hwnd) };
-                self.invalidate();
-                return;
-            }
-            if hit_track.contains(x, y) {
-                let grab_off_y = sb.thumb.h / 2;
-                let avail = (sb.track.h - sb.thumb.h).max(1) as f32;
-                let ratio = ((y - grab_off_y - sb.track.y) as f32 / avail).clamp(0.0, 1.0);
-                self.apply_scroll_value(sb.target, (ratio * sb.max_scroll as f32).round() as i32);
-                self.scroll_drag = Some(ScrollDrag {
-                    target: sb.target,
-                    track: sb.track,
-                    thumb_h: sb.thumb.h,
-                    grab_off_y,
-                    max_scroll: sb.max_scroll,
-                });
-                unsafe { SetCapture(self.hwnd) };
-                self.invalidate();
-                return;
-            }
-        }
-        for z in self.zones.iter().rev().cloned() {
-            if z.rect.contains(x, y) {
-                let keep_pop_toggle = matches!(z.cmd, HitCmd::ToggleModelPopover);
-                if !keep_pop_toggle {
-                    self.ctx_menu = None;
-                    if !self.model_popover_rect.contains(x, y) {
-                        self.model_popover_open = false;
-                    }
-                }
-                self.dispatch_cmd(z.cmd);
-                return;
-            }
-        }
-        if self.ctx_menu.take().is_some() || self.model_popover_open {
-            self.model_popover_open = false;
-            self.invalidate();
-            return;
-        }
-        let shell = self.layouts().shell;
-        if y <= shell.header.y + shell.header.h
-            && x > shell.sidebar.x + shell.sidebar.w
-            && x < shell.btn_min.x
-            && !self.maximized
-        {
-            let (mut cur, mut rc) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
-            unsafe {
-                GetCursorPos(&mut cur);
-                GetWindowRect(self.hwnd, &mut rc);
-                SetCapture(self.hwnd);
-            }
-            self.dragging = true;
-            self.drag_off = POINT { x: cur.x - rc.left, y: cur.y - rc.top };
-        }
-    }
-
-    fn apply_user_title(&mut self, title: String, ok_msg_save: bool) {
+    pub(in crate::ui::studio) fn apply_user_title(&mut self, title: String, ok_msg_save: bool) {
         self.settings.user_title = title.clone();
         if !self.edit_user_title.is_null() {
             unsafe { SetWindowTextW(self.edit_user_title, wide_null(&title).as_ptr()) };
@@ -283,13 +30,13 @@ impl StudioWindow {
         self.set_banner(msg, true);
     }
 
-    fn patch_setting(&self, key: &str, val: Value) {
+    pub(in crate::ui::studio) fn patch_setting(&self, key: &str, val: Value) {
         let mut m = Map::new();
         m.insert(key.to_string(), val);
         let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(m));
     }
 
-    fn toggle_setting(&mut self, k: &str) {
+    pub(in crate::ui::studio) fn toggle_setting(&mut self, k: &str) {
         let val = match k {
             "alwaysOnTop" => { self.settings.always_on_top = !self.settings.always_on_top; self.settings.always_on_top }
             "freeRoam" => { self.settings.free_roam = !self.settings.free_roam; self.settings.free_roam }
@@ -320,7 +67,7 @@ impl StudioWindow {
         self.patch_setting(k, Value::from(val));
     }
 
-    fn focus_edit_kind(&mut self, k: u8) {
+    pub(in crate::ui::studio) fn focus_edit_kind(&mut self, k: u8) {
         let eh = match k {
             1 => self.edit_gemini,
             2 => self.edit_note,
@@ -337,7 +84,7 @@ impl StudioWindow {
         }
     }
 
-    pub(super) fn dispatch_cmd(&mut self, cmd: HitCmd) {
+    pub(in crate::ui::studio) fn dispatch_cmd(&mut self, cmd: HitCmd) {
         match cmd {
             HitCmd::Close => {
                 self.visible = false;
@@ -361,6 +108,8 @@ impl StudioWindow {
             HitCmd::ToggleMaximize => self.toggle_maximize(),
             HitCmd::Tab(t) => {
                 self.tab = t;
+                self.conv_popover_open = false;
+                self.model_popover_open = false;
                 self.last_assist_fp = 0;
                 self.sync_user_title_edit();
                 self.sync_child_edits();
@@ -455,6 +204,16 @@ impl StudioWindow {
                 self.invalidate();
             }
             HitCmd::StopDesktopControl => { let _ = self.action_tx.send(StudioAction::StopDesktopControl); self.invalidate(); }
+            HitCmd::ClearDoneBridgeTasks => {
+                let n = self.assistant.close_done_bridge_tasks();
+                self.bridge_scroll = 0;
+                let msg = match self.lang_code() {
+                    "en" => format!("Cleared {n} completed Bridge Tasks."),
+                    "zh" => format!("已清理 {n} 条已完成的 Bridge 任务。"),
+                    _ => format!("Đã dọn {n} Bridge Task hoàn tất."),
+                };
+                self.set_banner(msg, true);
+            }
             HitCmd::TestPrtsOverlay => {
                 if let Some(ctl) = &self.desktop_ctl {
                     let bounds = crate::platform::desktop_ctl::dpi::enum_monitors()
@@ -605,130 +364,4 @@ impl StudioWindow {
         }
     }
 
-    fn hover_sig(&self, x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
-        for sb in &self.scrollbar_tracks {
-            let hit_track = RectI::new(sb.track.x - 4, sb.track.y, sb.track.w + 8, sb.track.h);
-            if sb.thumb.contains(x, y) || hit_track.contains(x, y) {
-                return Some((sb.track.x, sb.track.y, sb.track.w, sb.track.h));
-            }
-        }
-        self.zones
-            .iter()
-            .rev()
-            .find(|z| z.rect.contains(x, y))
-            .map(|z| (z.rect.x, z.rect.y, z.rect.w, z.rect.h))
-    }
-
-    pub(super) unsafe fn handle_mouse_move(&mut self, hwnd: HWND, lparam: LPARAM) {
-        let (mx, my) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
-        if let Some(sd) = self.scroll_drag {
-            let avail = (sd.track.h - sd.thumb_h).max(1) as f32;
-            let ratio = ((my - sd.grab_off_y - sd.track.y) as f32 / avail).clamp(0.0, 1.0);
-            self.apply_scroll_value(sd.target, (ratio * sd.max_scroll as f32).round() as i32);
-            if sd.target == ScrollTarget::Settings {
-                self.sync_child_edits();
-            }
-            self.hover_pt = (mx, my);
-            self.invalidate();
-            return;
-        }
-        if self.dragging {
-            let mut cur = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut cur);
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                cur.x - self.drag_off.x,
-                cur.y - self.drag_off.y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-        } else {
-            self.hover_pt = (mx, my);
-            let sig = self.hover_sig(mx, my);
-            if sig != self.last_hover_sig {
-                self.last_hover_sig = sig;
-                self.invalidate();
-            }
-        }
-    }
-
-    pub(super) unsafe fn handle_mouse_wheel(&mut self, hwnd: HWND, wparam: WPARAM) {
-        let step = if ((wparam >> 16) as i16) > 0 { -56 } else { 56 };
-        let (mut cur, mut rc) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
-        GetCursorPos(&mut cur);
-        GetWindowRect(hwnd, &mut rc);
-        let layouts = self.layouts();
-        let cat_l = layouts.catalog;
-        match self.tab {
-            StudioTab::Catalog if cur.x - rc.left >= cat_l.inspector.x => {
-                self.skin_scroll = (self.skin_scroll + step).clamp(0, self.skin_max_scroll.max(0));
-            }
-            StudioTab::Catalog => {
-                self.grid_scroll = (self.grid_scroll + step).clamp(0, self.grid_max_scroll.max(0));
-            }
-            StudioTab::Assistant => {
-                let ast_l = layouts.assistant;
-                let mx = cur.x - rc.left;
-                if mx >= ast_l.col_right.x {
-                    self.bridge_scroll = (self.bridge_scroll + step).clamp(0, self.bridge_max_scroll.max(0));
-                } else {
-                    self.assist_scroll = (self.assist_scroll + step).clamp(0, self.assist_max_scroll.max(0));
-                }
-            }
-            StudioTab::Mcp => {
-                self.mcp_log_scroll = (self.mcp_log_scroll + step).clamp(0, self.mcp_log_max_scroll.max(0));
-            }
-            StudioTab::Workspaces => {
-                let ws_l = layouts.workspaces;
-                let mx = cur.x - rc.left;
-                if mx >= ws_l.left_col.x && mx <= ws_l.left_col.x + ws_l.left_col.w {
-                    self.ws_list_scroll = (self.ws_list_scroll + step).clamp(0, self.ws_list_max_scroll);
-                } else {
-                    self.ws_scroll = (self.ws_scroll + step).clamp(0, self.ws_max_scroll);
-                }
-            }
-            StudioTab::Quota => {
-                self.quota_scroll = (self.quota_scroll + step).clamp(0, self.quota_max_scroll.max(0));
-            }
-            StudioTab::Settings => {
-                self.set_scroll = (self.set_scroll + step).clamp(0, self.set_max_scroll.max(0));
-                self.sync_child_edits();
-            }
-            StudioTab::Companions => {
-                let chem_card = self.squad_chem_card_rect();
-                if chem_card.contains(cur.x - rc.left, cur.y - rc.top) {
-                    self.chem_scroll =
-                        (self.chem_scroll + step / 2).clamp(0, self.chem_max_scroll.max(0));
-                }
-            }
-        }
-        self.invalidate();
-    }
-
-    pub(super) fn handle_search_changed(&mut self) {
-        let q = self.read_edit(self.edit_search);
-        if q == self.search_query {
-            return;
-        }
-        self.search_query = q;
-        self.rebuild_filtered_groups();
-        self.ensure_preview_loaded();
-        self.invalidate();
-    }
-
-    pub(super) fn handle_edit_enter(&mut self, wparam: WPARAM) {
-        match wparam {
-            1 => self.dispatch_cmd(HitCmd::GeminiHandoff),
-            2 => self.dispatch_cmd(HitCmd::AddNote),
-            3 => self.dispatch_cmd(HitCmd::CreateWorkspace),
-            4 => self.dispatch_cmd(HitCmd::SaveUserTitle),
-            _ => {
-                if let Some(v0) = self.filtered_groups.first().and_then(|g| g.variants.first()).cloned() {
-                    self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id, v0.name));
-                }
-            }
-        }
-    }
 }

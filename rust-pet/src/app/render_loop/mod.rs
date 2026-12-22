@@ -20,7 +20,7 @@ use crate::core::constants::{
 };
 use crate::core::persona::ParticleKind;
 use crate::core::settings::{
-    clamp_desktop_size, file_mtime, parse_snapshot_value, patch_settings_atomic, push_recent_pet,
+    clamp_desktop_size, patch_settings_atomic, push_recent_pet,
 };
 use crate::core::social_director::{apply_social_directive, SocialActorSnapshot};
 use crate::engine::physics::{enumerate_window_barriers, query_screen_metrics, StepCtx};

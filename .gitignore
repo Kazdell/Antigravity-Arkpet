@@ -34,3 +34,4 @@ rig-data/sync_all.log
 /scratch/
 /.qa
 DESIGN.md
+scripts/deploy-release.ps1

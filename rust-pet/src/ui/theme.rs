@@ -34,13 +34,14 @@ pub const INK_ON_ACCENT: [u8; 4] = [6, 19, 26, 255];     // #06131A
 pub const ACCENT_PRTS: [u8; 4] = [34, 211, 238, 255];    // #22D3EE (9.93:1 on BG_SURFACE)
 pub const ACCENT_PRTS_HOV: [u8; 4] = [56, 189, 248, 255]; // #38BDF8
 pub const ACCENT_TOP: [u8; 4] = ACCENT_PRTS;
+#[allow(dead_code)]
 pub const ACCENT_BOT: [u8; 4] = [20, 184, 212, 255];     // #14B8D4
 pub const ACCENT_RGB: [u8; 3] = [34, 211, 238];
 pub const ACCENT_SOFT_BG: [u8; 4] = [34, 211, 238, 33];
 pub const ACCENT_SOFT_HOV: [u8; 4] = [34, 211, 238, 54];
-pub const ACCENT_SOFT_FG: [u8; 4] = ACCENT_PRTS;
+pub const ACCENT_SOFT_FG: [u8; 4] = [125, 211, 252, 255]; // #7DD3FC
 pub const ACCENT_RING: [u8; 4] = [34, 211, 238, 108];
-pub const TOGGLE_ON_BG: [u8; 4] = ACCENT_PRTS;
+pub const TOGGLE_ON_BG: [u8; 4] = [14, 116, 144, 255]; // #0E7490
 
 // Semantic status tokens (never used as neutral toggle/CTA background)
 pub const STATUS_OK: [u8; 4] = [52, 211, 153, 255];      // #34D399 (9.33:1 on BG_SURFACE)
@@ -69,6 +70,7 @@ pub const BORDER_CONTROL_HI: [u8; 4] = [104, 125, 156, 255]; // #687D9C
 pub const HAIRLINE: [u8; 4] = BORDER_SUBTLE;
 pub const BORDER_INSET: [u8; 4] = BORDER_SUBTLE;
 pub const TOP_RIM: [u8; 4] = [255, 255, 255, 18];
+#[allow(dead_code)]
 pub const TOP_RIM_CTA: [u8; 4] = [255, 255, 255, 56];
 
 // PRTS Rhodes Tactical aliases

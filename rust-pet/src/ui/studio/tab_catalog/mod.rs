@@ -11,9 +11,10 @@ use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::particles::draw_reaction_particles;
 use crate::ui::theme::{
     ACCENT_PRTS, ACCENT_RGB, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN_HOV, BG_CARD,
-    BG_CARD_HOV, BG_CARD_SEL, BG_INSET, BG_INSPECTOR, BG_SURFACE, BORDER_CONTROL, BORDER_INSET,
+    BG_CARD_HOV, BG_CARD_SEL, BG_ELEVATED, BG_INSET, BG_INSPECTOR, BG_SURFACE, BORDER_CONTROL,
+    BORDER_INSET,
     BORDER_SUBTLE, FOCUS_RING, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, PRTS_CYAN,
-    PRTS_CYAN_RING, PRTS_CYAN_SOFT, PRTS_DOT_MATRIX, RAD_CARD, RAD_CTRL, RAD_PILL, RARITY_4,
+    PRTS_CYAN_RING, PRTS_CYAN_SOFT, PRTS_DOT_MATRIX, RAD_CARD, RAD_CTRL, RARITY_4,
     RARITY_5, RARITY_6, RARITY_BOSS, RARITY_LOW, WARN_FG,
 };
 mod inspector;
@@ -63,26 +64,27 @@ fn rarity_accent_color(series: &str, rarity: i32) -> [u8; 4] {
 impl StudioWindow {
     pub(super) fn draw_tab_catalog(&mut self, _content: RectI) {
         let l = self.layouts().catalog;
+        let sc = self.dpi_scale;
         let sb = l.search_box;
         self.with_pm(|pm| {
             fill_rr_border(
                 pm,
                 (sb.x as f32, sb.y as f32, sb.w as f32, sb.h as f32),
-                RAD_CTRL,
+                sc.dpf(RAD_CTRL),
                 BG_INSET,
                 BORDER_INSET,
             );
             draw_icon(
                 pm,
                 IconKind::Search,
-                sb.x as f32 + 17.0,
+                sb.x as f32 + sc.dpf(17.0),
                 sb.y as f32 + sb.h as f32 * 0.5,
-                14.0,
+                sc.dpf(14.0),
                 INK_MUTED,
             );
         });
         if self.focused_edit == Some(0) {
-            self.draw_focus_outline(sb, RAD_CTRL);
+            self.draw_focus_outline(sb, sc.dpf(RAD_CTRL));
         }
         if !self.edit_has_text(0) {
             let ph = self.tr(
@@ -90,25 +92,26 @@ impl StudioWindow {
                 "Search Arknights Operator, Boss, skin...",
                 "搜索明日方舟干员、Boss、皮肤...",
             );
+            let (_, ph_h) = self.measure(self.font_small, ph);
             self.draw_text_clipped(
                 self.font_small,
                 ph,
-                sb.x + 36,
-                sb.y + (sb.h - 16) / 2,
+                sb.x + sc.dp(36),
+                sb.y + (sb.h - ph_h) / 2,
                 INK_MUTED,
                 sb,
             );
         }
         self.zone(sb, HitCmd::FocusEdit(0));
         if self.edit_has_text(0) {
-            let clr_r = RectI::new(sb.x + sb.w - 28, sb.y + (sb.h - 22) / 2, 22, 22);
+            let clr_r = RectI::new(sb.x + sb.w - sc.dp(28), sb.y + (sb.h - sc.dp(22)) / 2, sc.dp(22), sc.dp(22));
             let hov = clr_r.contains(self.hover_pt.0, self.hover_pt.1);
             self.with_pm(|pm| {
                 if hov {
                     fill_rr(
                         pm,
                         (clr_r.x as f32, clr_r.y as f32, clr_r.w as f32, clr_r.h as f32),
-                        RAD_CTRL,
+                        sc.dpf(RAD_CTRL),
                         BG_BTN_HOV,
                     );
                 }
@@ -117,7 +120,7 @@ impl StudioWindow {
                     IconKind::Close,
                     clr_r.x as f32 + clr_r.w as f32 * 0.5,
                     clr_r.y as f32 + clr_r.h as f32 * 0.5,
-                    11.0,
+                    sc.dpf(11.0),
                     if hov { INK_PRIMARY } else { INK_MUTED },
                 );
             });
@@ -165,39 +168,40 @@ impl StudioWindow {
             (CatFilter::Favorites, format!("{} ({n_fav})", self.tr("Yêu thích", "Favorites", "收藏"))),
             (CatFilter::Ready, format!("{} ({n_ready})", self.tr("Sẵn sàng", "Ready", "已就绪"))),
         ];
+        let sc = self.dpi_scale;
         let art_items = [(CatalogArtMode::Model, "Model"), (CatalogArtMode::Portrait, "Portrait")];
-        let art_widths: Vec<i32> = art_items.iter().map(|(_, l)| self.measure(self.font_badge, l).0 + 16).collect();
-        let art_track_w: i32 = art_widths.iter().sum::<i32>() + 8;
+        let art_widths: Vec<i32> = art_items.iter().map(|(_, l)| self.measure(self.font_badge, l).0 + sc.dp(16)).collect();
+        let art_track_w: i32 = art_widths.iter().sum::<i32>() + sc.dp(8);
         let art_x0 = bar.x + bar.w - art_track_w;
 
         let mut cx = bar.x;
         for (cf, lbl) in cats {
-            let cw = self.measure(self.font_small, &lbl).0 + 16;
-            if cx + cw + 8 > art_x0 {
+            let cw = self.measure(self.font_small, &lbl).0 + sc.dp(16);
+            if cx + cw + sc.dp(8) > art_x0 {
                 break;
             }
-            let r = RectI::new(cx, bar.y, cw, 28);
+            let r = RectI::new(cx, bar.y, cw, sc.dp(26));
             let tone = if self.cat_filter == cf { BtnTone::SoftActive } else { BtnTone::Secondary };
             self.draw_pill_btn(&r, &lbl, tone, None);
             self.zone(r, HitCmd::CatFilter(cf));
-            cx += cw + 5;
+            cx += cw + sc.dp(5);
         }
 
         // Right-aligned Model / Portrait segmented switch on Row 1
-        let track_r = RectI::new(art_x0, bar.y + 1, art_track_w, 26);
-        self.with_pm(|pm| fill_rr_border(pm, (track_r.x as f32, track_r.y as f32, track_r.w as f32, track_r.h as f32), RAD_CTRL, BG_INSET, BORDER_SUBTLE));
-        let mut ax = art_x0 + 3;
+        let track_r = RectI::new(art_x0, bar.y, art_track_w, sc.dp(26));
+        self.with_pm(|pm| fill_rr_border(pm, (track_r.x as f32, track_r.y as f32, track_r.w as f32, track_r.h as f32), sc.dpf(RAD_CTRL), BG_INSET, BORDER_SUBTLE));
+        let mut ax = art_x0 + sc.dp(3);
         for ((am, lbl), aw) in art_items.into_iter().zip(art_widths) {
-            let r = RectI::new(ax, track_r.y + 2, aw, 22);
+            let r = RectI::new(ax, track_r.y + sc.dp(2), aw, sc.dp(22));
             let active = self.cat_art_mode == am;
             let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
             if active || hov {
-                self.with_pm(|pm| fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), RAD_CTRL, if active { ACCENT_SOFT_BG } else { BG_BTN_HOV }));
+                self.with_pm(|pm| fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), sc.dpf(RAD_CTRL), if active { ACCENT_SOFT_BG } else { BG_BTN_HOV }));
             }
             let (tw, th) = self.measure(self.font_badge, lbl);
-            self.draw_text(self.font_badge, lbl, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2, if active { ACCENT_PRTS } else { INK_SECONDARY });
+            self.draw_text(self.font_badge, lbl, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2, if active { ACCENT_SOFT_FG } else { INK_SECONDARY });
             self.zone(r, HitCmd::CatArtMode(am));
-            ax += aw + 2;
+            ax += aw + sc.dp(2);
         }
     }
 
@@ -259,7 +263,7 @@ impl StudioWindow {
                 self.with_pm(|pm| fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), sc.dpf(RAD_CTRL), if active { ACCENT_SOFT_BG } else { BG_BTN_HOV }));
             }
             let (tw, th) = self.measure(self.font_badge, lbl);
-            self.draw_text(self.font_badge, lbl, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2, if active { ACCENT_PRTS } else { INK_SECONDARY });
+            self.draw_text(self.font_badge, lbl, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2, if active { ACCENT_SOFT_FG } else { INK_SECONDARY });
             self.zone(r, HitCmd::CatViewMode(vm));
             mx += mw + sc.dp(2);
         }
@@ -281,20 +285,21 @@ impl StudioWindow {
     }
 
     pub(super) fn catalog_grid_metrics(&self, area: RectI) -> (usize, i32, i32, bool) {
-        let is_wide = area.w >= 720;
+        let sc = self.dpi_scale;
+        let is_wide = area.w >= sc.dp(720);
         match self.cat_view_mode {
             CatalogViewMode::Gallery => {
-                let target_w = if is_wide { 194 } else { 152 };
+                let target_w = sc.dp(if is_wide { 194 } else { 152 });
                 let cols = (area.w / target_w).clamp(2, 6) as usize;
-                let card_h = if is_wide { 210 } else { 176 };
-                let thumb = if is_wide { 116 } else { 88 };
+                let card_h = sc.dp(if is_wide { 210 } else { 176 });
+                let thumb = sc.dp(if is_wide { 116 } else { 88 });
                 (cols, card_h, thumb, true)
             }
             CatalogViewMode::Cards | CatalogViewMode::Showcase => {
-                let target_w = if is_wide { 280 } else { 226 };
+                let target_w = sc.dp(if is_wide { 280 } else { 226 });
                 let cols = (area.w / target_w).clamp(1, 4) as usize;
-                let card_h = if is_wide { 102 } else { 86 };
-                let thumb = if is_wide { 68 } else { 54 };
+                let card_h = sc.dp(if is_wide { 102 } else { 86 });
+                let thumb = sc.dp(if is_wide { 68 } else { 54 });
                 (cols, card_h, thumb, false)
             }
         }
@@ -305,13 +310,14 @@ impl StudioWindow {
         if strip_h <= 0 {
             return area;
         }
+        let sc = self.dpi_scale;
         if let Some(slot) = self.picking_companion_slot {
-            let br = RectI::new(area.x, area.y, area.w, strip_h - self.dpi_scale.dp(8));
+            let br = RectI::new(area.x, area.y, area.w, strip_h - sc.dp(8));
             self.with_pm(|pm| {
                 fill_rr_border(
                     pm,
                     (br.x as f32, br.y as f32, br.w as f32, br.h as f32),
-                    RAD_CTRL,
+                    sc.dpf(RAD_CTRL),
                     ACCENT_SOFT_BG,
                     ACCENT_RING,
                 );
@@ -321,12 +327,15 @@ impl StudioWindow {
                 "zh" => format!("正在为槽位 {} 选择宠物 — 点击卡片指定或按 Esc 取消", slot + 1),
                 _ => format!("Đang chọn Pet cho Slot {} — Click thẻ để gán hoặc Esc để hủy", slot + 1),
             };
-            self.draw_text_clipped(self.font_small, &txt, br.x + 12, br.y + (br.h - 16) / 2, ACCENT_SOFT_FG, br);
+            let (_, th) = self.measure(self.font_small, &txt);
+            self.draw_text_clipped(self.font_small, &txt, br.x + sc.dp(12), br.y + (br.h - th) / 2, ACCENT_SOFT_FG, br);
         } else if !self.settings.recent_pets.is_empty() {
-            let row_h = strip_h - self.dpi_scale.dp(8);
+            let row_h = strip_h - sc.dp(8);
             let lbl = self.tr("Gần đây", "Recent", "最近");
-            self.draw_text_clipped(self.font_badge, lbl, area.x, area.y + (row_h - 14) / 2, INK_MUTED, area);
-            let mut rx = area.x + self.measure(self.font_badge, lbl).0 + 8;
+            let (lw, lh) = self.measure(self.font_badge, lbl);
+            self.draw_text_clipped(self.font_badge, lbl, area.x, area.y + (row_h - lh) / 2, INK_MUTED, area);
+            let mut rx = area.x + lw + sc.dp(8);
+            let thumb_px = sc.dp(22);
             let recent_ids: Vec<String> = self.settings.recent_pets.iter().take(6).cloned().collect();
             for pid in recent_ids {
                 let Some(v) = self.catalog.as_ref().and_then(|c| c.by_id.get(&pid).cloned()) else {
@@ -337,9 +346,10 @@ impl StudioWindow {
                 } else {
                     v.name.clone()
                 };
-                let short_nm = self.truncate(self.font_badge, &full_nm, 110);
-                let pill_w = 34 + self.measure(self.font_badge, &short_nm).0;
-                if rx + pill_w > area.x + area.w - self.dpi_scale.dp(4) {
+                let short_nm = self.truncate(self.font_badge, &full_nm, sc.dp(110));
+                let (snw, snh) = self.measure(self.font_badge, &short_nm);
+                let pill_w = sc.dp(34) + snw;
+                if rx + pill_w > area.x + area.w - sc.dp(4) {
                     break;
                 }
                 let pr = RectI::new(rx, area.y, pill_w, row_h);
@@ -347,20 +357,20 @@ impl StudioWindow {
                 let active = self.settings.pet_id == v.id;
                 self.with_pm(|pm| {
                     let bg = if active { PRTS_CYAN_SOFT } else if hov { BG_CARD_HOV } else { BG_CARD };
-                    fill_rr(pm, (pr.x as f32, pr.y as f32, pr.w as f32, pr.h as f32), RAD_CTRL, bg);
+                    fill_rr(pm, (pr.x as f32, pr.y as f32, pr.w as f32, pr.h as f32), sc.dpf(RAD_CTRL), bg);
                     if active {
-                        stroke_rr(pm, (pr.x as f32 + 0.5, pr.y as f32 + 0.5, pr.w as f32 - 1.0, pr.h as f32 - 1.0), RAD_CTRL, 1.0, PRTS_CYAN);
+                        stroke_rr(pm, (pr.x as f32 + 0.5, pr.y as f32 + 0.5, pr.w as f32 - 1.0, pr.h as f32 - 1.0), sc.dpf(RAD_CTRL), 1.0, PRTS_CYAN);
                     }
                 });
-                if let Some(thumb) = self.load_catalog_thumb(&v, 22) {
-                    self.blit_rgba_clipped(&thumb, 22, 22, pr.x + 5, pr.y + (pr.h - 22) / 2, pr);
+                if let Some(thumb) = self.load_catalog_thumb(&v, thumb_px as usize) {
+                    self.blit_rgba_clipped(&thumb, thumb_px as usize, thumb_px as usize, pr.x + sc.dp(5), pr.y + (pr.h - thumb_px) / 2, pr);
                 }
-                self.draw_text_clipped(self.font_badge, &short_nm, pr.x + 30, pr.y + (pr.h - 14) / 2, INK_PRIMARY, pr);
+                self.draw_text_clipped(self.font_badge, &short_nm, pr.x + sc.dp(30), pr.y + (pr.h - snh) / 2, INK_PRIMARY, pr);
                 self.zone(pr, HitCmd::ApplyAsMain(v.id, v.name));
-                rx += pill_w + 6;
+                rx += pill_w + sc.dp(6);
             }
         }
-        RectI::new(area.x, area.y + strip_h, area.w, (area.h - strip_h).max(40))
+        RectI::new(area.x, area.y + strip_h, area.w, (area.h - strip_h).max(sc.dp(40)))
     }
 
     fn draw_catalog_grid(&mut self, area: RectI) {
@@ -369,10 +379,11 @@ impl StudioWindow {
         let (cols, card_h, thumb_side, is_gallery) = self.catalog_grid_metrics(cards_area);
 
         let total_rows = self.filtered_groups.len().div_ceil(cols) as i32;
-        let max_scroll = (total_rows * (card_h + gap) - cards_area.h).max(0);
+        let bottom_pad = self.dpi_scale.dp(10);
+        let max_scroll = if total_rows > 0 { (total_rows * (card_h + gap) - gap + bottom_pad - cards_area.h).max(0) } else { 0 };
         self.grid_max_scroll = max_scroll;
         self.grid_scroll = self.grid_scroll.clamp(0, max_scroll);
-        let grid_w = if max_scroll > 0 { (cards_area.w - 14).max(160) } else { cards_area.w };
+        let grid_w = if max_scroll > 0 { (cards_area.w - self.dpi_scale.dp(14)).max(160) } else { cards_area.w };
         let card_w = ((grid_w - gap * (cols as i32 - 1)) / cols as i32).max(120);
 
         let favs: HashSet<String> = self.settings.favorite_pets.iter().cloned().collect();
@@ -414,17 +425,18 @@ impl StudioWindow {
         self.with_pm(|pm| {
             let rf = (card_r.x as f32, draw_y as f32, card_r.w as f32, draw_h as f32);
             let full_rf = (card_r.x as f32 + 0.5, card_r.y as f32 + 0.5, card_r.w as f32 - 1.0, card_r.h as f32 - 1.0);
-            fill_rr(pm, rf, RAD_CARD, bg);
+            let rc = scale.dpf(RAD_CARD);
+            fill_rr(pm, rf, rc, bg);
             if flashing && fully_inside {
-                stroke_rr(pm, full_rf, RAD_CARD, 2.0, WARN_FG);
+                stroke_rr(pm, full_rf, rc, 2.0, WARN_FG);
             } else if kb_focus && fully_inside {
-                stroke_focus_ring(pm, full_rf, RAD_CARD, scale);
+                stroke_focus_ring(pm, full_rf, rc, scale);
             } else if sel && fully_inside {
-                stroke_rr(pm, full_rf, RAD_CARD, 1.5, ACCENT_PRTS);
+                stroke_rr(pm, full_rf, rc, 1.5, ACCENT_PRTS);
             } else if hov && fully_inside {
-                stroke_rr(pm, full_rf, RAD_CARD, 1.0, BORDER_CONTROL);
+                stroke_rr(pm, full_rf, rc, 1.0, BORDER_CONTROL);
             } else if fully_inside {
-                stroke_rr(pm, full_rf, RAD_CARD, 1.0, BORDER_SUBTLE);
+                stroke_rr(pm, full_rf, rc, 1.0, BORDER_SUBTLE);
             }
         });
         Some((draw_y, draw_h))
@@ -434,13 +446,14 @@ impl StudioWindow {
         if star_r.y < clip.y || star_r.y + star_r.h > clip.y + clip.h {
             return;
         }
+        let sc = self.dpi_scale;
         self.with_pm(|pm| {
             draw_icon(
                 pm,
                 IconKind::Star(is_fav),
-                star_r.x as f32 + 11.0,
-                star_r.y as f32 + 11.0,
-                13.5,
+                star_r.x as f32 + star_r.w as f32 * 0.5,
+                star_r.y as f32 + star_r.h as f32 * 0.5,
+                sc.dpf(13.5),
                 if is_fav { WARN_FG } else { INK_MUTED },
             )
         });
@@ -450,8 +463,9 @@ impl StudioWindow {
     fn draw_card_thumb_placeholder(&mut self, thumb_x: i32, thumb_y: i32, thumb_side: i32, clip: RectI) {
         let ty = thumb_y.max(clip.y);
         let th = ((thumb_y + thumb_side).min(clip.y + clip.h) - ty).max(0);
+        let rad = self.dpi_scale.dpf(RAD_CTRL);
         if th > 2 {
-            self.with_pm(|pm| fill_rr(pm, (thumb_x as f32, ty as f32, thumb_side as f32, th as f32), 8.0, BG_INSET));
+            self.with_pm(|pm| fill_rr(pm, (thumb_x as f32, ty as f32, thumb_side as f32, th as f32), rad, BG_INSET));
         }
     }
 
@@ -465,8 +479,9 @@ impl StudioWindow {
         let Some((draw_y, draw_h)) = self.draw_card_frame(idx, card_r, clip, sel, hov) else {
             return;
         };
+        let sc = self.dpi_scale;
         let (cx, cy, card_w, card_h) = (card_r.x, card_r.y, card_r.w, card_r.h);
-        let thumb_x = cx + 12;
+        let thumb_x = cx + sc.dp(12);
         let thumb_y = cy + (card_h - thumb_side) / 2;
 
         if let Some(v0) = g.variants.first() {
@@ -476,16 +491,18 @@ impl StudioWindow {
                 self.draw_card_thumb_placeholder(thumb_x, thumb_y, thumb_side, clip);
             }
             let is_fav = g.variants.iter().any(|v| favs.contains(&v.id));
-            self.draw_card_star_badge(RectI::new(cx + card_w - 30, cy + 10, 22, 22), clip, is_fav, &v0.id);
+            self.draw_card_star_badge(RectI::new(cx + card_w - sc.dp(30), cy + sc.dp(10), sc.dp(22), sc.dp(22)), clip, is_fav, &v0.id);
         }
 
-        let text_x = thumb_x + thumb_side + 12;
-        let text_y = cy + (card_h - 42) / 2;
-        let nm = self.truncate(self.font_h2, &g.name, (cx + card_w - 34 - text_x).max(40));
-        self.draw_text_clipped(self.font_h2, &nm, text_x, text_y, INK_PRIMARY, clip);
+        let text_x = thumb_x + thumb_side + sc.dp(12);
+        let name_w = (cx + card_w - sc.dp(34) - text_x).max(40);
+        let name_font = if self.measure(self.font_h2, &g.name).0 > name_w { self.font_small } else { self.font_h2 };
+        let text_y = cy + (card_h - sc.dp(42)) / 2;
+        let nm = self.truncate(name_font, &g.name, name_w);
+        self.draw_text_clipped(name_font, &nm, text_x, text_y, INK_PRIMARY, clip);
         let star_str = format_rarity_badge(&g.series, g.rarity);
         let (sw, _) = self.measure(self.font_small, &star_str);
-        self.draw_text_clipped(self.font_small, &star_str, text_x, text_y + 24, rcol, clip);
+        self.draw_text_clipped(self.font_small, &star_str, text_x, text_y + sc.dp(24), rcol, clip);
         let meta = if g.any_baked {
             let unit = self.tr("skin", "skins", "套皮肤");
             format!("· {} {unit}", g.variants.len())
@@ -494,12 +511,12 @@ impl StudioWindow {
             format!("· {unbaked}")
         };
         let meta_col = if g.any_baked { INK_SECONDARY } else { INK_MUTED };
-        self.draw_text_clipped(self.font_small, &meta, text_x + sw + 5, text_y + 24, meta_col, clip);
-        if draw_y + draw_h >= cy + card_h - 4 {
+        self.draw_text_clipped(self.font_small, &meta, text_x + sw + sc.dp(5), text_y + sc.dp(24), meta_col, clip);
+        if draw_y + draw_h >= cy + card_h - sc.dp(4) {
             self.with_pm(|pm| {
                 fill_rr(
                     pm,
-                    (cx as f32 + 1.0, (cy + card_h - 3) as f32, (card_w - 2).max(20) as f32, 3.0),
+                    (cx as f32 + 1.0, (cy + card_h - sc.dp(3)) as f32, (card_w - 2).max(20) as f32, sc.dpf(3.0)),
                     0.0,
                     rcol,
                 );
@@ -547,9 +564,11 @@ impl StudioWindow {
             self.draw_card_star_badge(RectI::new(cx + card_w - sc.dp(28), cy + sc.dp(10), sc.dp(22), sc.dp(22)), clip, is_fav, &v0.id);
         }
 
-        let nm = self.truncate(self.font_h2, &g.name, card_w - sc.dp(20));
-        let (nw, _) = self.measure(self.font_h2, &nm);
-        self.draw_text_clipped(self.font_h2, &nm, cx + (card_w - nw) / 2, cy + stage_h + sc.dp(14), INK_PRIMARY, clip);
+        let nm_w = card_w - sc.dp(20);
+        let nm_font = if self.measure(self.font_h2, &g.name).0 > nm_w { self.font_small } else { self.font_h2 };
+        let nm = self.truncate(nm_font, &g.name, nm_w);
+        let (nw, _) = self.measure(nm_font, &nm);
+        self.draw_text_clipped(nm_font, &nm, cx + (card_w - nw) / 2, cy + stage_h + sc.dp(14), INK_PRIMARY, clip);
 
         let star_str = format_rarity_badge(&g.series, g.rarity);
         let meta_tail = if g.any_baked {
@@ -571,11 +590,11 @@ impl StudioWindow {
             if g.any_baked { INK_SECONDARY } else { INK_MUTED },
             clip,
         );
-        if draw_y + draw_h >= cy + card_h - 4 {
+        if draw_y + draw_h >= cy + card_h - sc.dp(4) {
             self.with_pm(|pm| {
                 fill_rr(
                     pm,
-                    (cx as f32 + 1.0, (cy + card_h - 3) as f32, (card_w - 2).max(20) as f32, 3.0),
+                    (cx as f32 + 1.0, (cy + card_h - sc.dp(3)) as f32, (card_w - 2).max(20) as f32, sc.dpf(3.0)),
                     0.0,
                     rcol,
                 );
@@ -609,12 +628,13 @@ impl StudioWindow {
         let row_h = self.dpi_scale.dp(32);
         let pad = self.dpi_scale.dp(6);
         let menu_h = row_h * 3 + pad * 2;
-        let x = mx.clamp(8, (self.win_w - menu_w - 8).max(8));
-        let y = my.clamp(8, (self.win_h - menu_h - 8).max(8));
+        let x = mx.clamp(self.dpi_scale.dp(8), (self.win_w - menu_w - self.dpi_scale.dp(8)).max(self.dpi_scale.dp(8)));
+        let y = my.clamp(self.dpi_scale.dp(8), (self.win_h - menu_h - self.dpi_scale.dp(8)).max(self.dpi_scale.dp(8)));
+        let sc = self.dpi_scale;
 
         self.with_pm(|pm| {
-            fill_rr_shadow(pm, (x as f32, y as f32, menu_w as f32, menu_h as f32), RAD_CARD, 110);
-            fill_rr_border(pm, (x as f32, y as f32, menu_w as f32, menu_h as f32), RAD_CARD, BG_CARD, FOCUS_RING);
+            fill_rr_shadow(pm, (x as f32, y as f32, menu_w as f32, menu_h as f32), sc.dpf(RAD_CARD), 110);
+            fill_rr_border(pm, (x as f32, y as f32, menu_w as f32, menu_h as f32), sc.dpf(RAD_CARD), BG_CARD, FOCUS_RING);
         });
 
         let items = [
@@ -641,14 +661,15 @@ impl StudioWindow {
             let hov = rr.contains(self.hover_pt.0, self.hover_pt.1);
             if hov {
                 self.with_pm(|pm| {
-                    fill_rr(pm, (rr.x as f32, rr.y as f32, rr.w as f32, rr.h as f32), RAD_CTRL, BG_CARD_HOV);
+                    fill_rr(pm, (rr.x as f32, rr.y as f32, rr.w as f32, rr.h as f32), sc.dpf(RAD_CTRL), BG_CARD_HOV);
                 });
             }
+            let (_, lh) = self.measure(self.font_small, lbl);
             self.draw_text_clipped(
                 self.font_small,
                 lbl,
-                rr.x + 10,
-                rr.y + (rr.h - 16) / 2,
+                rr.x + sc.dp(10),
+                rr.y + (rr.h - lh) / 2,
                 if hov { INK_PRIMARY } else { INK_SECONDARY },
                 rr,
             );

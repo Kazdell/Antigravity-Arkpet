@@ -3,16 +3,15 @@ use windows_sys::Win32::Graphics::Gdi::HFONT;
 
 use super::{HitAction, HitZone, MenuPage, TrayAction, TrayMenuSnapshot};
 use crate::platform::gfx::{
-    blend_premul_pixel, draw_line, fill_circle, fill_rr, fill_rr_vgrad, stroke_rr,
-    stroke_top_rim, GdiTextMask, RectI,
+    blend_premul_pixel, draw_line, fill_circle, fill_rr, fill_rr_border, stroke_rr, GdiTextMask, RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    DpiScale, ACCENT_BOT, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV, ACCENT_TOP,
-    AVATAR_RING_BG, BG_BTN, BG_BTN_HOV, BG_CARD, BG_CARD_SEL, BG_INSET, ERR_BG, FOCUS_RING,
-    HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_ON_ACCENT, INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD,
-    RAD_CTRL, RARITY_BOSS, SEMANTIC_DANGER, STATUS_OFFLINE_DOT, TOGGLE_ON_BG, TOP_RIM, TOP_RIM_CTA,
-    WARN_FG,
+    DpiScale, ACCENT_PRTS, ACCENT_PRTS_HOV, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV,
+    ACCENT_TOP, AVATAR_RING_BG, BG_BTN, BG_BTN_HOV, BG_CARD, BG_CARD_SEL, BG_INSET,
+    BORDER_CONTROL, BORDER_SUBTLE, ERR_BG, FOCUS_RING, HAIRLINE, HOVER_ROW_BG, INK_MUTED,
+    INK_ON_ACCENT, INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, RARITY_BOSS,
+    SEMANTIC_DANGER, STATUS_OFFLINE_DOT, TOGGLE_ON_BG, TOP_RIM, WARN_FG,
 };
 
 pub(super) const fn rgb(c: [u8; 4]) -> [u8; 3] {
@@ -66,8 +65,7 @@ impl<'a> TrayRenderCtx<'a> {
         let rad = sc.dpf(RAD_CTRL);
         if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
             let bg = if hovered { with_alpha(BG_BTN_HOV, 245) } else { with_alpha(BG_CARD, 245) };
-            fill_rr(&mut pm, (pad, pad, self.win_w as f32 - pad * 2.0, hdr_h), rad, bg);
-            stroke_top_rim(&mut pm, (pad, pad, self.win_w as f32 - pad * 2.0, hdr_h), rad, TOP_RIM);
+            fill_rr_border(&mut pm, (pad, pad, self.win_w as f32 - pad * 2.0, hdr_h), rad, bg, BORDER_SUBTLE);
             draw_icon(
                 &mut pm,
                 IconKind::Back,
@@ -98,18 +96,12 @@ impl<'a> TrayRenderCtx<'a> {
         let rad = scale.dpf(RAD_CTRL);
         let icon_sz = scale.dpf(14.5);
         if is_accent {
-            let top = if hovered { FOCUS_RING } else { ACCENT_TOP };
-            let bot = if hovered { ACCENT_TOP } else { ACCENT_BOT };
-            fill_rr_vgrad(pm, r, rad, top, bot);
-            stroke_top_rim(pm, r, rad, TOP_RIM_CTA);
+            fill_rr(pm, r, rad, if hovered { ACCENT_PRTS_HOV } else { ACCENT_PRTS });
             draw_icon(pm, icon, ix, iy, icon_sz, with_alpha(INK_ON_ACCENT, 245));
             return;
         }
         let bg = if hovered { with_alpha(BG_BTN_HOV, 250) } else { with_alpha(BG_BTN, 245) };
-        fill_rr(pm, r, rad, bg);
-        if hovered {
-            stroke_top_rim(pm, r, rad, TOP_RIM);
-        }
+        fill_rr_border(pm, r, rad, bg, if hovered { BORDER_CONTROL } else { BORDER_SUBTLE });
         draw_icon(pm, icon, ix, iy, icon_sz, with_alpha(ACCENT_SOFT_FG, 240));
     }
 
@@ -144,8 +136,7 @@ impl<'a> TrayRenderCtx<'a> {
         if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
             let bg = if hovered { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG };
             let r = (x0 as f32, y as f32, w as f32, h as f32);
-            fill_rr(&mut pm, r, rad, bg);
-            stroke_top_rim(&mut pm, r, rad, TOP_RIM);
+            fill_rr_border(&mut pm, r, rad, bg, BORDER_SUBTLE);
             fill_rr(
                 &mut pm,
                 (x0 as f32 + sc.dpf(2.0), y as f32 + sc.dpf(7.0), sc.dpf(3.0), sc.dpf(20.0)),
@@ -226,8 +217,7 @@ impl<'a> TrayRenderCtx<'a> {
             if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
                 let bg = if hovered { BG_BTN_HOV } else { BG_BTN };
                 let r = (px as f32, pill_y as f32, pill_w as f32, pill_h as f32);
-                fill_rr(&mut pm, r, sc.dpf(RAD_CTRL), bg);
-                stroke_top_rim(&mut pm, r, sc.dpf(RAD_CTRL), TOP_RIM);
+                fill_rr_border(&mut pm, r, sc.dpf(RAD_CTRL), bg, if hovered { BORDER_CONTROL } else { BORDER_SUBTLE });
             }
             let (tw, _) = self.tmask.measure(self.fonts.mono, plabel);
             let pcol = if hovered { ACCENT_SOFT_FG } else { INK_SECONDARY };

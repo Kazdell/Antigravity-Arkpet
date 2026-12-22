@@ -41,7 +41,8 @@ impl StudioWindow {
             );
         }
         self.zone(l.name_box, HitCmd::FocusEdit(3));
-        self.draw_pill_btn(&l.create_btn, self.tr("+ Tạo Project", "+ New Project", "+ 新建项目"), BtnTone::PrimaryCta, Some(IconKind::FolderPlus));
+        let create_tone = if !selected_id.is_empty() && selected_id != active_id { BtnTone::AccentOutline } else { BtnTone::PrimaryCta };
+        self.draw_pill_btn(&l.create_btn, self.tr("+ Tạo Project", "+ New Project", "+ 新建项目"), create_tone, Some(IconKind::FolderPlus));
         self.zone(l.create_btn, HitCmd::CreateWorkspace);
 
         if workspaces.is_empty() {
@@ -104,7 +105,7 @@ impl StudioWindow {
             }
         });
         if r.y >= clip.y && r.y + sc.dp(22) <= clip.y + clip.h {
-            self.draw_text_clipped(self.font_badge, title, r.x + sc.dp(2), r.y + sc.dp(8), ACCENT_SOFT_FG, clip);
+            self.draw_text_clipped(self.font_badge, title, r.x + sc.dp(2), r.y + sc.dp(8), INK_MUTED, clip);
         }
     }
 
@@ -222,7 +223,7 @@ impl StudioWindow {
         });
         let fx = footer.x;
         let fw = footer.w.max(sc.dp(80));
-        self.draw_text_clipped(self.font_badge, "WORKSPACES TOOL LOG", fx, footer.y + sc.dp(8), ACCENT_SOFT_FG, footer);
+        self.draw_text_clipped(self.font_badge, "WORKSPACES TOOL LOG", fx, footer.y + sc.dp(8), INK_MUTED, footer);
         let tool_logs = self.mcp.tool_logs();
         let line_step = sc.dp(17);
         if !tool_logs.is_empty() {
@@ -392,14 +393,6 @@ impl StudioWindow {
     pub(super) fn draw_tab_workspaces(&mut self, _content: RectI) {
         let l = self.layouts().workspaces;
         let sc = self.dpi_scale;
-        self.with_pm(|pm| {
-            let rad = sc.dpf(crate::ui::theme::RAD_CARD);
-            for card in [l.left_col, l.right_col] {
-                crate::platform::gfx::draw_prts_panel(pm, (card.x as f32, card.y as f32, card.w as f32, card.h as f32), rad, sc, crate::ui::theme::BG_SURFACE, crate::ui::theme::BORDER_SUBTLE, crate::ui::theme::ACCENT_PRTS);
-            }
-            fill_rr_border(pm, (l.name_box.x as f32, l.name_box.y as f32, l.name_box.w as f32, l.name_box.h as f32), sc.dpf(crate::ui::theme::RAD_CTRL), BG_INSET, BORDER_INSET);
-        });
-
         let workspaces = self.assistant.list_workspaces();
         let active_id = self.assistant.active_workspace_id();
         let selected_ws = if !self.selected_ws_id.is_empty() {
@@ -410,6 +403,19 @@ impl StudioWindow {
         .or_else(|| workspaces.iter().find(|w| w.id == active_id).cloned())
         .or_else(|| workspaces.first().cloned());
         let selected_id = selected_ws.as_ref().map(|w| w.id.as_str()).unwrap_or("");
+        let right_bar = if !active_id.is_empty() && selected_id == active_id {
+            crate::ui::theme::ACCENT_PRTS
+        } else {
+            crate::ui::theme::BORDER_CONTROL
+        };
+        self.with_pm(|pm| {
+            let rad = sc.dpf(crate::ui::theme::RAD_CARD);
+            for (card, bar) in [(l.left_col, crate::ui::theme::BORDER_CONTROL), (l.right_col, right_bar)] {
+                crate::platform::gfx::draw_prts_panel(pm, (card.x as f32, card.y as f32, card.w as f32, card.h as f32), rad, sc, crate::ui::theme::BG_SURFACE, crate::ui::theme::BORDER_SUBTLE, bar);
+            }
+            fill_rr_border(pm, (l.name_box.x as f32, l.name_box.y as f32, l.name_box.w as f32, l.name_box.h as f32), sc.dpf(crate::ui::theme::RAD_CTRL), BG_INSET, BORDER_INSET);
+        });
+
         self.draw_workspaces_left_col(&l, &workspaces, selected_id, &active_id);
         self.draw_workspaces_right_col(l.right_col, selected_ws.as_ref(), &active_id);
     }

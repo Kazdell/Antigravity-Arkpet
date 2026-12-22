@@ -17,7 +17,8 @@ use super::sse::{spawn_mcp_sse_stream, SseSlotGuard};
 use super::tools::handle_jsonrpc;
 use super::{lock_mutex, McpState};
 
-pub const MAX_BODY_BYTES: usize = 262_144; // 256 KB
+pub const MAX_BODY_BYTES: usize = 262_144; // 256 KB (OAuth & public routes)
+pub const MAX_MCP_AUTH_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MB (authenticated /mcp)
 
 // ---------- Security & Validation Helpers ----------
 
@@ -116,22 +117,30 @@ pub fn read_bounded_body_from_reader<R: Read>(
     reader: R,
     content_encoding: &str,
 ) -> Result<Vec<u8>, (u16, &'static str)> {
+    read_bounded_body_with_limit(reader, content_encoding, MAX_BODY_BYTES)
+}
+
+pub fn read_bounded_body_with_limit<R: Read>(
+    reader: R,
+    content_encoding: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (u16, &'static str)> {
     let mut raw = Vec::new();
     reader
-        .take((MAX_BODY_BYTES + 1) as u64)
+        .take((max_bytes + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|_| (400, "Failed to read request body"))?;
-    if raw.len() > MAX_BODY_BYTES {
+    if raw.len() > max_bytes {
         return Err((413, "Payload too large"));
     }
 
     if content_encoding.trim().eq_ignore_ascii_case("gzip") {
         let mut out = Vec::new();
         GzDecoder::new(&raw[..])
-            .take((MAX_BODY_BYTES + 1) as u64)
+            .take((max_bytes + 1) as u64)
             .read_to_end(&mut out)
             .map_err(|_| (400, "Invalid gzip body"))?;
-        if out.len() > MAX_BODY_BYTES {
+        if out.len() > max_bytes {
             return Err((413, "Decompressed payload too large"));
         }
         return Ok(out);
@@ -470,7 +479,7 @@ fn handle_post_mcp(
         return 401;
     };
     let session_hdr = get_header(&req, "Mcp-Session-Id");
-    let raw = match read_bounded_body_from_reader(req.as_reader(), content_encoding) {
+    let raw = match read_bounded_body_with_limit(req.as_reader(), content_encoding, MAX_MCP_AUTH_BODY_BYTES) {
         Ok(b) => b,
         Err((st, msg)) => {
             send_err(req, st, msg, origin_hdr, extra_origins);

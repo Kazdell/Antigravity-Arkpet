@@ -8,8 +8,8 @@ use std::os::windows::fs::MetadataExt;
 use serde_json::{json, Map, Value};
 
 use crate::core::assistant::{
-    default_workspace_cwd, new_id, now_epoch_f64, resolve_safe_path, PathAccessVerdict,
-    WorkspaceProject,
+    default_workspace_cwd, new_id, now_epoch_f64, path_git_write_guard, resolve_safe_path,
+    tool_supports_folder_rule, PathAccessVerdict, WorkspaceProject,
 };
 
 use super::super::{McpPetCommand, McpState};
@@ -56,6 +56,7 @@ pub(super) fn ensure_path_and_parent_safe(path: &Path) -> Result<(), String> {
     ensure_not_symlink_or_reparse(path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_approval(
     state: &McpState,
     ws_id: &str,
@@ -64,6 +65,7 @@ fn request_approval(
     cwd: &str,
     detail: &str,
     summary: &str,
+    persist_rules: bool,
 ) -> Result<(), String> {
     let (reply_tx, reply_rx) = std::sync::mpsc::channel::<String>();
     let now = now_epoch_f64();
@@ -89,14 +91,14 @@ fn request_approval(
     match reply_rx.recv_timeout(Duration::from_secs(120)) {
         Ok(dec) if dec == "allow" => Ok(()),
         Ok(dec) if dec == "allow_always" => {
-            if !ws_id.is_empty() {
+            if persist_rules && !ws_id.is_empty() {
                 let _ = state.store.add_saved_allow_rule(ws_id, tool, target, cwd);
             }
             Ok(())
         }
         Ok(dec) if dec == "allow_folder" => {
-            if !ws_id.is_empty() {
-                let rule_target = if matches!(tool, "ws_list_dir" | "ws_read_file" | "ws_search_text") {
+            if persist_rules && !ws_id.is_empty() {
+                let rule_target = if tool_supports_folder_rule(tool) {
                     let p = Path::new(target);
                     let folder_str = if p.is_dir() {
                         target.to_string()
@@ -164,12 +166,22 @@ pub(super) fn authorize_path_tool(
     if verdict == PathAccessVerdict::HardDenied {
         return Err("ACCESS_DENIED: protected sensitive path".to_string());
     }
+    let git_guard = if is_write { path_git_write_guard(&resolved) } else { None };
+    if git_guard == Some("git_hooks") {
+        return Err("ACCESS_DENIED: writing to .git/hooks is blocked".to_string());
+    }
+    let target_str = resolved.to_string_lossy().to_string();
+    let ws_id = ws.as_ref().map(|w| w.id.as_str()).unwrap_or("");
+    if git_guard == Some("git_config") {
+        let summary = format!("MCP {} -> {}", tool, target_str);
+        let detail = format!("HIGH RISK: Modifying .git/config requires explicit approval: {target_str}");
+        request_approval(state, ws_id, tool, &target_str, "", &detail, &summary, false)?;
+        return Ok((resolved, "approved"));
+    }
     if is_path_auto_allowed(verdict, ws.as_ref(), is_write) {
         return Ok((resolved, "auto"));
     }
 
-    let ws_id = ws.as_ref().map(|w| w.id.as_str()).unwrap_or("");
-    let target_str = resolved.to_string_lossy().to_string();
     if !ws_id.is_empty() && state.store.matches_saved_allow(ws_id, tool, &target_str, "") {
         return Ok((resolved, "auto"));
     }
@@ -180,7 +192,7 @@ pub(super) fn authorize_path_tool(
     } else {
         format!("Workspace write requires approval: {}", target_str)
     };
-    request_approval(state, ws_id, tool, &target_str, "", &detail, &summary)?;
+    request_approval(state, ws_id, tool, &target_str, "", &detail, &summary, true)?;
     Ok((resolved, "approved"))
 }
 
@@ -226,7 +238,7 @@ pub(super) fn authorize_command(
     let (cmd_preview, _) = truncate_chars(cmd_str, 80);
     let summary = format!("MCP shell in {}: {}", cwd_str, cmd_preview);
     let detail = format!("cwd: {}\ncommand: {}", cwd_str, cmd_str);
-    request_approval(state, ws_id, "ws_run_command", cmd_str, cwd_str, &detail, &summary)
+    request_approval(state, ws_id, "ws_run_command", cmd_str, cwd_str, &detail, &summary, true)
         .map(|()| "approved")
         .map_err(|e| {
             let v = auth_err_verdict(&e);

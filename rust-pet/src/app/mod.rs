@@ -5,7 +5,7 @@ pub mod tray_bridge;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -109,7 +109,8 @@ pub(crate) struct AppState {
     pub(crate) pinned_action: Option<String>,
     pub(crate) settings: PetSettings,
     pub(crate) metrics: SnapshotMetrics,
-    pub(crate) last_snap_mtime: Option<SystemTime>,
+    pub(crate) telemetry: crate::core::telemetry::TelemetryHandle,
+    pub(crate) telemetry_rx: mpsc::Receiver<(SnapshotMetrics, bool)>,
     pub(crate) antigravity_open: bool,
     pub(crate) user_visible: bool,
     pub(crate) hidden_by_fullscreen: bool,
