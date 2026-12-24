@@ -9,13 +9,14 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetLastInputInfo, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
-    KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    LASTINPUTINFO, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
-    VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetLastInputInfo, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD,
+    INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, LASTINPUTINFO, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT,
+    VK_LBUTTON, VK_LEFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN,
+    VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetMessageExtraInfo, WHEEL_DELTA};
 
@@ -263,15 +264,21 @@ pub fn key_chord(chord: &[String]) -> Result<(), DesktopCtlError> {
         stamp_esc();
     }
     let mut down = Vec::with_capacity(resolved.len());
+    let mut scans = Vec::with_capacity(resolved.len());
     for &(vk, ext) in &resolved {
+        let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
+        scans.push(scan);
         let flags = if ext { KEYEVENTF_EXTENDEDKEY } else { 0 };
-        down.push(make_key(vk, 0, flags));
+        down.push(make_key(vk, scan, flags));
     }
     let down_res = send_raw(&down);
+    if down_res.is_ok() {
+        thread::sleep(Duration::from_millis(15));
+    }
     let mut up = Vec::with_capacity(resolved.len());
-    for &(vk, ext) in resolved.iter().rev() {
+    for (&(vk, ext), &scan) in resolved.iter().zip(scans.iter()).rev() {
         let flags = KEYEVENTF_KEYUP | if ext { KEYEVENTF_EXTENDEDKEY } else { 0 };
-        up.push(make_key(vk, 0, flags));
+        up.push(make_key(vk, scan, flags));
     }
     let up_res = send_raw(&up);
     if has_esc {
@@ -302,19 +309,64 @@ pub fn type_unicode_text_cancellable(text: &str, cancel: &AtomicBool) -> Result<
     Ok(())
 }
 
-/// Releases modifier keys and mouse buttons unconditionally (panic/cancel/takeover guard).
+fn is_vk_down(vk: u16) -> bool {
+    unsafe { (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0 }
+}
+
+fn build_release_inputs(held: &[u16]) -> Vec<INPUT> {
+    let mut inputs = Vec::new();
+    for vk in [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN] {
+        if held.contains(&vk) {
+            let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
+            inputs.push(make_key(vk, scan, KEYEVENTF_KEYUP));
+        }
+    }
+    for (vk, flag) in [
+        (VK_LBUTTON, MOUSEEVENTF_LEFTUP),
+        (VK_RBUTTON, MOUSEEVENTF_RIGHTUP),
+        (VK_MBUTTON, MOUSEEVENTF_MIDDLEUP),
+    ] {
+        if held.contains(&vk) {
+            inputs.push(make_mouse(0, 0, 0, flag));
+        }
+    }
+    inputs
+}
+
+/// Releases only modifier keys and mouse buttons that are actually held down
+/// (avoids sending stray `MOUSEEVENTF_RIGHTUP` -> `WM_CONTEXTMENU` on Electron/Chromium).
 pub fn release_all_inputs() {
-    let inputs = [
-        make_key(VK_CONTROL, 0, KEYEVENTF_KEYUP),
-        make_key(VK_MENU, 0, KEYEVENTF_KEYUP),
-        make_key(VK_SHIFT, 0, KEYEVENTF_KEYUP),
-        make_key(VK_LWIN, 0, KEYEVENTF_KEYUP),
-        make_key(VK_RWIN, 0, KEYEVENTF_KEYUP),
-        make_mouse(0, 0, 0, MOUSEEVENTF_LEFTUP),
-        make_mouse(0, 0, 0, MOUSEEVENTF_RIGHTUP),
-        make_mouse(0, 0, 0, MOUSEEVENTF_MIDDLEUP),
+    let tracked = [
+        VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
     ];
-    let _ = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    let held: Vec<u16> = tracked.into_iter().filter(|&vk| is_vk_down(vk)).collect();
+    let inputs = build_release_inputs(&held);
+    if !inputs.is_empty() {
+        let _ = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn release_inputs_empty_when_nothing_held() {
+        assert!(build_release_inputs(&[]).is_empty());
+    }
+
+    #[test]
+    fn release_inputs_only_emits_held_keys_and_buttons() {
+        let only_ctrl = build_release_inputs(&[VK_CONTROL]);
+        assert_eq!(only_ctrl.len(), 1);
+        assert_eq!(only_ctrl[0].r#type, INPUT_KEYBOARD);
+        assert_eq!(unsafe { only_ctrl[0].Anonymous.ki.wVk }, VK_CONTROL);
+
+        let right_btn = build_release_inputs(&[VK_RBUTTON]);
+        assert_eq!(right_btn.len(), 1);
+        assert_eq!(right_btn[0].r#type, INPUT_MOUSE);
+        assert_eq!(unsafe { right_btn[0].Anonymous.mi.dwFlags }, MOUSEEVENTF_RIGHTUP);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

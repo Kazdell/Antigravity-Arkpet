@@ -151,7 +151,7 @@ fn test_rich_mcp_content_and_typed_schema() {
     }
     let act = &tools[6]["inputSchema"]["properties"];
     assert_eq!(act["action"]["oneOf"].as_array().unwrap().len(), 7);
-    assert_eq!(act["semantic"]["oneOf"].as_array().unwrap().len(), 3);
+    assert_eq!(act["semantic"]["oneOf"].as_array().unwrap().len(), 6);
     assert_eq!(act["action"]["oneOf"][1]["properties"]["button"]["enum"], json!(["left", "right", "middle"]));
     assert_eq!(tools[7]["inputSchema"]["properties"]["shapes"]["items"]["oneOf"].as_array().unwrap().len(), 4);
 }
@@ -173,4 +173,9 @@ fn test_parse_action_and_shape_validation() {
     assert!(parse_action(&args(json!({ "type": "click", "x": 0.1, "y": 0.1, "button": "bogus" }))).is_err());
     assert!(parse_shape(&json!({ "type": "circle", "x": 0.5, "y": 0.5, "radiusPx": 24 })).is_ok());
     assert!(parse_shape(&json!({ "type": "triangle", "x": 0.5 })).is_err());
+
+    assert!(parse_semantic(&args(json!({ "type": "click_ui", "query": "Thêm", "role": "button", "exact": true }))).is_ok());
+    assert!(parse_semantic(&args(json!({ "type": "wait_ui", "role": "edit", "gone": true, "timeoutMs": 99999 }))).is_ok());
+    assert!(parse_semantic(&args(json!({ "type": "fill_ui", "role": "edit", "text": "hello", "submitQuery": "Lưu", "waitSubmitGoneMs": 3000 }))).is_ok());
+    assert!(parse_semantic(&args(json!({ "type": "fill_ui", "role": "edit" }))).is_err());
 }

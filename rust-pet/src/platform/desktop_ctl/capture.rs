@@ -162,7 +162,7 @@ pub fn fit_within_max_size(src_w: u32, src_h: u32, max_size: [u32; 2]) -> (u32, 
     )
 }
 
-/// Fast bilinear downscale for RGBA buffers so UI text remains legible at lower resolution.
+/// Fast fixed-point bilinear downscale for RGBA buffers so UI text remains legible at lower resolution.
 pub fn downscale_rgba_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
     if src_w == dst_w && src_h == dst_h {
         return src.to_vec();
@@ -174,31 +174,45 @@ pub fn downscale_rgba_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, d
     if src.len() < sw * sh * 4 {
         return vec![0u8; dw * dh * 4];
     }
+    let mut x0 = Vec::with_capacity(dw);
+    let mut x1 = Vec::with_capacity(dw);
+    let mut wx = Vec::with_capacity(dw);
+    let max_x = (sw - 1) as f32;
+    let x_scale = sw as f32 / dw as f32;
+    for dx in 0..dw {
+        let fx = ((dx as f32 + 0.5) * x_scale - 0.5).clamp(0.0, max_x);
+        let xi = fx.floor() as usize;
+        x0.push(xi * 4);
+        x1.push((xi + 1).min(sw - 1) * 4);
+        wx.push(((fx - xi as f32) * 256.0).round() as u32);
+    }
+
     let mut out = vec![0u8; dw * dh * 4];
+    let max_y = (sh - 1) as f32;
+    let y_scale = sh as f32 / dh as f32;
+    let row_stride = sw * 4;
     for dy in 0..dh {
-        let fy = ((dy as f64 + 0.5) * (sh as f64) / (dh as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
+        let fy = ((dy as f32 + 0.5) * y_scale - 0.5).clamp(0.0, max_y);
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(sh - 1);
-        let wy = fy - (y0 as f64);
-        let inv_wy = 1.0 - wy;
-        for dx in 0..dw {
-            let fx = ((dx as f64 + 0.5) * (sw as f64) / (dw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let wx = fx - (x0 as f64);
-            let inv_wx = 1.0 - wx;
+        let wy = ((fy - y0 as f32) * 256.0).round() as u32;
+        let inv_wy = 256 - wy;
+        let r0 = &src[y0 * row_stride..(y0 + 1) * row_stride];
+        let r1 = &src[y1 * row_stride..(y1 + 1) * row_stride];
+        let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
 
-            let i00 = (y0 * sw + x0) * 4;
-            let i10 = (y0 * sw + x1) * 4;
-            let i01 = (y1 * sw + x0) * 4;
-            let i11 = (y1 * sw + x1) * 4;
-            let di = (dy * dw + dx) * 4;
+        for dx in 0..dw {
+            let ix0 = x0[dx];
+            let ix1 = x1[dx];
+            let w = wx[dx];
+            let inv_w = 256 - w;
+            let di = dx * 4;
             for c in 0..3 {
-                let top = f64::from(src[i00 + c]) * inv_wx + f64::from(src[i10 + c]) * wx;
-                let bot = f64::from(src[i01 + c]) * inv_wx + f64::from(src[i11 + c]) * wx;
-                out[di + c] = (top * inv_wy + bot * wy).round().clamp(0.0, 255.0) as u8;
+                let top = r0[ix0 + c] as u32 * inv_w + r0[ix1 + c] as u32 * w;
+                let bot = r1[ix0 + c] as u32 * inv_w + r1[ix1 + c] as u32 * w;
+                dst_row[di + c] = ((top * inv_wy + bot * wy + 32_768) >> 16) as u8;
             }
-            out[di + 3] = 255;
+            dst_row[di + 3] = 255;
         }
     }
     out

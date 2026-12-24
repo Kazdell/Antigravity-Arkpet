@@ -35,3 +35,4 @@ rig-data/sync_all.log
 /.qa
 DESIGN.md
 scripts/deploy-release.ps1
+graphify-out/

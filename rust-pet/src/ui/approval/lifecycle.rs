@@ -28,16 +28,14 @@ impl ApprovalCardWindow {
             self.copy_active_detail();
         } else if self.rects.allow.contains(x, y) {
             self.respond_active(ApprovalDecision::Allow, false);
+        } else if self.rects.always.contains(x, y) {
+            self.respond_active(ApprovalDecision::AllowAlways, false);
         } else if self.rects.deny.contains(x, y) {
             self.respond_active(ApprovalDecision::Deny, false);
-        } else if self.rects.folder.contains(x, y) && self.active_is_mcp_readonly() {
+        } else if self.rects.folder.w > 0 && self.rects.folder.contains(x, y) && self.active_is_mcp_readonly() {
             self.respond_active(ApprovalDecision::AllowFolder, false);
-        } else if self.rects.ask.contains(x, y) {
-            if self.active_is_mcp() {
-                self.respond_active(ApprovalDecision::AllowAlways, false);
-            } else {
-                self.respond_active(ApprovalDecision::Ask, true);
-            }
+        } else if self.rects.ask.w > 0 && self.rects.ask.contains(x, y) {
+            self.respond_active(ApprovalDecision::Ask, true);
         }
     }
 
@@ -75,7 +73,7 @@ impl ApprovalCardWindow {
             CardMode::Approval => match vk {
                 0x59 | 0x0D => self.respond_active(ApprovalDecision::Allow, false),
                 0x4E => self.respond_active(ApprovalDecision::Deny, false),
-                0x53 if self.active_is_mcp() => {
+                0x41 | 0x53 => {
                     self.respond_active(ApprovalDecision::AllowAlways, false);
                 }
                 0x46 if self.active_is_mcp_readonly() => {

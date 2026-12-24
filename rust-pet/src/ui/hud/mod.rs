@@ -27,6 +27,9 @@ fn compute_hud_cache_fp(ctx: &HudRenderCtx<'_>) -> u64 {
     ctx.standing_on_bar.hash(&mut h);
     ctx.pet_size.hash(&mut h);
     ctx.csize.hash(&mut h);
+    if ctx.desktop_badge.is_some() {
+        (ctx.head_y.round() as i32).hash(&mut h);
+    }
     ctx.foot_off.hash(&mut h);
     if ctx.show_metrics && ctx.settings.show_desktop_quota_ring {
         ctx.metrics.quota_label.hash(&mut h);
@@ -172,7 +175,7 @@ impl HudRenderer {
     fn render_hud_to_buf(&mut self, buf: &mut [u8], ctx: &HudRenderCtx<'_>) {
         self.render_hud_main(buf, ctx);
         if let Some((st, n)) = ctx.desktop_badge {
-            self.draw_prts_badge(buf, ctx.csize, st, n, ctx.scale);
+            self.draw_prts_badge(buf, ctx, st, n);
         }
     }
 

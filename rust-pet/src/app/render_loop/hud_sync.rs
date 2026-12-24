@@ -38,7 +38,21 @@ impl AppState {
 
     pub(super) fn sync_prts_overlay_banner(&self) {
         use crate::core::desktop_control::SessionState as S;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_BANNER_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
+
         let st = self.desktop_ctl.status();
+        let state_id = match st.state {
+            S::Ready => 0u64,
+            S::Running => 1u64,
+            S::Reviewing => 2u64,
+            S::Paused => 3u64,
+            S::Stopped => 4u64,
+        };
+        let key = (state_id << 56) | (st.actions_done & 0x00FF_FFFF_FFFF_FFFF);
+        if LAST_BANNER_KEY.swap(key, Ordering::Relaxed) == key {
+            return;
+        }
         let banner = match st.state {
             S::Running | S::Reviewing | S::Paused => {
                 let (tag, is_amber) = match st.state {
@@ -47,7 +61,11 @@ impl AppState {
                     S::Paused => ("PAUSED", true),
                     _ => unreachable!(),
                 };
-                let label = format!("PRTS // DESKTOP INTERACT · {tag} · {} ACT", st.actions_done);
+                let label = if st.state == S::Paused {
+                    format!("PRTS // PAUSED · R-CLICK PET TO RESUME · {} ACT", st.actions_done)
+                } else {
+                    format!("PRTS // DESKTOP INTERACT · {tag} · {} ACT", st.actions_done)
+                };
                 let bounds = crate::platform::desktop_ctl::dpi::enum_monitors()
                     .ok()
                     .and_then(|ms| {

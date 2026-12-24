@@ -14,7 +14,7 @@ use super::oauth::{
     handle_oauth_token_post,
 };
 use super::sse::{spawn_mcp_sse_stream, SseSlotGuard};
-use super::tools::handle_jsonrpc;
+use super::tools::handle_jsonrpc_with_session;
 use super::{lock_mutex, McpState};
 
 pub const MAX_BODY_BYTES: usize = 262_144; // 256 KB (OAuth & public routes)
@@ -410,10 +410,11 @@ pub(super) fn handle_post_mcp_body(
         } else {
             None
         };
+        let eff_sess = init_sid.as_deref().unwrap_or(sess_trimmed);
         let responses: Vec<Value> = arr
             .iter()
             .filter(|i| i.is_object())
-            .filter_map(|i| handle_jsonrpc(state, i, scopes))
+            .filter_map(|i| handle_jsonrpc_with_session(state, i, scopes, eff_sess))
             .collect();
         if responses.is_empty() {
             return (202, None, init_sid);
@@ -446,7 +447,7 @@ pub(super) fn handle_post_mcp_body(
             state.store.record_mcp_session(&sess_id);
         }
     }
-    match handle_jsonrpc(state, body, scopes) {
+    match handle_jsonrpc_with_session(state, body, scopes, &sess_id) {
         None => (202, None, None),
         Some(resp) if is_init => (200, Some(resp), Some(sess_id)),
         Some(resp) => (200, Some(resp), None),

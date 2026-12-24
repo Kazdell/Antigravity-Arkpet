@@ -69,6 +69,36 @@ pub enum SemanticAction {
     FocusWindow { query: String },
     ClipboardPaste { text: Option<String>, press_enter: bool },
     GeminiHandoff { prompt: String, auto_paste: bool, auto_enter: bool },
+    ClickUi {
+        query: String,
+        role: Option<String>,
+        exact: bool,
+        must_be_enabled: bool,
+        button: MouseBtn,
+        count: u8,
+        timeout_ms: u64,
+    },
+    WaitUi {
+        query: String,
+        role: Option<String>,
+        exact: bool,
+        must_be_enabled: bool,
+        gone: bool,
+        timeout_ms: u64,
+    },
+    FillUi {
+        query: String,
+        role: Option<String>,
+        exact: bool,
+        text: String,
+        clear: bool,
+        press_enter: bool,
+        submit_query: Option<String>,
+        submit_role: Option<String>,
+        submit_exact: bool,
+        wait_submit_gone_ms: u64,
+        timeout_ms: u64,
+    },
 }
 
 /// Normalized `[0.0..1.0]` annotation shapes drawn over the monitor.

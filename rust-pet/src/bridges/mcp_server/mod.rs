@@ -5,6 +5,7 @@
 //! - Full OAuth 2.1 + PKCE S256 (RFC 9728, RFC 8414, RFC 7591) + 9 safe assistant tools.
 
 mod bridge_tools;
+mod code_mode;
 mod desktop_tools;
 mod http_router;
 mod lifecycle;
@@ -51,7 +52,7 @@ use tunnels::PublicTunnelManager;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const OAUTH_CSRF_TTL_SEC: f64 = 600.0;
-const WORKER_POOL_SIZE: usize = 8;
+const WORKER_POOL_SIZE: usize = 16;
 
 pub(crate) fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -95,7 +96,9 @@ pub(super) struct McpState {
     pub(super) status_seq: Arc<AtomicU64>,
     pub(super) call_count: AtomicU64,
     pub(super) agy_ask_inflight: AtomicUsize,
-    pub(super) ws_cmd_inflight: AtomicUsize,
+    pub(super) ws_cmd_inflight: Arc<AtomicUsize>,
+    pub(super) code_exec_inflight: Arc<AtomicUsize>,
+    pub(super) job_manager: Arc<workspace_tools::JobManager>,
     pub(super) ws_search_inflight: AtomicUsize,
     pub(super) last_tool_name: Mutex<String>,
     pub(super) last_call_at: Mutex<f64>,
@@ -174,16 +177,24 @@ mod tests {
         assert_eq!(call("list_pets", json!({ "query": "ark", "rarity": 5, "limit": 1 }), &read)["count"], 1);
         assert_eq!(call("list_pets", json!({ "rarity": 7 }), &read)["ok"], false);
 
-        for ro in ["desktop_status", "desktop_observe", "desktop_windows", "desktop_inspect_ui", "list_pets"] {
-            assert!(tools::has_tool_scope(ro, &read), "{ro} must be pet:read");
+        assert!(tools::has_tool_scope("list_pets", &read), "list_pets must be pet:read");
+        assert_eq!(tools::mcp_tools_schema(false).as_array().unwrap().iter().find(|t| t["name"] == "list_pets").unwrap()["annotations"]["readOnlyHint"], true);
+        let desktop_read = vec!["desktop:read".to_string()];
+        let desktop_write = vec!["desktop:write".to_string()];
+        for ro in ["desktop_status", "desktop_observe", "desktop_windows", "desktop_inspect_ui"] {
+            assert!(!tools::has_tool_scope(ro, &read), "{ro} must NOT be admitted on pet:read alone");
+            assert!(tools::has_tool_scope(ro, &desktop_read), "{ro} must be desktop:read");
             assert_eq!(tools::mcp_tools_schema(false).as_array().unwrap().iter().find(|t| t["name"] == ro).unwrap()["annotations"]["readOnlyHint"], true);
         }
-        assert!(tools::has_tool_scope("desktop_session", &read));
+        assert!(!tools::has_tool_scope("desktop_session", &read));
+        assert!(tools::has_tool_scope("desktop_session", &desktop_write));
         for w in ["desktop_act", "desktop_open_url", "desktop_focus_window", "overlay_annotate"] {
-            assert!(!tools::has_tool_scope(w, &read), "{w} needs pet:write");
+            assert!(!tools::has_tool_scope(w, &read), "{w} needs desktop:write or pet:write");
+            assert!(!tools::has_tool_scope(w, &desktop_read), "{w} needs desktop:write or pet:write");
+            assert!(tools::has_tool_scope(w, &desktop_write), "{w} must be desktop:write");
         }
         let denied = call("desktop_session", json!({ "op": "start" }), &read);
-        assert!(denied["error"].as_str().unwrap().contains("pet:write"));
+        assert!(denied["error"].as_str().unwrap().contains("ACCESS_DENIED"));
         let schema = tools::mcp_tools_schema(false);
         let ann = |n: &str| schema.as_array().unwrap().iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
         for n in ["desktop_open_url", "desktop_focus_window", "desktop_act"] {
@@ -235,25 +246,26 @@ mod tests {
         let scopes = vec!["pet:read".to_string(), "pet:write".to_string()];
         let resp = handle_jsonrpc(&state, &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }), &scopes).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert!(tools.len() >= 19, "Expected >= 19 tools, got {}", tools.len());
         let names: Vec<&str> = tools.iter().filter_map(|t| t.get("name").and_then(|v| v.as_str())).collect();
-        for expected in [
-            "get_pet_status", "notify_pet", "add_note", "list_notes", "delete_note",
-            "set_reminder", "list_reminders", "complete_reminder", "switch_pet",
-            "ws_project_info", "ws_list_dir", "ws_read_file", "ws_search_text", "ws_read_batch",
-            "ws_write_file", "ws_edit_file", "ws_write_batch", "ws_run_command", "mcp_batch",
-        ] {
-            assert!(names.contains(&expected), "Missing tool {}", expected);
-        }
+        assert_eq!(names, ["mcp_search", "mcp_execute"], "Code Mode Only tools/list must expose only mcp_search and mcp_execute");
         for tool in tools {
             let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let ann = &tool["annotations"];
             assert!(ann.is_object(), "Missing annotations on {}", name);
             assert!(ann["title"].is_string(), "Missing annotations.title on {}", name);
-            if matches!(name, "get_pet_status" | "ws_read_file" | "ws_search_text" | "ws_list_dir" | "ws_read_batch") {
+        }
+        let full = tools::mcp_tools_schema(false);
+        let full_arr = full.as_array().unwrap();
+        assert!(full_arr.len() >= 19, "Expected >= 19 underlying tools, got {}", full_arr.len());
+        for tool in full_arr {
+            let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let ann = &tool["annotations"];
+            assert!(ann.is_object(), "Missing annotations on {}", name);
+            assert!(ann["title"].is_string(), "Missing annotations.title on {}", name);
+            if matches!(name, "get_pet_status" | "ws_read_file" | "ws_search_text" | "ws_list_dir" | "ws_read_batch" | "mcp_search") {
                 assert_eq!(ann["readOnlyHint"], true, "{} must be readOnlyHint", name);
                 assert_eq!(ann["destructiveHint"], false, "{} must not be destructive", name);
-            } else if matches!(name, "ws_write_file" | "ws_write_batch" | "ws_run_command" | "mcp_batch") {
+            } else if matches!(name, "ws_write_file" | "ws_write_batch" | "ws_run_command" | "mcp_batch" | "mcp_execute") {
                 assert_eq!(ann["readOnlyHint"], false, "{} must not be readOnlyHint", name);
                 assert_eq!(ann["destructiveHint"], true, "{} must be destructiveHint", name);
             }
@@ -539,7 +551,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(compact_names, vec!["mcp_batch", "ws_read_batch", "bridge_list_tasks"]);
+        assert_eq!(compact_names, vec!["mcp_search", "mcp_execute"]);
 
         let err_resp = handle_jsonrpc(&state, &json!({
             "jsonrpc": "2.0",

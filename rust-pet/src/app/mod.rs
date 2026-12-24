@@ -269,9 +269,19 @@ impl OverlaySink for OverlayAdapter {
     }
 }
 
-/// Routes desktop-control approvals through the pet approval card (always prompts, even in `off` mode).
+/// Routes desktop-control approvals through the pet approval card (respects `off` mode; remembers `allow_always` grants per session).
 pub(crate) struct McpApprovalPrompter {
     pub(crate) tx: mpsc::Sender<McpPetCommand>,
+    session_allowed: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl McpApprovalPrompter {
+    pub(crate) fn new(tx: mpsc::Sender<McpPetCommand>) -> Self {
+        Self {
+            tx,
+            session_allowed: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
 }
 
 impl ApprovalPrompter for McpApprovalPrompter {
@@ -282,6 +292,18 @@ impl ApprovalPrompter for McpApprovalPrompter {
         target: &str,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
+        const MAX_SESSION_GRANTS: usize = 64;
+        let grant_key = if matches!(target, "browser" | "keyboard") {
+            format!("{summary}|{target}|{detail}")
+        } else {
+            format!("{summary}|{target}")
+        };
+        if target != "session" {
+            let guard = self.session_allowed.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.contains(&grant_key) {
+                return Ok(());
+            }
+        }
         let (reply_tx, reply_rx) = mpsc::channel::<String>();
         let now = now_epoch_f64();
         let payload = json!({
@@ -299,13 +321,21 @@ impl ApprovalPrompter for McpApprovalPrompter {
         self.tx
             .send(McpPetCommand::RequestApproval { payload, reply_tx })
             .map_err(|_| "Approval channel unavailable".to_string())?;
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(25);
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err("ACCESS_DENIED: cancelled".to_string());
             }
             match reply_rx.recv_timeout(Duration::from_millis(150)) {
-                Ok(dec) if matches!(dec.as_str(), "allow" | "allow_always" | "allow_folder") => return Ok(()),
+                Ok(dec) if matches!(dec.as_str(), "allow" | "allow_always" | "allow_folder") => {
+                    if dec == "allow_always" && target != "session" {
+                        let mut guard = self.session_allowed.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.len() < MAX_SESSION_GRANTS {
+                            guard.insert(grant_key);
+                        }
+                    }
+                    return Ok(());
+                }
                 Ok(_) => return Err("ACCESS_DENIED: user denied the request".to_string()),
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -314,5 +344,61 @@ impl ApprovalPrompter for McpApprovalPrompter {
                 Err(_) => return Err("ACCESS_DENIED: approval timed out".to_string()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod approval_prompter_tests {
+    use super::*;
+
+    #[test]
+    fn allow_always_caches_non_session_grants_only() {
+        let (tx, rx) = mpsc::channel();
+        let prompter = McpApprovalPrompter::new(tx);
+        let cancel = AtomicBool::new(false);
+
+        let responder = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok(McpPetCommand::RequestApproval { reply_tx, .. }) = rx.recv() {
+                    let _ = reply_tx.send("allow_always".to_string());
+                }
+            }
+        });
+
+        assert!(prompter.request_approval("Paste into active window", "hi", "active window", &cancel).is_ok());
+        // Cached: must NOT send another RequestApproval
+        assert!(prompter.request_approval("Paste into active window", "bye", "active window", &cancel).is_ok());
+        // Session resumes must NEVER be cached
+        assert!(prompter.request_approval("Resume desktop control", "resume", "session", &cancel).is_ok());
+        assert!(prompter.request_approval("Resume desktop control", "resume", "session", &cancel).is_ok());
+        drop(prompter);
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn browser_grants_are_scoped_by_detail() {
+        let (tx, rx) = mpsc::channel();
+        let prompter = McpApprovalPrompter::new(tx);
+        let cancel = AtomicBool::new(false);
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked_c = asked.clone();
+
+        let responder = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok(McpPetCommand::RequestApproval { reply_tx, .. }) = rx.recv() {
+                    asked_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = reply_tx.send("allow_always".to_string());
+                }
+            }
+        });
+
+        assert!(prompter.request_approval("Open URL", "http://127.0.0.1:3000", "browser", &cancel).is_ok());
+        // Same URL is cached.
+        assert!(prompter.request_approval("Open URL", "http://127.0.0.1:3000", "browser", &cancel).is_ok());
+        // Different URL must prompt again.
+        assert!(prompter.request_approval("Open URL", "http://192.168.1.10", "browser", &cancel).is_ok());
+        drop(prompter);
+        responder.join().unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 }

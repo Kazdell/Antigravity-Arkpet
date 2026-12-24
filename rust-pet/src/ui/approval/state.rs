@@ -137,13 +137,16 @@ pub fn detect_risk_tags(tool: &str, target: &str, detail: &str) -> Vec<&'static 
 }
 
 pub(super) fn should_auto_allow(enabled: bool, mode: &str, req: &Value) -> bool {
+    if mode.eq_ignore_ascii_case("off") {
+        return true;
+    }
     if req.get("forcePrompt").and_then(|x| x.as_bool()).unwrap_or(false) {
         return false;
     }
-    if !enabled || mode.eq_ignore_ascii_case("off") || mode.eq_ignore_ascii_case("auto_allow") {
+    if !enabled || mode.eq_ignore_ascii_case("auto") || mode.eq_ignore_ascii_case("auto_allow") {
         return true;
     }
-    if mode.eq_ignore_ascii_case("risky_only") {
+    if mode.eq_ignore_ascii_case("risky") || mode.eq_ignore_ascii_case("risky_only") {
         let kind = req.get("kind").and_then(|x| x.as_str()).unwrap_or("");
         let tool = req.get("tool").and_then(|x| x.as_str()).unwrap_or("");
         let target = req.get("target").and_then(|x| x.as_str()).unwrap_or("");
@@ -193,8 +196,14 @@ mod tests {
 
     #[test]
     fn test_should_auto_allow_force_prompt() {
-        assert!(!should_auto_allow(false, "off", &json!({"forcePrompt": true})));
+        assert!(should_auto_allow(true, "off", &json!({"forcePrompt": true})));
+        assert!(should_auto_allow(false, "off", &json!({"forcePrompt": true})));
+        assert!(!should_auto_allow(false, "all", &json!({"forcePrompt": true})));
+        assert!(!should_auto_allow(true, "auto", &json!({"forcePrompt": true})));
+        assert!(should_auto_allow(true, "auto", &json!({"forcePrompt": false})));
         assert!(!should_auto_allow(true, "auto_allow", &json!({"forcePrompt": true})));
         assert!(should_auto_allow(true, "auto_allow", &json!({"forcePrompt": false})));
+        assert!(should_auto_allow(true, "risky", &json!({"forcePrompt": false, "kind": "safe", "tool": "read_file"})));
+        assert!(!should_auto_allow(true, "risky", &json!({"forcePrompt": false, "kind": "risky", "tool": "run_command"})));
     }
 }

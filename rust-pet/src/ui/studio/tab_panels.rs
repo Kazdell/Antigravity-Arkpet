@@ -2,7 +2,8 @@ use std::time::Instant;
 
 use crate::core::i18n::I18nStore;
 use crate::platform::gfx::{
-    draw_divider_1px, draw_prts_panel, fill_circle, fill_rr, fill_rr_border, stroke_rr, RectI,
+    draw_divider_1px, draw_prts_panel, fill_circle, fill_rr, fill_rr_border, stroke_rr,
+    stroke_top_rim, RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
@@ -10,6 +11,7 @@ use crate::ui::theme::{
     BG_RAIL, BG_SURFACE, BORDER_CONTROL, BORDER_INSET, BORDER_SUBTLE, DANGER_BORDER, ERR_BG,
     ERR_FG, HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, PRTS_CYAN,
     PRTS_CYAN_SOFT, RAD_CARD, RAD_CTRL, STATUS_OK_BORDER, SUCCESS_BANNER_BG, TOGGLE_ON_BG,
+    TOP_RIM,
 };
 
 use super::layout::ShellLayout;
@@ -456,16 +458,23 @@ impl StudioWindow {
         let lbl_tr = self.truncate(self.font_small, label, (cw - sw - sc.dp(28)).max(sc.dp(90)));
         self.draw_text_clipped(self.font_small, &lbl_tr, x0 + sc.dp(14), y + (row.h - lh) / 2, INK_PRIMARY, clip);
         let sx = x0 + cw - sw - sc.dp(12);
-        self.with_pm(|pm| fill_rr_border(pm, (sx as f32, seg_y as f32, sw as f32, seg_h as f32), sc.dpf(RAD_CTRL), BG_INSET, BORDER_SUBTLE));
+        self.with_pm(|pm| fill_rr(pm, (sx as f32, seg_y as f32, sw as f32, seg_h as f32), sc.dpf(RAD_CTRL), BG_INSET));
         let iw = (sw - sc.dp(6)) / items.len().max(1) as i32;
         for (i, (lbl, active, cmd)) in items.iter().enumerate() {
             let r = RectI::new(sx + sc.dp(2) + i as i32 * (iw + sc.dp(1)), seg_y + sc.dp(2), iw, seg_h - sc.dp(4));
             let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
             if *active || hov {
-                self.with_pm(|pm| fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), sc.dpf(RAD_CTRL), if *active { ACCENT_SOFT_BG } else { BG_BTN_HOV }));
+                self.with_pm(|pm| {
+                    let rf = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+                    let rr = sc.dpf(RAD_CTRL);
+                    fill_rr(pm, rf, rr, BG_BTN_HOV);
+                    if *active {
+                        stroke_top_rim(pm, rf, rr, TOP_RIM);
+                    }
+                });
             }
             let (tw, th) = self.measure(self.font_badge, lbl);
-            self.draw_text_clipped(self.font_badge, lbl, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2, if *active { ACCENT_SOFT_FG } else { INK_SECONDARY }, clip);
+            self.draw_text_clipped(self.font_badge, lbl, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2, if *active { INK_PRIMARY } else { INK_SECONDARY }, clip);
             self.zone(r, cmd.clone());
         }
     }
@@ -492,11 +501,17 @@ impl StudioWindow {
             }
             let rect = (sw_x, sw_y, sw_w as f32, sw_h as f32);
             if val {
-                fill_rr_border(pm, rect, rad, TOGGLE_ON_BG, ACCENT_PRTS);
-                fill_circle(pm, sw_x + sw_w as f32 - rad, sw_y + rad, knob_r, INK_PRIMARY);
+                fill_rr(pm, rect, rad, TOGGLE_ON_BG);
+                stroke_top_rim(pm, rect, rad, TOP_RIM);
+                let knob_cx = sw_x + sw_w as f32 - rad;
+                fill_circle(pm, knob_cx, sw_y + rad + 1.0, knob_r, [0, 0, 0, 72]);
+                fill_circle(pm, knob_cx, sw_y + rad, knob_r, INK_PRIMARY);
             } else {
-                fill_rr_border(pm, rect, rad, BG_INSET, BORDER_CONTROL);
-                fill_circle(pm, sw_x + rad, sw_y + rad, knob_r, INK_SECONDARY);
+                fill_rr(pm, rect, rad, BG_ELEVATED);
+                stroke_top_rim(pm, rect, rad, TOP_RIM);
+                let knob_cx = sw_x + rad;
+                fill_circle(pm, knob_cx, sw_y + rad + 1.0, knob_r, [0, 0, 0, 72]);
+                fill_circle(pm, knob_cx, sw_y + rad, knob_r, INK_SECONDARY);
             }
         });
         let font = if clean { self.font_small } else { self.font_body };

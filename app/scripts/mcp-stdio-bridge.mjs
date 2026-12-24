@@ -7,7 +7,7 @@
  * - Never embeds secrets or hardcoded ports in plugin config.
  * - Never writes tokens or non-JSON-RPC text to stdout.
  */
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
@@ -142,7 +142,7 @@ const FALLBACK_TOOLS = Object.freeze([
   },
   {
     name: 'mcp_batch',
-    description: 'Run up to 32 sequential steps of ANY tool in ONE call, chaining outputs via `$0.field` or `$last.path`.',
+    description: 'Run up to 64 sequential steps of ANY tool in ONE call, chaining outputs via `$0.field` or `$last.path`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -461,12 +461,17 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
 
       return { res, cfg };
     } catch (err) {
-      if (err?.status === 401 && allowRetry) {
+      if (allowRetry) {
         cache.invalidate();
+        if (err?.status !== 401) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
         const refreshed = await resolveRuntimeConfig(env, cache);
         if (!refreshed.token) return { error: 'CONFIG_MISSING', cfg: refreshed };
-        upstreamSessionId = '';
-        return forwardWithRetry(payload, timeoutMs, { allowRetry: false, lazyInit });
+        if (err?.status === 401 || (refreshed.enabled && refreshed.running !== false)) {
+          upstreamSessionId = '';
+          return forwardWithRetry(payload, timeoutMs, { allowRetry: false, lazyInit });
+        }
       }
       return { error: 'PET_OFFLINE', cause: err?.code || 'UNREACHABLE', cfg };
     }
@@ -682,7 +687,15 @@ function startStdioBridge() {
   process.stdin.resume();
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  if (import.meta.url === pathToFileURL(process.argv[1]).href) return true;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+})();
 if (isMain) {
   startStdioBridge();
 }

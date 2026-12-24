@@ -2,13 +2,14 @@ use crate::bridges::pet_chat::{
     load_pet_chat_config, masked_gemini_key_label, resolve_gemini_api_key, PetChatProvider,
 };
 use crate::platform::gfx::{
-    draw_prts_panel, fill_rr, fill_rr_border, fill_rr_shadow, stroke_focus_ring, RectI,
+    draw_prts_panel, fill_rr, fill_rr_border, fill_rr_shadow, stroke_focus_ring, stroke_top_rim,
+    RectI,
 };
 use crate::platform::sys::is_windows_startup_pointing_here;
 use crate::ui::theme::{
-    ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV, BG_BTN, BG_BTN_HOV,
-    BG_CARD_HOV, BG_INSET, BG_SURFACE, BORDER_CONTROL, BORDER_INSET, BORDER_SUBTLE, HOVER_ROW_BG,
-    INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL,
+    ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN, BG_BTN_HOV, BG_CARD_HOV, BG_INSET,
+    BG_SURFACE, BORDER_CONTROL, BORDER_INSET, BORDER_SUBTLE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY,
+    INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, TOP_RIM,
 };
 
 use super::widgets::BtnTone;
@@ -138,7 +139,7 @@ impl StudioWindow {
             self.draw_pill_btn(&plus_r, "+", BtnTone::Secondary, None);
             self.zone(plus_r, HitCmd::AdjustSizeDelta(8));
 
-            self.with_pm(|pm| fill_rr_border(pm, (strip_r.x as f32, strip_r.y as f32, strip_r.w as f32, strip_r.h as f32), sc.dpf(RAD_CTRL), BG_INSET, BORDER_SUBTLE));
+            self.with_pm(|pm| fill_rr(pm, (strip_r.x as f32, strip_r.y as f32, strip_r.w as f32, strip_r.h as f32), sc.dpf(RAD_CTRL), BG_INSET));
             let iw = (strip_w - sc.dp(6)) / presets.len() as i32;
             for (i, sz) in presets.iter().enumerate() {
                 let r = RectI::new(strip_r.x + sc.dp(2) + i as i32 * (iw + sc.dp(1)), strip_r.y + sc.dp(2), iw, row_h - sc.dp(4));
@@ -146,12 +147,12 @@ impl StudioWindow {
                 let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
                 if active || hov {
                     self.with_pm(|pm| {
-                        fill_rr(
-                            pm,
-                            (r.x as f32, r.y as f32, r.w as f32, r.h as f32),
-                            sc.dpf(RAD_CTRL),
-                            if active { ACCENT_SOFT_BG } else { BG_BTN_HOV },
-                        );
+                        let rf = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+                        let rr = sc.dpf(RAD_CTRL);
+                        fill_rr(pm, rf, rr, BG_BTN_HOV);
+                        if active {
+                            stroke_top_rim(pm, rf, rr, TOP_RIM);
+                        }
                     });
                 }
                 let ptxt = sz.to_string();
@@ -161,7 +162,7 @@ impl StudioWindow {
                     &ptxt,
                     r.x + (r.w - tw) / 2,
                     r.y + (r.h - th) / 2,
-                    if active { ACCENT_SOFT_FG } else { INK_SECONDARY },
+                    if active { INK_PRIMARY } else { INK_SECONDARY },
                     vc,
                 );
                 self.zone(r, HitCmd::SetSize(*sz));
@@ -194,9 +195,13 @@ impl StudioWindow {
                 let hov = cr.contains(self.hover_pt.0, self.hover_pt.1);
                 let txt = if *on { format!("✓ {clbl}") } else { (*clbl).to_string() };
                 self.with_pm(|pm| {
-                    let bg = if *on { ACCENT_SOFT_BG } else if hov { BG_BTN_HOV } else { BG_INSET };
-                    let br = if *on { ACCENT_RING } else { BORDER_CONTROL };
-                    fill_rr_border(pm, (cr.x as f32, cr.y as f32, cr.w as f32, cr.h as f32), sc.dpf(RAD_CTRL), bg, br);
+                    let rf = (cr.x as f32, cr.y as f32, cr.w as f32, cr.h as f32);
+                    let rr = sc.dpf(RAD_CTRL);
+                    let bg = if *on { BG_BTN_HOV } else if hov { BG_BTN } else { BG_INSET };
+                    fill_rr(pm, rf, rr, bg);
+                    if *on {
+                        stroke_top_rim(pm, rf, rr, TOP_RIM);
+                    }
                 });
                 let (tw, th) = self.measure(self.font_badge, &txt);
                 self.draw_text_clipped(
@@ -204,7 +209,7 @@ impl StudioWindow {
                     &txt,
                     cr.x + (cr.w - tw) / 2,
                     cr.y + (cr.h - th) / 2,
-                    if *on { ACCENT_SOFT_FG } else { INK_SECONDARY },
+                    if *on { INK_PRIMARY } else { INK_MUTED },
                     vc,
                 );
                 self.zone(cr, HitCmd::ToggleSetting(key));
@@ -240,7 +245,7 @@ impl StudioWindow {
         self.draw_settings_seg_compact(
             RectI::new(lx, cy, left_w, sc.dp(28)),
             vc,
-            self.tr("Duyệt lệnh IDE", "IDE Approval", "IDE 工具确认"),
+            self.tr("Duyệt lệnh (IDE & PRTS)", "Approval (IDE & PRTS)", "审批弹窗 (IDE & PRTS)"),
             sc.dp(196),
             &[
                 ("Auto", ap.eq_ignore_ascii_case("auto"), HitCmd::SetApprovalMode("auto")),
@@ -357,16 +362,15 @@ impl StudioWindow {
                         let cr = RectI::new(cx, ry, cw, sc.dp(26));
                         let chov = cr.contains(self.hover_pt.0, self.hover_pt.1);
                         self.with_pm(|pm| {
-                            fill_rr_border(
+                            fill_rr(
                                 pm,
                                 (cr.x as f32, cr.y as f32, cr.w as f32, cr.h as f32),
                                 sc.dpf(RAD_CTRL),
-                                if chov { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG },
-                                ACCENT_RING,
+                                if chov { BG_BTN_HOV } else { BG_BTN },
                             );
                         });
                         let (tw, th) = self.measure(self.font_mono, combo);
-                        self.draw_text_clipped(self.font_mono, combo, cr.x + (cr.w - tw) / 2, cr.y + (cr.h - th) / 2, ACCENT_SOFT_FG, vc);
+                        self.draw_text_clipped(self.font_mono, combo, cr.x + (cr.w - tw) / 2, cr.y + (cr.h - th) / 2, INK_PRIMARY, vc);
                         self.zone(cr, HitCmd::SetGlobalHotkey(if combo == "Alt+Q" { "Alt+Q" } else { "Ctrl+Shift+Space" }));
                         cx -= sc.dp(6);
                     }
@@ -438,7 +442,7 @@ impl StudioWindow {
                 self.draw_pill_btn(&pill_r, self.tr("Đang kiểm tra...", "Checking...", "检测中..."), BtnTone::Secondary, None);
                 self.draw_pill_btn(&check_r, "...", BtnTone::Secondary, None);
             } else if needs_key {
-                self.draw_pill_btn(&pill_r, self.tr("Chờ API Key...", "Need API Key...", "等待密钥..."), BtnTone::AccentOutline, None);
+                self.draw_pill_btn(&pill_r, self.tr("Chờ API Key...", "Need API Key...", "等待密钥..."), BtnTone::Secondary, None);
                 self.zone(pill_r, HitCmd::PastePetChatKey);
                 self.draw_pill_btn(&check_r, check_lbl, BtnTone::Secondary, None);
             } else if models.is_empty() {
@@ -446,7 +450,7 @@ impl StudioWindow {
                 let lbl = self.truncate(self.font_badge, cur, pill_w - sc.dp(14));
                 self.draw_pill_btn(&pill_r, &lbl, BtnTone::Secondary, None);
                 self.zone(pill_r, HitCmd::CheckPetChatModels);
-                self.draw_pill_btn(&check_r, check_lbl, BtnTone::AccentOutline, None);
+                self.draw_pill_btn(&check_r, check_lbl, BtnTone::Secondary, None);
                 self.zone(check_r, HitCmd::CheckPetChatModels);
             } else {
                 self.model_popover_rect = pill_r;
@@ -485,7 +489,7 @@ impl StudioWindow {
             let paste_r = RectI::new(clear_r.x - paste_w - sc.dp(6), cy, paste_w, btn_h);
             let st_txt = self.truncate(self.font_badge, &format!("Key: {key_status}"), (paste_r.x - rx - sc.dp(20)).max(70));
             self.draw_text_clipped(self.font_badge, &st_txt, rx + sc.dp(14), cy + sc.dp(7), key_col, vc);
-            self.draw_pill_btn(&paste_r, self.tr("Dán Key", "Paste Key", "粘贴密钥"), BtnTone::AccentOutline, None);
+            self.draw_pill_btn(&paste_r, self.tr("Dán Key", "Paste Key", "粘贴密钥"), BtnTone::Secondary, None);
             self.zone(paste_r, HitCmd::PastePetChatKey);
             self.draw_pill_btn(&clear_r, self.tr("Xóa Key", "Clear Key", "清除密钥"), BtnTone::Secondary, None);
             self.zone(clear_r, HitCmd::ClearPetChatKey);

@@ -217,6 +217,14 @@ impl DesktopController {
         g.expected_hwnd = hwnd;
     }
 
+    pub fn expected_hwnd(&self) -> Option<isize> {
+        self.shared.lock().expected_hwnd
+    }
+
+    pub fn last_observed_bounds(&self) -> Option<CaptureRect> {
+        self.shared.lock().last_observed_bounds
+    }
+
     #[cfg(test)]
     pub fn is_busy(&self) -> bool {
         self.shared.busy.load(Ordering::SeqCst)

@@ -43,7 +43,7 @@ fn action_schema() -> Value {
 fn semantic_schema() -> Value {
     json!({
         "type": "object",
-        "description": "One semantic (non-pixel) action. Prefer desktop_open_url / desktop_focus_window when no session is running.",
+        "description": "One semantic (non-pixel) action. Prefer click_ui / wait_ui / fill_ui inside batches to avoid stale coordinates.",
         "oneOf": [
             { "properties": { "type": { "enum": ["open_url"] }, "url": { "type": "string", "description": "http(s) only; localhost/LAN needs local approval." } },
               "required": ["type", "url"] },
@@ -52,7 +52,37 @@ fn semantic_schema() -> Value {
             { "properties": { "type": { "enum": ["clipboard_paste"] },
                 "text": { "type": "string", "description": "Optional; written to the clipboard first, else pastes the current clipboard." },
                 "pressEnter": { "type": "boolean", "default": false } },
-              "required": ["type"] }
+              "required": ["type"] },
+            { "properties": { "type": { "enum": ["click_ui"] },
+                "query": { "type": "string", "default": "", "description": "Element name filter (or empty if role is set)." },
+                "role": { "type": "string", "description": "Optional UIA role (button, edit, link, tab, etc.)." },
+                "exact": { "type": "boolean", "default": false },
+                "mustBeEnabled": { "type": "boolean", "default": true },
+                "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
+                "count": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1 },
+                "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 3000 } },
+              "required": ["type"] },
+            { "properties": { "type": { "enum": ["wait_ui"] },
+                "query": { "type": "string", "default": "" },
+                "role": { "type": "string" },
+                "exact": { "type": "boolean", "default": false },
+                "mustBeEnabled": { "type": "boolean", "default": false },
+                "gone": { "type": "boolean", "default": false, "description": "true = wait until element disappears." },
+                "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 5000 } },
+              "required": ["type"] },
+            { "properties": { "type": { "enum": ["fill_ui"] },
+                "query": { "type": "string", "default": "", "description": "Target input element name (or empty with role:'edit')." },
+                "role": { "type": "string" },
+                "exact": { "type": "boolean", "default": false },
+                "text": { "type": "string", "maxLength": MAX_TEXT_CHARS },
+                "clear": { "type": "boolean", "default": false },
+                "pressEnter": { "type": "boolean", "default": false },
+                "submitQuery": { "type": "string", "description": "Optional submit button name to wait-enabled & click." },
+                "submitRole": { "type": "string" },
+                "submitExact": { "type": "boolean", "default": true },
+                "waitSubmitGoneMs": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 0 },
+                "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 3000 } },
+              "required": ["type", "text"] }
         ]
     })
 }
@@ -125,10 +155,15 @@ pub(in crate::bridges::mcp_server) fn desktop_tools_schema() -> Value {
         },
         {
             "name": "desktop_inspect_ui",
-            "description": "Text-only UI element list (role/name/bounds/center, normalized 0..1) of the foreground or given window; use when the screenshot is unavailable. No envelope needed.",
+            "description": "Compact UI element list via Windows IUIAutomation (Chromium/Electron DOM + Win32 fallback). Pass query/role/exact/only_enabled to filter; compact:true returns short lines to avoid output truncation.",
             "inputSchema": { "type": "object", "properties": {
                 "hwnd": { "type": "integer", "description": "Default: foreground window." },
-                "max_elements": { "type": "integer", "minimum": 1, "maximum": MAX_UI_ELEMENTS, "default": 50 }
+                "max_elements": { "type": "integer", "minimum": 1, "maximum": MAX_UI_ELEMENTS, "default": 50 },
+                "query": { "type": "string", "description": "Optional case-insensitive filter on element name (or role when exact:false)." },
+                "role": { "type": "string", "description": "Optional UIA role filter (button, edit, link, tab, etc.)." },
+                "exact": { "type": "boolean", "default": false },
+                "only_enabled": { "type": "boolean", "default": false },
+                "compact": { "type": "boolean", "default": true, "description": "true = short line array; false = full bounds JSON." }
             }, "additionalProperties": false }
         },
         {
@@ -166,12 +201,14 @@ pub(in crate::bridges::mcp_server) fn desktop_tools_schema() -> Value {
         },
         {
             "name": "desktop_session",
-            "description": "Session control: start (optionally observe:true to also return screenshot+envelope+windows in one call), resume (needs local approval; may return APPROVAL_PENDING), stop, status.",
+            "description": "Session control: start (optionally observe:true to return envelope+optional screenshot/windows in one call), resume (needs local approval; may return APPROVAL_PENDING), stop, status.",
             "inputSchema": { "type": "object", "properties": {
                 "op": { "type": "string", "enum": ["start", "resume", "stop", "status"] },
                 "observe": { "type": "boolean", "default": false, "description": "Only with op=start." },
                 "monitor_id": { "type": "string" },
-                "max_size": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }
+                "max_size": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                "include_image": { "type": "boolean", "default": true, "description": "Only with op=start & observe=true." },
+                "include_windows": { "type": "boolean", "default": true, "description": "Only with op=start & observe=true." }
             }, "required": ["op"], "additionalProperties": false }
         }
     ])

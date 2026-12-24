@@ -7,32 +7,44 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
 use base64::engine::general_purpose::STANDARD as B64;
+#[cfg(test)]
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
 use crate::core::assistant::{new_id, now_epoch_f64};
 use crate::core::desktop_control::gate::{classify_semantic_safety, url_resolves_to_private_ip, Safety};
 use crate::core::desktop_control::semantic::{execute_semantic, SystemPlatform};
-use crate::core::desktop_control::{
-    ControlError, ControlStatus, DesktopAction, DesktopController, OverlayShape, SceneEnvelope, SemanticAction,
-    SessionState,
-};
-use crate::platform::desktop_ctl::{capture, dpi, uia, windows, CaptureRect, MonitorInfo, MouseBtn, WindowInfo};
+#[cfg(test)]
+use crate::core::desktop_control::{ControlStatus, OverlayShape};
+use crate::core::desktop_control::{ControlError, DesktopController, SceneEnvelope, SemanticAction, SessionState};
+#[cfg(test)]
+use crate::platform::desktop_ctl::CaptureRect;
+use crate::platform::desktop_ctl::dpi;
 
 use super::tools::McpPetCommand;
 use super::McpState;
 
+mod observe;
+mod parse;
 mod schema;
 #[cfg(test)]
 mod tests;
 
+use self::observe::{observe_flow, require_remote, start_session, tool_inspect_ui, tool_observe, tool_windows};
+#[cfg(test)]
+use self::observe::observe_note;
+use self::parse::{
+    approval_pending_json, bool_arg, ctl_err, envelope_json, err_json, parse_action, parse_envelope,
+    parse_semantic, parse_shape, state_name, status_json, str_of, u64_of,
+};
+#[cfg(test)]
+use self::parse::with_rich_content;
 pub(super) use self::schema::desktop_tools_schema;
-use self::schema::{MAX_SHAPES, MAX_TEXT_CHARS, MAX_UI_ELEMENTS};
+use self::schema::MAX_SHAPES;
+
 const STANDALONE_APPROVAL_SECS: u64 = 25;
-const MAX_WINDOWS_IN_OBSERVE: usize = 12;
-const MAX_CAPTURE_WIDTH: u64 = 1920;
-const MAX_CAPTURE_HEIGHT: u64 = 1080;
 
 pub(super) fn execute_desktop_tool(state: &McpState, name: &str, args: &Map<String, Value>, can_write: bool) -> Value {
     let res = match state.desktop_ctrl() {
@@ -73,6 +85,11 @@ fn summarize_desktop_tool(name: &str, args: &Map<String, Value>, res: &Value) ->
             }
             "metadata".into()
         }
+        "desktop_inspect_ui" => args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(|q| format!("find \"{}\"", trunc(q, 32)))
+            .unwrap_or_default(),
         "desktop_focus_window" => args
             .get("query")
             .and_then(|v| v.as_str())
@@ -126,287 +143,22 @@ fn summarize_desktop_tool(name: &str, args: &Map<String, Value>, res: &Value) ->
             }
             if let Some(s) = args.get("semantic").and_then(|v| v.as_object()) {
                 let kind = s.get("type").and_then(|v| v.as_str()).unwrap_or("semantic");
-                return format!("sem:{kind}");
+                return match kind {
+                    "click_ui" | "wait_ui" | "fill_ui" => {
+                        let q = s.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                        if q.is_empty() {
+                            format!("sem:{kind}")
+                        } else {
+                            format!("sem:{kind} \"{}\"", trunc(q, 24))
+                        }
+                    }
+                    _ => format!("sem:{kind}"),
+                };
             }
             String::new()
         }
         _ => String::new(),
     }
-}
-
-fn err_json(code: &str, msg: &str) -> Value {
-    json!({ "ok": false, "code": code, "error": msg })
-}
-
-fn ctl_err(e: &ControlError) -> Value {
-    json!({ "ok": false, "code": e.code(), "error": e.to_string() })
-}
-
-fn state_name(s: SessionState) -> String {
-    format!("{s:?}").to_lowercase()
-}
-
-fn status_json(st: &ControlStatus) -> Value {
-    json!({
-        "state": state_name(st.state),
-        "pauseReason": st.pause_reason,
-        "remoteEnabled": st.remote_enabled,
-        "sessionId": (!st.session_id.is_empty()).then(|| st.session_id.clone()),
-        "generationId": st.generation_id,
-        "sceneRevision": st.scene_revision,
-        "observationId": st.observation_id,
-        "lastSeq": st.last_seq,
-        "actionsDone": st.actions_done,
-    })
-}
-
-fn rect_json(r: CaptureRect) -> Value {
-    json!({ "x": r.x, "y": r.y, "width": r.width, "height": r.height })
-}
-
-fn window_json(w: &WindowInfo, mon: CaptureRect) -> Value {
-    json!({
-        "hwnd": w.hwnd, "pid": w.pid, "exe": w.exe, "title": w.title,
-        "bounds": rect_json(w.bounds), "norm": windows::rect_to_norm(mon, w.bounds),
-        "isBrowser": w.is_browser, "isGemini": w.is_gemini
-    })
-}
-
-fn envelope_json(st: &ControlStatus, monitor_id: &str, bounds: CaptureRect, hwnd: Option<isize>) -> Value {
-    json!({
-        "sessionId": st.session_id,
-        "generationId": st.generation_id,
-        "observationId": st.observation_id,
-        "sceneRevision": st.scene_revision,
-        "seq": st.last_seq + 1,
-        "monitorId": monitor_id,
-        "monitorBounds": rect_json(bounds),
-        "expectedHwnd": hwnd,
-    })
-}
-
-fn monitor_json(m: &MonitorInfo) -> Value {
-    json!({ "id": m.id, "bounds": rect_json(m.bounds), "scaleFactor": m.scale_factor, "primary": m.primary })
-}
-
-/// Builds `{ ok, ..meta, _mcpContent: [image, text] }`.
-fn with_rich_content(meta: Value, png: &[u8]) -> Value {
-    let text = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".into());
-    let mut out = meta;
-    out["_mcpContent"] = json!([
-        { "type": "image", "data": B64.encode(png), "mimeType": "image/png" },
-        { "type": "text", "text": text }
-    ]);
-    out
-}
-
-/// Restores overlay visibility on every exit path (including panics).
-struct OverlayHiddenGuard<'a>(&'a DesktopController);
-
-impl<'a> OverlayHiddenGuard<'a> {
-    fn new(ctrl: &'a DesktopController) -> Self {
-        ctrl.set_overlay_hidden_for_capture(true);
-        Self(ctrl)
-    }
-}
-
-impl Drop for OverlayHiddenGuard<'_> {
-    fn drop(&mut self) {
-        self.0.set_overlay_hidden_for_capture(false);
-    }
-}
-
-fn require_remote(ctrl: &DesktopController) -> Result<(), Value> {
-    if ctrl.status().remote_enabled {
-        Ok(())
-    } else {
-        Err(ctl_err(&ControlError::RemoteDisabled))
-    }
-}
-
-fn bool_arg(args: &Map<String, Value>, k: &str, default: bool) -> bool {
-    args.get(k).and_then(|v| v.as_bool()).unwrap_or(default)
-}
-
-fn pick_monitor(monitor_id: Option<&str>) -> Result<MonitorInfo, Value> {
-    let monitors = dpi::enum_monitors().map_err(|e| err_json("CAPTURE_FAILED", &e.to_string()))?;
-    dpi::select_monitor(&monitors, monitor_id)
-        .cloned()
-        .ok_or_else(|| err_json("CAPTURE_FAILED", "monitor not found"))
-}
-
-/// Resets Ready|Stopped and begins a fresh session (needs remote control).
-fn start_session(ctrl: &DesktopController) -> Result<(), ControlError> {
-    let st = ctrl.status();
-    if !st.remote_enabled {
-        return Err(ControlError::RemoteDisabled);
-    }
-    match st.state {
-        SessionState::Ready => Ok(()),
-        SessionState::Stopped => ctrl.reset(),
-        other => Err(ControlError::BadState(other)),
-    }
-    .and_then(|()| ctrl.begin_session(&new_id("desk"), st.generation_id + 1))
-}
-
-fn observe_note(st: &ControlStatus, can_write: bool) -> Option<String> {
-    match st.state {
-        SessionState::Paused => Some(format!(
-            "Session paused (reason: {}). Ask the user to resume, or call desktop_session {{op:'resume'}} (needs local approval).",
-            st.pause_reason.as_deref().unwrap_or("unknown")
-        )),
-        SessionState::Ready | SessionState::Stopped => Some(
-            "No active session: screenshot only. Pass auto_start:true or call desktop_session {op:'start'} before desktop_act.".into(),
-        ),
-        SessionState::Reviewing => Some("A pending action awaits local user approval.".into()),
-        SessionState::Running if !can_write => {
-            Some("Read-only scope: no envelope issued. desktop_act needs pet:write.".into())
-        }
-        SessionState::Running => None,
-    }
-}
-
-/// Shared observe flow. `Err` carries a ready-to-return error JSON.
-fn observe_flow(ctrl: &Arc<DesktopController>, args: &Map<String, Value>, can_write: bool) -> Result<Value, Value> {
-    require_remote(ctrl)?;
-    if bool_arg(args, "auto_start", false) {
-        if !can_write {
-            return Err(err_json("ACCESS_DENIED", "auto_start requires pet:write"));
-        }
-        let s = ctrl.status().state;
-        if matches!(s, SessionState::Ready | SessionState::Stopped) {
-            start_session(ctrl).map_err(|e| ctl_err(&e))?;
-        }
-    }
-    let monitor_id = args.get("monitor_id").and_then(|v| v.as_str());
-    let max_size = args.get("max_size").and_then(|v| v.as_array()).and_then(|a| {
-        let w = a.first()?.as_u64()?.clamp(1, MAX_CAPTURE_WIDTH) as u32;
-        let h = a.get(1)?.as_u64()?.clamp(1, MAX_CAPTURE_HEIGHT) as u32;
-        Some([w, h])
-    });
-    let include_image = bool_arg(args, "include_image", true);
-    let include_windows = bool_arg(args, "include_windows", true);
-
-    let (png, dims, monitor, active) = if include_image {
-        let (captured, active) = {
-            let _hidden = OverlayHiddenGuard::new(ctrl);
-            (capture::capture_monitor_png(monitor_id, max_size), windows::active_window_info())
-        };
-        let (png, w, h, mon) = captured.map_err(|e| err_json("CAPTURE_FAILED", &e.to_string()))?;
-        (Some(png), Some((w, h)), mon, active)
-    } else {
-        (None, None, pick_monitor(monitor_id)?, windows::active_window_info())
-    };
-
-    let hwnd = active.as_ref().map(|w| w.hwnd);
-    let mut st = ctrl.status();
-    if st.state == SessionState::Running && can_write {
-        ctrl.advance_scene_ctx(st.scene_revision + 1, st.observation_id.unwrap_or(0) + 1, monitor.bounds, hwnd);
-        st = ctrl.status();
-    }
-    let mut mon_json = monitor_json(&monitor);
-    if let Some((w, h)) = dims {
-        mon_json["imageWidth"] = json!(w);
-        mon_json["imageHeight"] = json!(h);
-    }
-    let mut meta = json!({
-        "ok": true,
-        "remoteEnabled": st.remote_enabled,
-        "state": state_name(st.state),
-        "pauseReason": st.pause_reason,
-        "sessionId": (!st.session_id.is_empty()).then(|| st.session_id.clone()),
-        "monitor": mon_json,
-        "activeWindow": active.as_ref().map(|w| window_json(w, monitor.bounds)),
-    });
-    if st.state == SessionState::Running && can_write {
-        meta["envelope"] = envelope_json(&st, &monitor.id, monitor.bounds, hwnd);
-    }
-    if include_windows {
-        let list: Vec<Value> = windows::list_visible_windows(MAX_WINDOWS_IN_OBSERVE)
-            .iter()
-            .map(|w| window_json(w, monitor.bounds))
-            .collect();
-        meta["windows"] = Value::Array(list);
-    }
-    if let Some(note) = observe_note(&st, can_write) {
-        meta["note"] = json!(note);
-    }
-    Ok(match png {
-        Some(p) => with_rich_content(meta, &p),
-        None => meta,
-    })
-}
-
-fn tool_observe(ctrl: &Arc<DesktopController>, args: &Map<String, Value>, can_write: bool) -> Value {
-    observe_flow(ctrl, args, can_write).unwrap_or_else(|e| e)
-}
-
-fn tool_windows(ctrl: &Arc<DesktopController>, args: &Map<String, Value>) -> Value {
-    if let Err(e) = require_remote(ctrl) {
-        return e;
-    }
-    let limit = u64_of(args, "limit").unwrap_or(20).clamp(1, 50) as usize;
-    let query = args.get("query").and_then(|v| v.as_str()).map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
-    let monitor = match pick_monitor(None) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    let list: Vec<Value> = windows::list_visible_windows(100)
-        .iter()
-        .filter(|w| {
-            query
-                .as_deref()
-                .is_none_or(|q| w.title.to_lowercase().contains(q) || w.exe.to_lowercase().contains(q))
-        })
-        .take(limit)
-        .map(|w| window_json(w, monitor.bounds))
-        .collect();
-    json!({
-        "ok": true,
-        "activeWindow": windows::active_window_info().map(|w| window_json(&w, monitor.bounds)),
-        "monitor": monitor_json(&monitor),
-        "windows": list,
-    })
-}
-
-fn tool_inspect_ui(ctrl: &Arc<DesktopController>, args: &Map<String, Value>) -> Value {
-    if let Err(e) = require_remote(ctrl) {
-        return e;
-    }
-    let max = u64_of(args, "max_elements").unwrap_or(50).clamp(1, MAX_UI_ELEMENTS as u64) as usize;
-    let target = match args.get("hwnd").and_then(|v| v.as_i64()) {
-        Some(h) => windows::list_visible_windows(200).into_iter().find(|w| w.hwnd == h as isize),
-        None => windows::active_window_info(),
-    };
-    let Some(win) = target else {
-        return err_json("NOT_FOUND", "window not found");
-    };
-    let monitors = dpi::enum_monitors().unwrap_or_default();
-    let (cx, cy) = (win.bounds.x + (win.bounds.width / 2) as i32, win.bounds.y + (win.bounds.height / 2) as i32);
-    let contains = |m: &&MonitorInfo| {
-        let b = m.bounds;
-        cx >= b.x && cy >= b.y && cx < b.x + b.width as i32 && cy < b.y + b.height as i32
-    };
-    let Some(monitor) = monitors.iter().find(contains).or_else(|| monitors.iter().find(|m| m.primary)).cloned() else {
-        return err_json("CAPTURE_FAILED", "monitor not found");
-    };
-    let elements: Vec<Value> = uia::inspect_window_ui(win.hwnd, monitor.bounds, max)
-        .into_iter()
-        .map(|e| {
-            json!({
-                "role": e.role, "name": e.name, "bounds": rect_json(e.bounds),
-                "center": { "x": e.center_x, "y": e.center_y }
-            })
-        })
-        .collect();
-    json!({
-        "ok": true,
-        "window": window_json(&win, monitor.bounds),
-        "monitor": monitor_json(&monitor),
-        "count": elements.len(),
-        "elements": elements,
-        "note": "center x/y are normalized 0..1 on `monitor`; pass them to desktop_act after desktop_observe on the same monitor.",
-    })
 }
 
 fn tool_focus_window(ctrl: &Arc<DesktopController>, args: &Map<String, Value>) -> Value {
@@ -479,113 +231,6 @@ fn tool_open_url(state: &McpState, ctrl: &Arc<DesktopController>, args: &Map<Str
     run_standalone_semantic(action)
 }
 
-fn approval_pending_json(error: &str, pause_reason: Option<String>) -> Value {
-    json!({
-        "ok": false,
-        "code": "APPROVAL_PENDING",
-        "pendingApproval": true,
-        "pauseReason": pause_reason,
-        "error": error,
-        "hint": "Waiting for the user to click Allow on the Desktop Pet approval card (or Resume in tray/Studio). Poll desktop_status, then retry.",
-    })
-}
-
-fn u64_of(o: &Map<String, Value>, k: &str) -> Option<u64> {
-    o.get(k).and_then(|v| v.as_u64())
-}
-
-fn f64_of(o: &Map<String, Value>, k: &str) -> Result<f64, String> {
-    o.get(k).and_then(|v| v.as_f64()).ok_or_else(|| format!("'{k}' must be a number"))
-}
-
-fn str_of<'a>(o: &'a Map<String, Value>, k: &str) -> Result<&'a str, String> {
-    o.get(k).and_then(|v| v.as_str()).ok_or_else(|| format!("'{k}' must be a string"))
-}
-
-fn parse_envelope(v: &Value) -> Result<SceneEnvelope, String> {
-    let o = v.as_object().ok_or("envelope must be an object")?;
-    // Bounds/hwnd from the client are advisory only: the controller overrides them from its last observation.
-    let bi = |k: &str| o.get("monitorBounds").and_then(|b| b.get(k)).and_then(|v| v.as_i64()).unwrap_or(0);
-    let bounds = CaptureRect::new(bi("x") as i32, bi("y") as i32, bi("width").max(0) as u32, bi("height").max(0) as u32);
-    Ok(SceneEnvelope {
-        session_id: str_of(o, "sessionId")?.to_string(),
-        generation_id: u64_of(o, "generationId").ok_or("envelope.generationId missing")?,
-        observation_id: u64_of(o, "observationId"),
-        scene_revision: u64_of(o, "sceneRevision").ok_or("envelope.sceneRevision missing")?,
-        seq: u64_of(o, "seq").ok_or("envelope.seq missing")?,
-        monitor_id: o.get("monitorId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        monitor_bounds: bounds,
-        expected_hwnd: o.get("expectedHwnd").and_then(|v| v.as_i64()).map(|h| h as isize),
-    })
-}
-
-const MAX_LABEL_CHARS: usize = 80;
-
-fn clip_label(s: &str) -> String {
-    s.chars().take(MAX_LABEL_CHARS).collect()
-}
-
-fn parse_action(o: &Map<String, Value>) -> Result<DesktopAction, String> {
-    Ok(match str_of(o, "type")? {
-        "move" => DesktopAction::Move { x: f64_of(o, "x")?, y: f64_of(o, "y")? },
-        "click" => {
-            let button = match o.get("button").and_then(|v| v.as_str()).unwrap_or("left") {
-                "left" => MouseBtn::Left,
-                "right" => MouseBtn::Right,
-                "middle" => MouseBtn::Middle,
-                other => return Err(format!("unknown button '{other}'")),
-            };
-            let count = u64_of(o, "count").unwrap_or(1).clamp(1, 3) as u8;
-            DesktopAction::Click { x: f64_of(o, "x")?, y: f64_of(o, "y")?, button, count }
-        }
-        "drag" => DesktopAction::Drag {
-            from_x: f64_of(o, "fromX")?,
-            from_y: f64_of(o, "fromY")?,
-            to_x: f64_of(o, "toX")?,
-            to_y: f64_of(o, "toY")?,
-        },
-        "scroll" => DesktopAction::Scroll {
-            x: f64_of(o, "x")?,
-            y: f64_of(o, "y")?,
-            delta: o.get("delta").and_then(|v| v.as_i64()).ok_or("'delta' must be an integer")?.clamp(-10_000, 10_000) as i32,
-        },
-        "key" => {
-            let chord: Vec<String> = o
-                .get("chord")
-                .and_then(|v| v.as_array())
-                .ok_or("'chord' must be an array of strings")?
-                .iter()
-                .filter_map(|k| k.as_str().map(str::to_string))
-                .collect();
-            if chord.is_empty() {
-                return Err("'chord' must not be empty".into());
-            }
-            DesktopAction::Key { chord }
-        }
-        "text" => {
-            let text = str_of(o, "text")?;
-            if text.chars().count() > MAX_TEXT_CHARS {
-                return Err(format!("'text' exceeds {MAX_TEXT_CHARS} chars"));
-            }
-            DesktopAction::Text { text: text.to_string() }
-        }
-        "wait" => DesktopAction::Wait { ms: u64_of(o, "ms").ok_or("'ms' must be an integer")?.min(5_000) },
-        other => return Err(format!("unknown action type '{other}'")),
-    })
-}
-
-fn parse_semantic(o: &Map<String, Value>) -> Result<SemanticAction, String> {
-    Ok(match str_of(o, "type")? {
-        "open_url" => SemanticAction::OpenUrl { url: str_of(o, "url")?.to_string() },
-        "focus_window" => SemanticAction::FocusWindow { query: str_of(o, "query")?.to_string() },
-        "clipboard_paste" => SemanticAction::ClipboardPaste {
-            text: o.get("text").and_then(|v| v.as_str()).map(str::to_string),
-            press_enter: o.get("pressEnter").and_then(|v| v.as_bool()).unwrap_or(false),
-        },
-        other => return Err(format!("unknown semantic type '{other}'")),
-    })
-}
-
 fn push_state(state: &McpState, ctrl: &DesktopController) {
     state.push_sse_event("notifications/desktop_state", status_json(&ctrl.status()));
 }
@@ -607,6 +252,8 @@ fn tool_act(state: &McpState, ctrl: &Arc<DesktopController>, args: &Map<String, 
     if env.observation_id.is_none() || env.observation_id != st.observation_id {
         return ctl_err(&ControlError::StaleScene("observationId missing or not the latest observation".into()));
     }
+    let mon_id = env.monitor_id.clone();
+    let mon_bounds = env.monitor_bounds;
     let result = match (action, semantic) {
         (Some(a), _) => match parse_action(a) {
             Ok(act) => ctrl.execute(env, act),
@@ -635,29 +282,18 @@ fn tool_act(state: &McpState, ctrl: &Arc<DesktopController>, args: &Map<String, 
     };
     push_state(state, ctrl);
     match result {
-        Ok(r) => json!({
-            "ok": true,
-            "receipt": { "seq": r.seq, "detail": r.detail, "state": state_name(r.state) }
-        }),
+        Ok(r) => {
+            let st_after = ctrl.status();
+            let bounds_after = ctrl.last_observed_bounds().unwrap_or(mon_bounds);
+            let hwnd_after = ctrl.expected_hwnd();
+            json!({
+                "ok": true,
+                "receipt": { "seq": r.seq, "detail": r.detail, "state": state_name(r.state) },
+                "envelope": envelope_json(&st_after, &mon_id, bounds_after, hwnd_after),
+            })
+        }
         Err(e) => ctl_err(&e),
     }
-}
-
-fn parse_shape(v: &Value) -> Result<OverlayShape, String> {
-    let o = v.as_object().ok_or("each shape must be an object")?;
-    let label = || clip_label(o.get("label").and_then(|l| l.as_str()).unwrap_or(""));
-    Ok(match str_of(o, "type")? {
-        "box" => OverlayShape::Box { x: f64_of(o, "x")?, y: f64_of(o, "y")?, w: f64_of(o, "w")?, h: f64_of(o, "h")?, label: label() },
-        "circle" => OverlayShape::Circle { x: f64_of(o, "x")?, y: f64_of(o, "y")?, radius_px: f64_of(o, "radiusPx")?, label: label() },
-        "arrow" => OverlayShape::Arrow {
-            from_x: f64_of(o, "fromX")?,
-            from_y: f64_of(o, "fromY")?,
-            to_x: f64_of(o, "toX")?,
-            to_y: f64_of(o, "toY")?,
-        },
-        "label" => OverlayShape::Label { x: f64_of(o, "x")?, y: f64_of(o, "y")?, text: clip_label(str_of(o, "text")?) },
-        other => return Err(format!("unknown shape type '{other}'")),
-    })
 }
 
 fn implicit_envelope(ctrl: &DesktopController, monitor_id: Option<&str>) -> Result<SceneEnvelope, String> {
@@ -687,7 +323,7 @@ fn tool_overlay(ctrl: &Arc<DesktopController>, args: &Map<String, Value>) -> Val
     if raw.len() > MAX_SHAPES {
         return err_json("BAD_ARGS", &format!("at most {MAX_SHAPES} shapes"));
     }
-    let shapes: Result<Vec<OverlayShape>, String> = raw.iter().map(parse_shape).collect();
+    let shapes: Result<Vec<_>, String> = raw.iter().map(parse_shape).collect();
     let shapes = match shapes {
         Ok(s) => s,
         Err(m) => return err_json("BAD_ARGS", &m),
@@ -728,7 +364,7 @@ fn tool_session(state: &McpState, ctrl: &Arc<DesktopController>, args: &Map<Stri
     match result {
         Ok(()) if op == "start" && bool_arg(args, "observe", false) => {
             let mut obs_args = Map::new();
-            for k in ["monitor_id", "max_size"] {
+            for k in ["monitor_id", "max_size", "include_image", "include_windows"] {
                 if let Some(v) = args.get(k) {
                     obs_args.insert(k.into(), v.clone());
                 }

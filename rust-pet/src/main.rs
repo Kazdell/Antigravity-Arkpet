@@ -551,7 +551,7 @@ fn main() {
         let desktop_ctl = Arc::new(DesktopController::new(
             Box::new(Win32Backend::default()),
             Arc::new(OverlayAdapter(Arc::clone(&prts_overlay))),
-            Arc::new(McpApprovalPrompter { tx: approval_tx }),
+            Arc::new(McpApprovalPrompter::new(approval_tx)),
             ControlConfig { remote_enabled: settings.desktop_control_enabled, ..Default::default() },
         ));
         mcp.set_desktop_controller(Arc::clone(&desktop_ctl));
@@ -740,6 +740,9 @@ fn main() {
             let snap = state.build_tray_snapshot();
             if let Err(e) = state.tray_menu.dump_snapshot_png(snap, &out_dir.join("tray_menu.png")) {
                 crate::core::record_diagnostic("dump_ui", &format!("tray_menu: {e}"));
+            }
+            if let Err(e) = state.approval_card.dump_sample_png(&out_dir.join("approval_card.png"), &state.settings.language) {
+                crate::core::record_diagnostic("dump_ui", &format!("approval_card: {e}"));
             }
             cleanup_app_state(hwnd, &mut state);
             return;

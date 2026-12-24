@@ -177,8 +177,10 @@ impl McpState {
             status_seq,
             call_count: AtomicU64::new(0),
             agy_ask_inflight: AtomicUsize::new(0),
-            ws_cmd_inflight: AtomicUsize::new(0),
+            ws_cmd_inflight: Arc::new(AtomicUsize::new(0)),
+            code_exec_inflight: Arc::new(AtomicUsize::new(0)),
             ws_search_inflight: AtomicUsize::new(0),
+            job_manager: Arc::new(super::workspace_tools::JobManager::new()),
             last_tool_name: Mutex::new(String::new()),
             last_call_at: Mutex::new(0.0),
             server_ref: Mutex::new(None),
@@ -229,8 +231,10 @@ impl McpServerHandle {
             bound_port: AtomicU16::new(0),
             running: AtomicBool::new(false), status_seq, call_count: AtomicU64::new(0),
             agy_ask_inflight: AtomicUsize::new(0),
-            ws_cmd_inflight: AtomicUsize::new(0),
+            ws_cmd_inflight: Arc::new(AtomicUsize::new(0)),
+            code_exec_inflight: Arc::new(AtomicUsize::new(0)),
             ws_search_inflight: AtomicUsize::new(0),
+            job_manager: Arc::new(super::workspace_tools::JobManager::new()),
             last_tool_name: Mutex::new(String::new()), last_call_at: Mutex::new(0.0),
             server_ref: Mutex::new(None), stop_flag: AtomicBool::new(false), threads: Mutex::new(Vec::new()),
         });
@@ -276,13 +280,13 @@ impl McpServerHandle {
         let cfg = self.state.store.get_mcp_config();
         let pref_port = cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MCP_PORT as u64) as u16;
         let mut bound = None;
-        for attempt in 0..4 {
+        for attempt in 0..15 {
             if let Ok(srv) = Server::http(("127.0.0.1", pref_port)) {
                 bound = Some(srv);
                 break;
             }
-            if attempt < 3 {
-                thread::sleep(Duration::from_millis(60));
+            if attempt < 14 {
+                thread::sleep(Duration::from_millis(100));
             }
         }
         let srv = match bound {
@@ -503,9 +507,16 @@ impl McpServerHandle {
     pub fn restart_listener(&self) -> bool { self.shutdown_listener(); self.spawn_listener() }
 
     pub fn stop(&self) {
+        self.state.job_manager.cancel_all();
         let port = self.state.bound_port.load(Ordering::Relaxed);
         self.state.tunnel.stop(port, None, true);
         self.shutdown_listener();
+    }
+}
+
+impl Drop for McpServerHandle {
+    fn drop(&mut self) {
+        self.state.job_manager.cancel_all();
     }
 }
 

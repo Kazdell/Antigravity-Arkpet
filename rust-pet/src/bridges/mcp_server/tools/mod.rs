@@ -22,9 +22,9 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-pub use self::schema::mcp_tools_schema;
+pub use self::schema::{mcp_code_mode_tools_schema, mcp_tools_schema};
 
-const MAX_MCP_BATCH_STEPS: usize = 32;
+const MAX_MCP_BATCH_STEPS: usize = 64;
 const MAX_MCP_BATCH_OUTPUT_CHARS: usize = 44_000;
 
 fn lookup_step_path<'a>(prev_results: &'a [Value], expr: &str) -> Option<&'a Value> {
@@ -160,6 +160,8 @@ fn tool_mcp_batch(state: &McpState, args: &Map<String, Value>, scopes: &[String]
         });
     }
     let stop_on_error = args.get("stop_on_error").and_then(|v| v.as_bool()).unwrap_or(true);
+    let compact = args.get("compact").and_then(|v| v.as_bool()).unwrap_or(true);
+    let auto_envelope = args.get("auto_envelope").and_then(|v| v.as_bool()).unwrap_or(true);
     let started = std::time::Instant::now();
 
     let mut raw_results: Vec<Value> = Vec::with_capacity(steps.len());
@@ -168,6 +170,8 @@ fn tool_mcp_batch(state: &McpState, args: &Map<String, Value>, scopes: &[String]
     let mut failed = 0usize;
     let mut used_chars = 0usize;
     let mut budget_hit = false;
+    let mut last_image: Option<Value> = None;
+    let mut latest_envelope: Option<Value> = None;
 
     for (idx, item) in steps.iter().enumerate() {
         let Some(step_obj) = item.as_object() else {
@@ -183,8 +187,8 @@ fn tool_mcp_batch(state: &McpState, args: &Map<String, Value>, scopes: &[String]
         let step_tool = step_obj.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
         let step_res = if step_tool.is_empty() {
             json!({ "ok": false, "error": "step.tool is required" })
-        } else if step_tool == "mcp_batch" {
-            json!({ "ok": false, "error": "Nested mcp_batch calls are not allowed" })
+        } else if matches!(step_tool, "mcp_batch" | "mcp_execute") {
+            json!({ "ok": false, "error": format!("Nested {} calls are not allowed inside mcp_batch", step_tool) })
         } else if !has_tool_scope(step_tool, scopes) {
             state.record_tool_log(step_tool, "", "denied");
             json!({
@@ -192,15 +196,28 @@ fn tool_mcp_batch(state: &McpState, args: &Map<String, Value>, scopes: &[String]
                 "error": format!("ACCESS_DENIED: missing required scope for tool '{}'", step_tool)
             })
         } else {
-            let step_args = extract_step_args(step_obj, &raw_results);
+            let mut step_args = extract_step_args(step_obj, &raw_results);
+            if auto_envelope
+                && matches!(step_tool, "desktop_act" | "overlay_annotate")
+                && !step_args.contains_key("envelope")
+            {
+                if let Some(ref env) = latest_envelope {
+                    step_args.insert("envelope".into(), env.clone());
+                }
+            }
             execute_tool_inner(state, step_tool, &step_args, scopes)
         };
         let mut step_res = step_res;
-        strip_mcp_content(&mut step_res);
+        if let Some(img) = extract_mcp_image(&mut step_res) {
+            last_image = Some(img);
+        }
 
         let ok = step_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         if ok {
             succeeded += 1;
+            if let Some(env) = step_res.get("envelope").filter(|v| v.is_object()) {
+                latest_envelope = Some(env.clone());
+            }
         } else {
             failed += 1;
         }
@@ -211,27 +228,73 @@ fn tool_mcp_batch(state: &McpState, args: &Map<String, Value>, scopes: &[String]
         entry.insert("tool".into(), json!(step_tool));
         entry.insert("ok".into(), json!(ok));
 
-        let serialized_len = step_res.to_string().len();
-        if budget_hit || used_chars + serialized_len > MAX_MCP_BATCH_OUTPUT_CHARS {
-            budget_hit = true;
-            if let Some(err) = step_res.get("error") {
-                entry.insert("error".into(), err.clone());
-            } else {
-                entry.insert(
-                    "note".into(),
-                    json!("Output omitted due to 44k batch response budget; step executed."),
-                );
-            }
-        } else if let Some(obj) = step_res.as_object() {
-            for (k, v) in obj {
-                if k != "ok" {
-                    entry.insert(k.clone(), v.clone());
+        if ok && compact && step_tool == "desktop_act" {
+            let mut tmp = Map::new();
+            if let Some(receipt) = step_res.get("receipt").and_then(|v| v.as_object()) {
+                if let Some(seq) = receipt.get("seq") {
+                    tmp.insert("seq".into(), seq.clone());
+                }
+                if let Some(detail) = receipt.get("detail") {
+                    tmp.insert("detail".into(), detail.clone());
                 }
             }
-            used_chars += serialized_len;
+            let compact_len = Value::Object(tmp.clone()).to_string().len();
+            if budget_hit || used_chars + compact_len > MAX_MCP_BATCH_OUTPUT_CHARS {
+                budget_hit = true;
+                entry.insert("note".into(), json!("Output omitted due to 44k batch response budget; step executed."));
+            } else {
+                entry.extend(tmp);
+                used_chars += compact_len;
+            }
+        } else if ok && compact && matches!(step_tool, "desktop_session" | "desktop_observe") {
+            let mut tmp = Map::new();
+            if let Some(st) = step_res.get("state").or_else(|| step_res.get("status").and_then(|s| s.get("state"))) {
+                tmp.insert("state".into(), st.clone());
+            }
+            if let Some(aw) = step_res.get("activeWindow").and_then(|v| v.as_object()) {
+                let mut lean_aw = Map::new();
+                for k in ["hwnd", "exe", "title"] {
+                    if let Some(val) = aw.get(k) {
+                        lean_aw.insert(k.into(), val.clone());
+                    }
+                }
+                tmp.insert("activeWindow".into(), Value::Object(lean_aw));
+            }
+            if let Some(note) = step_res.get("note") {
+                tmp.insert("note".into(), note.clone());
+            }
+            let compact_len = Value::Object(tmp.clone()).to_string().len();
+            if budget_hit || used_chars + compact_len > MAX_MCP_BATCH_OUTPUT_CHARS {
+                budget_hit = true;
+                entry.insert("note".into(), json!("Output omitted due to 44k batch response budget; step executed."));
+            } else {
+                entry.extend(tmp);
+                used_chars += compact_len;
+            }
         } else {
-            entry.insert("result".into(), step_res);
-            used_chars += serialized_len;
+            let serialized_len = step_res.to_string().len();
+            if budget_hit || used_chars + serialized_len > MAX_MCP_BATCH_OUTPUT_CHARS {
+                budget_hit = true;
+                if let Some(err) = step_res.get("error") {
+                    entry.insert("error".into(), err.clone());
+                } else {
+                    entry.insert(
+                        "note".into(),
+                        json!("Output omitted due to 44k batch response budget; step executed."),
+                    );
+                }
+            } else if let Some(obj) = step_res.as_object() {
+                for (k, v) in obj {
+                    if k == "ok" || (ok && compact && matches!(k.as_str(), "envelope" | "note")) {
+                        continue;
+                    }
+                    entry.insert(k.clone(), v.clone());
+                }
+                used_chars += serialized_len;
+            } else {
+                entry.insert("result".into(), step_res);
+                used_chars += serialized_len;
+            }
         }
         results.push(Value::Object(entry));
 
@@ -245,7 +308,7 @@ fn tool_mcp_batch(state: &McpState, args: &Map<String, Value>, scopes: &[String]
     let summary = format!("{succeeded}/{} ok ({failed} err, {skipped} skip) · {elapsed_ms}ms", steps.len());
     state.record_tool_log("mcp_batch", &summary, if failed == 0 { "ok" } else { "error" });
 
-    json!({
+    let mut out = json!({
         "ok": failed == 0 && skipped == 0,
         "total": steps.len(),
         "executed": results.len(),
@@ -255,19 +318,47 @@ fn tool_mcp_batch(state: &McpState, args: &Map<String, Value>, scopes: &[String]
         "durationMs": elapsed_ms,
         "truncated": budget_hit,
         "results": results,
-    })
+    });
+    if let Some(env) = latest_envelope {
+        out["envelope"] = env;
+    }
+    if let Some(img) = last_image {
+        let text = serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into());
+        out["_mcpContent"] = json!([img, { "type": "text", "text": text }]);
+    }
+    out
 }
 
+#[cfg(test)]
 pub(super) fn execute_tool(state: &McpState, name: &str, args: &Map<String, Value>, scopes: &[String]) -> Value {
+    execute_tool_with_session(state, name, args, scopes, "")
+}
+
+pub(super) fn execute_tool_with_session(
+    state: &McpState,
+    name: &str,
+    args: &Map<String, Value>,
+    scopes: &[String],
+    session_id: &str,
+) -> Value {
     state.call_count.fetch_add(1, Ordering::Relaxed);
     *lock_mutex(&state.last_tool_name) = name.to_string();
     *lock_mutex(&state.last_call_at) = now_epoch_f64();
+    if name == "mcp_execute" {
+        return super::code_mode::tool_mcp_execute(state, args, scopes, session_id);
+    }
     execute_tool_inner(state, name, args, scopes)
 }
 
-fn execute_tool_inner(state: &McpState, name: &str, args: &Map<String, Value>, scopes: &[String]) -> Value {
+pub(super) fn execute_tool_inner(state: &McpState, name: &str, args: &Map<String, Value>, scopes: &[String]) -> Value {
     if name == "mcp_batch" {
         return tool_mcp_batch(state, args, scopes);
+    }
+    if name == "mcp_search" {
+        return super::code_mode::tool_mcp_search(state, args, scopes);
+    }
+    if name == "mcp_execute" {
+        return super::code_mode::tool_mcp_execute(state, args, scopes, "");
     }
 
     match name {
@@ -279,7 +370,11 @@ fn execute_tool_inner(state: &McpState, name: &str, args: &Map<String, Value>, s
         | "ws_write_file"
         | "ws_edit_file"
         | "ws_write_batch"
-        | "ws_run_command" => super::workspace_tools::execute_workspace_tool(state, name, args),
+        | "ws_run_command"
+        | "ws_job_start"
+        | "ws_job_poll"
+        | "ws_job_cancel"
+        | "ws_job_list" => super::workspace_tools::execute_workspace_tool(state, name, args),
         "agy_list_conversations"
         | "agy_ask"
         | "bridge_post_task"
@@ -509,29 +604,92 @@ pub(super) fn is_read_only_tool(name: &str) -> bool {
             | "ws_read_file"
             | "ws_search_text"
             | "ws_read_batch"
+            | "ws_job_poll"
+            | "ws_job_list"
             | "agy_list_conversations"
             | "bridge_list_tasks"
+            | "mcp_search"
     )
 }
 
-/// Removes the rich-content payload (base64 images) so it never enters batch results.
-fn strip_mcp_content(res: &mut Value) {
-    if let Some(obj) = res.as_object_mut() {
-        obj.remove("_mcpContent");
-    }
+/// Removes `_mcpContent` from a step result and returns its first image block (if any) so `mcp_batch`
+/// can forward the final screenshot while keeping JSON step results lean.
+fn extract_mcp_image(res: &mut Value) -> Option<Value> {
+    let content = res.as_object_mut()?.remove("_mcpContent")?;
+    content
+        .as_array()?
+        .iter()
+        .find(|item| item.get("type").and_then(|v| v.as_str()) == Some("image"))
+        .cloned()
 }
 
-/// `desktop_session` and read-only tools are admitted on `pet:read`; mutating ops (session start/resume/stop,
-/// observe `auto_start`/envelope issuing) are re-checked at dispatch against `pet:write`.
+/// OAuth scope matrix aligned 1-1 with `code_mode/registry.rs`:
+/// - `pet:write` grants all tools.
+/// - `pet:read` grants ONLY read-only pet tools (`get_pet_status`, `list_pets`, `list_notes`, `list_reminders`).
+/// - `mcp_search` & `mcp_execute` are admitted for any valid non-empty scope (and enforce per-tool scopes inside).
+/// - Namespace tools (`ws_*`, `ws_job_*`, `desktop_*`, `bridge_*`, `agy_*`) require their matching
+///   `*:read` / `*:write` scope or `pet:write`.
 pub(super) fn has_tool_scope(name: &str, scopes: &[String]) -> bool {
-    if is_read_only_tool(name) || name == "desktop_session" {
-        scopes.iter().any(|s| s == "pet:read" || s == "pet:write")
-    } else {
-        scopes.iter().any(|s| s == "pet:write")
+    let has = |req: &str| scopes.iter().any(|s| s == req);
+    if has("pet:write") {
+        return true;
+    }
+    match name {
+        "get_pet_status" | "list_pets" | "list_notes" | "list_reminders" => has("pet:read"),
+        "mcp_search" | "mcp_execute" => scopes.iter().any(|s| {
+            matches!(
+                s.as_str(),
+                "pet:read"
+                    | "ws:read"
+                    | "ws:write"
+                    | "desktop:read"
+                    | "desktop:write"
+                    | "bridge:read"
+                    | "bridge:write"
+                    | "agy:read"
+                    | "agy:write"
+            )
+        }),
+        "ws_project_info"
+        | "ws_list_dir"
+        | "ws_read_file"
+        | "ws_search_text"
+        | "ws_read_batch"
+        | "ws_job_poll"
+        | "ws_job_list" => has("ws:read"),
+        "ws_write_file"
+        | "ws_edit_file"
+        | "ws_write_batch"
+        | "ws_run_command"
+        | "ws_job_start"
+        | "ws_job_cancel" => has("ws:write"),
+        "desktop_status" | "desktop_observe" | "desktop_inspect_ui" | "desktop_windows" => {
+            has("desktop:read")
+        }
+        "desktop_session"
+        | "desktop_act"
+        | "desktop_focus_window"
+        | "desktop_open_url"
+        | "overlay_annotate" => has("desktop:write"),
+        "bridge_list_tasks" => has("bridge:read"),
+        "bridge_post_task" | "bridge_reply_task" => has("bridge:write"),
+        "agy_list_conversations" => has("agy:read"),
+        "agy_ask" => has("agy:write"),
+        _ => false,
     }
 }
 
+#[cfg(test)]
 pub(super) fn handle_jsonrpc(state: &McpState, payload: &Value, scopes: &[String]) -> Option<Value> {
+    handle_jsonrpc_with_session(state, payload, scopes, "")
+}
+
+pub(super) fn handle_jsonrpc_with_session(
+    state: &McpState,
+    payload: &Value,
+    scopes: &[String],
+    session_id: &str,
+) -> Option<Value> {
     let req_id = payload.get("id").cloned().unwrap_or(Value::Null);
     let method = payload.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = payload
@@ -571,7 +729,7 @@ pub(super) fn handle_jsonrpc(state: &McpState, payload: &Value, scopes: &[String
         "tools/list" => Some(json!({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": { "tools": mcp_tools_schema(state.store.is_compact_mcp_tools()) }
+            "result": { "tools": mcp_code_mode_tools_schema() }
         })),
         "tools/call" => {
             let tname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -587,7 +745,7 @@ pub(super) fn handle_jsonrpc(state: &McpState, payload: &Value, scopes: &[String
                     "error": format!("ACCESS_DENIED: missing required scope for tool '{}'", tname)
                 })
             } else {
-                execute_tool(state, tname, &targs, scopes)
+                execute_tool_with_session(state, tname, &targs, scopes, session_id)
             };
             let is_err = !res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
             let content = match res.as_object_mut().and_then(|o| o.remove("_mcpContent")) {

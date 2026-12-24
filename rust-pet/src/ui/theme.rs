@@ -4,6 +4,7 @@
 // Surface hierarchy (0 card-in-card nesting)
 pub const BG_CANVAS: [u8; 4] = [11, 14, 20, 255];      // #0B0E14
 pub const BG_SURFACE: [u8; 4] = [18, 23, 33, 255];     // #121721
+pub const BG_SURFACE_TOP: [u8; 4] = [23, 29, 42, 255]; // #171D2A
 pub const BG_ELEVATED: [u8; 4] = [26, 34, 48, 255];    // #1A2230
 pub const BG_ELEVATED_HOV: [u8; 4] = [36, 46, 66, 255]; // #242E42
 pub const BG_INSET: [u8; 4] = [8, 11, 16, 255];        // #080B10
@@ -16,6 +17,7 @@ pub const BG_CARD: [u8; 4] = BG_SURFACE;
 pub const BG_CARD_HOV: [u8; 4] = BG_ELEVATED;
 pub const BG_CARD_SEL: [u8; 4] = BG_ELEVATED;
 pub const BG_BTN: [u8; 4] = BG_ELEVATED;
+pub const BG_BTN_TOP: [u8; 4] = [32, 42, 58, 255];     // #202A3A
 pub const BG_BTN_HOV: [u8; 4] = BG_ELEVATED_HOV;
 
 /// Win32 COLORREF (0x00BBGGRR) matching BG_INSET (#080B10) and INK_PRIMARY (#F1F5F9) for child EDIT controls.
@@ -34,14 +36,13 @@ pub const INK_ON_ACCENT: [u8; 4] = [6, 19, 26, 255];     // #06131A
 pub const ACCENT_PRTS: [u8; 4] = [34, 211, 238, 255];    // #22D3EE (9.93:1 on BG_SURFACE)
 pub const ACCENT_PRTS_HOV: [u8; 4] = [56, 189, 248, 255]; // #38BDF8
 pub const ACCENT_TOP: [u8; 4] = ACCENT_PRTS;
-#[allow(dead_code)]
 pub const ACCENT_BOT: [u8; 4] = [20, 184, 212, 255];     // #14B8D4
 pub const ACCENT_RGB: [u8; 3] = [34, 211, 238];
 pub const ACCENT_SOFT_BG: [u8; 4] = [34, 211, 238, 33];
 pub const ACCENT_SOFT_HOV: [u8; 4] = [34, 211, 238, 54];
 pub const ACCENT_SOFT_FG: [u8; 4] = [125, 211, 252, 255]; // #7DD3FC
 pub const ACCENT_RING: [u8; 4] = [34, 211, 238, 108];
-pub const TOGGLE_ON_BG: [u8; 4] = [14, 116, 144, 255]; // #0E7490
+pub const TOGGLE_ON_BG: [u8; 4] = [36, 98, 120, 255]; // #246278 (muted slate-teal so toggles don't dilute primary CTA)
 
 // Semantic status tokens (never used as neutral toggle/CTA background)
 pub const STATUS_OK: [u8; 4] = [52, 211, 153, 255];      // #34D399 (9.33:1 on BG_SURFACE)
@@ -70,7 +71,6 @@ pub const BORDER_CONTROL_HI: [u8; 4] = [104, 125, 156, 255]; // #687D9C
 pub const HAIRLINE: [u8; 4] = BORDER_SUBTLE;
 pub const BORDER_INSET: [u8; 4] = BORDER_SUBTLE;
 pub const TOP_RIM: [u8; 4] = [255, 255, 255, 18];
-#[allow(dead_code)]
 pub const TOP_RIM_CTA: [u8; 4] = [255, 255, 255, 56];
 
 // PRTS Rhodes Tactical aliases

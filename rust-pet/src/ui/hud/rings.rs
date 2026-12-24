@@ -343,29 +343,58 @@ fn paint_ring_arcs(
 
 
 impl HudRenderer {
-    /// Tactical PRTS-Dive status pill (bottom-center of the HUD canvas, always visible while session active).
+    /// Tactical PRTS-Dive status pill: aligned above the right metrics card in `right` style,
+    /// or above the pet's head in `strip`/`rings` style (never hidden under the pet's feet).
     pub(super) fn draw_prts_badge(
         &mut self,
         rgba: &mut [u8],
-        csize: (u32, u32),
+        ctx: &HudRenderCtx<'_>,
         st: crate::core::desktop_control::SessionState,
         n: u64,
-        scale: DpiScale,
     ) {
         use crate::core::desktop_control::SessionState as S;
         let (label, dot) = match st {
             S::Running => (format!("PRTS INTERACT · {n}"), [crate::ui::theme::ACCENT_PRTS[0], crate::ui::theme::ACCENT_PRTS[1], crate::ui::theme::ACCENT_PRTS[2]]),
             S::Reviewing => ("PRTS REVIEW".to_string(), [crate::ui::theme::ACCENT_PRTS[0], crate::ui::theme::ACCENT_PRTS[1], crate::ui::theme::ACCENT_PRTS[2]]),
-            S::Paused => ("PRTS PAUSED".to_string(), [crate::ui::theme::ACCENT_AMBER[0], crate::ui::theme::ACCENT_AMBER[1], crate::ui::theme::ACCENT_AMBER[2]]),
+            S::Paused => ("PRTS PAUSED · R-CLICK".to_string(), [crate::ui::theme::ACCENT_AMBER[0], crate::ui::theme::ACCENT_AMBER[1], crate::ui::theme::ACCENT_AMBER[2]]),
             _ => return,
         };
-        let (w, h) = csize;
+        let scale = ctx.scale;
+        let (w, h) = ctx.csize;
         let (tw, th) = self.mask.measure_wide(self.font_mono_sm, &to_wide(&label));
         let dot_r = scale.dpf(3.2);
         let bw = ((tw + scale.dp(28)) as f32).min(w as f32 - 8.0);
         let bh = (th + scale.dp(8)).max(scale.dp(22)) as f32;
-        let bx = ((w as f32) - bw) * 0.5;
-        let by = (h as f32) - bh - 3.0;
+        let (bx, by) = if ctx.settings.desktop_hud_style == "right" {
+            let right_x = ctx.cx + (ctx.pet_size as f32) * 0.42;
+            let mid_y = (ctx.head_y + (ctx.foot_off as f32 - ctx.head_y) * 0.45).max(34.0);
+            let rows_len = if ctx.show_metrics {
+                collect_right_metric_rows(ctx.metrics, ctx.settings).len()
+            } else {
+                0
+            };
+            let target_y = if rows_len > 0 {
+                let card_bh = scale.dpf(6.0) * 2.0 + rows_len as f32 * scale.dpf(15.0);
+                let card_by = (mid_y - card_bh * 0.5).clamp(4.0, (h as f32 - card_bh - 4.0).max(4.0));
+                card_by - bh - scale.dpf(4.0)
+            } else {
+                mid_y - bh * 0.5
+            };
+            (
+                right_x.clamp(4.0, (w as f32 - bw - 4.0).max(4.0)),
+                target_y.clamp(4.0, (h as f32 - bh - 4.0).max(4.0)),
+            )
+        } else {
+            let target_y = if ctx.show_metrics && ctx.settings.desktop_hud_style != "rings" {
+                ctx.head_y - scale.dpf(24.0) - bh - scale.dpf(4.0)
+            } else {
+                ctx.head_y - bh - scale.dpf(6.0)
+            };
+            (
+                ((w as f32) - bw) * 0.5,
+                target_y.clamp(4.0, (h as f32 - bh - 4.0).max(4.0)),
+            )
+        };
         if let Some(mut pm) = PixmapMut::from_bytes(rgba, w, h) {
             let bg = [crate::ui::theme::BG_SURFACE[0], crate::ui::theme::BG_SURFACE[1], crate::ui::theme::BG_SURFACE[2], 240];
             let br = [dot[0], dot[1], dot[2], 185];

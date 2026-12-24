@@ -6,6 +6,7 @@ use super::state::{DesktopAction, SemanticAction};
 pub const REPEAT_LIMIT: u32 = 4;
 pub const CLICK_TOLERANCE: f64 = 0.008;
 pub const MAX_WAIT_MS: u64 = 5_000;
+pub const MAX_UI_TIMEOUT_MS: u64 = 15_000;
 pub const MAX_TEXT_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -237,6 +238,41 @@ pub fn classify_semantic_safety(action: &SemanticAction) -> Safety {
             approval("Send prompt to Gemini app", preview(prompt), "Gemini")
         }
         SemanticAction::GeminiHandoff { .. } => Safety::Allow,
+        SemanticAction::ClickUi { query, role, count, timeout_ms, .. } => {
+            if query.trim().is_empty() && role.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                Safety::Block("click_ui requires query or role".into())
+            } else if *count == 0 || *count > 3 {
+                Safety::Block("click count must be 1..=3".into())
+            } else if *timeout_ms > MAX_UI_TIMEOUT_MS {
+                Safety::Block(format!("timeout exceeds {MAX_UI_TIMEOUT_MS}ms"))
+            } else {
+                Safety::Allow
+            }
+        }
+        SemanticAction::WaitUi { query, role, timeout_ms, .. } => {
+            if query.trim().is_empty() && role.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                Safety::Block("wait_ui requires query or role".into())
+            } else if *timeout_ms > MAX_UI_TIMEOUT_MS {
+                Safety::Block(format!("timeout exceeds {MAX_UI_TIMEOUT_MS}ms"))
+            } else {
+                Safety::Allow
+            }
+        }
+        SemanticAction::FillUi { query, role, text, timeout_ms, wait_submit_gone_ms, .. } => {
+            if query.trim().is_empty() && role.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                Safety::Block("fill_ui requires query or role".into())
+            } else if text.chars().count() > MAX_TEXT_CHARS {
+                Safety::Block(format!("text exceeds {MAX_TEXT_CHARS} chars"))
+            } else if *timeout_ms > MAX_UI_TIMEOUT_MS || *wait_submit_gone_ms > MAX_UI_TIMEOUT_MS {
+                Safety::Block(format!("timeout exceeds {MAX_UI_TIMEOUT_MS}ms"))
+            } else {
+                approval(
+                    "Fill UI field",
+                    format!("{} chars: {}", text.chars().count(), preview(text)),
+                    "active window",
+                )
+            }
+        }
     }
 }
 

@@ -95,7 +95,6 @@ pub fn fill_rr_border(pm: &mut PixmapMut, rect: (f32, f32, f32, f32), r: f32, bg
 }
 
 /// Vertical linear-gradient rounded rect (used for primary CTA top-light elevation).
-#[allow(dead_code)]
 pub fn fill_rr_vgrad(
     pm: &mut PixmapMut,
     rect: (f32, f32, f32, f32),
@@ -169,7 +168,6 @@ pub fn fill_ambient_glow(
 }
 
 /// Subtle 1px top specular highlight along the top edge of an elevated card or button.
-#[allow(dead_code)]
 pub fn stroke_top_rim(pm: &mut PixmapMut, rect: (f32, f32, f32, f32), r: f32, col: [u8; 4]) {
     let pad = r.min(rect.2 * 0.45).max(2.0);
     draw_line(
@@ -367,7 +365,19 @@ pub fn draw_prts_panel(
     border: [u8; 4],
     accent_bar: [u8; 4],
 ) {
-    fill_rr_border(pm, rect, rad, bg, border);
+    if bg == crate::ui::theme::BG_SURFACE {
+        fill_rr_vgrad(pm, rect, rad, crate::ui::theme::BG_SURFACE_TOP, bg);
+        let inset = (
+            rect.0.round() + 0.5,
+            rect.1.round() + 0.5,
+            (rect.2.round() - 1.0).max(1.0),
+            (rect.3.round() - 1.0).max(1.0),
+        );
+        stroke_rr(pm, inset, (rad - 0.5).max(0.0), 1.0, border);
+    } else {
+        fill_rr_border(pm, rect, rad, bg, border);
+    }
+    stroke_top_rim(pm, rect, rad, crate::ui::theme::TOP_RIM);
     let bar_h = scale.dpf(18.0).min((rect.3 - scale.dpf(16.0)).max(6.0));
     if bar_h > 4.0 {
         let bar_paint = Paint {

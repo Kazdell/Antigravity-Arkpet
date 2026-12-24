@@ -222,6 +222,25 @@ pub(super) fn resolve_command_cwd(
     Ok((resolved_cwd, verdict))
 }
 
+/// Single source of truth for whether executing `cmd_str` in `cwd_str` requires manual approval.
+/// Evaluates `allow_workspace_shell` and `matches_saved_allow`.
+pub(crate) fn check_command_needs_approval(
+    state: &McpState,
+    ws: Option<&WorkspaceProject>,
+    verdict: PathAccessVerdict,
+    cmd_str: &str,
+    cwd_str: &str,
+) -> bool {
+    let auto_allowed = verdict == PathAccessVerdict::InsideWorkspace
+        && ws.is_some_and(|w| w.allow_workspace_shell);
+    let ws_id = ws.map(|w| w.id.as_str()).unwrap_or("");
+    let saved_allowed = !ws_id.is_empty()
+        && state
+            .store
+            .matches_saved_allow(ws_id, "ws_run_command", cmd_str, cwd_str);
+    !(auto_allowed || saved_allowed)
+}
+
 pub(super) fn authorize_command(
     state: &McpState,
     ws: Option<&WorkspaceProject>,
@@ -229,12 +248,10 @@ pub(super) fn authorize_command(
     cmd_str: &str,
     cwd_str: &str,
 ) -> Result<&'static str, (String, &'static str)> {
-    let auto_allowed = verdict == PathAccessVerdict::InsideWorkspace
-        && ws.is_some_and(|w| w.allow_workspace_shell);
-    let ws_id = ws.map(|w| w.id.as_str()).unwrap_or("");
-    if auto_allowed || (!ws_id.is_empty() && state.store.matches_saved_allow(ws_id, "ws_run_command", cmd_str, cwd_str)) {
+    if !check_command_needs_approval(state, ws, verdict, cmd_str, cwd_str) {
         return Ok("auto");
     }
+    let ws_id = ws.map(|w| w.id.as_str()).unwrap_or("");
     let (cmd_preview, _) = truncate_chars(cmd_str, 80);
     let summary = format!("MCP shell in {}: {}", cwd_str, cmd_preview);
     let detail = format!("cwd: {}\ncommand: {}", cwd_str, cmd_str);

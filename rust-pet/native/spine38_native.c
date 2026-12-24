@@ -166,7 +166,7 @@ static inline int clampi(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static inline void sample_bilinear_rgba(
+static inline int sample_bilinear_rgba(
     const uint8_t* trgb, int tw, int th,
     float tex_w_f, float tex_h_f, float inv255,
     float u, float v,
@@ -178,6 +178,15 @@ static inline void sample_bilinear_rgba(
     const int iy0 = (int)fy;
     const int ix1 = (ix0 + 1 < tw) ? (ix0 + 1) : ix0;
     const int iy1 = (iy0 + 1 < th) ? (iy0 + 1) : iy0;
+
+    const uint8_t* c00 = trgb + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
+    const uint8_t* c10 = trgb + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
+    const uint8_t* c01 = trgb + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
+    const uint8_t* c11 = trgb + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
+    if ((c00[3] | c10[3] | c01[3] | c11[3]) == 0) {
+        return 0;
+    }
+
     const float sx = fx - (float)ix0;
     const float sy = fy - (float)iy0;
     const float w00 = (1.0f - sx) * (1.0f - sy);
@@ -185,15 +194,11 @@ static inline void sample_bilinear_rgba(
     const float w01 = (1.0f - sx) * sy;
     const float w11 = sx * sy;
 
-    const uint8_t* c00 = trgb + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
-    const uint8_t* c10 = trgb + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
-    const uint8_t* c01 = trgb + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
-    const uint8_t* c11 = trgb + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
-
     *out_r = (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) * inv255;
     *out_g = (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) * inv255;
     *out_b = (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) * inv255;
     *out_a = (c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11) * inv255;
+    return 1;
 }
 
 /* High-speed bilinear textured triangle rasterizer (premultiplied RGBA8888 output) */
@@ -264,29 +269,34 @@ static void rasterize_triangle(
                     const float v = clampf01(b0 * v0 + b1 * v1 + b2 * v2);
 
                     float tr, tg, tb, ta;
-                    sample_bilinear_rgba(trgb, tw, th, tex_w_f, tex_h_f, inv255, u, v, &tr, &tg, &tb, &ta);
-
-                    if (ta > 0.002f) {
+                    if (sample_bilinear_rgba(trgb, tw, th, tex_w_f, tex_h_f, inv255, u, v, &tr, &tg, &tb, &ta) && ta > 0.002f) {
                         const float sa = ta * la;
                         const float sr = tr * lra;
                         const float sg = tg * lga;
                         const float sb = tb * lba;
+                        if (row_ptr[3] == 0) {
+                            const float out_a = clampf01(sa);
+                            row_ptr[0] = (uint8_t)(fminf(clampf01(sr), out_a) * 255.0f + 0.5f);
+                            row_ptr[1] = (uint8_t)(fminf(clampf01(sg), out_a) * 255.0f + 0.5f);
+                            row_ptr[2] = (uint8_t)(fminf(clampf01(sb), out_a) * 255.0f + 0.5f);
+                            row_ptr[3] = (uint8_t)(out_a * 255.0f + 0.5f);
+                        } else {
+                            const float dr = row_ptr[0] * inv255;
+                            const float dg = row_ptr[1] * inv255;
+                            const float db = row_ptr[2] * inv255;
+                            const float da = row_ptr[3] * inv255;
+                            const float inv_sa = 1.0f - sa;
 
-                        const float dr = row_ptr[0] * inv255;
-                        const float dg = row_ptr[1] * inv255;
-                        const float db = row_ptr[2] * inv255;
-                        const float da = row_ptr[3] * inv255;
-                        const float inv_sa = 1.0f - sa;
+                            float out_a = clampf01(sa + da * inv_sa);
+                            float out_r = fminf(clampf01(sr + dr * inv_sa), out_a);
+                            float out_g = fminf(clampf01(sg + dg * inv_sa), out_a);
+                            float out_b = fminf(clampf01(sb + db * inv_sa), out_a);
 
-                        float out_a = clampf01(sa + da * inv_sa);
-                        float out_r = fminf(clampf01(sr + dr * inv_sa), out_a);
-                        float out_g = fminf(clampf01(sg + dg * inv_sa), out_a);
-                        float out_b = fminf(clampf01(sb + db * inv_sa), out_a);
-
-                        row_ptr[0] = (uint8_t)(out_r * 255.0f + 0.5f);
-                        row_ptr[1] = (uint8_t)(out_g * 255.0f + 0.5f);
-                        row_ptr[2] = (uint8_t)(out_b * 255.0f + 0.5f);
-                        row_ptr[3] = (uint8_t)(out_a * 255.0f + 0.5f);
+                            row_ptr[0] = (uint8_t)(out_r * 255.0f + 0.5f);
+                            row_ptr[1] = (uint8_t)(out_g * 255.0f + 0.5f);
+                            row_ptr[2] = (uint8_t)(out_b * 255.0f + 0.5f);
+                            row_ptr[3] = (uint8_t)(out_a * 255.0f + 0.5f);
+                        }
                     }
                 }
                 w0 += dy12;
@@ -316,9 +326,8 @@ static void rasterize_triangle(
                 const float v = clampf01(b0 * v0 + b1 * v1 + b2 * v2);
 
                 float tr, tg, tb, ta;
-                sample_bilinear_rgba(trgb, tw, th, tex_w_f, tex_h_f, inv255, u, v, &tr, &tg, &tb, &ta);
-
-                if (ta > 0.002f || (blend == SP_BLEND_MODE_ADDITIVE && (tr + tg + tb) > 0.004f)) {
+                if (sample_bilinear_rgba(trgb, tw, th, tex_w_f, tex_h_f, inv255, u, v, &tr, &tg, &tb, &ta)
+                    && (ta > 0.002f || (blend == SP_BLEND_MODE_ADDITIVE && (tr + tg + tb) > 0.004f))) {
                     if (!pma) {
                         tr *= ta;
                         tg *= ta;

@@ -128,13 +128,13 @@ pub(super) fn mcp_tools_schema_ref() -> &'static Value {
         },
         {
             "name": "mcp_batch",
-            "description": "Run up to 32 sequential steps of ANY tool (workspace, bridge, pet, desktop) in ONE call, chaining outputs via '$0.field', '$last.stdout' or '${0.tasks[0].id}'. Unlike ws_read_batch/ws_write_batch (many files, one tool) this mixes different tools. Images are stripped from batch results. Example: [{\"tool\":\"desktop_session\",\"args\":{\"op\":\"start\",\"observe\":true}},{\"tool\":\"desktop_act\",\"args\":{\"envelope\":\"$0.envelope\",\"action\":{\"type\":\"click\",\"x\":0.5,\"y\":0.5}}}]; for further desktop_act steps copy the envelope and increment \"seq\" by 1 each time.",
+            "description": "Run up to 64 sequential steps of ANY tool (workspace, bridge, pet, desktop) in ONE call, chaining outputs via '$0.field', '$last.stdout' or '${0.tasks[0].id}'. Auto-threads desktop envelope into desktop_act/overlay_annotate when omitted (auto_envelope:true), strips duplicate per-step metadata (compact:true), and forwards the final desktop_observe image.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "steps": {
                         "type": "array",
-                        "description": "Ordered pipeline steps (1..=32). Each step is { \"tool\": \"<name>\", \"args\": { ... } }. Args values may reference prior step outputs using '$<idx>.path', '$last.path', '$prev.path', or '${<idx>.path}'.",
+                        "description": "Ordered pipeline steps (1..=64). Each step is { \"tool\": \"<name>\", \"args\": { ... } }. Args values may reference prior step outputs using '$<idx>.path', '$last.path', '$prev.path', or '${<idx>.path}'.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -147,9 +147,59 @@ pub(super) fn mcp_tools_schema_ref() -> &'static Value {
                     "stop_on_error": {
                         "type": "boolean",
                         "description": "Stop immediately if any step fails or is denied (default true)."
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Strip duplicate per-step envelopes/metadata for ok desktop steps (default true)."
+                    },
+                    "auto_envelope": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Auto-inject latest desktop envelope into desktop_act/overlay_annotate when omitted (default true)."
                     }
                 },
                 "required": ["steps"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "mcp_search",
+            "description": "Search the Desktop Pet JavaScript SDK (`api.ws.*`, `api.jobs.*`, `api.desktop.*`, `api.pet.*`, `api.bridge.*`, `api.agy.*`) for method signatures, parameters, and examples before calling `mcp_execute`. Scope-filtered to the caller's OAuth permissions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keyword or method name to search (empty string lists available categories/methods)."
+                    },
+                    "category": {
+                        "type": "string",
+                        "enum": ["ws", "jobs", "desktop", "pet", "bridge", "agy"],
+                        "description": "Optional namespace filter."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "mcp_execute",
+            "description": "Execute a sandboxed pure JavaScript (ES2023) script with access ONLY to frozen `api` (`api.ws.*`, `api.jobs.*`, `api.desktop.*`, `api.pet.*`, `api.bridge.*`, `api.agy.*`) and `console.log`/`console.warn`. IMPORTANT: Pure JavaScript (ES2023) ONLY — TypeScript syntax (type annotations, interfaces, `as`) is NOT supported. Use top-level `return <json>;` to return a compact JSON result (<= 32 KB). Hard limits: 64 MB RAM, max 32 api.* calls, timeout 1..=45s (default 30s). If a tool requires manual user approval, fails fast with `APPROVAL_REQUIRED`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Pure JavaScript (ES2023) function body (NO TypeScript syntax). Use `return { ... };` to return JSON."
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 45,
+                        "description": "Execution timeout in seconds (1..=45, default 30). Also clamps nested `api.ws.runCommand` and `api.jobs.poll`."
+                    }
+                },
+                "required": ["code"],
                 "additionalProperties": false
             }
         }
@@ -198,6 +248,23 @@ pub fn mcp_tools_schema(compact: bool) -> Value {
     Value::Array(filtered)
 }
 
+/// Code Mode Only `tools/list` schema: exposes ONLY `mcp_search` and `mcp_execute`.
+pub fn mcp_code_mode_tools_schema() -> Value {
+    let full = mcp_tools_schema_ref();
+    let arr = full.as_array().map(Vec::as_slice).unwrap_or_default();
+    Value::Array(
+        arr.iter()
+            .filter(|t| {
+                matches!(
+                    t.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    "mcp_search" | "mcp_execute"
+                )
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
 fn tool_title(name: &str) -> &'static str {
     match name {
         "get_pet_status" => "Get Pet Status",
@@ -224,12 +291,18 @@ fn tool_title(name: &str) -> &'static str {
         "ws_edit_file" => "Edit Workspace File",
         "ws_write_batch" => "Batch Write/Edit Workspace",
         "ws_run_command" => "Run Workspace Command",
+        "ws_job_start" => "Start Background Job",
+        "ws_job_poll" => "Poll Background Job",
+        "ws_job_cancel" => "Cancel Background Job",
+        "ws_job_list" => "List Background Jobs",
         "agy_list_conversations" => "List Antigravity Conversations",
         "agy_ask" => "Ask Antigravity CLI",
         "bridge_post_task" => "Post Bridge Task",
         "bridge_list_tasks" => "List Bridge Tasks",
         "bridge_reply_task" => "Reply Bridge Task",
         "mcp_batch" => "Universal MCP Pipeline Batch",
+        "mcp_search" => "Search Code Mode SDK",
+        "mcp_execute" => "Execute Sandboxed JS",
         "desktop_observe" => "Observe Desktop",
         "desktop_act" => "Act on Desktop",
         "overlay_annotate" => "Annotate Desktop Overlay",
@@ -242,16 +315,38 @@ fn tool_annotations(name: &str) -> Value {
     let read_only = super::is_read_only_tool(name);
     let destructive = matches!(
         name,
-        "delete_note" | "ws_write_file" | "ws_edit_file" | "ws_write_batch" | "ws_run_command" | "mcp_batch" | "desktop_act"
+        "delete_note"
+            | "ws_write_file"
+            | "ws_edit_file"
+            | "ws_write_batch"
+            | "ws_run_command"
+            | "ws_job_start"
+            | "ws_job_cancel"
+            | "mcp_batch"
+            | "mcp_execute"
+            | "desktop_act"
     );
     let idempotent = read_only
         || matches!(
             name,
-            "delete_note" | "complete_reminder" | "switch_pet" | "ws_write_file" | "bridge_reply_task" | "desktop_focus_window"
+            "delete_note"
+                | "complete_reminder"
+                | "switch_pet"
+                | "ws_write_file"
+                | "ws_job_cancel"
+                | "bridge_reply_task"
+                | "desktop_focus_window"
         );
     let open_world = matches!(
         name,
-        "ws_run_command" | "agy_ask" | "mcp_batch" | "desktop_act" | "desktop_open_url" | "desktop_focus_window"
+        "ws_run_command"
+            | "ws_job_start"
+            | "agy_ask"
+            | "mcp_batch"
+            | "mcp_execute"
+            | "desktop_act"
+            | "desktop_open_url"
+            | "desktop_focus_window"
     );
     json!({
         "title": tool_title(name),

@@ -1,12 +1,17 @@
 //! Workspace & Shell MCP Tools with Project-Scoped Policy & Approval Gate.
 
 mod cmd_tools;
+mod jobs;
+mod output_filter;
 mod read_tools;
-mod safety;
+pub(super) mod safety;
 mod write_tools;
+
+pub(super) use jobs::JobManager;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
@@ -25,6 +30,14 @@ impl Drop for WsInflightGuard<'_> {
     }
 }
 
+pub(super) struct OwnedWsInflightGuard(Arc<AtomicUsize>);
+
+impl Drop for OwnedWsInflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(super) fn try_acquire_ws_slot(
     counter: &AtomicUsize,
     limit: usize,
@@ -35,6 +48,18 @@ pub(super) fn try_acquire_ws_slot(
         })
         .ok()
         .map(|_| WsInflightGuard(counter))
+}
+
+pub(super) fn try_acquire_owned_ws_slot(
+    counter: &Arc<AtomicUsize>,
+    limit: usize,
+) -> Option<OwnedWsInflightGuard> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < limit).then_some(cur + 1)
+        })
+        .ok()
+        .map(|_| OwnedWsInflightGuard(Arc::clone(counter)))
 }
 
 pub(super) fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
@@ -236,15 +261,83 @@ pub(super) fn workspace_tools_schema() -> Value {
         },
         {
             "name": "ws_run_command",
-            "description": "Execute a command with Windows PowerShell 5.1 (powershell.exe, not pwsh 7: no && / ?: / ?? operators) in a working directory (timeout <= 90s, output <= 16 KB). cwd defaults to the active workspace's first root unless overridden.",
+            "description": "Execute a PowerShell command (prefers pwsh 7+ if in PATH, falls back to PowerShell 5.1 with UTF-8 output) in a working directory (timeout <= 90s, smart head+tail/tail/grep output <= 16 KB, ANSI stripped by default). cwd defaults to the active workspace's first root unless overridden.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "PowerShell command to execute." },
                     "cwd": { "type": "string", "description": "Working directory (defaults to active workspace first root)." },
-                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds 1..=90 (default 25)." }
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds 1..=90 (default 25)." },
+                    "output_mode": {
+                        "type": "string",
+                        "enum": ["head_tail", "tail", "grep"],
+                        "description": "Output filtering mode: 'head_tail' (default: 2 KB head + 14 KB tail), 'tail' (last 16 KB), or 'grep' (case-insensitive substring/|-keyword match)."
+                    },
+                    "pattern": { "type": "string", "description": "Case-insensitive substring or '|'-separated keywords when output_mode is 'grep'." },
+                    "context_lines": { "type": "integer", "description": "Context lines before/after each grep match 0..=20 (default 2)." },
+                    "strip_ansi": { "type": "boolean", "description": "Strip ANSI escape sequences (default true)." }
                 },
                 "required": ["command"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_job_start",
+            "description": "Start a long-running workspace command in the background (for builds/tests > 60s) with Job Object tree teardown. Returns jobId immediately (< 100ms). Poll progress via ws_job_poll and cancel via ws_job_cancel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "PowerShell command to run in the background." },
+                    "cwd": { "type": "string", "description": "Working directory (defaults to active workspace first root)." },
+                    "env": {
+                        "type": "object",
+                        "description": "Optional whitelisted environment variables (only RUST_LOG, RUST_BACKTRACE, NO_COLOR, CI, FORCE_COLOR, CARGO_TERM_COLOR are permitted).",
+                        "additionalProperties": { "type": "string" }
+                    },
+                    "output_mode": {
+                        "type": "string",
+                        "enum": ["head_tail", "tail", "grep"],
+                        "description": "Reserved hint for output mode."
+                    }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_job_poll",
+            "description": "Long-poll a background workspace job until status changes or wait_secs elapses (1..=25s, default 15s). Pass cursor (nextCursor from previous poll) for delta output, or omit cursor to fetch tail_lines.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "Background job ID returned by ws_job_start." },
+                    "wait_secs": { "type": "integer", "description": "Max seconds to wait for status change 1..=25 (default 15)." },
+                    "cursor": { "type": "integer", "description": "Monotonic byte offset cursor (nextCursor from prior poll) for delta stdout/stderr." },
+                    "tail_lines": { "type": "integer", "description": "Number of tail lines when cursor is omitted 1..=2000 (default 100)." },
+                    "max_chars": { "type": "integer", "description": "Max chars per stream 256..=32000 (default 16000)." }
+                },
+                "required": ["job_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_job_cancel",
+            "description": "Terminate a running background workspace job and its entire child process tree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "Background job ID to cancel." }
+                },
+                "required": ["job_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_job_list",
+            "description": "List active and recent background workspace jobs (retained for 15 minutes after completion).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
                 "additionalProperties": false
             }
         }
@@ -266,6 +359,10 @@ pub(super) fn execute_workspace_tool(state: &McpState, name: &str, args: &Map<St
         "ws_edit_file" => write_tools::tool_ws_edit_file(state, args),
         "ws_write_batch" => write_tools::tool_ws_write_batch(state, args),
         "ws_run_command" => cmd_tools::tool_ws_run_command(state, args),
+        "ws_job_start" => jobs::tool_ws_job_start(state, args),
+        "ws_job_poll" => jobs::tool_ws_job_poll(state, args),
+        "ws_job_cancel" => jobs::tool_ws_job_cancel(state, args),
+        "ws_job_list" => jobs::tool_ws_job_list(state),
         _ => (
             json!({ "ok": false, "error": format!("Unknown workspace tool: {}", name) }),
             String::new(),
@@ -278,7 +375,10 @@ pub(super) fn execute_workspace_tool(state: &McpState, name: &str, args: &Map<St
 
 #[cfg(test)]
 mod tests {
-    use super::cmd_tools::{run_powershell_bounded, spawn_bounded_pipe_reader, MAX_CMD_PIPE_BYTES};
+    use super::cmd_tools::run_powershell_bounded;
+    use super::output_filter::{
+        spawn_bounded_pipe_reader, OutputFilterOptions, PIPE_HEAD_BYTES, PIPE_RING_TAIL_BYTES,
+    };
     use super::read_tools::search_dir_bounded;
     use super::*;
     use crate::bridges::mcp_server::McpPetCommand;
@@ -387,7 +487,8 @@ mod tests {
         use std::io::Write;
         let (reader, mut writer) = std::io::pipe().unwrap();
         let (jh, buf) = spawn_bounded_pipe_reader(reader);
-        let total = MAX_CMD_PIPE_BYTES + 16_384;
+        let cap = PIPE_HEAD_BYTES + PIPE_RING_TAIL_BYTES;
+        let total = cap + 16_384;
         let writer_jh = std::thread::spawn(move || {
             let payload = vec![b'A'; total];
             writer.write_all(&payload).unwrap();
@@ -395,7 +496,9 @@ mod tests {
         writer_jh.join().unwrap();
         jh.join().unwrap();
         let g = buf.lock().unwrap();
-        assert_eq!(g.len(), MAX_CMD_PIPE_BYTES);
+        assert_eq!(g.total_bytes(), total);
+        assert_eq!(g.retained_bytes(), cap);
+        assert!(g.overflowed());
     }
 
     #[test]
@@ -407,6 +510,7 @@ mod tests {
             &cwd.to_string_lossy(),
             1,
             "auto",
+            &OutputFilterOptions::default(),
         );
         assert_eq!(res["ok"], false);
         assert_eq!(verdict, "error");

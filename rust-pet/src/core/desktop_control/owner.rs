@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::gate::{classify_action_safety, classify_semantic_safety, RepeatGuard, Safety};
-use super::semantic::execute_semantic;
+use super::semantic::{execute_semantic_ctx, SemanticCtx};
 use super::state::*;
 use super::{ApprovalPrompter, DesktopBackend, OverlaySink, TakeoverSource};
 use crate::platform::desktop_ctl::input::{self, TakeoverSignal};
@@ -285,9 +285,10 @@ impl Owner {
     }
 
     fn do_action(&mut self, env: &SceneEnvelope, action: &DesktopAction) -> Result<ActionReceipt, ControlError> {
-        let mut bounds = self.admit(env, true, true)?;
+        let check_hwnd = !matches!(action, DesktopAction::Wait { .. });
+        let mut bounds = self.admit(env, check_hwnd, true)?;
         if self.approve(classify_action_safety(action))? {
-            bounds = self.admit(env, true, false)?;
+            bounds = self.admit(env, check_hwnd, false)?;
         }
         if self.cancelled() {
             return Err(ControlError::Cancelled);
@@ -305,20 +306,38 @@ impl Owner {
             return Err(ControlError::Cancelled);
         }
         res.map_err(ControlError::Backend)?;
+        if matches!(action, DesktopAction::Click { .. }) {
+            let active = self.backend.active_hwnd();
+            self.shared.lock().expected_hwnd = active;
+        }
         Ok(self.receipt(env, "ok".into()))
     }
 
     fn do_semantic(&mut self, env: &SceneEnvelope, action: &SemanticAction) -> Result<ActionReceipt, ControlError> {
-        // Paste targets the active window: bind it to the observed window when the envelope names one.
-        let check_hwnd = matches!(action, SemanticAction::ClipboardPaste { .. }) && env.expected_hwnd.is_some();
-        self.admit(env, check_hwnd, true)?;
+        // Paste & UIA actions target the active window: bind them to the observed window when the envelope names one.
+        let check_hwnd = matches!(
+            action,
+            SemanticAction::ClipboardPaste { .. }
+                | SemanticAction::ClickUi { .. }
+                | SemanticAction::WaitUi { .. }
+                | SemanticAction::FillUi { .. }
+        ) && env.expected_hwnd.is_some();
+        let mut bounds = self.admit(env, check_hwnd, true)?;
         if self.approve(classify_semantic_safety(action))? {
-            self.admit(env, check_hwnd, false)?;
+            bounds = self.admit(env, check_hwnd, false)?;
         }
         if self.cancelled() {
             return Err(ControlError::Cancelled);
         }
-        let detail = execute_semantic(self.backend.semantic_platform(), action)?;
+        let ctx = SemanticCtx { bounds, expected_hwnd: env.expected_hwnd, cancel: &self.shared.cancel };
+        let detail = execute_semantic_ctx(self.backend.semantic_platform(), action, &ctx)?;
+        if matches!(
+            action,
+            SemanticAction::FocusWindow { .. } | SemanticAction::ClickUi { .. } | SemanticAction::FillUi { .. }
+        ) {
+            let active = self.backend.active_hwnd();
+            self.shared.lock().expected_hwnd = active;
+        }
         Ok(self.receipt(env, detail))
     }
 }

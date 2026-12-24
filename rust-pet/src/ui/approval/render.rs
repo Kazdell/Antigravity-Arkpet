@@ -15,7 +15,7 @@ use crate::ui::theme::{
     WARN_BAR, WARN_FG,
 };
 
-pub const CARD_W_APPROVAL: i32 = 468;
+pub const CARD_W_APPROVAL: i32 = 536;
 pub const CARD_W_WAITING: i32 = 378;
 pub const MAX_CARD_H: i32 = 340;
 
@@ -24,6 +24,7 @@ pub struct CardRects {
     pub copy: RectI,
     pub close: RectI,
     pub allow: RectI,
+    pub always: RectI,
     pub deny: RectI,
     pub ask: RectI,
     pub folder: RectI,
@@ -135,24 +136,33 @@ fn paint_header_buttons(
 
 fn paint_action_buttons(pm: &mut PixmapMut<'_>, w: i32, rects: &mut CardRects, ctx: &ApprovalRenderCtx<'_>) {
     let s = ctx.scale;
+    let is_mcp = ctx.req.get("source").and_then(|x| x.as_str()) == Some("mcp");
     let show_folder = is_mcp_readonly(ctx.req);
-    let (pad, gap, btn_y, btn_h) = (s.dp(18), s.dp(8), s.dp(178), s.dp(32));
+    let (pad, gap, btn_y, btn_h) = (s.dp(18), s.dp(6), s.dp(178), s.dp(32));
     let rad = s.dpf(RAD_CTRL);
-    rects.ask = RectI::new(pad, btn_y, s.dp(112), btn_h);
-    rects.folder = if show_folder {
-        RectI::new(rects.ask.x + rects.ask.w + gap, btn_y, s.dp(96), btn_h)
+    if !is_mcp {
+        rects.ask = RectI::new(pad, btn_y, s.dp(92), btn_h);
+        rects.folder = RectI::default();
+    } else if show_folder {
+        rects.ask = RectI::default();
+        rects.folder = RectI::new(pad, btn_y, s.dp(94), btn_h);
     } else {
-        RectI::default()
-    };
-    let allow_w = s.dp(96);
-    let deny_w = s.dp(94);
+        rects.ask = RectI::default();
+        rects.folder = RectI::default();
+    }
+    let allow_w = s.dp(102);
+    let always_w = s.dp(130);
+    let deny_w = s.dp(90);
     rects.allow = RectI::new(w - pad - allow_w, btn_y, allow_w, btn_h);
-    rects.deny = RectI::new(rects.allow.x - gap - deny_w, btn_y, deny_w, btn_h);
+    rects.always = RectI::new(rects.allow.x - gap - always_w, btn_y, always_w, btn_h);
+    rects.deny = RectI::new(rects.always.x - gap - deny_w, btn_y, deny_w, btn_h);
 
-    let ask_hov = rects.ask.contains(ctx.hover_pt.0, ctx.hover_pt.1);
-    fill_rr(pm, (rects.ask.x as f32, rects.ask.y as f32, rects.ask.w as f32, rects.ask.h as f32), rad, if ask_hov { BG_BTN_HOV } else { BG_BTN });
+    if rects.ask.w > 0 {
+        let ask_hov = rects.ask.contains(ctx.hover_pt.0, ctx.hover_pt.1);
+        fill_rr(pm, (rects.ask.x as f32, rects.ask.y as f32, rects.ask.w as f32, rects.ask.h as f32), rad, if ask_hov { BG_BTN_HOV } else { BG_BTN });
+    }
 
-    if show_folder {
+    if rects.folder.w > 0 {
         let fld_hov = rects.folder.contains(ctx.hover_pt.0, ctx.hover_pt.1);
         fill_rr_border(
             pm,
@@ -170,6 +180,15 @@ fn paint_action_buttons(pm: &mut PixmapMut<'_>, w: i32, rects: &mut CardRects, c
         rad,
         if deny_hov { ERR_BG } else { BG_BTN },
         SEMANTIC_DANGER,
+    );
+
+    let alws_hov = rects.always.contains(ctx.hover_pt.0, ctx.hover_pt.1);
+    fill_rr_border(
+        pm,
+        (rects.always.x as f32, rects.always.y as f32, rects.always.w as f32, rects.always.h as f32),
+        rad,
+        if alws_hov { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG },
+        ACCENT_RING,
     );
 
     let alw_hov = rects.allow.contains(ctx.hover_pt.0, ctx.hover_pt.1);
@@ -246,21 +265,20 @@ fn draw_approval_card_texts(
         mask.draw_text(rgba, cs, fonts.mono, &clipped, (s.dp(26), s.dp(75) + (i as i32) * s.dp(19)), INK_PRIMARY);
     }
 
-    let is_mcp = ctx.req.get("source").and_then(|x| x.as_str()) == Some("mcp");
-    let lbl_ask = if is_mcp {
-        crate::core::i18n::tr(ctx.lang, "Lưu Allow (S)", "Save Allow (S)", "永久允许 (S)")
-    } else {
-        crate::core::i18n::tr(ctx.lang, "Mở App (Esc)", "App (Esc)", "打开应用 (Esc)")
-    };
+    let lbl_ask = crate::core::i18n::tr(ctx.lang, "Mở App (Esc)", "App (Esc)", "打开应用 (Esc)");
     let lbl_deny = crate::core::i18n::tr(ctx.lang, "Từ chối (N)", "Deny (N)", "拒绝 (N)");
+    let lbl_always = crate::core::i18n::tr(ctx.lang, "Luôn phép (A)", "Always (A)", "永久允许 (A)");
     let lbl_allow = crate::core::i18n::tr(ctx.lang, "Cho phép (Y)", "Allow (Y)", "允许 (Y)");
     let lbl_folder = crate::core::i18n::tr(ctx.lang, "Thư mục (F)", "Folder (F)", "文件夹 (F)");
     let btn_ty = s.dp(8);
-    mask.draw_text(rgba, cs, fonts.btn, lbl_ask, (rects.ask.x + s.dp(10), rects.ask.y + btn_ty), INK_PRIMARY);
-    if is_mcp_readonly(ctx.req) {
-        mask.draw_text(rgba, cs, fonts.btn, lbl_folder, (rects.folder.x + s.dp(12), rects.folder.y + btn_ty), ACCENT_SOFT_FG);
+    if rects.ask.w > 0 {
+        mask.draw_text(rgba, cs, fonts.btn, lbl_ask, (rects.ask.x + s.dp(8), rects.ask.y + btn_ty), INK_PRIMARY);
     }
-    mask.draw_text(rgba, cs, fonts.btn, lbl_deny, (rects.deny.x + s.dp(12), rects.deny.y + btn_ty), ERR_FG);
+    if rects.folder.w > 0 {
+        mask.draw_text(rgba, cs, fonts.btn, lbl_folder, (rects.folder.x + s.dp(10), rects.folder.y + btn_ty), ACCENT_SOFT_FG);
+    }
+    mask.draw_text(rgba, cs, fonts.btn, lbl_deny, (rects.deny.x + s.dp(10), rects.deny.y + btn_ty), ERR_FG);
+    mask.draw_text(rgba, cs, fonts.btn, lbl_always, (rects.always.x + s.dp(10), rects.always.y + btn_ty), ACCENT_SOFT_FG);
     mask.draw_text(rgba, cs, fonts.btn, lbl_allow, (rects.allow.x + s.dp(10), rects.allow.y + btn_ty), INK_ON_ACCENT);
 }
 
@@ -323,6 +341,7 @@ pub fn draw_waiting_card(
     let w = scale.dp(CARD_W_WAITING);
     let h = scale.dp(192);
     rects.folder = RectI::default();
+    rects.always = RectI::default();
     rgba.resize((w * h * 4) as usize, 0);
     rgba.fill(0);
 

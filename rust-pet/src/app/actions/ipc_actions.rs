@@ -205,6 +205,10 @@ impl AppState {
                     self.handle_mcp_switch_pet(&pet_id, &mode);
                 }
                 McpPetCommand::RequestApproval { payload, reply_tx } => {
+                    if self.settings.pet_approval_mode.eq_ignore_ascii_case("off") {
+                        let _ = reply_tx.send("allow".to_string());
+                        continue;
+                    }
                     let loud = payload.get("tool").and_then(|v| v.as_str()) == Some("desktop_control")
                         || payload.get("kind").and_then(|v| v.as_str()) == Some("risky");
                     if loud && self.settings.sound_alert {

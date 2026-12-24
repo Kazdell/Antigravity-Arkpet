@@ -1,10 +1,23 @@
 //! Semantic (non-pixel) actions: URL, window focus, clipboard, Gemini handoff.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 use super::state::{ControlError, SemanticAction};
-use crate::platform::desktop_ctl::{input, windows};
+use crate::platform::desktop_ctl::dpi::{self, PhysicalPixels};
+use crate::platform::desktop_ctl::uia::{self, UiElementInfo};
+use crate::platform::desktop_ctl::{input, windows, CaptureRect, MouseBtn};
 use crate::platform::sys;
 
 const FOCUS_TIMEOUT_MS: u64 = 1500;
+const UI_POLL_INTERVAL_MS: u64 = 60;
+
+/// Scene context passed to UIA-aware semantic actions.
+pub struct SemanticCtx<'a> {
+    pub bounds: CaptureRect,
+    pub expected_hwnd: Option<isize>,
+    pub cancel: &'a AtomicBool,
+}
 
 /// OS surface used by semantic actions (mockable in tests).
 pub trait SemanticPlatform {
@@ -16,6 +29,26 @@ pub trait SemanticPlatform {
     fn focus_verified(&mut self, hwnd: isize, timeout_ms: u64) -> bool;
     fn active_is_gemini(&mut self) -> bool;
     fn key_chord(&mut self, chord: &[&str]) -> Result<(), String>;
+    fn active_hwnd(&mut self) -> Option<isize> {
+        None
+    }
+    fn find_ui_element(
+        &mut self,
+        _hwnd: isize,
+        _bounds: CaptureRect,
+        _query: &str,
+        _role: Option<&str>,
+        _exact: bool,
+        _only_enabled: bool,
+    ) -> Option<UiElementInfo> {
+        None
+    }
+    fn click_norm(&mut self, _bounds: CaptureRect, _x: f64, _y: f64, _button: MouseBtn, _count: u8) -> Result<(), String> {
+        Err("click_norm not implemented".into())
+    }
+    fn sleep_poll(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
 }
 
 #[derive(Default)]
@@ -26,7 +59,11 @@ impl SemanticPlatform for SystemPlatform {
         sys::open_external_url(url)
     }
     fn write_clipboard(&mut self, text: &str) -> bool {
-        sys::write_clipboard_text(text)
+        let ok = sys::write_clipboard_text(text);
+        if ok {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        ok
     }
     fn open_gemini(&mut self) -> (bool, String) {
         sys::open_or_focus_gemini_app()
@@ -46,6 +83,25 @@ impl SemanticPlatform for SystemPlatform {
     fn key_chord(&mut self, chord: &[&str]) -> Result<(), String> {
         let owned: Vec<String> = chord.iter().map(|k| k.to_string()).collect();
         input::key_chord(&owned).map_err(|e| e.to_string())
+    }
+    fn active_hwnd(&mut self) -> Option<isize> {
+        windows::active_window_info().map(|w| w.hwnd)
+    }
+    fn find_ui_element(
+        &mut self,
+        hwnd: isize,
+        bounds: CaptureRect,
+        query: &str,
+        role: Option<&str>,
+        exact: bool,
+        only_enabled: bool,
+    ) -> Option<UiElementInfo> {
+        uia::find_window_ui_element(hwnd, bounds, query, role, exact, only_enabled)
+    }
+    fn click_norm(&mut self, bounds: CaptureRect, x: f64, y: f64, button: MouseBtn, count: u8) -> Result<(), String> {
+        let _dpi = PhysicalPixels::enter().map_err(|e| e.to_string())?;
+        let (px, py) = dpi::norm_to_physical_px(bounds, x, y).map_err(|e| e.to_string())?;
+        input::click_at(px, py, button, count).map_err(|e| e.to_string())
     }
 }
 
@@ -74,6 +130,16 @@ pub fn validate_open_url(url: &str) -> Result<(), String> {
 }
 
 pub fn execute_semantic(p: &mut dyn SemanticPlatform, action: &SemanticAction) -> Result<String, ControlError> {
+    let cancel = AtomicBool::new(false);
+    let ctx = SemanticCtx { bounds: CaptureRect::new(0, 0, 0, 0), expected_hwnd: None, cancel: &cancel };
+    execute_semantic_ctx(p, action, &ctx)
+}
+
+pub fn execute_semantic_ctx(
+    p: &mut dyn SemanticPlatform,
+    action: &SemanticAction,
+    ctx: &SemanticCtx<'_>,
+) -> Result<String, ControlError> {
     match action {
         SemanticAction::OpenUrl { url } => open_url(p, url),
         SemanticAction::FocusWindow { query } => focus_window(p, query),
@@ -81,7 +147,186 @@ pub fn execute_semantic(p: &mut dyn SemanticPlatform, action: &SemanticAction) -
         SemanticAction::GeminiHandoff { prompt, auto_paste, auto_enter } => {
             gemini_handoff(p, prompt, *auto_paste, *auto_enter)
         }
+        SemanticAction::ClickUi { query, role, exact, must_be_enabled, button, count, timeout_ms } => {
+            click_ui(p, ctx, query, role.as_deref(), *exact, *must_be_enabled, *button, *count, *timeout_ms)
+        }
+        SemanticAction::WaitUi { query, role, exact, must_be_enabled, gone, timeout_ms } => {
+            wait_ui(p, ctx, query, role.as_deref(), *exact, *must_be_enabled, *gone, *timeout_ms)
+        }
+        SemanticAction::FillUi {
+            query,
+            role,
+            exact,
+            text,
+            clear,
+            press_enter,
+            submit_query,
+            submit_role,
+            submit_exact,
+            wait_submit_gone_ms,
+            timeout_ms,
+        } => fill_ui(
+            p,
+            ctx,
+            query,
+            role.as_deref(),
+            *exact,
+            text,
+            *clear,
+            *press_enter,
+            submit_query.as_deref(),
+            submit_role.as_deref(),
+            *submit_exact,
+            *wait_submit_gone_ms,
+            *timeout_ms,
+        ),
     }
+}
+
+fn target_hwnd(p: &mut dyn SemanticPlatform, ctx: &SemanticCtx<'_>) -> Result<isize, ControlError> {
+    ctx.expected_hwnd
+        .or_else(|| p.active_hwnd())
+        .ok_or_else(|| backend_err("no target window hwnd"))
+}
+
+fn poll_find_ui(
+    p: &mut dyn SemanticPlatform,
+    ctx: &SemanticCtx<'_>,
+    hwnd: isize,
+    query: &str,
+    role: Option<&str>,
+    exact: bool,
+    only_enabled: bool,
+    timeout_ms: u64,
+) -> Result<UiElementInfo, ControlError> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if ctx.cancel.load(Ordering::Acquire) {
+            return Err(ControlError::Cancelled);
+        }
+        if let Some(el) = p.find_ui_element(hwnd, ctx.bounds, query, role, exact, only_enabled) {
+            return Ok(el);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(backend_err(format!("ui element not found: \"{query}\"")));
+        }
+        let rem = deadline.saturating_duration_since(now).as_millis() as u64;
+        p.sleep_poll(rem.min(UI_POLL_INTERVAL_MS));
+    }
+}
+
+fn poll_gone_ui(
+    p: &mut dyn SemanticPlatform,
+    ctx: &SemanticCtx<'_>,
+    hwnd: isize,
+    query: &str,
+    role: Option<&str>,
+    exact: bool,
+    only_enabled: bool,
+    timeout_ms: u64,
+) -> Result<(), ControlError> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if ctx.cancel.load(Ordering::Acquire) {
+            return Err(ControlError::Cancelled);
+        }
+        if p.find_ui_element(hwnd, ctx.bounds, query, role, exact, only_enabled).is_none() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(backend_err(format!("ui element still visible: \"{query}\"")));
+        }
+        let rem = deadline.saturating_duration_since(now).as_millis() as u64;
+        p.sleep_poll(rem.min(UI_POLL_INTERVAL_MS));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn click_ui(
+    p: &mut dyn SemanticPlatform,
+    ctx: &SemanticCtx<'_>,
+    query: &str,
+    role: Option<&str>,
+    exact: bool,
+    must_be_enabled: bool,
+    button: MouseBtn,
+    count: u8,
+    timeout_ms: u64,
+) -> Result<String, ControlError> {
+    let hwnd = target_hwnd(p, ctx)?;
+    let el = poll_find_ui(p, ctx, hwnd, query, role, exact, must_be_enabled, timeout_ms)?;
+    p.click_norm(ctx.bounds, el.center_x, el.center_y, button, count)
+        .map_err(backend_err)?;
+    Ok(format!("clicked {} \"{}\" ({:.3},{:.3})", el.role, el.name, el.center_x, el.center_y))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_ui(
+    p: &mut dyn SemanticPlatform,
+    ctx: &SemanticCtx<'_>,
+    query: &str,
+    role: Option<&str>,
+    exact: bool,
+    must_be_enabled: bool,
+    gone: bool,
+    timeout_ms: u64,
+) -> Result<String, ControlError> {
+    let hwnd = target_hwnd(p, ctx)?;
+    if gone {
+        poll_gone_ui(p, ctx, hwnd, query, role, exact, must_be_enabled, timeout_ms)?;
+        Ok(format!("gone \"{query}\""))
+    } else {
+        let el = poll_find_ui(p, ctx, hwnd, query, role, exact, must_be_enabled, timeout_ms)?;
+        Ok(format!("found {} \"{}\" ({:.3},{:.3})", el.role, el.name, el.center_x, el.center_y))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_ui(
+    p: &mut dyn SemanticPlatform,
+    ctx: &SemanticCtx<'_>,
+    query: &str,
+    role: Option<&str>,
+    exact: bool,
+    text: &str,
+    clear: bool,
+    press_enter: bool,
+    submit_query: Option<&str>,
+    submit_role: Option<&str>,
+    submit_exact: bool,
+    wait_submit_gone_ms: u64,
+    timeout_ms: u64,
+) -> Result<String, ControlError> {
+    let hwnd = target_hwnd(p, ctx)?;
+    let field = poll_find_ui(p, ctx, hwnd, query, role, exact, true, timeout_ms)?;
+    p.click_norm(ctx.bounds, field.center_x, field.center_y, MouseBtn::Left, 1)
+        .map_err(backend_err)?;
+    p.sleep_poll(30);
+    if clear {
+        p.key_chord(&["ctrl", "a"]).map_err(backend_err)?;
+    }
+    if !p.write_clipboard(text) {
+        return Err(backend_err("clipboard write failed"));
+    }
+    p.key_chord(&["ctrl", "v"]).map_err(backend_err)?;
+    if press_enter {
+        p.key_chord(&["enter"]).map_err(backend_err)?;
+    }
+    let mut summary = format!("filled {} ({} chars)", field.role, text.chars().count());
+    if let Some(sub_q) = submit_query.map(str::trim).filter(|s| !s.is_empty()) {
+        p.sleep_poll(40);
+        let sub = poll_find_ui(p, ctx, hwnd, sub_q, submit_role, submit_exact, true, timeout_ms)?;
+        p.click_norm(ctx.bounds, sub.center_x, sub.center_y, MouseBtn::Left, 1)
+            .map_err(backend_err)?;
+        summary.push_str(&format!(", clicked \"{}\"", sub.name));
+        if wait_submit_gone_ms > 0 {
+            poll_gone_ui(p, ctx, hwnd, sub_q, submit_role, submit_exact, false, wait_submit_gone_ms)?;
+            summary.push_str(" (closed)");
+        }
+    }
+    Ok(summary)
 }
 
 fn backend_err(msg: impl Into<String>) -> ControlError {

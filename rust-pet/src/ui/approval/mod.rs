@@ -83,7 +83,7 @@ impl ApprovalCardWindow {
                 btn: make_role_font(FontRole::Text, 12, true),
             },
             surface: DibSurface::new(CARD_W_APPROVAL, MAX_CARD_H),
-            scratch: GdiTextMask::new(400, 32),
+            scratch: GdiTextMask::new(CARD_W_APPROVAL.max(540), 32),
             rgba: vec![0u8; (CARD_W_APPROVAL * MAX_CARD_H * 4) as usize],
             mode: CardMode::Hidden,
             ipc_queue: VecDeque::new(),
@@ -170,9 +170,41 @@ impl ApprovalCardWindow {
             self.dpi_scale = new_scale;
             self.rebuild_fonts();
             self.scratch = GdiTextMask::new(
-                new_scale.dp(CARD_W_APPROVAL).max(400),
+                new_scale.dp(CARD_W_APPROVAL).max(540),
                 new_scale.dp(40).max(32),
             );
+        }
+    }
+
+    /// Renders a sample PRTS/MCP approval card to a PNG file for isolated visual QA.
+    pub fn dump_sample_png(&mut self, out_path: &std::path::Path, lang: &str) -> Result<(), String> {
+        let now = now_ms();
+        let req = json!({
+            "id": "qa_sample",
+            "tool": "desktop_control",
+            "target": "active window",
+            "summary": "Fill UI field",
+            "detail": "clipboard_paste -> Gemini (\"PRTS-Dive test\")",
+            "kind": "risky",
+            "source": "mcp",
+            "createdAt": now,
+            "expiresAt": now + 25_000.0,
+        });
+        let ctx = ApprovalRenderCtx {
+            req: &req,
+            lang,
+            scale: self.dpi_scale,
+            is_risky: true,
+            risk_lbl: "risky",
+            t_ms: now + 3_000.0,
+            q_total: 1,
+            hover_pt: (-1, -1),
+        };
+        let (w, h) = draw_approval_card(&mut self.rgba, &mut self.scratch, &self.fonts, &mut self.rects, &ctx);
+        if crate::core::thumb_io::write_unpremul_rgba_png(out_path, w as u32, h as u32, &self.rgba) {
+            Ok(())
+        } else {
+            Err(format!("failed to write {}", out_path.display()))
         }
     }
 
@@ -428,6 +460,11 @@ impl ApprovalCardWindow {
     ) -> Option<ApprovalCardOutcome> {
         let t_ms = now_ms();
         self.prune_expired_ipc(t_ms);
+
+        if mode.eq_ignore_ascii_case("off") && self.active_req.is_some() {
+            self.respond_active(ApprovalDecision::Allow, false);
+            return self.last_outcome.take();
+        }
 
         if let Some(outcome) = self.try_acquire_next_request(enabled, mode, t_ms) {
             return Some(outcome);

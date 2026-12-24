@@ -39,7 +39,27 @@ fn main() {
     build.file(native_dir.join("spine38_native.c"));
     build.compile("spine38_native");
 
+    build_uia_bridge(&native_dir);
     embed_windows_icon(&manifest_dir);
+}
+
+fn build_uia_bridge(native_dir: &Path) {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let uia_c = native_dir.join("uia_bridge.c");
+    println!("cargo:rerun-if-changed={}", uia_c.display());
+    if !uia_c.is_file() {
+        return;
+    }
+    let mut b = cc::Build::new();
+    b.file(&uia_c).opt_level(2).warnings(false);
+    if !cfg!(target_env = "msvc") {
+        b.flag("-std=c11");
+    }
+    b.compile("uia_bridge");
+    println!("cargo:rustc-link-lib=ole32");
+    println!("cargo:rustc-link-lib=oleaut32");
 }
 
 fn embed_windows_icon(manifest_dir: &Path) {
