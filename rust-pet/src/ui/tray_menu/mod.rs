@@ -31,6 +31,7 @@ pub enum TrayAction {
     OpenStudio,
     QuickChat,
     ToggleFocusTimer,
+    ThrowProp,
     SetMeetingDnd(i32),
     OpenIde,
     OpenGemini,
@@ -258,7 +259,7 @@ impl MenuInner {
         };
         let raw_h = match self.page {
             MenuPage::Main => {
-                let base = if snap.dnd_remaining_min.is_some() { 534 } else { 530 };
+                let base = if snap.dnd_remaining_min.is_some() { 566 } else { 562 };
                 sc.dp(base + if snap.desktop_ctl_state.is_some() { 66 } else { 0 })
             }
             MenuPage::MeetingDnd => {

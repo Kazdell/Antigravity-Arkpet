@@ -307,8 +307,10 @@ impl AffinityStore {
     }
 }
 
+mod bonds;
 mod matcher;
 #[cfg(test)]
 mod tests;
 
+pub use bonds::*;
 pub use matcher::bond_badge_label;

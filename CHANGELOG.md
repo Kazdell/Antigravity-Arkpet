@@ -1,0 +1,43 @@
+# CHANGELOG.md — Lịch sử Phiên bản Antigravity ArkPet (`rust-pet`)
+
+Mọi thay đổi đáng chú ý của dự án được ghi nhận theo phiên bản dưới đây.
+
+---
+
+## [Unreleased]
+
+## [0.8.7] — 2026-12-25
+
+### Thêm mới
+- **Vật lí lắc khi nắm kéo:** Nhân vật tự nghiêng, vẩy theo tốc độ kéo và tự lật hướng mượt mà khi nắm lắc trên màn hình.
+- **Tương tác đàn & đồng hành nâng cao:** Hỗ trợ chế độ đội hình, tương tác theo nhóm/cặp và độ thân thiết động giữa các nhân vật.
+- **Tiện ích hằng ngày:** Thêm Pomodoro tập trung, phản ứng theo nhạc đang phát, giọng nói tương tác, đồ chơi (Prop) trên màn hình và trò chuyện ngắn tự động.
+- **Nhận diện ngữ cảnh làm việc:** Tự điều chỉnh hành vi theo ứng dụng đang mở, phản ứng khi lập trình và ghi nhớ vị trí trên nhiều màn hình.
+- **Phím tắt & điều khiển nhanh:** Hỗ trợ phím tắt toàn cục, đổi kích thước nhanh bằng `Ctrl + Scroll`, chế độ mờ khi rê chuột và chế độ an toàn khi khởi động lại sau lỗi.
+
+### Cải tiến
+- **Pet Studio & Cài đặt:** Làm mới giao diện gọn gàng hơn, tinh gọn tab Cài đặt (Cơ bản / Nâng cao), thêm 3 Preset 1-click và thanh trượt chỉnh kích thước/độ mờ.
+- **HoverDock:** Rút gọn thanh công cụ nổi về 4–5 nút cốt lõi kèm chú thích đa ngôn ngữ (`vi`/`en`/`zh`) và chuyển nút ném đồ chơi vào menu khay hệ thống.
+- **Tối ưu hiệu năng:** Giảm mức tiêu thụ CPU/RAM, tối ưu tốc độ khung hình theo nguồn pin và cải thiện thời gian tải nhân vật.
+- **Hành vi & hiển thị tự nhiên hơn:** Giới hạn chiều rộng bong bóng thoại gọn gàng khi phóng to nhân vật và cân bằng lại tần suất, nhịp diễn của hành động tương tác.
+- **MCP & chẩn đoán:** Hỗ trợ theo dõi/hủy tác vụ chạy nền ngay trong Studio và thu gọn thẻ trạng thái khi nghỉ.
+
+---
+
+## [0.8.6] — 2026-12-24
+- **MCP Code Mode Only (`boa_engine = "0.20"`):** Chuyển hẳn sang 2 tool lõi (`mcp_search` + `mcp_execute` ES2023 sandbox), gỡ bỏ hoàn toàn `legacy`/`hybrid` và `mcp_mode`; giữ `tools/call` passthrough cho duyệt thủ công 1 bước sau fail-fast `APPROVAL_REQUIRED`; khớp OAuth scope 1-1.
+- **Smart Truncation & Async Job Runner:** Buffer `4 KB` head + `128 KB` ring-tail căn biên UTF-8, strip ANSI, `NO_COLOR=1`, `grep` thuần Rust, `pwsh`/PS 5.1 UTF-8; `ws_job_start/poll/cancel/list` với `Condvar`, `cursor` delta, `env` whitelist, `WORKER_POOL_SIZE = 16`, và `cancel_all()` chống tiến trình mồ côi.
+- **YAGNI Approval:** Gỡ bỏ `allow_presets` (`rust_dev`, `node_dev`, `qa_tools`), giữ 1 nguồn chân lý `check_command_needs_approval` (`allow_workspace_shell` + `saved_allow_rules`).
+- **UIA Bridge & Desktop Control:** Bổ sung `uia_bridge.c` và mở rộng `desktop_tools/{observe, parse}.rs`.
+
+## [0.8.5]
+- Bổ sung `mcp-stdio-bridge.mjs` và cải thiện native telemetry.
+
+## [0.8.4]
+- Refactor giao diện **PRTS Tactical UI v1.1** (`tiny_skia` + Win32 GDI), thêm desktop interact HUD, sửa lỗi vật lý & capture màn hình.
+
+## [0.8.0]
+- Phát hành **Social Chemistry (`SocialDirector` + `AffinityStore`)**, **Studio UI v2**, và `mcp_batch`.
+
+## [0.4.0 – 0.7.0]
+- Nền tảng render Spine 3.8 gốc trên Rust, hỗ trợ 711 Operator/Boss, companion cơ bản và tích hợp Antigravity IDE giai đoạn đầu.

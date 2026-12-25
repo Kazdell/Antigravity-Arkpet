@@ -98,6 +98,7 @@ impl PetPhysics {
 
     pub fn pick_next_roam(&mut self, scr: &ScreenMetrics, win_w: i32, pet_w: i32, phase: &str) {
         let can_sit = self.can_sit(scr);
+        let can_sleep = self.can_sleep();
         let (min_x, max_x) = self.roam_x_bounds(scr, win_w, pet_w);
         let can_walk = (max_x - min_x) > WALK_MIN_SPAN_PX;
 
@@ -106,13 +107,16 @@ impl PetPhysics {
             weights.walk = 0.0;
         }
         if !can_sit {
-            let sit_sleep = weights.sit + weights.sleep;
-            weights.walk += sit_sleep * 0.55;
-            weights.idle += sit_sleep * 0.45;
+            weights.walk += weights.sit * 0.55;
+            weights.idle += weights.sit * 0.45;
             weights.sit = 0.0;
+        }
+        if !can_sleep {
+            weights.walk += weights.sleep * 0.55;
+            weights.idle += weights.sleep * 0.45;
             weights.sleep = 0.0;
         }
-        match self.last_roam_mode {
+        match self.roam_mode {
             RoamMode::WalkLeft | RoamMode::WalkRight => weights.walk *= STREAK_DAMP_WALK,
             RoamMode::Idle => weights.idle *= STREAK_DAMP_IDLE,
             RoamMode::Sit => weights.sit *= STREAK_DAMP_SIT,
@@ -125,5 +129,21 @@ impl PetPhysics {
         self.roam_mode = mode;
         self.roam_elapsed = 0.0;
         self.roam_duration = self.roam_duration_for(mode);
+    }
+
+    #[allow(dead_code)]
+    pub fn is_near_roam_edge(
+        &self,
+        scr: &ScreenMetrics,
+        win_w: i32,
+        pet_w: i32,
+        margin_px: f32,
+    ) -> bool {
+        let (min_x, max_x) = self.roam_x_bounds(scr, win_w, pet_w);
+        if max_x <= min_x {
+            return true;
+        }
+        let m = margin_px.max(0.0);
+        self.x <= min_x + m || self.x >= max_x - m
     }
 }

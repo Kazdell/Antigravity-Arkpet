@@ -158,6 +158,15 @@ impl MenuInner {
         y += sc.dp(32);
         c.draw_menu_row(
             y,
+            IconKind::Target,
+            row_ink,
+            Self::tr(snap, "Ném đồ chơi (Prop)", "Throw Toy (Prop)", "扔出互动道具"),
+            "",
+            HitAction::Emit(TrayAction::ThrowProp, true),
+        );
+        y += sc.dp(32);
+        c.draw_menu_row(
+            y,
             IconKind::Code,
             row_ink,
             Self::tr(snap, "Mở / Đánh thức Antigravity", "Open / Wake Antigravity", "打开 / 唤醒 Antigravity"),

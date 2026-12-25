@@ -319,3 +319,33 @@ pub fn pick_folder_dialog(initial_dir: &str, title: &str) -> Option<String> {
         .flatten()
 }
 
+/// Queries `(exe_name, window_title)` for an arbitrary top-level HWND.
+pub fn query_window_identity(hwnd: HWND) -> (String, String) {
+    if hwnd.is_null() {
+        return (String::new(), String::new());
+    }
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let exe = if pid != 0 { get_process_exe_name(pid) } else { String::new() };
+        let len = GetWindowTextLengthW(hwnd);
+        let title = if len > 0 {
+            let mut buf = vec![0u16; (len + 1) as usize];
+            GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
+            wide_to_string_lossy(&buf).trim().to_string()
+        } else {
+            String::new()
+        };
+        (exe, title)
+    }
+}
+
+/// Returns `true` if `hwnd` matches any exe name or title substring in `blacklist`.
+pub fn is_hwnd_blacklisted(hwnd: HWND, blacklist: &[String]) -> bool {
+    if blacklist.is_empty() {
+        return false;
+    }
+    let (exe, title) = query_window_identity(hwnd);
+    crate::engine::physics::is_window_blacklisted(&exe, &title, blacklist)
+}
+

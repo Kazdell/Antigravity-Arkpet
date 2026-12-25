@@ -1,4 +1,5 @@
 mod bubble;
+pub mod handoff;
 mod render;
 mod slot;
 
@@ -10,7 +11,7 @@ use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 
 use crate::core::constants::{HARD_LANDING_IMPACT_MIN_VEL, MAX_COMPANIONS};
-use crate::core::persona::{PersonaStore, ReactionParticle};
+use crate::core::persona::{ParticleKind, PersonaStore, ReactionParticle};
 use crate::core::settings::{PetSettings, SnapshotMetrics};
 use crate::core::social_director::{apply_social_directive, ActorDirective, SocialActorSnapshot};
 use crate::engine::catalog::PublicCatalog;
@@ -142,6 +143,10 @@ pub struct CompanionManager {
     topmost_tick: u32,
     available_ark_models: Option<Vec<String>>,
     cached_catalog_len: usize,
+    pair_drop_target: Option<String>,
+    pending_pair_drops: Vec<(String, String)>,
+    handoff_completed_pets: Vec<String>,
+    last_main_center_x: f32,
 }
 
 struct SlotStepEnv<'a> {
@@ -168,6 +173,10 @@ impl CompanionManager {
             topmost_tick: 0,
             available_ark_models: None,
             cached_catalog_len: 0,
+            pair_drop_target: None,
+            pending_pair_drops: Vec::new(),
+            handoff_completed_pets: Vec::new(),
+            last_main_center_x: 600.0,
         }
     }
 
@@ -186,6 +195,8 @@ impl CompanionManager {
                 && !s.needs_load
                 && ((s.input.dragging && s.input.drag_moved)
                     || s.phys.airborne
+                    || s.phys.grab_sway.is_active()
+                    || s.handoff.is_some()
                     || !s.particles.is_empty()
                     || s.phys.oneshot_clip.is_some()
                     || s.phys.vx.abs() > 0.1
@@ -197,6 +208,45 @@ impl CompanionManager {
         for slot in &mut self.slots {
             slot.sync_capture_excluded(exclude);
         }
+    }
+
+    pub fn set_main_center_x(&mut self, cx: f32) {
+        self.last_main_center_x = cx;
+    }
+
+    pub fn update_main_drag_pair_target(&mut self, main_center: (f32, f32)) {
+        let cands: Vec<handoff::PairCandidate> = self
+            .slots
+            .iter()
+            .filter(|s| s.visible_now && !s.needs_load && !s.hwnd.is_null())
+            .map(|s| handoff::PairCandidate {
+                actor_id: s.slot_key.clone(),
+                center: (s.phys.x + (s.win_w as f32) * 0.5, s.phys.y + (s.win_h as f32) * 0.5),
+                is_busy: s.is_swarm_working() || s.handoff.is_some(),
+            })
+            .collect();
+        self.pair_drop_target = handoff::find_pair_drop_target(
+            "main",
+            main_center,
+            &cands,
+            handoff::PAIR_DROP_RADIUS_PX,
+        );
+    }
+
+    pub fn take_main_pair_drop_target(&mut self) -> Option<String> {
+        self.pair_drop_target.take()
+    }
+
+    pub fn clear_pair_drop_target(&mut self) {
+        self.pair_drop_target = None;
+    }
+
+    pub fn take_pending_pair_drops(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_pair_drops)
+    }
+
+    pub fn take_completed_handoff_pets(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.handoff_completed_pets)
     }
 
     pub fn sync_topmost(&mut self, always_on_top: bool) {
@@ -220,13 +270,20 @@ impl CompanionManager {
         let desired = compute_desired_slots(settings, snap, available_models);
         let desired_keys: HashSet<&str> = desired.iter().map(|d| d.slot_key.as_str()).collect();
 
-        // Remove stale companion windows cleanly.
+        // Remove stale companion windows cleanly; completed Swarm slots run a ~3.5s handoff first.
         self.slots.retain_mut(|slot| {
             let keep = desired_keys.contains(slot.slot_key.as_str());
-            if !keep {
-                slot.destroy_window();
+            if keep {
+                return true;
             }
-            keep
+            if slot.role == CompanionRole::Swarm && slot.visible_now && !slot.hwnd.is_null() {
+                if slot.handoff.is_none() {
+                    slot.handoff = Some(handoff::SwarmHandoff::new(&slot.badge_label));
+                }
+                return true;
+            }
+            slot.destroy_window();
+            false
         });
 
         for d in desired {
@@ -322,6 +379,8 @@ impl CompanionManager {
             is_grabbed,
             phase,
         });
+        let drag_idle_ms = slot.input.last_cursor_t.elapsed().as_millis();
+        slot.phys.step_grab_sway(env.dt, drag_idle_ms);
         if slot.phys.just_landed && slot.phys.just_landed_impact >= HARD_LANDING_IMPACT_MIN_VEL {
             let dur = slot.player.clip_duration("interact");
             slot.phys.set_oneshot("interact", dur);
@@ -364,8 +423,48 @@ impl CompanionManager {
         if !ctx.visible {
             self.bubble.hide();
         }
+        let main_cx = self.last_main_center_x;
+        let mut handoff_bubble: Option<(i32, i32, String, ScreenMetrics)> = None;
+        let mut completed_pets = Vec::new();
         for slot in &mut self.slots {
+            slot.pair_highlight = self.pair_drop_target.as_deref() == Some(slot.slot_key.as_str());
+            if let Some(ref mut h) = slot.handoff {
+                let phase = h.step(dt);
+                let scx = slot.phys.x + (slot.win_w as f32) * 0.5;
+                match phase {
+                    handoff::HandoffPhase::Approaching => {
+                        let tx = handoff::SwarmHandoff::target_x_near_main(main_cx, scx, slot.win_w);
+                        let dx = tx - slot.phys.x;
+                        slot.phys.facing_left = dx < 0.0;
+                        slot.phys.x += dx * (dt * 4.5).min(1.0);
+                    }
+                    handoff::HandoffPhase::Reporting | handoff::HandoffPhase::Fading => {
+                        if !h.particle_emitted {
+                            h.particle_emitted = true;
+                            slot.particles.push(ReactionParticle::new((slot.win_w as f32) * 0.5 - 10.0, 36.0, 1.0, ParticleKind::TechPulse));
+                            slot.particles.push(ReactionParticle::new((slot.win_w as f32) * 0.5 + 10.0, 32.0, 1.0, ParticleKind::Sparkle));
+                        }
+                        if ctx.visible && ctx.settings.show_bubble && handoff_bubble.is_none() {
+                            handoff_bubble = Some((scx.round() as i32, slot.last_head_screen_y, h.report_text.clone(), slot.cached_scr));
+                        }
+                    }
+                    handoff::HandoffPhase::Done => {
+                        completed_pets.push(slot.pet_id.clone());
+                    }
+                }
+            }
             Self::step_single_slot(slot, &env, &mut self.scratch, &mut interactions);
+        }
+        self.slots.retain_mut(|slot| {
+            let done = slot.handoff.as_ref().is_some_and(|h| h.phase() == handoff::HandoffPhase::Done);
+            if done {
+                slot.destroy_window();
+            }
+            !done
+        });
+        self.handoff_completed_pets.extend(completed_pets);
+        if let Some((cx, head_y, txt, scr)) = handoff_bubble {
+            self.bubble.show_for_companion(cx, head_y, &txt, &scr, ctx.settings.always_on_top, false);
         }
         interactions
     }
@@ -420,8 +519,9 @@ impl CompanionManager {
                 work_right,
                 is_grabbed: slot.input.dragging && slot.input.drag_moved,
                 airborne: slot.phys.airborne,
-                is_busy: slot.is_swarm_working(),
+                is_busy: slot.is_swarm_working() || slot.handoff.is_some(),
                 just_landed: slot.phys.just_landed,
+                recent_pet_combo: slot.recent_pet_combo(),
             });
         }
         out
@@ -455,7 +555,12 @@ impl CompanionManager {
                         38.0,
                     );
                 }
-                if visible && settings.show_bubble && active_bubble.is_none() {
+                let has_bubble = visible && settings.show_bubble && dir.bubble_text.is_some();
+                if has_bubble && !slot.bubble_was_visible {
+                    slot.raise_topmost_once();
+                }
+                slot.bubble_was_visible = has_bubble;
+                if has_bubble && active_bubble.is_none() {
                     if let Some(ref txt) = dir.bubble_text {
                         let cx = slot.phys.x.round() as i32 + slot.win_w / 2;
                         active_bubble = Some((cx, slot.last_head_screen_y, txt.clone(), slot.cached_scr));
@@ -463,6 +568,7 @@ impl CompanionManager {
                 }
                 slot.social_dir = Some(dir.clone());
             } else {
+                slot.bubble_was_visible = false;
                 slot.social_dir = None;
             }
         }

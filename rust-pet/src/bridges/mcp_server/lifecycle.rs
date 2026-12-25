@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -19,7 +19,32 @@ use super::rate_limit::{
 };
 use super::tools::{mcp_tools_schema, McpPetCommand};
 use super::tunnels::PublicTunnelManager;
-use super::{lock_mutex, McpState, ToolActivityEntry, OAUTH_CSRF_TTL_SEC, WORKER_POOL_SIZE};
+use super::{lock_mutex, ActiveJobSnapshot, McpState, ToolActivityEntry, MAX_RECENT_LOGS, OAUTH_CSRF_TTL_SEC, WORKER_POOL_SIZE};
+
+static ACTIVE_JOB_MANAGER: OnceLock<Mutex<Option<Arc<super::workspace_tools::JobManager>>>> = OnceLock::new();
+
+fn active_job_mgr_slot() -> &'static Mutex<Option<Arc<super::workspace_tools::JobManager>>> {
+    ACTIVE_JOB_MANAGER.get_or_init(|| Mutex::new(None))
+}
+
+pub fn active_jobs() -> Vec<ActiveJobSnapshot> {
+    let mgr = lock_mutex(active_job_mgr_slot()).clone();
+    mgr.map(|m| m.active_jobs_snapshot()).unwrap_or_default()
+}
+
+pub fn request_cancel_job(job_id: &str) -> bool {
+    let mgr = lock_mutex(active_job_mgr_slot()).clone();
+    mgr.is_some_and(|m| m.request_cancel_job(job_id))
+}
+
+fn normalize_activity_status(verdict: &str) -> &'static str {
+    match verdict.trim().to_ascii_lowercase().as_str() {
+        "ok" | "allowed" => "ok",
+        "approval_required" => "approval_required",
+        "denied" | "blocked" => "denied",
+        _ => "error",
+    }
+}
 
 impl McpState {
     pub(super) fn issue_csrf(&self) -> String {
@@ -103,6 +128,18 @@ impl McpState {
     }
 
     pub(super) fn record_tool_log(&self, tool: &str, target: &str, verdict: &str) {
+        self.record_tool_activity(tool, target, verdict, 0, 1, 0);
+    }
+
+    pub(super) fn record_tool_activity(
+        &self,
+        tool: &str,
+        target: &str,
+        verdict: &str,
+        duration_ms: u64,
+        api_calls: u32,
+        truncated_bytes: usize,
+    ) {
         let ts = format_epoch_hm_dm(now_epoch_f64());
         let clean_target = target.trim();
         let truncated_target = if let Some((idx, _)) = clean_target.char_indices().nth(64) {
@@ -120,9 +157,13 @@ impl McpState {
             tool: tool.to_string(),
             target: truncated_target,
             verdict: verdict.to_string(),
+            duration_ms,
+            api_calls,
+            truncated_bytes,
+            status: normalize_activity_status(verdict).to_string(),
         };
         let mut g = lock_mutex(&self.tool_logs);
-        if g.len() >= 40 {
+        while g.len() >= MAX_RECENT_LOGS {
             g.pop_front();
         }
         g.push_back(entry);
@@ -238,6 +279,7 @@ impl McpServerHandle {
             last_tool_name: Mutex::new(String::new()), last_call_at: Mutex::new(0.0),
             server_ref: Mutex::new(None), stop_flag: AtomicBool::new(false), threads: Mutex::new(Vec::new()),
         });
+        *lock_mutex(active_job_mgr_slot()) = Some(Arc::clone(&state.job_manager));
         let handle = Self { state };
         if start_listener_now {
             handle.spawn_listener();
@@ -343,7 +385,6 @@ impl McpServerHandle {
 
     pub fn status_seq(&self) -> u64 { self.state.status_seq.load(Ordering::Relaxed) }
 
-    pub fn notify_state_changed(&self) { self.state.bump_status_seq(); }
 
     pub fn start_tunnel(&self, provider: Option<&str>) -> Value {
         let port = self.state.bound_port.load(Ordering::Relaxed);
@@ -389,6 +430,16 @@ impl McpServerHandle {
 
     pub fn tool_logs(&self) -> Vec<ToolActivityEntry> {
         lock_mutex(&self.state.tool_logs).iter().cloned().collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn active_jobs(&self) -> Vec<ActiveJobSnapshot> {
+        self.state.job_manager.active_jobs_snapshot()
+    }
+
+    #[allow(dead_code)]
+    pub fn request_cancel_job(&self, job_id: &str) -> bool {
+        self.state.job_manager.request_cancel_job(job_id)
     }
 
     pub fn revoke_oauth(&self) -> usize {

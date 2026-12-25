@@ -45,7 +45,6 @@ pub struct AssistantLayout {
     pub gemini_box: RectI,
     pub gemini_edit: RectI,
     pub gemini_send: RectI,
-    pub gemini_open: RectI,
     pub note_card: RectI,
     pub note_box: RectI,
     pub note_edit: RectI,
@@ -208,7 +207,7 @@ fn try_compute_catalog(c: RectI, showcase_mode: bool, scale: DpiScale) -> Option
         ..Default::default()
     }).ok()?;
     let import_n = t.new_leaf(Style {
-        size: Size { width: length(scale.dp(146) as f32), height: length(bar_h) },
+        size: Size { width: length(scale.dp(36) as f32), height: length(bar_h) },
         flex_shrink: 0.0,
         ..Default::default()
     }).ok()?;
@@ -306,8 +305,7 @@ fn try_compute_assistant(c: RectI, scale: DpiScale) -> Option<AssistantLayout> {
     let card_h = scale.dp(76) as f32;
 
     let g_in = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: length(row_h) }, ..Default::default() }).ok()?;
-    let g_s = t.new_leaf(Style { size: Size { width: length(scale.dp(142) as f32), height: length(row_h) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
-    let g_o = t.new_leaf(Style { size: Size { width: length(scale.dp(124) as f32), height: length(row_h) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
+    let g_s = t.new_leaf(Style { size: Size { width: length(scale.dp(164) as f32), height: length(row_h) }, flex_shrink: 0.0, ..Default::default() }).ok()?;
     let g_card = t.new_with_children(
         Style {
             flex_direction: FlexDirection::Row,
@@ -318,7 +316,7 @@ fn try_compute_assistant(c: RectI, scale: DpiScale) -> Option<AssistantLayout> {
             flex_shrink: 0.0,
             ..Default::default()
         },
-        &[g_in, g_s, g_o],
+        &[g_in, g_s],
     ).ok()?;
 
     let col_l = t.new_leaf(Style { flex_grow: 1.0, size: Size { width: auto(), height: percent(1.0) }, ..Default::default() }).ok()?;
@@ -370,7 +368,6 @@ fn try_compute_assistant(c: RectI, scale: DpiScale) -> Option<AssistantLayout> {
         gemini_box,
         gemini_edit: RectI::new(gemini_box.x + scale.dp(10), gemini_box.y + scale.dp(6), (gemini_box.w - scale.dp(20)).max(40), scale.dp(20)),
         gemini_send: rect_of(&t, g_s, ox + gc_l.location.x, oy + gc_l.location.y),
-        gemini_open: rect_of(&t, g_o, ox + gc_l.location.x, oy + gc_l.location.y),
         note_card: col_left,
         note_box,
         note_edit: RectI::new(note_box.x + scale.dp(10), note_box.y + scale.dp(5), (note_box.w - scale.dp(20)).max(40), scale.dp(20)),

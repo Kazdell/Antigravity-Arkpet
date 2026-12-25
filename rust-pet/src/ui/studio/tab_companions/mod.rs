@@ -57,8 +57,9 @@ impl StudioWindow {
         let w_clr = sc.dp(118);
         let w_gather = sc.dp(172);
         let b_add = RectI::new(l.action_row.x, btn_y, w_add, btn_h);
-        let b_clr = RectI::new(b_add.x + w_add + gap, btn_y, w_clr, btn_h);
-        let b_gather = RectI::new(b_clr.x + w_clr + gap, btn_y, w_gather, btn_h);
+        let b_gather = RectI::new(b_add.x + w_add + gap, btn_y, w_gather, btn_h);
+        let clr_x = (l.action_row.x + l.action_row.w - w_clr).max(b_gather.x + w_gather + gap);
+        let b_clr = RectI::new(clr_x, btn_y, w_clr, btn_h);
         self.draw_pill_btn(
             &b_add,
             self.tr("+ Thả Pet ngẫu nhiên", "+ Random Companion", "+ 随机添加副宠"),
@@ -132,12 +133,11 @@ impl StudioWindow {
                 let thumb_x = slot.x + (slot.w - thumb_side) / 2;
                 let thumb_y = slot.y + sc.dp(28);
                 self.with_pm(|pm| {
-                    fill_rr_border(
+                    fill_rr(
                         pm,
                         (thumb_x as f32, thumb_y as f32, thumb_side as f32, thumb_side as f32),
                         sc.dpf(RAD_CTRL),
                         BG_INSET,
-                        BORDER_SUBTLE,
                     );
                 });
                 if let Some(ref v) = variant_opt {
@@ -332,7 +332,7 @@ impl StudioWindow {
 
         let max_n = self.settings.swarm_max_companions;
         self.draw_settings_seg_compact(
-            RectI::new(sw.x + sc.dp(4), sw.y + sc.dp(48), sw.w - sc.dp(8), sc.dp(26)),
+            RectI::new(sw.x + sc.dp(4), sw.y + sc.dp(46), sw.w - sc.dp(8), sc.dp(24)),
             sw,
             self.tr("Số Swarm Pet tối đa", "Max Swarm Pets", "Swarm 最大副宠数"),
             sc.dp(260),
@@ -346,7 +346,7 @@ impl StudioWindow {
 
         let freq = self.settings.social_frequency.as_str();
         self.draw_settings_seg_compact(
-            RectI::new(sw.x + sc.dp(4), sw.y + sc.dp(76), sw.w - sc.dp(8), sc.dp(26)),
+            RectI::new(sw.x + sc.dp(4), sw.y + sc.dp(72), sw.w - sc.dp(8), sc.dp(24)),
             sw,
             self.tr("Tần suất tương tác giữa Pet", "Auto Encounter Cadence", "宠物自动互动频率"),
             sc.dp(340),
@@ -360,54 +360,37 @@ impl StudioWindow {
 
         let toggles = [
             (
-                self.tr(
-                    "Đứng yên khi worker đang chạy (khóa đi lại)",
-                    "Stand still while worker is running (lock roam)",
-                    "Worker 运行时保持站立（锁定走动）",
-                ),
+                self.tr("Đứng yên khi worker chạy", "Stand still while running", "运行时保持站立"),
                 self.settings.swarm_stand_still_when_working,
                 "swarmStandStillWhenWorking",
             ),
             (
-                self.tr(
-                    "Lặp động tác làm việc (work/interact) khi đang chạy",
-                    "Loop work/interact animation while running",
-                    "运行时循环播放工作/互动动作",
-                ),
+                self.tr("Lặp động tác làm việc", "Loop work animation", "循环播放工作动作"),
                 self.settings.swarm_lock_interact_when_working,
                 "swarmLockInteractWhenWorking",
             ),
             (
-                self.tr(
-                    "Đổi động tác theo phase worker (coding / thinking)",
-                    "Sync animation with worker phase (coding / thinking)",
-                    "按 Worker 阶段同步动作（编码 / 思考）",
-                ),
+                self.tr("Đổi động tác theo phase", "Sync with worker phase", "按阶段同步动作"),
                 self.settings.swarm_sync_main_phase,
                 "swarmSyncMainPhase",
             ),
             (
-                self.tr(
-                    "Hiện thẻ tên & chấm trạng thái trên pet Swarm",
-                    "Show name badge & status dot on Swarm pets",
-                    "显示 Swarm 宠物名称与状态圆点",
-                ),
+                self.tr("Hiện thẻ tên & trạng thái", "Show name & status badge", "显示名称与状态圆点"),
                 self.settings.swarm_show_badges,
                 "swarmShowBadges",
             ),
         ];
-        let mut ty = sw.y + sc.dp(106);
-        let row_h = sc.dp(25);
-        for (lbl, val, key) in toggles {
-            self.draw_toggle_row(
-                RectI::new(sw.x + sc.dp(4), ty, sw.w - sc.dp(8), row_h),
-                sw,
-                lbl,
-                val,
-                HitCmd::ToggleSetting(key),
-            );
-            ty += row_h;
+        let base_y = sw.y + sc.dp(98);
+        let row_h = sc.dp(24);
+        let half_w = (sw.w - sc.dp(12)) / 2;
+        for (idx, (lbl, val, key)) in toggles.into_iter().enumerate() {
+            let col = (idx % 2) as i32;
+            let row = (idx / 2) as i32;
+            let rx = sw.x + sc.dp(4) + col * (half_w + sc.dp(4));
+            let ry = base_y + row * row_h;
+            self.draw_toggle_row(RectI::new(rx, ry, half_w, row_h), sw, lbl, val, HitCmd::ToggleSetting(key));
         }
+        let ty = base_y + row_h * 2;
 
         let summary_y = ty + sc.dp(4);
         if summary_y + sc.dp(18) <= sw.y + sw.h - sc.dp(6) {

@@ -1,5 +1,12 @@
+pub mod app_profiles;
 mod snapshot;
 mod storage;
+
+#[allow(unused_imports)]
+pub use app_profiles::{
+    effective_dnd, effective_social_frequency, resolve_app_profile, AppProfileOverride,
+    ForegroundAppKind,
+};
 
 #[allow(unused_imports)]
 pub use snapshot::{
@@ -119,6 +126,40 @@ pub struct PetSettings {
     pub gemini_auto_submit: bool,
     #[serde(default = "default_true")]
     pub capture_exclude_pet: bool,
+    #[serde(default = "default_pet_opacity")]
+    pub pet_opacity: u8,
+    #[serde(default)]
+    pub translucent_on_hover: bool,
+    #[serde(default = "default_fps_mode")]
+    pub fps_mode: String,
+    #[serde(default = "default_window_blacklist")]
+    pub window_blacklist: Vec<String>,
+    #[serde(default)]
+    pub taskbar_y_offset: i32,
+    #[serde(default = "default_companion_scale")]
+    pub companion_scale: u8,
+    #[serde(default = "default_hotkey_gather_all")]
+    pub hotkey_gather_all: String,
+    #[serde(default = "default_hotkey_next_monitor")]
+    pub hotkey_next_monitor: String,
+    #[serde(default = "default_hotkey_hide_show_all")]
+    pub hotkey_hide_show_all: String,
+    #[serde(default = "default_true")]
+    pub music_react_enabled: bool,
+    #[serde(default)]
+    pub voice_enabled: bool,
+    #[serde(default = "default_voice_volume")]
+    pub voice_volume: u8,
+    #[serde(default = "default_chime_volume")]
+    pub chime_volume: u8,
+    #[serde(default)]
+    pub ai_banter_enabled: bool,
+    #[serde(default = "default_banter_interval_mins")]
+    pub banter_interval_mins: u16,
+    #[serde(default = "default_true")]
+    pub app_profiles_enabled: bool,
+    #[serde(default = "default_audio_beat_mode")]
+    pub audio_beat_mode: String,
 }
 
 use crate::core::constants::{
@@ -156,6 +197,55 @@ fn default_currency() -> String { DEFAULT_CURRENCY.into() }
 fn default_hud_style() -> String { DEFAULT_HUD_STYLE.into() }
 fn default_swarm_max() -> i32 { DEFAULT_SWARM_MAX_COMPANIONS }
 fn default_social_frequency() -> String { DEFAULT_SOCIAL_FREQUENCY.into() }
+fn default_pet_opacity() -> u8 { 100 }
+fn default_fps_mode() -> String { "60".into() }
+fn default_window_blacklist() -> Vec<String> {
+    vec!["obs64.exe".into(), "obs32.exe".into(), "figma.exe".into()]
+}
+fn default_companion_scale() -> u8 { 90 }
+fn default_hotkey_gather_all() -> String { "Ctrl+Alt+G".into() }
+fn default_hotkey_next_monitor() -> String { "Ctrl+Alt+M".into() }
+fn default_hotkey_hide_show_all() -> String { "Ctrl+Alt+H".into() }
+fn default_voice_volume() -> u8 { 80 }
+fn default_chime_volume() -> u8 { 70 }
+fn default_banter_interval_mins() -> u16 { 15 }
+fn default_audio_beat_mode() -> String { "gsmtc".into() }
+
+pub fn normalize_audio_beat_mode(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("wasapi_opt_in") {
+        "wasapi_opt_in".into()
+    } else {
+        "gsmtc".into()
+    }
+}
+
+pub fn clamp_volume_u8(v: u8) -> u8 {
+    v.min(100)
+}
+
+pub fn clamp_banter_interval_mins(v: u16) -> u16 {
+    v.clamp(10, 60)
+}
+
+pub fn clamp_pet_opacity(v: u8) -> u8 {
+    v.clamp(35, 100)
+}
+
+pub fn normalize_fps_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "30" => "30".into(),
+        "eco" => "eco".into(),
+        _ => "60".into(),
+    }
+}
+
+pub fn clamp_taskbar_y_offset(v: i32) -> i32 {
+    v.clamp(-24, 24)
+}
+
+pub fn clamp_companion_scale(v: u8) -> u8 {
+    v.clamp(75, 100)
+}
 
 #[allow(dead_code)]
 pub fn clamp_desktop_size(px: i32) -> i32 {
@@ -229,6 +319,23 @@ impl Default for PetSettings {
             gemini_auto_paste: true,
             gemini_auto_submit: false,
             capture_exclude_pet: true,
+            pet_opacity: default_pet_opacity(),
+            translucent_on_hover: false,
+            fps_mode: default_fps_mode(),
+            window_blacklist: default_window_blacklist(),
+            taskbar_y_offset: 0,
+            companion_scale: default_companion_scale(),
+            hotkey_gather_all: default_hotkey_gather_all(),
+            hotkey_next_monitor: default_hotkey_next_monitor(),
+            hotkey_hide_show_all: default_hotkey_hide_show_all(),
+            music_react_enabled: true,
+            voice_enabled: false,
+            voice_volume: default_voice_volume(),
+            chime_volume: default_chime_volume(),
+            ai_banter_enabled: false,
+            banter_interval_mins: default_banter_interval_mins(),
+            app_profiles_enabled: true,
+            audio_beat_mode: default_audio_beat_mode(),
         }
     }
 }
@@ -435,5 +542,35 @@ mod tests {
 
         let json = serde_json::to_value(&with_recent).unwrap();
         assert_eq!(json["recentPets"], serde_json::json!(["ark:002_amiya", "ark:003_kalts"]));
+    }
+
+    #[test]
+    fn test_wave3_settings_serde_compat_and_clamps() {
+        let old: PetSettings = serde_json::from_str("{}").unwrap();
+        assert!(old.music_react_enabled);
+        assert!(!old.voice_enabled);
+        assert_eq!(old.voice_volume, 80);
+        assert_eq!(old.chime_volume, 70);
+        assert!(!old.ai_banter_enabled);
+        assert_eq!(old.banter_interval_mins, 15);
+        assert!(old.app_profiles_enabled);
+        assert_eq!(old.audio_beat_mode, "gsmtc");
+        assert_eq!(normalize_audio_beat_mode("WASAPI_OPT_IN"), "wasapi_opt_in");
+        assert_eq!(normalize_audio_beat_mode("invalid"), "gsmtc");
+
+        assert_eq!(clamp_volume_u8(150), 100);
+        assert_eq!(clamp_banter_interval_mins(5), 10);
+        assert_eq!(clamp_banter_interval_mins(90), 60);
+
+        let custom: PetSettings = serde_json::from_str(
+            r#"{"musicReactEnabled":false,"voiceEnabled":true,"voiceVolume":65,"chimeVolume":40,"aiBanterEnabled":true,"banterIntervalMins":25}"#,
+        )
+        .unwrap();
+        assert!(!custom.music_react_enabled);
+        assert!(custom.voice_enabled);
+        assert_eq!(custom.voice_volume, 65);
+        assert_eq!(custom.chime_volume, 40);
+        assert!(custom.ai_banter_enabled);
+        assert_eq!(custom.banter_interval_mins, 25);
     }
 }

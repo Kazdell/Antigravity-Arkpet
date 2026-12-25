@@ -23,6 +23,7 @@ fn mk_actor(id: &str, pet_id: &str, arch: PersonaArchetype, x: f32) -> SocialAct
         airborne: false,
         is_busy: false,
         just_landed: false,
+        recent_pet_combo: 0,
     }
 }
 
@@ -248,8 +249,8 @@ fn test_idle_campfire_sync_over_360s() {
     let actors = vec![a, b];
 
     let d = dir.step(0.25, &actors, &aff, "en", false, 365.0, true, "balanced");
-    assert_eq!(d["main"].roam_mode_hint, Some(RoamMode::Sit));
-    assert_eq!(d["comp1"].roam_mode_hint, Some(RoamMode::Sit));
+    assert!(matches!(d["main"].roam_mode_hint, Some(RoamMode::Sit | RoamMode::Sleep)));
+    assert!(matches!(d["comp1"].roam_mode_hint, Some(RoamMode::Sit | RoamMode::Sleep)));
 }
 
 #[test]
@@ -376,4 +377,147 @@ fn test_explicit_pair_and_circle_triggers() {
     assert_eq!(enc3.actor_a, "main");
     assert_eq!(enc3.actor_b, "c1");
     assert_eq!(enc3.actor_c.as_deref(), Some("c2"));
+}
+
+#[test]
+fn test_ac1_real_clips_and_abort_on_disturb() {
+    let aff = AffinityStore::load(std::path::Path::new("D:/DesktopPet/rig-data"));
+    let mut dir = SocialDirector::with_seed(101);
+    let a = mk_actor("main", "002_amiya", PersonaArchetype::GentleWarm, 400.0);
+    let b = mk_actor("comp1", "003_kalts", PersonaArchetype::ScholarTactician, 495.0);
+
+    // Lore pair script never hardcodes "idle"
+    let (sc, _) = resolve_chemistry(&a, &b, &aff, "vi", 7, None);
+    assert_ne!(sc.clip_a, "idle");
+    assert_ne!(sc.clip_b, "idle");
+
+    // Start encounter, then grab actor A -> immediate 1-tick abort + surprise reaction on B + 6s cooldown
+    let mut actors = vec![a.clone(), b.clone()];
+    assert!(dir.trigger_pair_encounter("main", "comp1", &actors, &aff, "vi"));
+    assert!(dir.is_encounter_active());
+
+    actors[0].is_grabbed = true;
+    let d_abort = dir.step(0.05, &actors, &aff, "vi", false, 0.0, true, "balanced");
+    assert!(!dir.is_encounter_active());
+    assert!(matches!(
+        d_abort.get("comp1").and_then(|d| d.spawn_particle),
+        Some(ParticleKind::Exclaim | ParticleKind::SweatDrop)
+    ));
+    assert!(!d_abort["comp1"].hold_roam);
+
+    // Standing HWND change also aborts immediately
+    actors[0].is_grabbed = false;
+    assert!(dir.trigger_pair_encounter("main", "comp1", &actors, &aff, "vi"));
+    actors[1].standing_hwnd = 9999;
+    let d_hwnd = dir.step(0.05, &actors, &aff, "vi", false, 0.0, true, "balanced");
+    assert!(!dir.is_encounter_active());
+    assert!(d_hwnd.get("main").and_then(|d| d.spawn_particle).is_some());
+}
+
+#[test]
+fn test_ac2_trigger_pair_encounter_guard_no_overlap() {
+    let aff = AffinityStore::empty();
+    let mut dir = SocialDirector::with_seed(202);
+    let a = mk_actor("main", "002_amiya", PersonaArchetype::GentleWarm, 400.0);
+    let b = mk_actor("comp1", "103_angel", PersonaArchetype::CheerfulEnergetic, 500.0);
+    let c = mk_actor("comp2", "010_chen", PersonaArchetype::CoolStoic, 650.0);
+    let actors = vec![a, b, c];
+
+    // Bypasses initial spontaneous_cooldown (10s) and resolves by actor_id
+    assert!(dir.trigger_pair_encounter("main", "comp1", &actors, &aff, "en"));
+    // Guard prevents overlapping an active encounter
+    assert!(!dir.trigger_pair_encounter("main", "comp2", &actors, &aff, "en"));
+}
+
+#[test]
+fn test_ac3_bystander_reactions_and_priority_merge() {
+    let aff = AffinityStore::empty();
+    let mut dir = SocialDirector::with_seed(303);
+
+    // 1. Hard landing < 150px triggers turn + Exclaim/SweatDrop with 8s cooldown
+    let mut lander = mk_actor("main", "002_amiya", PersonaArchetype::GentleWarm, 400.0);
+    lander.just_landed = true;
+    let watcher = mk_actor("comp1", "010_chen", PersonaArchetype::CoolStoic, 520.0);
+    let d1 = dir.step(0.1, &[lander.clone(), watcher.clone()], &aff, "en", false, 0.0, true, "manual");
+    assert_eq!(d1["comp1"].facing_left, Some(true));
+    assert_eq!(d1["comp1"].spawn_particle, Some(ParticleKind::Exclaim));
+
+    // Cooldown prevents immediate re-trigger
+    let d1_cd = dir.step(1.0, &[lander.clone(), watcher.clone()], &aff, "en", false, 0.0, true, "manual");
+    assert!(d1_cd.get("comp1").and_then(|d| d.spawn_particle).is_none());
+
+    // 2. Watch grabbed pet < 280px
+    let mut grabbed = mk_actor("main", "002_amiya", PersonaArchetype::GentleWarm, 650.0);
+    grabbed.is_grabbed = true;
+    let d2 = dir.step(0.1, &[grabbed, watcher.clone()], &aff, "en", false, 0.0, true, "manual");
+    assert_eq!(d2["comp1"].facing_left, Some(false));
+
+    // 3. Mild jealousy on recent_pet_combo >= 3 (FieryHotheaded -> AngerMark, 45s cooldown)
+    let mut petted = mk_actor("main", "002_amiya", PersonaArchetype::GentleWarm, 400.0);
+    petted.recent_pet_combo = 3;
+    let fiery = mk_actor("comp2", "1033_swire2", PersonaArchetype::FieryHotheaded, 560.0);
+    let d3 = dir.step(0.1, &[petted.clone(), fiery.clone()], &aff, "vi", false, 0.0, true, "manual");
+    assert_eq!(d3["comp2"].spawn_particle, Some(ParticleKind::AngerMark));
+    assert!(d3["comp2"].bubble_text.is_some());
+
+    // 4. Priority Merge: ActiveEncounter > Bystander (grabbed 3rd pet must NOT overwrite encounter facing)
+    let a = mk_actor("enc_a", "002_amiya", PersonaArchetype::GentleWarm, 400.0);
+    let b = mk_actor("enc_b", "103_angel", PersonaArchetype::CheerfulEnergetic, 495.0);
+    let mut c_grabbed = mk_actor("grab_c", "010_chen", PersonaArchetype::CoolStoic, 300.0);
+    c_grabbed.is_grabbed = true;
+    let trio = vec![a, b, c_grabbed];
+    assert!(dir.trigger_pair_encounter("enc_a", "enc_b", &trio, &aff, "en"));
+    let d_prio = dir.step(0.1, &trio, &aff, "en", false, 0.0, true, "manual");
+    // enc_a is left of enc_b -> faces RIGHT (facing_left == Some(false)), NOT left toward grab_c at x=300
+    assert_eq!(d_prio["enc_a"].facing_left, Some(false));
+}
+
+#[test]
+fn test_ac4_cross_edge_follow_train_and_cluster_sleep_slots() {
+    let aff = AffinityStore::empty();
+
+    // 1. Cross-Edge Wave across different standing_hwnd
+    let mut dir_wave = SocialDirector::with_seed(404);
+    let mut a = mk_actor("main", "002_amiya", PersonaArchetype::GentleWarm, 400.0);
+    a.standing_hwnd = 1001;
+    let mut b = mk_actor("comp1", "103_angel", PersonaArchetype::CheerfulEnergetic, 600.0);
+    b.standing_hwnd = 2002;
+    b.foot_y = 920.0;
+    let dw = dir_wave.step(0.1, &[a, b], &aff, "en", false, 0.0, true, "balanced");
+    assert_eq!(dw["main"].clip_override, Some("interact"));
+    assert_eq!(dw["main"].spawn_particle, Some(ParticleKind::Sparkle));
+    assert_eq!(dw["comp1"].clip_override, Some("interact"));
+
+    // 2. Follow Train starts, sets walk_speed_mul = 1.15, and cancels immediately when grabbed
+    let mut dir_train = SocialDirector::with_seed(405);
+    let t_a = mk_actor("main", "103_angel", PersonaArchetype::CheerfulEnergetic, 400.0);
+    let t_b = mk_actor("comp1", "002_amiya", PersonaArchetype::GentleWarm, 580.0);
+    let mut train_actors = vec![t_a, t_b];
+    let dt1 = dir_train.step(0.1, &train_actors, &aff, "en", false, 0.0, true, "balanced");
+    assert!(dir_train.squad_modes.is_follow_train_active());
+    assert!((dt1["comp1"].walk_speed_mul - 1.15).abs() < 0.001);
+    train_actors[0].is_grabbed = true;
+    let _ = dir_train.step(0.1, &train_actors, &aff, "en", false, 0.0, true, "balanced");
+    assert!(!dir_train.squad_modes.is_follow_train_active());
+
+    // 3. Cluster Sleep X-slot allocator guarantees |x_i - x_j| >= pet_size * 0.75 (0 overlap)
+    let crowded = vec![
+        mk_actor("p1", "002_amiya", PersonaArchetype::GentleWarm, 500.0),
+        mk_actor("p2", "103_angel", PersonaArchetype::CheerfulEnergetic, 505.0),
+        mk_actor("p3", "010_chen", PersonaArchetype::CoolStoic, 510.0),
+        mk_actor("p4", "003_kalts", PersonaArchetype::ScholarTactician, 515.0),
+    ];
+    let pet_size = 144.0f32;
+    let slots = allocate_cluster_sleep_slots(&crowded, pet_size);
+    assert_eq!(slots.len(), 4);
+    let mut xs: Vec<f32> = slots.values().copied().collect();
+    xs.sort_by(|x, y| x.total_cmp(y));
+    for w in xs.windows(2) {
+        assert!(
+            w[1] - w[0] >= pet_size * 0.75,
+            "Overlap detected: {} vs {}",
+            w[0],
+            w[1]
+        );
+    }
 }

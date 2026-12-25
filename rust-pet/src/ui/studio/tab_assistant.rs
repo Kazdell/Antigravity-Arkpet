@@ -1,9 +1,9 @@
-use crate::platform::gfx::{draw_divider_1px, draw_prts_panel, fill_rr_border, RectI};
+use crate::platform::gfx::{draw_divider_1px, draw_prts_panel, fill_rr, fill_rr_border, RectI};
 use crate::ui::icons::IconKind;
 use crate::ui::theme::{
     ACCENT_AMBER, ACCENT_PRTS, ACCENT_SOFT_FG, AMBER_BORDER, AMBER_SOFT_BG, BG_ELEVATED, BG_INSET,
-    BG_SURFACE, BORDER_CONTROL, BORDER_SUBTLE, HAIRLINE, INK_MUTED, INK_PRIMARY, INK_SECONDARY,
-    OK_FG, RAD_CARD, RAD_CTRL, WARN_FG,
+    BG_SURFACE, BORDER_CONTROL, BORDER_SUBTLE, HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY,
+    INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, WARN_FG,
 };
 
 use super::widgets::BtnTone;
@@ -11,6 +11,37 @@ use super::{HitCmd, ScrollTarget, StudioTab, StudioWindow};
 
 fn bridge_task_is_done(status: &str, title: &str) -> bool {
     status == "replied" || title.to_ascii_uppercase().contains("DONE")
+}
+
+pub(crate) fn has_reminder_time_prefix(text: &str) -> bool {
+    let s = text.trim_start();
+    let Some((tok, _)) = s.split_once(char::is_whitespace) else {
+        return false;
+    };
+    if tok.is_empty() {
+        return false;
+    }
+    if let Some((hh_s, mm_s)) = tok.split_once(':') {
+        if (1..=2).contains(&hh_s.len())
+            && mm_s.len() == 2
+            && hh_s.bytes().all(|b| b.is_ascii_digit())
+            && mm_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            if let (Ok(hh), Ok(mm)) = (hh_s.parse::<u8>(), mm_s.parse::<u8>()) {
+                return hh <= 23 && mm <= 59;
+            }
+        }
+        return false;
+    }
+    let bytes = tok.as_bytes();
+    let last = *bytes.last().unwrap_or(&0);
+    if matches!(last, b'm' | b'M' | b'h' | b'H') && bytes.len() >= 2 {
+        let num = &tok[..bytes.len() - 1];
+        if num.bytes().all(|b| b.is_ascii_digit()) {
+            return num.parse::<u32>().map(|v| v > 0).unwrap_or(false);
+        }
+    }
+    false
 }
 
 impl StudioWindow {
@@ -50,24 +81,36 @@ impl StudioWindow {
             self.draw_text_clipped(self.font_small, ph, l.gemini_box.x + sc.dp(12), l.gemini_box.y + sc.dp(8), INK_MUTED, l.gemini_box);
         }
         self.zone(l.gemini_box, HitCmd::FocusEdit(1));
-        let send_lbl = if self.settings.gemini_auto_paste {
-            self.tr("Dán & Mở Gemini", "Paste & Open Gemini", "粘贴并打开 Gemini")
+        let has_prompt = self.edit_has_text(1);
+        let (gem_lbl, gem_cmd, gem_tone) = if has_prompt {
+            let lbl = if self.settings.gemini_auto_paste {
+                self.tr("Dán & Mở Gemini", "Paste & Open Gemini", "粘贴并打开 Gemini")
+            } else {
+                self.tr("Copy & Mở Gemini", "Copy & Open Gemini", "复制并打开 Gemini")
+            };
+            (lbl, HitCmd::GeminiHandoff, BtnTone::PrimaryCta)
         } else {
-            self.tr("Copy & Mở Gemini", "Copy & Open Gemini", "复制并打开 Gemini")
+            (
+                self.tr("Mở Gemini App", "Open Gemini App", "打开 Gemini App"),
+                HitCmd::OpenGemini,
+                BtnTone::AccentOutline,
+            )
         };
-        self.draw_pill_btn(&l.gemini_send, send_lbl, BtnTone::PrimaryCta, None);
+        self.draw_pill_btn(&l.gemini_send, gem_lbl, gem_tone, None);
         self.draw_desktop_session_badge(l.gemini_card);
-        self.draw_pill_btn(&l.gemini_open, self.tr("Mở Gemini App", "Open Gemini App", "打开 Gemini App"), BtnTone::Secondary, None);
-        self.zone(l.gemini_send, HitCmd::GeminiHandoff);
-        self.zone(l.gemini_open, HitCmd::OpenGemini);
+        self.zone(l.gemini_send, gem_cmd);
 
-        if !self.edit_has_text(2) {
+        let note_txt = self.read_edit(self.edit_note);
+        let is_rem_prefix = has_reminder_time_prefix(&note_txt);
+        if note_txt.is_empty() {
             let ph = self.tr("vd: 15m Nghỉ mắt · 18:30 Review code...", "e.g. 15m Break · 18:30 Code review...", "例：15m 休息 · 18:30 代码审查...");
             self.draw_text_clipped(self.font_small, ph, l.note_box.x + sc.dp(10), l.note_box.y + sc.dp(7), INK_MUTED, l.note_box);
         }
         self.zone(l.note_box, HitCmd::FocusEdit(2));
-        self.draw_pill_btn(&l.note_add, self.tr("+ Ghi chú", "+ Note", "+ 笔记"), BtnTone::Secondary, None);
-        self.draw_pill_btn(&l.rem_add, self.tr("+ Nhắc nhở", "+ Remind", "+ 提醒"), BtnTone::AccentOutline, None);
+        let note_tone = if !note_txt.trim().is_empty() && !is_rem_prefix { BtnTone::AccentOutline } else { BtnTone::Secondary };
+        let rem_tone = if is_rem_prefix { BtnTone::PrimaryCta } else { BtnTone::Secondary };
+        self.draw_pill_btn(&l.note_add, self.tr("+ Ghi chú", "+ Note", "+ 笔记"), note_tone, None);
+        self.draw_pill_btn(&l.rem_add, self.tr("+ Nhắc nhở", "+ Remind", "+ 提醒"), rem_tone, None);
         self.zone(l.note_add, HitCmd::AddNote);
         self.zone(l.rem_add, HitCmd::AddReminder);
 
@@ -84,18 +127,26 @@ impl StudioWindow {
         ly: &mut i32,
     ) {
         let sc = self.dpi_scale;
-        let rh = sc.dp(28);
+        let rh = sc.dp(34);
         for r in rems {
             let rid = r.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let txt = r.get("text").and_then(|v| v.as_str()).unwrap_or("");
             if *ly >= list_clip.y && *ly + rh <= list_clip.y + list_clip.h {
-                self.with_pm(|pm| crate::ui::icons::draw_icon(pm, IconKind::Clock, col.x as f32 + sc.dpf(21.0), *ly as f32 + sc.dpf(14.0), sc.dpf(13.0), WARN_FG));
+                let row_r = RectI::new(list_clip.x + sc.dp(2), *ly + sc.dp(1), list_clip.w - sc.dp(4) - row_right_pad, rh - sc.dp(2));
+                let row_hov = row_r.contains(self.hover_pt.0, self.hover_pt.1);
+                self.with_pm(|pm| {
+                    if row_hov {
+                        fill_rr(pm, (row_r.x as f32, row_r.y as f32, row_r.w as f32, row_r.h as f32), sc.dpf(RAD_CTRL), HOVER_ROW_BG);
+                    }
+                    crate::ui::icons::draw_icon(pm, IconKind::Clock, col.x as f32 + sc.dpf(21.0), *ly as f32 + rh as f32 * 0.5, sc.dpf(13.0), WARN_FG);
+                });
                 let lbl = self.truncate(self.font_small, txt, col.w - sc.dp(104) - row_right_pad);
-                self.draw_text_clipped(self.font_small, &lbl, col.x + sc.dp(34), *ly + sc.dp(7), WARN_FG, list_clip);
-                let ok_r = RectI::new(col.x + col.w - sc.dp(64) - row_right_pad, *ly + sc.dp(3), sc.dp(24), sc.dp(22));
-                let dl_r = RectI::new(col.x + col.w - sc.dp(36) - row_right_pad, *ly + sc.dp(3), sc.dp(24), sc.dp(22));
-                self.draw_icon_btn(&ok_r, IconKind::Check, OK_FG);
-                self.draw_icon_btn(&dl_r, IconKind::Trash, INK_MUTED);
+                self.draw_text_clipped(self.font_small, &lbl, col.x + sc.dp(34), *ly + sc.dp(9), WARN_FG, list_clip);
+                let btn_y = *ly + (rh - sc.dp(22)) / 2;
+                let ok_r = RectI::new(col.x + col.w - sc.dp(64) - row_right_pad, btn_y, sc.dp(24), sc.dp(22));
+                let dl_r = RectI::new(col.x + col.w - sc.dp(36) - row_right_pad, btn_y, sc.dp(24), sc.dp(22));
+                self.draw_icon_btn(&ok_r, IconKind::Check, if row_hov { OK_FG } else { INK_MUTED });
+                self.draw_icon_btn(&dl_r, IconKind::Trash, if row_hov { INK_SECONDARY } else { BORDER_CONTROL });
                 self.zone(ok_r, HitCmd::DoneRem(rid.clone()));
                 self.zone(dl_r, HitCmd::DelRem(rid));
             }
@@ -112,19 +163,29 @@ impl StudioWindow {
         ly: &mut i32,
     ) {
         let sc = self.dpi_scale;
-        let rh = sc.dp(28);
+        let rh = sc.dp(34);
         for n in notes {
             let nid = n.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let txt = n.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let pinned = n.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
             if *ly >= list_clip.y && *ly + rh <= list_clip.y + list_clip.h {
-                self.with_pm(|pm| crate::ui::icons::draw_icon(pm, IconKind::Pin(pinned), col.x as f32 + sc.dpf(21.0), *ly as f32 + sc.dpf(14.0), sc.dpf(12.5), if pinned { ACCENT_SOFT_FG } else { INK_MUTED }));
+                let row_r = RectI::new(list_clip.x + sc.dp(2), *ly + sc.dp(1), list_clip.w - sc.dp(4) - row_right_pad, rh - sc.dp(2));
+                let row_hov = row_r.contains(self.hover_pt.0, self.hover_pt.1);
+                self.with_pm(|pm| {
+                    if row_hov {
+                        fill_rr(pm, (row_r.x as f32, row_r.y as f32, row_r.w as f32, row_r.h as f32), sc.dpf(RAD_CTRL), HOVER_ROW_BG);
+                    }
+                    crate::ui::icons::draw_icon(pm, IconKind::Pin(pinned), col.x as f32 + sc.dpf(21.0), *ly as f32 + rh as f32 * 0.5, sc.dpf(12.5), if pinned { ACCENT_SOFT_FG } else { INK_MUTED });
+                });
                 let lbl = self.truncate(self.font_small, txt, col.w - sc.dp(104) - row_right_pad);
-                self.draw_text_clipped(self.font_small, &lbl, col.x + sc.dp(34), *ly + sc.dp(7), INK_SECONDARY, list_clip);
-                let pn_r = RectI::new(col.x + col.w - sc.dp(64) - row_right_pad, *ly + sc.dp(3), sc.dp(24), sc.dp(22));
-                let dl_r = RectI::new(col.x + col.w - sc.dp(36) - row_right_pad, *ly + sc.dp(3), sc.dp(24), sc.dp(22));
-                self.draw_icon_btn(&pn_r, IconKind::Pin(pinned), if pinned { ACCENT_SOFT_FG } else { INK_MUTED });
-                self.draw_icon_btn(&dl_r, IconKind::Trash, INK_MUTED);
+                self.draw_text_clipped(self.font_small, &lbl, col.x + sc.dp(34), *ly + sc.dp(9), INK_SECONDARY, list_clip);
+                let btn_y = *ly + (rh - sc.dp(22)) / 2;
+                let pn_r = RectI::new(col.x + col.w - sc.dp(64) - row_right_pad, btn_y, sc.dp(24), sc.dp(22));
+                let dl_r = RectI::new(col.x + col.w - sc.dp(36) - row_right_pad, btn_y, sc.dp(24), sc.dp(22));
+                let pin_col = if pinned { ACCENT_SOFT_FG } else if row_hov { INK_SECONDARY } else { BORDER_CONTROL };
+                let del_col = if row_hov { INK_SECONDARY } else { BORDER_CONTROL };
+                self.draw_icon_btn(&pn_r, IconKind::Pin(pinned), pin_col);
+                self.draw_icon_btn(&dl_r, IconKind::Trash, del_col);
                 self.zone(pn_r, HitCmd::PinNote(nid.clone()));
                 self.zone(dl_r, HitCmd::DelNote(nid));
             }
@@ -178,7 +239,7 @@ impl StudioWindow {
             );
             return;
         }
-        let total_items_h = ((rems.len() + notes.len()) as i32) * sc.dp(28);
+        let total_items_h = ((rems.len() + notes.len()) as i32) * sc.dp(34);
         self.assist_max_scroll = (total_items_h - list_clip.h).max(0);
         self.assist_scroll = self.assist_scroll.clamp(0, self.assist_max_scroll);
         let row_right_pad = if self.assist_max_scroll > 0 { sc.dp(12) } else { 0 };
@@ -349,5 +410,36 @@ impl StudioWindow {
         }
         self.draw_pill_btn(&stop, self.tr("Dừng", "Stop", "停止"), BtnTone::Secondary, None);
         self.zone(stop, HitCmd::StopDesktopControl);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_reminder_time_prefix;
+
+    #[test]
+    fn reminder_time_prefix_accepts_valid_with_whitespace() {
+        assert!(has_reminder_time_prefix("15m "));
+        assert!(has_reminder_time_prefix("15m Nghỉ mắt"));
+        assert!(has_reminder_time_prefix("1h Review PR"));
+        assert!(has_reminder_time_prefix("2H Standup"));
+        assert!(has_reminder_time_prefix("18:30 "));
+        assert!(has_reminder_time_prefix("0:05 Test"));
+        assert!(has_reminder_time_prefix("23:59 Sleep"));
+        assert!(has_reminder_time_prefix("  10m	Break"));
+    }
+
+    #[test]
+    fn reminder_time_prefix_rejects_false_positives_and_invalid_clock() {
+        assert!(!has_reminder_time_prefix(""));
+        assert!(!has_reminder_time_prefix("15m"));
+        assert!(!has_reminder_time_prefix("18:30"));
+        assert!(!has_reminder_time_prefix("15mb file"));
+        assert!(!has_reminder_time_prefix("99:99 err"));
+        assert!(!has_reminder_time_prefix("24:00 midnight"));
+        assert!(!has_reminder_time_prefix("12:60 invalid"));
+        assert!(!has_reminder_time_prefix("12:5 short"));
+        assert!(!has_reminder_time_prefix("0m zero"));
+        assert!(!has_reminder_time_prefix("mua sữa"));
     }
 }

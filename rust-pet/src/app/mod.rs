@@ -1,4 +1,6 @@
 pub mod actions;
+pub mod hotkeys;
+pub mod layout_memory;
 pub mod render_loop;
 pub mod tray_bridge;
 
@@ -159,6 +161,7 @@ pub(crate) struct AppState {
     pub(crate) sync_timer_ms: u32,
     pub(crate) static_render_sig: Option<u64>,
     pub(crate) static_vis_bounds: (usize, usize),
+    pub(crate) wave_rt: crate::app::render_loop::wave_runtime::WaveRuntime,
 }
 
 impl AppState {
@@ -214,6 +217,52 @@ impl AppState {
             None => false,
             Some(None) => true,
             Some(Some(deadline)) => Instant::now() < deadline,
+        }
+    }
+
+    pub(crate) fn current_monitor_work_rects(&self) -> Vec<layout_memory::WorkRect> {
+        let rects: Vec<layout_memory::WorkRect> = crate::platform::sys::enumerate_monitor_work_rects()
+            .into_iter()
+            .map(|m| (m.left, m.top, m.right, m.bottom))
+            .collect();
+        if !rects.is_empty() {
+            rects
+        } else {
+            vec![(self.scr.work_left, self.scr.work_top, self.scr.work_right, self.scr.work_bottom)]
+        }
+    }
+
+    /// Returns `Some(new_key)` when monitor topology changes since `last_key`, updating `last_key`.
+    pub(crate) fn check_topology_change(&self, last_key: &mut String) -> Option<String> {
+        let key = layout_memory::compute_topology_key(&self.current_monitor_work_rects());
+        if key != *last_key {
+            *last_key = key.clone();
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    /// Called on `WM_DISPLAYCHANGE` to persist/restore pet placement across monitor topologies.
+    pub(crate) fn on_display_change(&mut self) {
+        let rects = self.current_monitor_work_rects();
+        let mut prev_key = self.wave_rt.last_topology_key.clone();
+        if self.check_topology_change(&mut prev_key).is_some() {
+            let mut store = layout_memory::LayoutMemoryStore::load(&self.rt_dir);
+            if let Some((rx, ry)) = store.restore_position(&rects, self.win_w, self.win_h) {
+                self.phys.x = rx as f32;
+                self.phys.y = ry as f32;
+            } else {
+                let _ = store.record_position(
+                    &rects,
+                    self.phys.x.round() as i32,
+                    self.phys.y.round() as i32,
+                    self.win_w,
+                    self.win_h,
+                );
+                let _ = store.save(&self.rt_dir);
+            }
+            self.wave_rt.last_topology_key = prev_key;
         }
     }
 

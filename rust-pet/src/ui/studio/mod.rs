@@ -9,7 +9,9 @@ mod tab_mcp;
 mod tab_panels;
 mod tab_quota;
 mod tab_settings;
+mod tab_settings_presets;
 mod tab_workspaces;
+pub(in crate::ui::studio) use tab_settings_presets::{SettingsFilter, SettingsPreset};
 mod widgets;
 pub(crate) use widgets::decode_scaled_png_rgba_fit;
 
@@ -93,7 +95,7 @@ pub(in crate::ui::studio) enum HitCmd {
     SelectVariant(String), PreviewClip(&'static str), ApplyAsMain(String, String),
     AddAsCompanion(String), ImportSpine, PauseDesktopControl, ResumeDesktopControl, StopDesktopControl, GeminiHandoff, OpenGemini, AddNote, AddReminder,
     PinNote(String), DelNote(String), DoneRem(String), DelRem(String),
-    CopyBridgeTask(String), CloseBridgeTask(String), ClearDoneBridgeTasks, ToggleMcp, ToggleMcpCompact,
+    CopyBridgeTask(String), CloseBridgeTask(String), ClearDoneBridgeTasks, ToggleMcp,
     CopyMcpToken, CopyMcpUrl, CopyMcpConfig, RotateMcpToken, RevokeMcpOauth,
     SelectTunnelProvider(&'static str), ToggleTunnel, OpenExternalUrl(String),
     CreateWorkspace, SelectWorkspace(String), ActivateWorkspace(String), DisableWorkspace,
@@ -128,6 +130,16 @@ pub(in crate::ui::studio) enum HitCmd {
     SetGlobalHotkey(&'static str),
     CopyDiag(String),
     QuickReminder(&'static str),
+    ApplySettingsPreset(SettingsPreset),
+    SetSettingsFilter(SettingsFilter),
+    SetFpsMode(&'static str),
+    AdjustPetOpacity(i32),
+    AdjustTaskbarYOffset(i32),
+    AdjustCompanionScale(i32),
+    CancelMcpJob(String),
+    SetMouseMode(&'static str),
+    SetPetOpacity(u8),
+    ToggleSwarmFocus,
 }
 
 pub struct StudioWindow {
@@ -218,6 +230,7 @@ pub struct StudioWindow {
     pub(super) inspector_reaction_msg: Option<(String, Instant)>,
     pub(super) inspector_particles: Vec<ReactionParticle>,
     pub(super) diag_expanded: bool,
+    settings_filter: SettingsFilter,
 
     pub(super) win_w: i32,
     pub(super) win_h: i32,
@@ -229,6 +242,8 @@ pub struct StudioWindow {
     pub(in crate::ui::studio) scrollbar_tracks: Vec<ScrollbarHit>,
     layout_cache: layout::StudioLayoutCache,
     pub(super) hover_pt: (i32, i32),
+    pub(super) last_click_x: i32,
+    pub(super) last_hit_rect: RectI,
     last_hover_sig: Option<(i32, i32, i32, i32)>,
     last_live_fp: u64,
     full_dirty: bool,
@@ -297,14 +312,14 @@ impl StudioWindow {
             catalog: Some(catalog), filtered_groups: Vec::new(), selected_group_idx: 0, selected_variant_id: String::new(),
             preview_clip: "idle", preview_flip: false, preview_zoom: false, preview_key: String::new(),
             preview_player: None, preview_rgba: Vec::new(), preview_zoom_buf: Vec::new(), last_preview_t: Instant::now(), poses,
-            thumb_cache: HashMap::new(), pending_chibi: HashSet::new(), chibi_tx: None, grid_scroll: 0, grid_max_scroll: 0, skin_scroll: 0, skin_max_scroll: 0, assist_scroll: 0, assist_max_scroll: 0, bridge_scroll: 0, bridge_max_scroll: 0, mcp_log_scroll: 0, mcp_log_max_scroll: 0, ws_scroll: 0, ws_max_scroll: 0, ws_list_scroll: 0, ws_list_max_scroll: 0, selected_ws_id: String::new(), checking_pet_chat_models: false, pet_chat_models_rx: None, quota_scroll: 0, quota_max_scroll: 0, set_scroll: 0, set_max_scroll: 0, chem_scroll: 0, chem_max_scroll: 0, assist_tick: 0, last_assist_fp: 0,
+            thumb_cache: HashMap::new(), pending_chibi: HashSet::new(), chibi_tx: None, grid_scroll: 0, grid_max_scroll: 0, skin_scroll: 0, skin_max_scroll: 0, assist_scroll: 0, assist_max_scroll: 0, bridge_scroll: 0, bridge_max_scroll: 0, mcp_log_scroll: 0, mcp_log_max_scroll: 0, ws_scroll: 0, ws_max_scroll: 0, ws_list_scroll: 0, ws_list_max_scroll: 0, selected_ws_id: String::new(), checking_pet_chat_models: false, pet_chat_models_rx: None, quota_scroll: 0, quota_max_scroll: 0, set_scroll: 0, set_max_scroll: 0, settings_filter: SettingsFilter::default(), chem_scroll: 0, chem_max_scroll: 0, assist_tick: 0, last_assist_fp: 0,
             settings: PetSettings::default(), metrics: SnapshotMetrics::default(), antigravity_open: false, pet_visible: true, banner_msg: None,
             focused_edit: None, keyboard_card_focus: false, persona_filter: None, picking_companion_slot: None, ctx_menu: None,
             model_popover_open: false, conv_popover_open: false, conv_popover_rect: RectI::default(), model_popover_rect: RectI::default(), hotkey_capture_active: false, flash_card_until: None,
             inspector_reaction_msg: None, inspector_particles: Vec::new(), diag_expanded: false,
             win_w: DEFAULT_STUDIO_W, win_h: DEFAULT_STUDIO_H, maximized: false,
             restore_rc: RECT { left: 160, top: 100, right: 160 + DEFAULT_STUDIO_W, bottom: 100 + DEFAULT_STUDIO_H },
-            dragging: false, drag_off: POINT { x: 0, y: 0 }, scroll_drag: None, scrollbar_tracks: Vec::new(), layout_cache: layout::StudioLayoutCache::default(), hover_pt: (-1, -1), last_hover_sig: None, last_live_fp: 0, full_dirty: true, preview_dirty: false, has_full_frame: false, zones: Vec::new(),
+            dragging: false, drag_off: POINT { x: 0, y: 0 }, scroll_drag: None, scrollbar_tracks: Vec::new(), layout_cache: layout::StudioLayoutCache::default(), hover_pt: (-1, -1), last_click_x: 0, last_hit_rect: RectI::default(), last_hover_sig: None, last_live_fp: 0, full_dirty: true, preview_dirty: false, has_full_frame: false, zones: Vec::new(),
             canvas: Vec::new(),
             surf: DibSurface::empty(), tmask: GdiTextMask::new(1120, 44),
             dpi_scale,

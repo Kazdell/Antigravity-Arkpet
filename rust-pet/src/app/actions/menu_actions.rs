@@ -38,6 +38,7 @@ impl AppState {
             TrayAction::OpenStudio => self.open_native_studio(),
             TrayAction::QuickChat => self.open_quick_chat(None),
             TrayAction::ToggleFocusTimer => self.toggle_focus_timer(25),
+            TrayAction::ThrowProp => self.hover_dock.request_throw_prop(),
             TrayAction::OpenIde => {
                 let _ = wake_or_focus_antigravity();
             }
@@ -269,7 +270,6 @@ impl AppState {
         for cmd in cmds {
             match cmd {
                 HoverDockCmd::QuickChat => self.open_quick_chat(None),
-                HoverDockCmd::NextFavorite => self.cycle_next_favorite_pet(),
                 HoverDockCmd::ToggleGhost => {
                     self.settings.ghost_mode = !self.settings.ghost_mode;
                     self.patch_setting("ghostMode", Value::from(self.settings.ghost_mode));
@@ -278,21 +278,5 @@ impl AppState {
                 HoverDockCmd::OpenStudio => self.open_native_studio(),
             }
         }
-    }
-
-    fn cycle_next_favorite_pet(&mut self) {
-        if self.settings.favorite_pets.is_empty() {
-            self.switch_random_model();
-            return;
-        }
-        let favs = &self.settings.favorite_pets;
-        let cur_idx = favs.iter().position(|id| id == &self.settings.pet_id);
-        let next_idx = match cur_idx {
-            Some(i) => (i + 1) % favs.len(),
-            None => 0,
-        };
-        let next_id = favs[next_idx].clone();
-        let display = self.resolve_pet_display(&next_id);
-        self.switch_pet_by_id(&next_id, &display, true);
     }
 }

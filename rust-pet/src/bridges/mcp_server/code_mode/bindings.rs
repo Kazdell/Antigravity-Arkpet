@@ -133,10 +133,12 @@ impl<'a> SandboxBridge<'a> {
             return Err(msg);
         }
         self.api_calls += 1;
+        let call_start = Instant::now();
+        let call_num = self.api_calls as u32;
 
         // 1. OAuth scope check (1-1 with registry.rs)
         if !has_tool_scope(mapped_tool, self.scopes) {
-            self.state.record_tool_log(mapped_tool, "code_mode", "denied");
+            self.state.record_tool_activity(mapped_tool, "code_mode", "denied", call_start.elapsed().as_millis() as u64, call_num, 0);
             let msg = format!("ACCESS_DENIED: missing required scope for tool '{}'", mapped_tool);
             self.set_abort("ACCESS_DENIED", msg.clone(), Some(mapped_tool), None, None);
             return Err(msg);
@@ -144,7 +146,7 @@ impl<'a> SandboxBridge<'a> {
 
         // 2. Rate limiter check
         if let Err(rate_msg) = self.state.check_tool_cmd_rate(self.session_id, 1) {
-            self.state.record_tool_log(mapped_tool, "code_mode", "rate_limited");
+            self.state.record_tool_activity(mapped_tool, "code_mode", "rate_limited", call_start.elapsed().as_millis() as u64, call_num, 0);
             let msg = format!("RATE_LIMITED: {}", rate_msg);
             self.set_abort("RATE_LIMITED", msg.clone(), Some(mapped_tool), None, None);
             return Err(msg);
@@ -152,7 +154,7 @@ impl<'a> SandboxBridge<'a> {
 
         // 3. Fail-fast approval preflight (never block 120s inside sandbox)
         if let Some((target, hint)) = preflight_requires_approval(self.state, mapped_tool, &args) {
-            self.state.record_tool_log(mapped_tool, &target, "approval_required");
+            self.state.record_tool_activity(mapped_tool, &target, "approval_required", call_start.elapsed().as_millis() as u64, call_num, 0);
             let msg = format!(
                 "APPROVAL_REQUIRED: '{}' on '{}' requires manual approval outside mcp_execute",
                 mapped_tool, target
@@ -170,8 +172,12 @@ impl<'a> SandboxBridge<'a> {
         // 4. FFI deadline clamping for blocking tools
         clamp_blocking_tool_timeout(mapped_tool, &mut args, rem_secs);
 
-        // 5. Execute underlying tool (underlying handlers also call record_tool_log)
+        // 5. Execute underlying tool and capture rich activity telemetry
         let res = execute_tool_inner(self.state, mapped_tool, &args, self.scopes);
+        let dur_ms = call_start.elapsed().as_millis() as u64;
+        let ok_flag = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+        let trunc_bytes = res.get("truncatedBytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        self.state.record_tool_activity(mapped_tool, "code_mode", if ok_flag { "ok" } else { "error" }, dur_ms, call_num, trunc_bytes);
 
         // Post-call deadline re-check so a timed-out command surfaces cleanly as TIMEOUT if deadline hit
         if Instant::now() >= self.deadline {

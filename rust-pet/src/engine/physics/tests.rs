@@ -107,10 +107,44 @@ fn test_social_helpers_stance_and_oneshot() {
     phys.step(&ctx);
     assert_eq!(phys.active_clip(false, true, true, false), "raw:End");
     phys.step(&StepCtx { dt: 0.35, ..ctx });
-    assert_eq!(phys.active_clip(false, true, true, false), "sit");
+    // Bare floor (standing_bar == None) must not allow Sit — falls back to Idle.
+    assert_eq!(phys.active_clip(false, true, true, false), "idle");
 
-    let mut sits = 0usize;
-    let mut sleeps = 0usize;
+    let mut floor_sits = 0usize;
+    let mut floor_sleeps = 0usize;
+    for _ in 0..400 {
+        phys.pick_next_roam(&scr, 348, 152, "idle");
+        match phys.roam_mode {
+            RoamMode::Sit => floor_sits += 1,
+            RoamMode::Sleep => {
+                assert!(
+                    phys.roam_duration >= ROAM_DURATION_SLEEP.min_sec,
+                    "sleep should last >= {}s",
+                    ROAM_DURATION_SLEEP.min_sec
+                );
+                floor_sleeps += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(floor_sits, 0, "must never sit on bare floor without a window ledge");
+    assert!(
+        (4..=60).contains(&floor_sleeps),
+        "expected moderate sleep rate on floor, got sleep={floor_sleeps}"
+    );
+
+    // Perched on a window ledge: Sit is allowed, with reduced frequency vs walking/idle.
+    phys.standing_hwnd = 99;
+    phys.standing_bar = Some(WindowBarrier {
+        hwnd: 99,
+        left: 200,
+        right: 1200,
+        top: 400,
+        bottom: 900,
+        landable: true,
+    });
+    let mut ledge_sits = 0usize;
+    let mut ledge_sleeps = 0usize;
     for _ in 0..400 {
         phys.pick_next_roam(&scr, 348, 152, "idle");
         match phys.roam_mode {
@@ -120,20 +154,16 @@ fn test_social_helpers_stance_and_oneshot() {
                     "sit should last >= {}s",
                     ROAM_DURATION_SIT.min_sec
                 );
-                sits += 1;
+                ledge_sits += 1;
             }
-            RoamMode::Sleep => {
-                assert!(
-                    phys.roam_duration >= ROAM_DURATION_SLEEP.min_sec,
-                    "sleep should last >= {}s",
-                    ROAM_DURATION_SLEEP.min_sec
-                );
-                sleeps += 1;
-            }
+            RoamMode::Sleep => ledge_sleeps += 1,
             _ => {}
         }
     }
-    assert!(sits >= 50 && sleeps >= 30, "expected balanced sit/sleep rates, got sit={sits} sleep={sleeps}");
+    assert!(
+        (10..=70).contains(&ledge_sits) && (4..=55).contains(&ledge_sleeps),
+        "expected moderate sit/sleep rates on ledge, got sit={ledge_sits} sleep={ledge_sleeps}"
+    );
 }
 
 #[test]
@@ -147,6 +177,7 @@ fn test_roam_bounds_on_maximized_and_narrow_windows_prevent_walk_in_place() {
         right: 1920,
         top: 500,
         bottom: 1000,
+        landable: true,
     });
     phys.roam_mode = RoamMode::WalkLeft;
     phys.roam_duration = 10.0;
@@ -174,6 +205,7 @@ fn test_roam_bounds_on_maximized_and_narrow_windows_prevent_walk_in_place() {
         right: 720,
         top: 500,
         bottom: 900,
+        landable: true,
     };
     phys.standing_hwnd = 2;
     phys.standing_bar = Some(narrow);
@@ -188,8 +220,8 @@ fn test_roam_bounds_on_maximized_and_narrow_windows_prevent_walk_in_place() {
 
 #[test]
 fn test_drop_snap_respects_z_occlusion_and_negative_monitor_top() {
-    let front_win = WindowBarrier { hwnd: 10, left: 100, right: 900, top: 260, bottom: 820 };
-    let occluded_bg = WindowBarrier { hwnd: 11, left: 50, right: 950, top: 120, bottom: 700 };
+    let front_win = WindowBarrier { hwnd: 10, left: 100, right: 900, top: 260, bottom: 820, landable: true };
+    let occluded_bg = WindowBarrier { hwnd: 11, left: 50, right: 950, top: 120, bottom: 700, landable: true };
     let mut phys = PetPhysics::new(300.0, 260.0 - 300.0 + 28.0);
     phys.vy = 120.0;
     // Foot is at 288 (inside front_win title bar 260..306), even though occluded_bg has top 120 behind it.
@@ -199,8 +231,46 @@ fn test_drop_snap_respects_z_occlusion_and_negative_monitor_top() {
     assert!(!phys.airborne);
 
     // Monitor 2 negative top coordinate (-120) must also land properly.
-    let mon2_win = WindowBarrier { hwnd: 12, left: -1600, right: -400, top: -120, bottom: 600 };
+    let mon2_win = WindowBarrier { hwnd: 12, left: -1600, right: -400, top: -120, bottom: 600, landable: true };
     let mut phys2 = PetPhysics::new(-1100.0, -120.0 - 300.0 + 24.0);
     assert!(phys2.try_snap_drop_to_window(&[mon2_win], 372, 184, 300));
     assert_eq!(phys2.standing_hwnd, 12);
+
+    // Maximized front window (landable=false) must occlude floating windows behind it.
+    let max_front = WindowBarrier { hwnd: 13, left: 0, right: 1920, top: 0, bottom: 1032, landable: false };
+    let bg_float = WindowBarrier { hwnd: 14, left: 200, right: 1000, top: 300, bottom: 800, landable: true };
+    let mut phys3 = PetPhysics::new(400.0, 300.0 - 300.0 + 16.0);
+    phys3.vy = 80.0;
+    assert!(!phys3.try_snap_drop_to_window(&[max_front, bg_float], 372, 184, 300));
+}
+
+#[test]
+fn test_interact_duration_streak_damp_and_phase_weights() {
+    assert!((ROAM_DURATION_INTERACT.min_sec - 1.4).abs() < 1e-5);
+    assert!((ROAM_DURATION_INTERACT.spread_sec - 0.8).abs() < 1e-5);
+    const { assert!(STREAK_DAMP_INTERACT <= 0.05); }
+
+    for (name, w, expected_interact) in [
+        ("active_work", ROAM_WEIGHTS_ACTIVE_WORK, 0.16),
+        ("thinking", ROAM_WEIGHTS_THINKING, 0.15),
+        ("idle", ROAM_WEIGHTS_IDLE, 0.11),
+    ] {
+        let sum = w.walk + w.idle + w.sit + w.sleep + w.interact;
+        assert!((sum - 1.0).abs() < 1e-5, "{name} weights sum to {sum}, expected 1.0");
+        assert!((w.interact - expected_interact).abs() < 1e-5, "{name} interact weight mismatch");
+    }
+
+    let scr = mk_scr(0, 0, 1920, 1040, &[(0, 1920, 1040)]);
+    let mut phys = PetPhysics::new(400.0, 734.0);
+    let mut back_to_back = 0usize;
+    let mut prev_interact = false;
+    for _ in 0..400 {
+        phys.pick_next_roam(&scr, 348, 152, "idle");
+        let is_interact = phys.roam_mode == RoamMode::Interact;
+        if is_interact && prev_interact {
+            back_to_back += 1;
+        }
+        prev_interact = is_interact;
+    }
+    assert!(back_to_back <= 3, "too many back-to-back interact streaks: {back_to_back}");
 }

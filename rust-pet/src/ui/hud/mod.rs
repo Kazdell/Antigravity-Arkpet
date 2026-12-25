@@ -15,7 +15,7 @@ use crate::ui::theme::{
     INK_PRIMARY, INK_SECONDARY, OK_BAR, RARITY_LOW, WARN_FG,
 };
 
-fn compute_hud_cache_fp(ctx: &HudRenderCtx<'_>) -> u64 {
+fn compute_hud_cache_fp(ctx: &HudRenderCtx<'_>, pomodoro_ring: Option<(f32, bool)>) -> u64 {
     let mut h = DefaultHasher::new();
     ctx.scale.0.to_bits().hash(&mut h);
     ctx.ghost_alt_ring.hash(&mut h);
@@ -45,6 +45,7 @@ fn compute_hud_cache_fp(ctx: &HudRenderCtx<'_>) -> u64 {
     }
     ctx.bubble.hash(&mut h);
     ctx.desktop_badge.map(|(s, n)| (s as u8, n)).hash(&mut h);
+    pomodoro_ring.map(|(r, f)| ((r.clamp(0.0, 1.0) * 100.0).round() as i32, f)).hash(&mut h);
     h.finish()
 }
 
@@ -77,6 +78,7 @@ pub struct HudRenderer {
     cached_h: u32,
     cached_rgba: Vec<u8>,
     cached_has_pixels: bool,
+    pomodoro_ring: Option<(f32, bool)>,
 }
 
 impl Default for HudRenderer {
@@ -107,7 +109,18 @@ impl HudRenderer {
             cached_h: 0,
             cached_rgba: Vec::new(),
             cached_has_pixels: false,
+            pomodoro_ring: None,
         }
+    }
+
+    /// Updates pure-data Pomodoro ring snapshot `(ratio 0.0..=1.0, is_focus)`.
+    pub fn set_pomodoro_ring(&mut self, ring: Option<(f32, bool)>) {
+        self.pomodoro_ring = ring.map(|(r, f)| (r.clamp(0.0, 1.0), f));
+    }
+
+    #[allow(dead_code)]
+    pub fn pomodoro_ring(&self) -> Option<(f32, bool)> {
+        self.pomodoro_ring
     }
 
     fn free_fonts(&mut self) {
@@ -144,14 +157,14 @@ impl HudRenderer {
     pub fn draw_hud_cached(&mut self, canvas_rgba: &mut [u8], ctx: &HudRenderCtx<'_>) {
         self.ensure_fonts(ctx.scale);
         let (cw, ch) = ctx.csize;
-        let fp = compute_hud_cache_fp(ctx);
+        let fp = compute_hud_cache_fp(ctx, self.pomodoro_ring);
 
         if self.cached_fp != Some(fp) || self.cached_w != cw || self.cached_h != ch {
             let need_len = (cw as usize) * (ch as usize) * 4;
             let mut buf = std::mem::take(&mut self.cached_rgba);
             buf.resize(need_len, 0);
             buf.fill(0);
-            self.cached_has_pixels = ctx.show_metrics || ctx.bubble.is_some() || ctx.ghost_alt_ring || ctx.desktop_badge.is_some();
+            self.cached_has_pixels = ctx.show_metrics || ctx.bubble.is_some() || ctx.ghost_alt_ring || ctx.desktop_badge.is_some() || self.pomodoro_ring.is_some();
             if self.cached_has_pixels {
                 self.render_hud_to_buf(&mut buf, ctx);
             }
@@ -192,19 +205,24 @@ impl HudRenderer {
             let right_x = ctx.cx + (ctx.pet_size as f32) * 0.42;
             let mid_y = (ctx.head_y + (ctx.foot_off as f32 - ctx.head_y) * 0.45).max(34.0);
             self.draw_right_metrics_card(buf, (cw, ch), ctx.metrics, ctx.settings, (right_x, mid_y), ctx.scale);
+            if let Some((ratio, is_focus)) = self.pomodoro_ring {
+                let r = ctx.scale.dpf(18.0);
+                let lx = (ctx.cx - (ctx.pet_size as f32) * 0.42).clamp(r + 6.0, (cw as f32 - r - 6.0).max(r + 6.0));
+                self.draw_pomodoro_ring(buf, (cw, ch), (lx, mid_y), r, ratio, is_focus, ctx.scale);
+            }
             return;
         }
         if ctx.show_metrics && hud_style == "rings" && !ctx.standing_on_bar {
             if let Some(txt) = ctx.bubble {
                 self.draw_speech_bubble(buf, (cw, ch), txt, (ctx.cx, ctx.head_y - 2.0), ctx.scale);
             }
-            self.draw_bottom_rings(buf, (cw, ch), ctx.metrics, ctx.settings, (ctx.foot_off + ctx.scale.dp(36)) as f32, ctx.scale);
+            self.draw_bottom_rings(buf, (cw, ch), ctx.metrics, ctx.settings, self.pomodoro_ring, (ctx.foot_off + ctx.scale.dp(36)) as f32, ctx.scale);
             return;
         }
         let bubble_lines = ctx
             .bubble
             .map(|txt| {
-                let max_line_w = (cw as i32 - ctx.scale.dp(12)).max(ctx.scale.dp(120)) - ctx.scale.dp(24);
+                let max_line_w = bubble::bubble_max_box_w(cw, ctx.scale) - ctx.scale.dp(24);
                 wrap_bubble_lines(&self.mask, self.font_bubble, txt.trim(), max_line_w).len()
             })
             .unwrap_or(0);
@@ -231,6 +249,12 @@ impl HudRenderer {
                 ctx.head_y - 2.0
             };
             self.draw_speech_bubble(buf, (cw, ch), txt, (ctx.cx, bub_bottom), ctx.scale);
+        }
+        if let Some((ratio, is_focus)) = self.pomodoro_ring {
+            let r = ctx.scale.dpf(18.0);
+            let rx = (ctx.cx + (ctx.pet_size as f32) * 0.40).clamp(r + 6.0, (cw as f32 - r - 6.0).max(r + 6.0));
+            let ry = (ctx.head_y + (ctx.foot_off as f32 - ctx.head_y) * 0.35).clamp(r + 6.0, (ch as f32 - r - 6.0).max(r + 6.0));
+            self.draw_pomodoro_ring(buf, (cw, ch), (rx, ry), r, ratio, is_focus, ctx.scale);
         }
     }
 

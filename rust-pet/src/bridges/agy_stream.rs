@@ -452,13 +452,13 @@ mod tests {
 
     #[test]
     fn test_collect_child_output_timeout_cancels_child() {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/c", "ping -n 10 127.0.0.1 >nul"])
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 10"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
-        let child = cmd.spawn().expect("spawn ping");
+        let child = cmd.spawn().expect("spawn powershell sleep");
         let err = collect_child_output(child, std::time::Duration::from_millis(120)).unwrap_err();
         assert!(err.contains("timed out"), "unexpected err: {err}");
     }

@@ -202,26 +202,6 @@ impl StudioWindow {
         }
     }
 
-    pub(in crate::ui::studio) fn handle_toggle_mcp_compact(&mut self) {
-        let next = !self.assistant.is_compact_mcp_tools();
-        self.assistant
-            .update_mcp_config(&serde_json::json!({ "mcpCompactTools": next }));
-        self.mcp.notify_state_changed();
-        let msg = if next {
-            self.tr(
-                "Đã bật Thin Schema (3 tools) — hãy Tắt/Bật lại connector trên Gemini Web.",
-                "Enabled Thin Schema (3 tools) — toggle/refresh the connector on Gemini Web.",
-                "已开启精简工具模式（3 个工具）— 请在 Gemini Web 重新开关连接器。",
-            )
-        } else {
-            self.tr(
-                "Đã bật Full Schema (toàn bộ MCP tools).",
-                "Enabled Full Schema (all MCP tools).",
-                "已恢复完整 MCP 工具列表。",
-            )
-        };
-        self.set_banner(msg, true);
-    }
 
     pub(in crate::ui::studio) fn handle_toggle_mcp(&mut self) {
         if self.mcp.is_running() {
@@ -282,5 +262,24 @@ impl StudioWindow {
             };
             self.set_banner(msg, ok);
         }
+    }
+
+    pub(in crate::ui::studio) fn handle_cancel_mcp_job(&mut self, job_id: &str) {
+        let ok = crate::bridges::mcp_server::request_cancel_job(job_id);
+        let msg = if ok {
+            match self.lang_code() {
+                "en" => format!("Requested cancel for MCP job {job_id}."), 
+                "zh" => format!("已请求取消 MCP 任务 {job_id}。"),
+                _ => format!("Đã gửi lệnh hủy tác vụ MCP {job_id}."), 
+            }
+        } else {
+            match self.lang_code() {
+                "en" => format!("MCP job {job_id} already finished or not found."),
+                "zh" => format!("MCP 任务 {job_id} 已结束或不存在。"),
+                _ => format!("Tác vụ MCP {job_id} đã kết thúc hoặc không tồn tại."),
+            }
+        };
+        self.set_banner(msg, ok);
+        self.invalidate();
     }
 }

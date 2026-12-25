@@ -104,14 +104,15 @@ impl StudioWindow {
         let clip = RectI::new(content.x + sc.dp(18), content.y + sc.dp(10), content.w - sc.dp(36), content.h - sc.dp(20));
         let inner_w = clip.w - sc.dp(18);
         let left_w = (inner_w - sc.dp(12)) / 2;
-        let row_h = sc.dp(28).max(28);
-        let cy = clip.y - self.set_scroll + sc.dp(42);
+        let h = super::tab_settings_presets::compute_settings_card_heights(sc, false, false, false);
+        let btn_h = sc.dp(28).max(28);
+        let cy = clip.y - self.set_scroll + h.top_bar_h + h.hdr_h + (h.row_h - btn_h) / 2;
         let right = clip.x + left_w - sc.dp(12);
-        let reset_r = RectI::new(right - sc.dp(74), cy, sc.dp(74), row_h);
-        let save_r = RectI::new(reset_r.x - sc.dp(6) - sc.dp(50), cy, sc.dp(50), row_h);
-        let box_r = RectI::new(save_r.x - sc.dp(6) - sc.dp(110), cy, sc.dp(110), row_h);
+        let reset_r = RectI::new(right - sc.dp(74), cy, sc.dp(74), btn_h);
+        let save_r = RectI::new(reset_r.x - sc.dp(6) - sc.dp(50), cy, sc.dp(50), btn_h);
+        let box_r = RectI::new(save_r.x - sc.dp(6) - sc.dp(110), cy, sc.dp(110), btn_h);
         let edit_r = RectI::new(box_r.x + sc.dp(8), box_r.y + sc.dp(5), (box_r.w - sc.dp(16)).max(8), (box_r.h - sc.dp(10)).max(8));
-        let in_view = cy >= clip.y + 2 && cy + row_h <= clip.y + clip.h - 2;
+        let in_view = self.settings_filter == super::SettingsFilter::Basic && cy >= clip.y + 2 && cy + btn_h <= clip.y + clip.h - 2;
         (box_r, edit_r, save_r, reset_r, in_view)
     }
 
@@ -334,6 +335,7 @@ impl StudioWindow {
                 }
             }
             HitCmd::CopyWorkspaceStarterPrompt => self.handle_copy_workspace_starter_prompt(),
+            HitCmd::CancelMcpJob(job_id) => self.handle_cancel_mcp_job(&job_id),
             _ => {}
         }
     }

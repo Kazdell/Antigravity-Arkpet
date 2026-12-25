@@ -48,38 +48,38 @@ pub const CLICK_STREAK_ESCALATE_THRESHOLD: u32 = 4;
 
 pub const ROAM_INITIAL_DURATION_SECS: f32 = 2.8;
 pub const ROAM_DURATION_WALK: DurationRange = DurationRange::new(3.5, 3.5);
-pub const ROAM_DURATION_SIT: DurationRange = DurationRange::new(10.0, 6.0);
-pub const ROAM_DURATION_SLEEP: DurationRange = DurationRange::new(11.0, 7.0);
-pub const ROAM_DURATION_INTERACT: DurationRange = DurationRange::new(2.6, 2.0);
+pub const ROAM_DURATION_SIT: DurationRange = DurationRange::new(5.5, 4.0);
+pub const ROAM_DURATION_SLEEP: DurationRange = DurationRange::new(6.5, 5.0);
+pub const ROAM_DURATION_INTERACT: DurationRange = DurationRange::new(1.4, 0.8);
 pub const ROAM_DURATION_IDLE: DurationRange = DurationRange::new(2.4, 2.8);
 
 pub const ROAM_WEIGHTS_ACTIVE_WORK: RoamPhaseWeights = RoamPhaseWeights {
-    walk: 0.24,
-    idle: 0.16,
-    sit: 0.16,
-    sleep: 0.06,
-    interact: 0.38,
+    walk: 0.34,
+    idle: 0.34,
+    sit: 0.12,
+    sleep: 0.04,
+    interact: 0.16,
 };
 pub const ROAM_WEIGHTS_THINKING: RoamPhaseWeights = RoamPhaseWeights {
-    walk: 0.22,
-    idle: 0.19,
-    sit: 0.24,
-    sleep: 0.09,
-    interact: 0.26,
+    walk: 0.32,
+    idle: 0.34,
+    sit: 0.13,
+    sleep: 0.06,
+    interact: 0.15,
 };
 pub const ROAM_WEIGHTS_IDLE: RoamPhaseWeights = RoamPhaseWeights {
-    walk: 0.30,
-    idle: 0.20,
-    sit: 0.20,
-    sleep: 0.13,
-    interact: 0.17,
+    walk: 0.42,
+    idle: 0.30,
+    sit: 0.11,
+    sleep: 0.06,
+    interact: 0.11,
 };
 
 const STREAK_DAMP_WALK: f32 = 0.55;
 const STREAK_DAMP_IDLE: f32 = 0.55;
-const STREAK_DAMP_SIT: f32 = 0.65;
-const STREAK_DAMP_SLEEP: f32 = 0.60;
-const STREAK_DAMP_INTERACT: f32 = 0.65;
+const STREAK_DAMP_SIT: f32 = 0.20;
+const STREAK_DAMP_SLEEP: f32 = 0.15;
+const STREAK_DAMP_INTERACT: f32 = 0.05;
 
 const WALK_TURN_MARGIN_PX: f32 = 120.0;
 const WALK_MIN_SPAN_PX: f32 = 56.0;
@@ -92,9 +92,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    EnumWindows, GetClassNameW, GetLayeredWindowAttributes, GetSystemMetrics, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GWL_EXSTYLE, LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +105,8 @@ pub struct WindowBarrier {
     pub right: i32,
     pub top: i32,
     pub bottom: i32,
+    /// False for maximized/top-snapped windows that still occlude windows behind them in Z-order.
+    pub landable: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -217,8 +220,9 @@ pub fn query_screen_metrics(center_x: i32, center_y: i32, multi_monitor: bool) -
     }
 }
 
-struct EnumCtx {
+struct EnumCtx<'a> {
     self_hwnd: HWND,
+    blacklist: &'a [String],
     out: Vec<WindowBarrier>,
 }
 
@@ -236,8 +240,40 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return 1;
     }
     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    if (ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) != 0 {
+    if (ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) != 0 {
         return 1;
+    }
+    if (ex & WS_EX_LAYERED) != 0 {
+        let mut alpha: u8 = 255;
+        let mut flags: u32 = 0;
+        if GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
+            && (flags & LWA_ALPHA) != 0
+            && alpha < 25
+        {
+            return 1;
+        }
+    }
+    if GetWindowTextLengthW(hwnd) <= 0 {
+        return 1;
+    }
+    if !ctx.blacklist.is_empty() && crate::platform::sys::is_hwnd_blacklisted(hwnd, ctx.blacklist) {
+        return 1;
+    }
+    let mut cls_buf = [0u16; 64];
+    let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+    if cls_len > 0 {
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "NotifyIconOverflowWindow"
+                | "Windows.UI.Core.CoreWindow"
+        ) {
+            return 1;
+        }
     }
     let mut cloaked: u32 = 0;
     let _ = DwmGetWindowAttribute(
@@ -275,13 +311,14 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             0
         }
     };
-    if w >= 220 && h >= 140 && rc.top >= mon_top + 24 {
+    if w >= 220 && h >= 140 {
         ctx.out.push(WindowBarrier {
             hwnd: hwnd as isize,
             left: rc.left,
             right: rc.right,
             top: rc.top,
             bottom: rc.bottom,
+            landable: rc.top >= mon_top + 24,
         });
     }
     if ctx.out.len() >= 48 {
@@ -291,8 +328,16 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 }
 
 pub fn enumerate_window_barriers(self_hwnd: HWND) -> Vec<WindowBarrier> {
+    enumerate_window_barriers_filtered(self_hwnd, &[])
+}
+
+pub fn enumerate_window_barriers_filtered(
+    self_hwnd: HWND,
+    blacklist: &[String],
+) -> Vec<WindowBarrier> {
     let mut ctx = EnumCtx {
         self_hwnd,
+        blacklist,
         out: Vec::with_capacity(16),
     };
     unsafe {
@@ -345,6 +390,10 @@ pub struct PetPhysics {
     pub oneshot_seq: u64,
     pub just_landed: bool,
     pub just_landed_impact: f32,
+    pub is_grabbed: bool,
+    pub grab_sway: GrabSwayState,
+    pub window_snap: WindowSnapState,
+    pub taskbar_y_offset: i32,
     pub rng_state: u64,
 }
 
@@ -370,6 +419,10 @@ impl PetPhysics {
             oneshot_seq: 0,
             just_landed: false,
             just_landed_impact: 0.0,
+            is_grabbed: false,
+            grab_sway: GrabSwayState::default(),
+            window_snap: WindowSnapState::default(),
+            taskbar_y_offset: 0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
         }
     }
@@ -440,9 +493,16 @@ impl PetPhysics {
         self.oneshot_timer = 0.0;
     }
 
+    /// Sitting requires a physical window ledge so the pet never sits floating on the bare floor.
     pub fn can_sit(&self, _scr: &ScreenMetrics) -> bool {
+        !self.airborne && self.standing_bar.is_some()
+    }
+
+    /// Lying down / sleeping is allowed anywhere grounded (window ledge or desktop floor).
+    pub fn can_sleep(&self) -> bool {
         !self.airborne
     }
+
     fn clear_standing(&mut self) {
         self.standing_hwnd = 0;
         self.standing_bar = None;
@@ -459,9 +519,18 @@ impl PetPhysics {
         }
         let edge_margin = (ctx.pet_w as f32 * 0.24).max(36.0);
         let center_x = self.x + (ctx.win_w as f32) * 0.5;
-        let valid = ctx.barriers.iter().find(|b| b.hwnd == self.standing_hwnd).filter(|b| {
-            center_x >= (b.left as f32 + edge_margin) && center_x <= (b.right as f32 - edge_margin)
-        });
+        let valid = ctx
+            .barriers
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.hwnd == self.standing_hwnd)
+            .filter(|(idx, b)| {
+                b.landable
+                    && center_x >= (b.left as f32 + edge_margin)
+                    && center_x <= (b.right as f32 - edge_margin)
+                    && !is_barrier_occluded(ctx.barriers, *idx, center_x)
+            })
+            .map(|(_, b)| b);
         if let Some(b) = valid {
             self.standing_bar = Some(*b);
             self.y = (b.top - ctx.foot_offset) as f32;
@@ -471,42 +540,6 @@ impl PetPhysics {
         } else {
             self.clear_standing();
         }
-    }
-
-    fn is_barrier_occluded(barriers: &[WindowBarrier], idx: usize, cx: f32) -> bool {
-        let cand = barriers[idx];
-        barriers[..idx].iter().any(|front| {
-            cx >= front.left as f32
-                && cx <= front.right as f32
-                && front.top <= cand.top
-                && front.bottom > cand.top
-        })
-    }
-
-    fn find_landing_barrier(
-        barriers: &[WindowBarrier],
-        cx: f32,
-        edge_margin: f32,
-        prev_foot_y: f32,
-        new_foot_y: f32,
-    ) -> Option<WindowBarrier> {
-        let mut landed: Option<WindowBarrier> = None;
-        for (idx, b) in barriers.iter().enumerate() {
-            if cx < (b.left as f32 + edge_margin) || cx > (b.right as f32 - edge_margin) {
-                continue;
-            }
-            if Self::is_barrier_occluded(barriers, idx, cx) {
-                continue;
-            }
-            let top_f = b.top as f32;
-            if prev_foot_y <= top_f + 18.0
-                && new_foot_y >= top_f - 4.0
-                && landed.is_none_or(|lb| b.top < lb.top)
-            {
-                landed = Some(*b);
-            }
-        }
-        landed
     }
 
     /// Snaps a dragged pet onto a window title bar if released gently inside its upper strip.
@@ -525,15 +558,18 @@ impl PetPhysics {
         let foot_y = self.y + foot_offset as f32;
         let mut chosen: Option<WindowBarrier> = None;
         for (idx, b) in barriers.iter().enumerate() {
+            if !b.landable {
+                continue;
+            }
             if cx < (b.left as f32 + edge_margin) || cx > (b.right as f32 - edge_margin) {
                 continue;
             }
-            if Self::is_barrier_occluded(barriers, idx, cx) {
+            if is_barrier_occluded(barriers, idx, cx) {
                 continue;
             }
             let top_f = b.top as f32;
-            if foot_y >= top_f - 10.0
-                && foot_y <= top_f + 46.0
+            if foot_y >= top_f - 18.0
+                && foot_y <= top_f + 56.0
                 && chosen.is_none_or(|lb| b.top < lb.top)
             {
                 chosen = Some(*b);
@@ -560,7 +596,7 @@ impl PetPhysics {
     }
 
     fn step_airborne(&mut self, ctx: &StepCtx<'_>) {
-        let floor_y = ctx.floor_win_y as f32;
+        let floor_y = self.effective_floor_y(ctx.floor_win_y) as f32;
         let edge_margin = (ctx.pet_w as f32 * 0.24).max(36.0);
         self.airborne = true;
         let prev_foot_y = self.y + ctx.foot_offset as f32;
@@ -573,7 +609,7 @@ impl PetPhysics {
         let cx = self.x + (ctx.win_w as f32) * 0.5;
 
         if ctx.window_physics && self.vy >= 0.0 {
-            if let Some(b) = Self::find_landing_barrier(ctx.barriers, cx, edge_margin, prev_foot_y, new_foot_y) {
+            if let Some(b) = find_landing_barrier(ctx.barriers, cx, edge_margin, prev_foot_y, new_foot_y) {
                 self.land_at((b.top - ctx.foot_offset) as f32, Some(b));
                 return;
             }
@@ -588,7 +624,9 @@ impl PetPhysics {
 
     fn step_roam(&mut self, ctx: &StepCtx<'_>) {
         self.altitude = 0.0;
-        if matches!(self.roam_mode, RoamMode::Sit | RoamMode::Sleep) && !self.can_sit(ctx.scr) {
+        if (self.roam_mode == RoamMode::Sit && !self.can_sit(ctx.scr))
+            || (self.roam_mode == RoamMode::Sleep && !self.can_sleep())
+        {
             self.roam_mode = RoamMode::Idle;
         }
         if !ctx.free_roam || self.oneshot_clip.is_some() {
@@ -639,6 +677,7 @@ impl PetPhysics {
     }
 
     pub fn step(&mut self, ctx: &StepCtx<'_>) {
+        self.is_grabbed = ctx.is_grabbed;
         self.just_landed = false;
         self.just_landed_impact = 0.0;
         if self.oneshot_timer > 0.0 {
@@ -653,23 +692,57 @@ impl PetPhysics {
                 }
             }
         }
+        let eff_floor = self.effective_floor_y(ctx.floor_win_y) as f32;
         if ctx.is_grabbed {
             self.airborne = true;
             self.standing_hwnd = 0;
             self.standing_bar = None;
-            self.altitude = ((ctx.floor_win_y as f32) - self.y).max(0.0);
+            self.altitude = (eff_floor - self.y).max(0.0);
             return;
         }
 
         self.update_standing_support(ctx);
 
-        let floor_y = ctx.floor_win_y as f32;
+        let floor_y = eff_floor;
         if self.airborne || (self.standing_hwnd == 0 && (self.y - floor_y).abs() > 2.0) {
             self.step_airborne(ctx);
             return;
         }
 
         self.step_roam(ctx);
+    }
+
+    pub fn set_taskbar_y_offset(&mut self, offset: i32) {
+        self.taskbar_y_offset = clamp_taskbar_y_offset(offset);
+    }
+
+    #[inline]
+    pub fn effective_floor_y(&self, floor_win_y: i32) -> i32 {
+        apply_taskbar_y_offset(floor_win_y, self.taskbar_y_offset)
+    }
+
+    pub fn step_window_snap(
+        &mut self,
+        barriers: &[WindowBarrier],
+        dims: (i32, i32, i32),
+        dt: f32,
+        shift_held: bool,
+    ) -> Option<WindowBarrier> {
+        if self.is_grabbed {
+            self.window_snap.update_drag(barriers, (self.x, self.y), dims, dt, shift_held)
+        } else {
+            self.window_snap.reset();
+            None
+        }
+    }
+
+    pub fn step_grab_sway(&mut self, dt: f32, cursor_idle_ms: u128) {
+        if self.is_grabbed {
+            GrabSwayState::decay_still_vx(&mut self.vx, cursor_idle_ms, dt);
+            self.grab_sway.step_grab(self.vx, dt, &mut self.facing_left);
+        } else {
+            self.grab_sway.step_release(self.vx, self.airborne, self.just_landed, dt);
+        }
     }
 
     pub fn active_clip(&self, is_grabbed: bool, has_grab: bool, has_fall: bool, static_idle: bool) -> &str {
@@ -695,6 +768,11 @@ impl PetPhysics {
     }
 }
 
+mod grab_sway;
 mod roam;
+mod snap;
 #[cfg(test)]
 mod tests;
+
+pub use grab_sway::*;
+pub use snap::*;

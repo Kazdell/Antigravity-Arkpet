@@ -46,7 +46,9 @@ pub fn apply_social_directive(
     }
 
     if let Some(mode) = dir.roam_mode_hint {
-        let safe_mode = if matches!(mode, RoamMode::Sit | RoamMode::Sleep) && !phys.can_sit(scr) {
+        let safe_mode = if (mode == RoamMode::Sit && !phys.can_sit(scr))
+            || (mode == RoamMode::Sleep && !phys.can_sleep())
+        {
             RoamMode::Idle
         } else {
             mode
@@ -58,6 +60,12 @@ pub fn apply_social_directive(
         if clip == "sit" {
             if phys.can_sit(scr) {
                 phys.roam_mode = RoamMode::Sit;
+                phys.oneshot_clip = None;
+                phys.oneshot_timer = 0.0;
+            }
+        } else if clip == "sleep" {
+            if phys.can_sleep() {
+                phys.roam_mode = RoamMode::Sleep;
                 phys.oneshot_clip = None;
                 phys.oneshot_timer = 0.0;
             }
@@ -131,6 +139,8 @@ impl SocialDirector {
 
         // Advance active 2-pet or 3-pet encounter choreography
         let mut finished: Option<(Vec<String>, EncounterEnding)> = None;
+        type AbortPayload = (Vec<String>, Vec<(String, ParticleKind)>);
+        let mut aborted: Option<AbortPayload> = None;
         if let Some(enc) = self.active.as_mut() {
             let a_opt = actors.iter().find(|x| x.actor_id == enc.actor_a);
             let b_opt = actors.iter().find(|x| x.actor_id == enc.actor_b);
@@ -138,10 +148,22 @@ impl SocialDirector {
                 .actor_c
                 .as_ref()
                 .and_then(|cid| actors.iter().find(|x| x.actor_id == *cid));
-            let c_valid = enc.actor_c.is_none() || c_opt.is_some_and(Self::is_eligible);
+            let is_disturbed = |snap: &SocialActorSnapshot, init_hwnd: isize, init_y: f32| -> bool {
+                !Self::is_eligible(snap)
+                    || snap.standing_hwnd != init_hwnd
+                    || (snap.foot_y - init_y).abs() > 24.0
+            };
+            let a_ok = a_opt.is_some_and(|a| !is_disturbed(a, enc.initial_hwnd_a, enc.initial_foot_y_a));
+            let b_ok = b_opt.is_some_and(|b| !is_disturbed(b, enc.initial_hwnd_b, enc.initial_foot_y_b));
+            let c_ok = enc.actor_c.is_none()
+                || c_opt.is_some_and(|c| {
+                    let ih = enc.initial_hwnd_c.unwrap_or(c.standing_hwnd);
+                    let iy = enc.initial_foot_y_c.unwrap_or(c.foot_y);
+                    !is_disturbed(c, ih, iy)
+                });
 
-            match (a_opt, b_opt, c_valid) {
-                (Some(a), Some(b), true) if Self::is_eligible(a) && Self::is_eligible(b) => {
+            match (a_opt, b_opt, a_ok && b_ok && c_ok) {
+                (Some(a), Some(b), true) => {
                     let a_is_left = enc.a_is_left;
                     let face_a = Some(!a_is_left);
                     let face_b = Some(a_is_left);
@@ -341,9 +363,52 @@ impl SocialDirector {
                     }
                 }
                 _ => {
-                    // Interrupted by grab, airborne, busy, or despawn
+                    // Abort-on-Disturb: emit surprise reaction to remaining undisturbed actor(s) + 6s cooldown
+                    let mut all_ids = vec![enc.actor_a.clone(), enc.actor_b.clone()];
+                    if let Some(cid) = &enc.actor_c {
+                        all_ids.push(cid.clone());
+                    }
+                    let mut reactions = Vec::new();
+                    let mut push_if_ok = |snap_opt: Option<&SocialActorSnapshot>, ok: bool| {
+                        if ok {
+                            if let Some(s) = snap_opt {
+                                let pk = if s.persona.archetype == PersonaArchetype::ShyReserved {
+                                    ParticleKind::SweatDrop
+                                } else {
+                                    ParticleKind::Exclaim
+                                };
+                                reactions.push((s.actor_id.clone(), pk));
+                            }
+                        }
+                    };
+                    push_if_ok(a_opt, a_ok);
+                    push_if_ok(b_opt, b_ok);
+                    if enc.actor_c.is_some() {
+                        push_if_ok(c_opt, c_ok);
+                    }
+                    aborted = Some((all_ids, reactions));
                     self.active = None;
                 }
+            }
+        }
+
+        if let Some((ids, reactions)) = aborted {
+            for i in 0..ids.len() {
+                for j in (i + 1)..ids.len() {
+                    self.pair_cooldowns
+                        .insert(Self::pair_key(&ids[i], &ids[j]), 6.0);
+                }
+            }
+            self.spontaneous_cooldown = self.spontaneous_cooldown.max(6.0);
+            for (aid, pk) in reactions {
+                out.insert(
+                    aid,
+                    ActorDirective {
+                        hold_roam: false,
+                        spawn_particle: Some(pk),
+                        ..Default::default()
+                    },
+                );
             }
         }
 
@@ -367,11 +432,8 @@ impl SocialDirector {
             }
         }
 
-        // Apply lingering SitTogether, Idle Campfire Sync, and Tier 1 Soft Spacing for non-encounter actors
-        let spacing_targets = Self::compute_idle_spacing_targets(actors);
-        let campfire_active = self.active.is_none() && os_idle_secs > 360.0 && living_idle;
-
-        for (i, a) in actors.iter().enumerate() {
+        // Apply lingering SitTogether for non-encounter actors (part of Priority 1)
+        for a in actors {
             if out.contains_key(&a.actor_id) {
                 continue;
             }
@@ -379,7 +441,6 @@ impl SocialDirector {
                 self.sit_until.remove(&a.actor_id);
                 continue;
             }
-
             if self.sit_until.contains_key(&a.actor_id) {
                 out.insert(
                     a.actor_id.clone(),
@@ -390,29 +451,52 @@ impl SocialDirector {
                         ..Default::default()
                     },
                 );
+            }
+        }
+
+        // Strict Priority Merge: ActiveEncounter (P1) > SquadModes (P2) > Bystander (P3)
+        let mut protected: HashSet<String> = out.keys().cloned().collect();
+        if let Some(enc) = &self.active {
+            protected.insert(enc.actor_a.clone());
+            protected.insert(enc.actor_b.clone());
+            if let Some(cid) = &enc.actor_c {
+                protected.insert(cid.clone());
+            }
+        }
+
+        let squad_dirs = self.squad_modes.step(
+            dt,
+            actors,
+            os_idle_secs,
+            living_idle,
+            social_frequency,
+            &protected,
+            &mut self.rng_state,
+        );
+        for (id, dir) in squad_dirs {
+            out.entry(id).or_insert(dir);
+        }
+        protected.extend(out.keys().cloned());
+        protected.extend(self.squad_modes.active_actor_ids());
+
+        let bystander_dirs = self.bystander.step(
+            dt,
+            actors,
+            affinity,
+            lang,
+            quiet_mode,
+            &protected,
+        );
+        for (id, dir) in bystander_dirs {
+            out.entry(id).or_insert(dir);
+        }
+
+        // Tier 1 Soft Spacing for remaining idle actors
+        let spacing_targets = Self::compute_idle_spacing_targets(actors);
+        for a in actors {
+            if out.contains_key(&a.actor_id) || !Self::is_eligible(a) {
                 continue;
             }
-
-            if campfire_active {
-                let has_neighbor = actors.iter().enumerate().any(|(j, b)| {
-                    j != i
-                        && Self::is_eligible(b)
-                        && (a.foot_y - b.foot_y).abs() < 32.0
-                        && (a.center_x - b.center_x).abs() < 180.0
-                });
-                if has_neighbor {
-                    out.insert(
-                        a.actor_id.clone(),
-                        ActorDirective {
-                            hold_roam: false,
-                            roam_mode_hint: Some(RoamMode::Sit),
-                            ..Default::default()
-                        },
-                    );
-                    continue;
-                }
-            }
-
             if let Some(&target_x) = spacing_targets.get(&a.actor_id) {
                 let go_left = target_x < a.center_x;
                 out.insert(

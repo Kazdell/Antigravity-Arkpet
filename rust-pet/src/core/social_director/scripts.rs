@@ -11,6 +11,32 @@ pub(super) fn pick_variant_idx(seed: u64, count: usize, avoid_idx: Option<usize>
     idx
 }
 
+pub(super) fn clips_for_tone_ending(
+    tone: &str,
+    ending: EncounterEnding,
+) -> (&'static str, &'static str, &'static str) {
+    let t = tone.trim().to_ascii_lowercase();
+    if t.contains("rival") || t.contains("tense") || t.contains("clash") {
+        return ("special", "interact", "interact");
+    }
+    if t.contains("warm") || t.contains("playful") || t.contains("cheer") {
+        return ("interact", "special", "interact");
+    }
+    if t.contains("sleep") || t.contains("rest") {
+        return ("sleep", "sit", "sit");
+    }
+    if t.contains("calm") || t.contains("quiet") {
+        return ("sit", "interact", "sit");
+    }
+    match ending {
+        EncounterEnding::SitTogether => ("interact", "sit", "interact"),
+        EncounterEnding::TurnAndPart | EncounterEnding::FlinchRetreat => {
+            ("special", "interact", "interact")
+        }
+        EncounterEnding::SilentNod => ("interact", "interact", "interact"),
+    }
+}
+
 pub(super) fn resolve_chemistry(
     a: &SocialActorSnapshot,
     b: &SocialActorSnapshot,
@@ -26,14 +52,18 @@ pub(super) fn resolve_chemistry(
         affinity.pick_pair_script_avoiding(&a.pet_id, &b.pet_id, norm_lang, seed, avoid_idx)
     {
         let flinch_a = matches!(a.persona.archetype, PersonaArchetype::ShyReserved);
+        let tone = affinity
+            .find_pair(&a.pet_id, &b.pet_id)
+            .map_or("", |p| p.tone.as_str());
+        let (clip_a, clip_b, clip_c) = clips_for_tone_ending(tone, pair.ending);
         return (
             EncounterScript {
                 line_a: pair.line_a,
                 line_b: pair.line_b,
                 line_c: None,
-                clip_a: "idle",
-                clip_b: "idle",
-                clip_c: "idle",
+                clip_a,
+                clip_b,
+                clip_c,
                 sig_a: pair.particle_a,
                 sig_b: pair.particle_b,
                 sig_c: None,
@@ -212,9 +242,9 @@ pub(super) fn resolve_boss_clash(
             line_a: boss_line.into(),
             line_b: op_line.into(),
             line_c: None,
-            clip_a: "idle",
-            clip_b: "idle",
-            clip_c: "idle",
+            clip_a: "special",
+            clip_b: "interact",
+            clip_c: "interact",
             sig_a: ParticleKind::DarkSigil,
             sig_b: ParticleKind::Exclaim,
             sig_c: None,
@@ -229,9 +259,9 @@ pub(super) fn resolve_boss_clash(
             line_a: op_line.into(),
             line_b: boss_line.into(),
             line_c: None,
-            clip_a: "idle",
-            clip_b: "idle",
-            clip_c: "idle",
+            clip_a: "interact",
+            clip_b: "special",
+            clip_c: "interact",
             sig_a: ParticleKind::Exclaim,
             sig_b: ParticleKind::DarkSigil,
             sig_c: None,
@@ -344,9 +374,9 @@ pub(super) fn resolve_mech_encounter(
             line_a: mech_line.into(),
             line_b: human_line.into(),
             line_c: None,
-            clip_a: "idle",
-            clip_b: "idle",
-            clip_c: "idle",
+            clip_a: "special",
+            clip_b: "interact",
+            clip_c: "interact",
             sig_a: ParticleKind::TechPulse,
             sig_b: ParticleKind::Exclaim,
             sig_c: None,
@@ -365,9 +395,9 @@ pub(super) fn resolve_mech_encounter(
             line_a: human_line.into(),
             line_b: mech_line.into(),
             line_c: None,
-            clip_a: "idle",
-            clip_b: "idle",
-            clip_c: "idle",
+            clip_a: "interact",
+            clip_b: "special",
+            clip_c: "interact",
             sig_a: ParticleKind::Exclaim,
             sig_b: ParticleKind::TechPulse,
             sig_c: None,
@@ -413,14 +443,15 @@ pub(super) fn resolve_archetype_matrix(
     let (sig_b, pb) = matrix_particles(b, a);
     let (line_a, line_b, picked_idx) = matrix_dialogue(a, b, lang, seed, avoid_idx);
 
+    let (clip_a, clip_b, clip_c) = clips_for_tone_ending("", ending);
     (
         EncounterScript {
             line_a,
             line_b,
             line_c: None,
-            clip_a: "idle",
-            clip_b: "idle",
-            clip_c: "idle",
+            clip_a,
+            clip_b,
+            clip_c,
             sig_a,
             sig_b,
             sig_c: None,

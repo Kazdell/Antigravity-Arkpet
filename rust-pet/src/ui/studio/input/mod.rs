@@ -113,6 +113,8 @@ impl StudioWindow {
                         self.model_popover_open = false;
                     }
                 }
+                self.last_click_x = x;
+                self.last_hit_rect = z.rect;
                 self.dispatch_cmd(z.cmd);
                 return;
             }

@@ -80,17 +80,19 @@ impl HudRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_bottom_rings(
         &mut self,
         rgba: &mut [u8],
         csize: (u32, u32),
         metrics: &SnapshotMetrics,
         settings: &PetSettings,
+        pomodoro_ring: Option<(f32, bool)>,
         center_y: f32,
         scale: DpiScale,
     ) {
         let (w, h) = csize;
-        let items = collect_bottom_ring_items(metrics, settings);
+        let items = collect_bottom_ring_items(metrics, settings, pomodoro_ring);
         if items.is_empty() {
             return;
         }
@@ -103,6 +105,22 @@ impl HudRenderer {
         for (i, item) in items.iter().enumerate() {
             let cx = start_x + (i as f32) * (r * 2.0 + gap);
             self.draw_single_ring(rgba, (w, h), (cx, center_y), r, item, scale);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_pomodoro_ring(
+        &mut self,
+        rgba: &mut [u8],
+        csize: (u32, u32),
+        center: (f32, f32),
+        r: f32,
+        ratio: f32,
+        is_focus: bool,
+        scale: DpiScale,
+    ) {
+        if let Some(item) = ring_pomodoro_item(Some((ratio, is_focus))) {
+            self.draw_single_ring(rgba, csize, center, r, &item, scale);
         }
     }
 
@@ -293,11 +311,25 @@ fn ring_cache_item(metrics: &SnapshotMetrics, settings: &PetSettings) -> Option<
     })
 }
 
-fn collect_bottom_ring_items(metrics: &SnapshotMetrics, settings: &PetSettings) -> Vec<RingItem> {
+fn ring_pomodoro_item(pomodoro_ring: Option<(f32, bool)>) -> Option<RingItem> {
+    let (ratio, is_focus) = pomodoro_ring?;
+    Some(RingItem {
+        pct: (ratio.clamp(0.0, 1.0) * 100.0),
+        label: if is_focus { "FOCUS".into() } else { "BREAK".into() },
+        color: if is_focus { [0, 229, 255] } else { [OK_BAR[0], OK_BAR[1], OK_BAR[2]] },
+    })
+}
+
+fn collect_bottom_ring_items(
+    metrics: &SnapshotMetrics,
+    settings: &PetSettings,
+    pomodoro_ring: Option<(f32, bool)>,
+) -> Vec<RingItem> {
     [
         ring_quota_item(metrics, settings),
         ring_ctx_item(metrics, settings),
         ring_cache_item(metrics, settings),
+        ring_pomodoro_item(pomodoro_ring),
     ]
     .into_iter()
     .flatten()

@@ -3,9 +3,13 @@
 //! Replaces the retired Node sidecar (`snapshot.json`) so the active session always follows the
 //! newest user conversation (or the one the user pinned in Studio / Quick Chat).
 
+pub mod dev_reactions;
 pub mod pricing;
 pub mod quota;
 pub mod transcript;
+
+#[allow(unused_imports)]
+pub use dev_reactions::{DevReactionEvent, DevReactionKind, DevReactionState};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

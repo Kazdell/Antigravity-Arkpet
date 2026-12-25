@@ -58,6 +58,16 @@ impl I18nStore {
         }
     }
 
+    /// Localized label for 1-click Settings presets (`focus_gaming` | `lively_squad` | `eco_laptop`).
+    pub fn preset_label(lang: &str, key: &str) -> &'static str {
+        match key {
+            "focus_gaming" => Self::tr(lang, "Tập trung", "Focus / Game", "专注/游戏"),
+            "lively_squad" => Self::tr(lang, "Sôi động", "Lively Squad", "热闹小队"),
+            "eco_laptop" => Self::tr(lang, "Tiết kiệm pin", "Eco Laptop", "省电模式"),
+            _ => "",
+        }
+    }
+
     fn get_path<'a>(&'a self, lang: &str, dot_key: &str) -> Option<&'a Value> {
         let mut cur = self.locales.get(lang)?;
         for part in dot_key.split('.') {

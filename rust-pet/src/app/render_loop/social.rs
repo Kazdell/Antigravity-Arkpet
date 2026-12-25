@@ -34,6 +34,14 @@ impl AppState {
                 || self.quick_chat.is_visible()
                 || self.tray_menu.is_open(),
             just_landed: self.phys.just_landed,
+            recent_pet_combo: if self
+                .last_click_at
+                .is_some_and(|t| t.elapsed().as_secs_f32() <= 4.0)
+            {
+                self.click_streak.min(255) as u8
+            } else {
+                0
+            },
         }
     }
 
@@ -59,6 +67,15 @@ impl AppState {
         );
     }
 
+    pub(crate) fn record_dynamic_bond(&self, pet_a: &str, pet_b: &str, delta: u32) {
+        if pet_a.is_empty() || pet_b.is_empty() || pet_a == pet_b {
+            return;
+        }
+        let mut store = crate::core::affinity::DynamicBondStore::load(&self.rt_dir);
+        store.record_encounter(pet_a, pet_b, delta);
+        store.save();
+    }
+
     pub(crate) fn trigger_pair_encounter(&mut self, id_a: &str, id_b: &str) {
         let actors = self.collect_all_social_actors();
         let _ = self.social.trigger_pair_encounter(
@@ -68,6 +85,23 @@ impl AppState {
             &self.affinity,
             &self.settings.language,
         );
+    }
+
+    pub(crate) fn trigger_pair_drop(&mut self, id_a: &str, id_b: &str) {
+        let actors = self.collect_all_social_actors();
+        let pet_a = actors.iter().find(|a| a.actor_id == id_a).map(|a| a.pet_id.clone());
+        let pet_b = actors.iter().find(|a| a.actor_id == id_b).map(|a| a.pet_id.clone());
+        if self.social.trigger_pair_encounter(
+            id_a,
+            id_b,
+            &actors,
+            &self.affinity,
+            &self.settings.language,
+        ) {
+            if let (Some(pa), Some(pb)) = (pet_a, pet_b) {
+                self.record_dynamic_bond(&pa, &pb, 2);
+            }
+        }
     }
 
     pub(crate) fn trigger_circle_encounter(&mut self, ids: [String; 3]) {
@@ -81,6 +115,15 @@ impl AppState {
     }
 
     pub(super) fn step_social_director(&mut self, dt: f32, ghost_dim: bool) {
+        self.companions.set_main_center_x(self.phys.x + (self.win_w as f32) * 0.5);
+        for (a_id, b_id) in self.companions.take_pending_pair_drops() {
+            self.trigger_pair_drop(&a_id, &b_id);
+        }
+        for pet_id in self.companions.take_completed_handoff_pets() {
+            let main_pet = self.settings.pet_id.clone();
+            self.record_dynamic_bond(&main_pet, &pet_id, 1);
+        }
+        let had_main_bubble = self.social_main_bubble.is_some();
         let visible = self.user_visible && !self.hidden_by_fullscreen && !self.is_meeting_dnd();
         let quiet_mode =
             self.approval_card.is_open() || self.quick_chat.is_visible() || self.is_meeting_dnd();
@@ -113,6 +156,22 @@ impl AppState {
                     &self.scr,
                     76.0,
                 );
+            }
+            let now_has_bubble = dir.bubble_text.is_some();
+            if now_has_bubble && !had_main_bubble && self.settings.always_on_top && !self.hwnd.is_null() {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                        self.hwnd,
+                        windows_sys::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                            | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                            | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                    );
+                }
             }
             self.social_main_bubble = dir.bubble_text.clone();
             self.social_main_dir = Some(dir);

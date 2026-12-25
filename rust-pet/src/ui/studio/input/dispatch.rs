@@ -45,6 +45,7 @@ impl StudioWindow {
             "showShadow" => { self.settings.show_shadow = !self.settings.show_shadow; self.settings.show_shadow }
             "autoHideFullscreen" => { self.settings.auto_hide_fullscreen = !self.settings.auto_hide_fullscreen; self.settings.auto_hide_fullscreen }
             "ghostMode" => { self.settings.ghost_mode = !self.settings.ghost_mode; self.settings.ghost_mode }
+            "translucentOnHover" => { self.settings.translucent_on_hover = !self.settings.translucent_on_hover; self.settings.translucent_on_hover }
             "snapToTaskbar" => { self.settings.snap_to_taskbar = !self.settings.snap_to_taskbar; self.settings.snap_to_taskbar }
             "hideMetricsOffline" => { self.settings.hide_metrics_offline = !self.settings.hide_metrics_offline; self.settings.hide_metrics_offline }
             "soundAlert" => { self.settings.sound_alert = !self.settings.sound_alert; self.settings.sound_alert }
@@ -62,6 +63,29 @@ impl StudioWindow {
             "captureExcludePet" => { self.settings.capture_exclude_pet = !self.settings.capture_exclude_pet; self.settings.capture_exclude_pet }
             "geminiAutoPaste" => { self.settings.gemini_auto_paste = !self.settings.gemini_auto_paste; self.settings.gemini_auto_paste }
             "geminiAutoSubmit" => { self.settings.gemini_auto_submit = !self.settings.gemini_auto_submit; self.settings.gemini_auto_submit }
+            "appProfilesEnabled" => { self.settings.app_profiles_enabled = !self.settings.app_profiles_enabled; self.settings.app_profiles_enabled }
+            "musicReactEnabled" => { self.settings.music_react_enabled = !self.settings.music_react_enabled; self.settings.music_react_enabled }
+            "voiceEnabled" => { self.settings.voice_enabled = !self.settings.voice_enabled; self.settings.voice_enabled }
+            "aiBanterEnabled" => { self.settings.ai_banter_enabled = !self.settings.ai_banter_enabled; self.settings.ai_banter_enabled }
+            "audioBeatModeCycle" => {
+                let next = if self.settings.audio_beat_mode.eq_ignore_ascii_case("wasapi") { "gsmtc" } else { "wasapi" };
+                self.settings.audio_beat_mode = next.to_string();
+                self.patch_setting("audioBeatMode", Value::from(next));
+                self.invalidate();
+                return;
+            }
+            "banterIntervalCycle" => {
+                let next: u16 = match self.settings.banter_interval_mins {
+                    0..=9 => 10,
+                    10..=14 => 15,
+                    15..=29 => 30,
+                    _ => 5,
+                };
+                self.settings.banter_interval_mins = next;
+                self.patch_setting("banterIntervalMins", Value::from(next));
+                self.invalidate();
+                return;
+            }
             _ => return,
         };
         self.patch_setting(k, Value::from(val));
@@ -271,7 +295,6 @@ impl StudioWindow {
                 self.set_banner(self.tr("Đã đóng Bridge Task.", "Closed Bridge Task.", "已关闭 Bridge 任务。"), true);
             }
             HitCmd::ToggleMcp => self.handle_toggle_mcp(),
-            HitCmd::ToggleMcpCompact => self.handle_toggle_mcp_compact(),
             HitCmd::ToggleDiagExpand => {
                 self.diag_expanded = !self.diag_expanded;
                 self.invalidate();
@@ -338,13 +361,122 @@ impl StudioWindow {
                 self.patch_setting("swarmCompanions", Value::from(self.settings.swarm_companions));
             }
             HitCmd::ToggleSetting(k) => self.toggle_setting(k),
+            HitCmd::ApplySettingsPreset(preset) => {
+                let patch = crate::ui::studio::tab_settings_presets::apply_settings_preset(&mut self.settings, preset);
+                let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(patch));
+                self.set_banner(self.tr("Đã áp dụng Preset cài đặt!", "Settings preset applied!", "已应用设置预设！"), true);
+                self.invalidate();
+            }
+            HitCmd::SetSettingsFilter(flt) => {
+                self.settings_filter = flt;
+                self.set_scroll = 0;
+                if !self.edit_user_title.is_null() {
+                    unsafe {
+                        if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()
+                            == self.edit_user_title
+                        {
+                            SetFocus(self.hwnd);
+                        }
+                        ShowWindow(self.edit_user_title, SW_HIDE);
+                    }
+                }
+                self.sync_child_edits();
+                self.invalidate();
+            }
+            HitCmd::SetFpsMode(m) => {
+                let mut patch = Map::new();
+                if m == "static" {
+                    self.settings.static_idle = true;
+                    self.settings.fps_mode = "eco".to_string();
+                    patch.insert("staticIdle".into(), Value::from(true));
+                    patch.insert("fpsMode".into(), Value::from("eco"));
+                } else {
+                    let norm = crate::core::settings::normalize_fps_mode(m);
+                    self.settings.static_idle = false;
+                    self.settings.fps_mode = norm.clone();
+                    patch.insert("staticIdle".into(), Value::from(false));
+                    patch.insert("fpsMode".into(), Value::from(norm));
+                }
+                let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(patch));
+                self.invalidate();
+            }
+            HitCmd::SetMouseMode(mode) => {
+                let (ghost, hover) = match mode {
+                    "ghost" => (true, false),
+                    "hover" => (false, true),
+                    _ => (false, false),
+                };
+                self.settings.ghost_mode = ghost;
+                self.settings.translucent_on_hover = hover;
+                let mut patch = Map::new();
+                patch.insert("ghostMode".into(), Value::from(ghost));
+                patch.insert("translucentOnHover".into(), Value::from(hover));
+                let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(patch));
+                self.invalidate();
+            }
+            HitCmd::SetPetOpacity(val) => {
+                let v = if val == 0 {
+                    let ratio = ((self.last_click_x - self.last_hit_rect.x) as f32
+                        / self.last_hit_rect.w.max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    (35.0 + ratio * 65.0).round().clamp(35.0, 100.0) as u8
+                } else {
+                    val.clamp(35, 100)
+                };
+                self.settings.pet_opacity = v;
+                self.patch_setting("petOpacity", Value::from(v));
+                self.invalidate();
+            }
+            HitCmd::ToggleSwarmFocus => {
+                let next = !(self.settings.swarm_stand_still_when_working
+                    && self.settings.swarm_lock_interact_when_working);
+                self.settings.swarm_stand_still_when_working = next;
+                self.settings.swarm_lock_interact_when_working = next;
+                self.settings.swarm_show_badges = true;
+                self.settings.swarm_sync_main_phase = next;
+                let mut patch = Map::new();
+                patch.insert("swarmStandStillWhenWorking".into(), Value::from(next));
+                patch.insert("swarmLockInteractWhenWorking".into(), Value::from(next));
+                patch.insert("swarmShowBadges".into(), Value::from(true));
+                patch.insert("swarmSyncMainPhase".into(), Value::from(next));
+                let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(patch));
+                self.invalidate();
+            }
+            HitCmd::AdjustPetOpacity(delta) => {
+                let v = (self.settings.pet_opacity as i32 + delta).clamp(35, 100) as u8;
+                self.settings.pet_opacity = v;
+                self.patch_setting("petOpacity", Value::from(v));
+                self.invalidate();
+            }
+            HitCmd::AdjustTaskbarYOffset(delta) => {
+                let v = (self.settings.taskbar_y_offset + delta).clamp(-24, 24);
+                self.settings.taskbar_y_offset = v;
+                self.patch_setting("taskbarYOffset", Value::from(v));
+                self.invalidate();
+            }
+            HitCmd::AdjustCompanionScale(delta) => {
+                let v = (self.settings.companion_scale as i32 + delta).clamp(75, 100) as u8;
+                self.settings.companion_scale = v;
+                self.patch_setting("companionScale", Value::from(v));
+                self.invalidate();
+            }
             HitCmd::SetHudStyle(st) => {
                 self.settings.desktop_hud_style = st.to_string();
                 self.patch_setting("desktopHudStyle", Value::from(st));
+                self.invalidate();
             }
             HitCmd::SetSize(sz) => {
-                self.settings.desktop_size = sz;
-                let _ = self.action_tx.send(StudioAction::SetSize(sz));
+                let resolved = if sz <= 0 {
+                    let ratio = ((self.last_click_x - self.last_hit_rect.x) as f32
+                        / self.last_hit_rect.w.max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    (((96.0 + ratio * 144.0) / 8.0).round() as i32 * 8).clamp(96, 240)
+                } else {
+                    sz.clamp(96, 240)
+                };
+                self.settings.desktop_size = resolved;
+                let _ = self.action_tx.send(StudioAction::SetSize(resolved));
+                self.invalidate();
             }
             HitCmd::SetApprovalMode(m) => {
                 self.settings.pet_approval_mode = m.to_string();

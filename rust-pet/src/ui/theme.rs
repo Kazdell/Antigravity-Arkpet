@@ -124,15 +124,21 @@ pub const PARTICLE_TECH_PULSE_RGB: [u8; 3] = [56, 189, 248];
 pub const PARTICLE_DARK_SIGIL_OUTER_RGB: [u8; 3] = [192, 132, 252];
 pub const PARTICLE_DARK_SIGIL_INNER_RGB: [u8; 3] = [239, 68, 68];
 
-// Corner radii (PRTS sharp technical cuts)
+// Corner radii (PRTS Tactical Obsidian — softened control surfaces)
 #[allow(dead_code)]
 pub const RAD_WINDOW: f32 = 5.0;
 #[allow(dead_code)]
-pub const RAD_CARD: f32 = 4.0;
+pub const RAD_CARD: f32 = 8.0;
 #[allow(dead_code)]
-pub const RAD_CTRL: f32 = 3.0;
+pub const RAD_CTRL: f32 = 6.0;
 #[allow(dead_code)]
 pub const RAD_PILL: f32 = 999.0;
+
+// Shared spacing rhythm tokens
+#[allow(dead_code)]
+pub const ROW_H_DP: i32 = 34;
+#[allow(dead_code)]
+pub const CARD_PAD_DP: i32 = 16;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]

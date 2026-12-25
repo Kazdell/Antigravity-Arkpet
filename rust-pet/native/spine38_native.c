@@ -135,6 +135,12 @@ void _spAtlasPage_disposeTexture(spAtlasPage* self) {
     }
 }
 
+/* Shared immutable asset (read-only after load; never shares spAnimationStateData) */
+typedef struct Spine38Asset {
+    spAtlas* atlas;
+    spSkeletonData* skeletonData;
+} Spine38Asset;
+
 /* Instance state */
 typedef struct Spine38Instance {
     spAtlas* atlas;
@@ -146,6 +152,7 @@ typedef struct Spine38Instance {
     float* worldVerts;
     int worldVertsCap;
     int premultiplied;
+    int owns_asset;
 } Spine38Instance;
 
 static int ensure_verts(Spine38Instance* inst, int count) {
@@ -407,7 +414,7 @@ EXPORT_API const char* sp38_last_error(void) {
     return g_last_error;
 }
 
-EXPORT_API void* sp38_create(const char* atlas_path, const char* skel_path, float scale, int premultiplied) {
+EXPORT_API void* sp38_asset_load(const char* atlas_path, const char* skel_path, float scale) {
     set_error(NULL);
     if (!atlas_path || !skel_path) {
         set_error("Null atlas_path or skel_path");
@@ -423,7 +430,7 @@ EXPORT_API void* sp38_create(const char* atlas_path, const char* skel_path, floa
     size_t slen = strlen(skel_path);
     int is_json = (slen >= 5 && _stricmp(skel_path + slen - 5, ".json") == 0);
     if (!is_json) {
-        FILE* f = fopen(skel_path, "rb");
+        FILE* f = fopen_utf8(skel_path, "rb");
         if (f) {
             unsigned char buf[16];
             size_t n = fread(buf, 1, sizeof(buf), f);
@@ -452,25 +459,68 @@ EXPORT_API void* sp38_create(const char* atlas_path, const char* skel_path, floa
         return NULL;
     }
 
-    Spine38Instance* inst = (Spine38Instance*)calloc(1, sizeof(Spine38Instance));
-    if (!inst) {
+    Spine38Asset* asset = (Spine38Asset*)calloc(1, sizeof(Spine38Asset));
+    if (!asset) {
         spSkeletonData_dispose(sdata);
         spAtlas_dispose(atlas);
         set_error("Out of memory");
         return NULL;
     }
+    asset->atlas = atlas;
+    asset->skeletonData = sdata;
+    return asset;
+}
 
-    inst->atlas = atlas;
-    inst->skeletonData = sdata;
-    inst->skeleton = spSkeleton_create(sdata);
-    inst->stateData = spAnimationStateData_create(sdata);
+EXPORT_API void* sp38_create_from_asset(void* asset_handle, int premultiplied) {
+    set_error(NULL);
+    if (!asset_handle) {
+        set_error("Null asset_handle");
+        return NULL;
+    }
+    Spine38Asset* asset = (Spine38Asset*)asset_handle;
+    if (!asset->atlas || !asset->skeletonData) {
+        set_error("Invalid Spine38Asset");
+        return NULL;
+    }
+    Spine38Instance* inst = (Spine38Instance*)calloc(1, sizeof(Spine38Instance));
+    if (!inst) {
+        set_error("Out of memory");
+        return NULL;
+    }
+
+    inst->atlas = asset->atlas;
+    inst->skeletonData = asset->skeletonData;
+    inst->skeleton = spSkeleton_create(asset->skeletonData);
+    inst->stateData = spAnimationStateData_create(asset->skeletonData);
     inst->stateData->defaultMix = 0.18f;
     inst->state = spAnimationState_create(inst->stateData);
     inst->clipper = spSkeletonClipping_create();
     inst->premultiplied = premultiplied ? 1 : 0;
+    inst->owns_asset = 0;
 
     spSkeleton_setToSetupPose(inst->skeleton);
     spSkeleton_updateWorldTransform(inst->skeleton);
+    return inst;
+}
+
+EXPORT_API void sp38_asset_release(void* asset_handle) {
+    if (!asset_handle) return;
+    Spine38Asset* asset = (Spine38Asset*)asset_handle;
+    if (asset->skeletonData) spSkeletonData_dispose(asset->skeletonData);
+    if (asset->atlas) spAtlas_dispose(asset->atlas);
+    free(asset);
+}
+
+EXPORT_API void* sp38_create(const char* atlas_path, const char* skel_path, float scale, int premultiplied) {
+    Spine38Asset* asset = (Spine38Asset*)sp38_asset_load(atlas_path, skel_path, scale);
+    if (!asset) return NULL;
+    Spine38Instance* inst = (Spine38Instance*)sp38_create_from_asset(asset, premultiplied);
+    if (!inst) {
+        sp38_asset_release(asset);
+        return NULL;
+    }
+    inst->owns_asset = 1;
+    free(asset);
     return inst;
 }
 
@@ -482,8 +532,10 @@ EXPORT_API void sp38_destroy(void* handle) {
     if (inst->state) spAnimationState_dispose(inst->state);
     if (inst->stateData) spAnimationStateData_dispose(inst->stateData);
     if (inst->skeleton) spSkeleton_dispose(inst->skeleton);
-    if (inst->skeletonData) spSkeletonData_dispose(inst->skeletonData);
-    if (inst->atlas) spAtlas_dispose(inst->atlas);
+    if (inst->owns_asset) {
+        if (inst->skeletonData) spSkeletonData_dispose(inst->skeletonData);
+        if (inst->atlas) spAtlas_dispose(inst->atlas);
+    }
     free(inst);
 }
 

@@ -1,5 +1,12 @@
 use super::*;
 
+pub(super) const MAX_BUBBLE_W_DP: i32 = 236;
+
+pub(super) fn bubble_max_box_w(canvas_w: u32, scale: DpiScale) -> i32 {
+    let avail = (canvas_w as i32 - scale.dp(12)).max(scale.dp(64));
+    avail.min(scale.dp(MAX_BUBBLE_W_DP))
+}
+
 impl HudRenderer {
     pub fn draw_speech_bubble(
         &mut self,
@@ -16,7 +23,7 @@ impl HudRenderer {
             return;
         }
         self.ensure_fonts(scale);
-        let max_box_w = (w as i32 - scale.dp(12)).max(scale.dp(120));
+        let max_box_w = bubble_max_box_w(w, scale);
         let pad_x = scale.dp(12);
         let max_line_w = max_box_w - pad_x * 2;
         let lines = wrap_bubble_lines(&self.mask, self.font_bubble, trimmed, max_line_w);
@@ -205,5 +212,28 @@ where
     let l1 = truncate(words[0], max_line_w);
     let l2 = truncate(&words[1..].join(" "), max_line_w);
     vec![l1, l2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bubble_max_box_w_caps_at_max_dp_and_fits_small_high_dpi_canvas() {
+        let s1 = DpiScale::from_dpi(96);
+        assert_eq!(bubble_max_box_w(60, s1), s1.dp(64));
+        assert_eq!(bubble_max_box_w(100, s1), 100 - s1.dp(12));
+        assert_eq!(bubble_max_box_w(200, s1), 200 - s1.dp(12));
+        assert_eq!(bubble_max_box_w(480, s1), s1.dp(MAX_BUBBLE_W_DP));
+        assert_eq!(bubble_max_box_w(800, s1), s1.dp(MAX_BUBBLE_W_DP));
+
+        let s15 = DpiScale::from_dpi(144);
+        assert_eq!(bubble_max_box_w(160, s15), 160 - s15.dp(12));
+        assert_eq!(bubble_max_box_w(900, s15), s15.dp(MAX_BUBBLE_W_DP));
+
+        let s2 = DpiScale::from_dpi(192);
+        assert_eq!(bubble_max_box_w(200, s2), 200 - s2.dp(12));
+        assert!(bubble_max_box_w(200, s2) < s2.dp(120));
+    }
 }
 

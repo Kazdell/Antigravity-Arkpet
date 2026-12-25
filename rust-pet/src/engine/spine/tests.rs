@@ -259,6 +259,50 @@ fn test_transition_chain_and_wake_detection() {
 }
 
 #[test]
+fn test_ac1_shared_asset_pool_reuse_scale_isolation_and_drop_cleanup() {
+    let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
+    let poses_path = Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json");
+    let Some((atlas_p, skel_p)) = find_rig_files(cache, "002_amiya") else {
+        return;
+    };
+    let poses = CustomPoseStore::load(poses_path);
+
+    // 1. Two SpinePlayers for the same rig & scale share 1 SpineSharedAsset
+    let mut p1 = SpinePlayer::load(cache, "002_amiya", &poses).unwrap();
+    let mut p2 = SpinePlayer::load(cache, "002_amiya", &poses).unwrap();
+    let a1_ptr = Arc::as_ptr(p1._shared_asset.as_ref().expect("shared asset 1"));
+    let a2_ptr = Arc::as_ptr(p2._shared_asset.as_ref().expect("shared asset 2"));
+    assert_eq!(a1_ptr, a2_ptr, "Expected identical shared asset Arc for same (atlas, skel, scale)");
+
+    // Both instances render independently without sharing mutable AnimationStateData
+    let (mut b1, mut b2) = (Vec::new(), Vec::new());
+    p1.step_and_render_rgba("idle", 0.05, false, 160, 160, &mut b1);
+    p2.step_and_render_rgba("move", 0.12, true, 160, 160, &mut b2);
+    assert_eq!(b1.len(), 160 * 160 * 4);
+    assert_eq!(b2.len(), 160 * 160 * 4);
+
+    // 2. Different scale creates a distinct asset pool entry (isolated from parallel scale=1.0 tests)
+    let a_half = acquire_shared_asset(&atlas_p, &skel_p, 0.5).unwrap();
+    let a_half_2 = acquire_shared_asset(&atlas_p, &skel_p, 0.5).unwrap();
+    assert!(Arc::ptr_eq(&a_half, &a_half_2), "Same scale-0.5 must share 1 SpineSharedAsset");
+    assert_ne!(a1_ptr, Arc::as_ptr(&a_half), "Different scale must not alias the same SpineSharedAsset");
+
+    let weak_1 = asset_pool::lookup_weak_asset(&atlas_p, &skel_p, 1.0).expect("weak 1.0");
+    let weak_half = asset_pool::lookup_weak_asset(&atlas_p, &skel_p, 0.5).expect("weak 0.5");
+    assert!(weak_1.upgrade().is_some());
+    assert!(weak_half.upgrade().is_some());
+
+    // 3. Dropping all instances releases assets cleanly (Weak::upgrade -> None, 0 UAF / double-free)
+    drop(p1);
+    assert!(weak_1.upgrade().is_some(), "Asset must stay alive while p2 holds Arc");
+    drop(p2);
+    drop(a_half);
+    assert!(weak_half.upgrade().is_some(), "Scale-0.5 asset must stay alive while a_half_2 holds Arc");
+    drop(a_half_2);
+    assert!(weak_half.upgrade().is_none(), "Scale-0.5 asset must be freed once last Arc drops");
+}
+
+#[test]
 fn test_desktop_headroom_prevents_all_edge_clipping() {
     let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
     let poses_path = Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json");

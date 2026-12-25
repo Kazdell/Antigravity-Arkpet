@@ -1,4 +1,5 @@
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Controls::WC_EDITW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, PostMessageW, SendMessageW,
@@ -33,8 +34,12 @@ unsafe fn handle_edit_key(st: &EditHookState, msg: u32, wparam: WPARAM) -> Optio
     if msg == WM_CHAR && is_enter_or_esc {
         return Some(0);
     }
-    if msg == WM_KEYUP && st.kind == 0 {
-        PostMessageW(st.parent, WM_APP_SEARCH_CHG, 0, 0);
+    if msg == WM_KEYUP {
+        if st.kind == 0 {
+            PostMessageW(st.parent, WM_APP_SEARCH_CHG, 0, 0);
+        } else if st.kind == 1 || st.kind == 2 {
+            InvalidateRect(st.parent, std::ptr::null(), 0);
+        }
     }
     None
 }
@@ -58,8 +63,12 @@ unsafe extern "system" fn edit_sub_proc(
         return handled;
     }
     let res = call_orig_wnd_proc(orig, hwnd, msg, wparam, lparam);
-    if st.kind == 0 && msg == WM_CHAR {
-        PostMessageW(st.parent, WM_APP_SEARCH_CHG, 0, 0);
+    if msg == WM_CHAR {
+        if st.kind == 0 {
+            PostMessageW(st.parent, WM_APP_SEARCH_CHG, 0, 0);
+        } else if st.kind == 1 || st.kind == 2 {
+            InvalidateRect(st.parent, std::ptr::null(), 0);
+        }
     } else if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
         let studio_ptr = GetWindowLongPtrW(st.parent, GWLP_USERDATA) as *mut StudioWindow;
         if !studio_ptr.is_null() {

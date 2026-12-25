@@ -50,6 +50,7 @@ pub fn render_overlay(rgba: &mut [u8], w: u32, h: u32, graphics: &[OverlayGraphi
 }
 
 /// Clears `rgba`, optionally draws persistent PRTS Desktop Interact border/banner, then graphics.
+#[allow(dead_code)]
 pub fn render_overlay_with_banner(
     rgba: &mut [u8],
     w: u32,
@@ -57,8 +58,21 @@ pub fn render_overlay_with_banner(
     graphics: &[OverlayGraphic],
     banner: Option<&SessionHudBanner>,
 ) {
+    render_overlay_full(rgba, w, h, (0, 0), graphics, banner, &[]);
+}
+
+/// Clears `rgba`, draws optional PRTS banner, annotation graphics, and shared 2D props.
+pub fn render_overlay_full(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    origin: (i32, i32),
+    graphics: &[OverlayGraphic],
+    banner: Option<&SessionHudBanner>,
+    props: &[super::props::PropEntity],
+) {
     rgba.fill(0);
-    if graphics.is_empty() && banner.is_none() {
+    if graphics.is_empty() && banner.is_none() && props.is_empty() {
         return;
     }
     let ctx = Ctx { w: w as f32, h: h as f32 };
@@ -71,6 +85,9 @@ pub fn render_overlay_with_banner(
         }
         for g in graphics {
             draw_shape(&mut pm, &ctx, g);
+        }
+        if !props.is_empty() {
+            super::props::draw_props(&mut pm, origin, props);
         }
     }
     if let Some(b) = banner {

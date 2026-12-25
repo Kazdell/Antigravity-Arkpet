@@ -189,14 +189,18 @@ fn target_hwnd(p: &mut dyn SemanticPlatform, ctx: &SemanticCtx<'_>) -> Result<is
         .ok_or_else(|| backend_err("no target window hwnd"))
 }
 
+struct UiQuery<'a> {
+    query: &'a str,
+    role: Option<&'a str>,
+    exact: bool,
+    only_enabled: bool,
+}
+
 fn poll_find_ui(
     p: &mut dyn SemanticPlatform,
     ctx: &SemanticCtx<'_>,
     hwnd: isize,
-    query: &str,
-    role: Option<&str>,
-    exact: bool,
-    only_enabled: bool,
+    target: &UiQuery<'_>,
     timeout_ms: u64,
 ) -> Result<UiElementInfo, ControlError> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -204,12 +208,19 @@ fn poll_find_ui(
         if ctx.cancel.load(Ordering::Acquire) {
             return Err(ControlError::Cancelled);
         }
-        if let Some(el) = p.find_ui_element(hwnd, ctx.bounds, query, role, exact, only_enabled) {
+        if let Some(el) = p.find_ui_element(
+            hwnd,
+            ctx.bounds,
+            target.query,
+            target.role,
+            target.exact,
+            target.only_enabled,
+        ) {
             return Ok(el);
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err(backend_err(format!("ui element not found: \"{query}\"")));
+            return Err(backend_err(format!("ui element not found: \"{}\"", target.query)));
         }
         let rem = deadline.saturating_duration_since(now).as_millis() as u64;
         p.sleep_poll(rem.min(UI_POLL_INTERVAL_MS));
@@ -220,10 +231,7 @@ fn poll_gone_ui(
     p: &mut dyn SemanticPlatform,
     ctx: &SemanticCtx<'_>,
     hwnd: isize,
-    query: &str,
-    role: Option<&str>,
-    exact: bool,
-    only_enabled: bool,
+    target: &UiQuery<'_>,
     timeout_ms: u64,
 ) -> Result<(), ControlError> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -231,12 +239,21 @@ fn poll_gone_ui(
         if ctx.cancel.load(Ordering::Acquire) {
             return Err(ControlError::Cancelled);
         }
-        if p.find_ui_element(hwnd, ctx.bounds, query, role, exact, only_enabled).is_none() {
+        if p.find_ui_element(
+            hwnd,
+            ctx.bounds,
+            target.query,
+            target.role,
+            target.exact,
+            target.only_enabled,
+        )
+        .is_none()
+        {
             return Ok(());
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err(backend_err(format!("ui element still visible: \"{query}\"")));
+            return Err(backend_err(format!("ui element still visible: \"{}\"", target.query)));
         }
         let rem = deadline.saturating_duration_since(now).as_millis() as u64;
         p.sleep_poll(rem.min(UI_POLL_INTERVAL_MS));
@@ -256,7 +273,8 @@ fn click_ui(
     timeout_ms: u64,
 ) -> Result<String, ControlError> {
     let hwnd = target_hwnd(p, ctx)?;
-    let el = poll_find_ui(p, ctx, hwnd, query, role, exact, must_be_enabled, timeout_ms)?;
+    let target = UiQuery { query, role, exact, only_enabled: must_be_enabled };
+    let el = poll_find_ui(p, ctx, hwnd, &target, timeout_ms)?;
     p.click_norm(ctx.bounds, el.center_x, el.center_y, button, count)
         .map_err(backend_err)?;
     Ok(format!("clicked {} \"{}\" ({:.3},{:.3})", el.role, el.name, el.center_x, el.center_y))
@@ -274,11 +292,12 @@ fn wait_ui(
     timeout_ms: u64,
 ) -> Result<String, ControlError> {
     let hwnd = target_hwnd(p, ctx)?;
+    let target = UiQuery { query, role, exact, only_enabled: must_be_enabled };
     if gone {
-        poll_gone_ui(p, ctx, hwnd, query, role, exact, must_be_enabled, timeout_ms)?;
+        poll_gone_ui(p, ctx, hwnd, &target, timeout_ms)?;
         Ok(format!("gone \"{query}\""))
     } else {
-        let el = poll_find_ui(p, ctx, hwnd, query, role, exact, must_be_enabled, timeout_ms)?;
+        let el = poll_find_ui(p, ctx, hwnd, &target, timeout_ms)?;
         Ok(format!("found {} \"{}\" ({:.3},{:.3})", el.role, el.name, el.center_x, el.center_y))
     }
 }
@@ -300,7 +319,8 @@ fn fill_ui(
     timeout_ms: u64,
 ) -> Result<String, ControlError> {
     let hwnd = target_hwnd(p, ctx)?;
-    let field = poll_find_ui(p, ctx, hwnd, query, role, exact, true, timeout_ms)?;
+    let field_target = UiQuery { query, role, exact, only_enabled: true };
+    let field = poll_find_ui(p, ctx, hwnd, &field_target, timeout_ms)?;
     p.click_norm(ctx.bounds, field.center_x, field.center_y, MouseBtn::Left, 1)
         .map_err(backend_err)?;
     p.sleep_poll(30);
@@ -317,12 +337,24 @@ fn fill_ui(
     let mut summary = format!("filled {} ({} chars)", field.role, text.chars().count());
     if let Some(sub_q) = submit_query.map(str::trim).filter(|s| !s.is_empty()) {
         p.sleep_poll(40);
-        let sub = poll_find_ui(p, ctx, hwnd, sub_q, submit_role, submit_exact, true, timeout_ms)?;
+        let sub_target = UiQuery {
+            query: sub_q,
+            role: submit_role,
+            exact: submit_exact,
+            only_enabled: true,
+        };
+        let sub = poll_find_ui(p, ctx, hwnd, &sub_target, timeout_ms)?;
         p.click_norm(ctx.bounds, sub.center_x, sub.center_y, MouseBtn::Left, 1)
             .map_err(backend_err)?;
         summary.push_str(&format!(", clicked \"{}\"", sub.name));
         if wait_submit_gone_ms > 0 {
-            poll_gone_ui(p, ctx, hwnd, sub_q, submit_role, submit_exact, false, wait_submit_gone_ms)?;
+            let gone_target = UiQuery {
+                query: sub_q,
+                role: submit_role,
+                exact: submit_exact,
+                only_enabled: false,
+            };
+            poll_gone_ui(p, ctx, hwnd, &gone_target, wait_submit_gone_ms)?;
             summary.push_str(" (closed)");
         }
     }

@@ -136,6 +136,12 @@ impl SocialDirector {
             actor_a: a.actor_id.clone(),
             actor_b: b.actor_id.clone(),
             actor_c: None,
+            initial_hwnd_a: a.standing_hwnd,
+            initial_hwnd_b: b.standing_hwnd,
+            initial_hwnd_c: None,
+            initial_foot_y_a: a.foot_y,
+            initial_foot_y_b: b.foot_y,
+            initial_foot_y_c: None,
             a_is_left,
             c_is_left_of_pair: false,
             sep_x_a,
@@ -225,6 +231,12 @@ impl SocialDirector {
             actor_a: a.actor_id.clone(),
             actor_b: b.actor_id.clone(),
             actor_c: Some(c.actor_id.clone()),
+            initial_hwnd_a: a.standing_hwnd,
+            initial_hwnd_b: b.standing_hwnd,
+            initial_hwnd_c: Some(c.standing_hwnd),
+            initial_foot_y_a: a.foot_y,
+            initial_foot_y_b: b.foot_y,
+            initial_foot_y_c: Some(c.foot_y),
             a_is_left,
             c_is_left_of_pair,
             sep_x_a: ((tx_a - a.center_x).abs() > 4.5).then_some(tx_a),
@@ -321,7 +333,8 @@ impl SocialDirector {
             if exclude.contains(&idx) || !Self::is_eligible(a) {
                 return None;
             }
-            let matched = a.pet_id == query_id
+            let matched = a.actor_id == query_id
+                || a.pet_id == query_id
                 || (!q_canon.is_empty() && affinity.canonical_key(&a.pet_id) == q_canon);
             matched.then_some(idx)
         })
@@ -335,6 +348,9 @@ impl SocialDirector {
         affinity: &AffinityStore,
         lang: &str,
     ) -> bool {
+        if self.active.is_some() {
+            return false;
+        }
         let Some(ia) = Self::find_eligible_actor_idx(actors, id_a, affinity, &[]) else {
             return false;
         };
@@ -345,7 +361,7 @@ impl SocialDirector {
         let b = actors[ib].clone();
         let key = Self::pair_key(&a.actor_id, &b.actor_id);
         self.pair_cooldowns.remove(&key);
-        self.active = None;
+        self.spontaneous_cooldown = 0.0;
         self.recent_squad_pair = Some(key);
         self.start_encounter(&a, &b, affinity, lang);
         true

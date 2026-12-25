@@ -11,7 +11,7 @@ use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::particles::draw_reaction_particles;
 use crate::ui::theme::{
     ACCENT_PRTS, ACCENT_RGB, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN_HOV, BG_CARD,
-    BG_CARD_HOV, BG_CARD_SEL, BG_ELEVATED, BG_INSET, BG_INSPECTOR, BG_SURFACE, BORDER_CONTROL,
+    BG_CARD_HOV, BG_CARD_SEL, BG_ELEVATED, BG_INSET, BG_SURFACE, BORDER_CONTROL,
     BORDER_INSET,
     BORDER_SUBTLE, FOCUS_RING, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, PRTS_CYAN,
     PRTS_CYAN_RING, PRTS_CYAN_SOFT, PRTS_DOT_MATRIX, RAD_CARD, RAD_CTRL, RARITY_4,
@@ -127,13 +127,12 @@ impl StudioWindow {
             self.zone(clr_r, HitCmd::ClearSearch);
         }
 
-        let imp_lbl = self.tr("Import Spine", "Import Spine", "导入 Spine");
-        self.draw_pill_btn(
-            &l.import_btn,
-            imp_lbl,
-            BtnTone::AccentOutline,
-            Some(IconKind::FolderPlus),
-        );
+        let imp_hov = l.import_btn.contains(self.hover_pt.0, self.hover_pt.1);
+        self.with_pm(|pm| {
+            let r = l.import_btn;
+            fill_rr_border(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), sc.dpf(RAD_CTRL), if imp_hov { ACCENT_SOFT_BG } else { BG_CARD }, ACCENT_RING);
+            draw_icon(pm, IconKind::FolderPlus, r.x as f32 + r.w as f32 * 0.5, r.y as f32 + r.h as f32 * 0.5, sc.dpf(15.0), ACCENT_SOFT_FG);
+        });
         self.zone(l.import_btn, HitCmd::ImportSpine);
 
         self.draw_catalog_filters(l.filters_bar);
@@ -162,29 +161,36 @@ impl StudioWindow {
             .map(|c| self.settings.favorite_pets.iter().filter(|id| c.by_id.contains_key(*id)).count())
             .unwrap_or(0);
 
-        let cats = [
-            (CatFilter::Arknights, format!("{} ({n_ark})", self.tr("Arknights", "Operators", "干员"))),
-            (CatFilter::Bosses, format!("{} ({n_boss})", self.tr("Bosses", "Bosses", "Boss"))),
-            (CatFilter::Favorites, format!("{} ({n_fav})", self.tr("Yêu thích", "Favorites", "收藏"))),
-            (CatFilter::Ready, format!("{} ({n_ready})", self.tr("Sẵn sàng", "Ready", "已就绪"))),
+        let base_cats = [
+            (CatFilter::Arknights, self.tr("Arknights", "Operators", "干员"), n_ark),
+            (CatFilter::Bosses, self.tr("Bosses", "Bosses", "Boss"), n_boss),
+            (CatFilter::Favorites, self.tr("Yêu thích", "Favorites", "收藏"), n_fav),
+            (CatFilter::Ready, self.tr("Sẵn sàng", "Ready", "已就绪"), n_ready),
         ];
         let sc = self.dpi_scale;
         let art_items = [(CatalogArtMode::Model, "Model"), (CatalogArtMode::Portrait, "Portrait")];
         let art_widths: Vec<i32> = art_items.iter().map(|(_, l)| self.measure(self.font_badge, l).0 + sc.dp(16)).collect();
         let art_track_w: i32 = art_widths.iter().sum::<i32>() + sc.dp(8);
         let art_x0 = bar.x + bar.w - art_track_w;
+        let avail_w = (art_x0 - bar.x - sc.dp(8)).max(0);
+        let full_lbls: Vec<String> = base_cats.iter().map(|(_, b, n)| format!("{b} ({n})")).collect();
+        let full_w: i32 = full_lbls.iter().map(|s| self.measure(self.font_small, s).0 + sc.dp(16)).sum::<i32>() + sc.dp(15);
+        let show_counts = full_w <= avail_w;
+        let (pad, gap) = if show_counts { (sc.dp(16), sc.dp(5)) } else {
+            let short_w: i32 = base_cats.iter().map(|(_, b, _)| self.measure(self.font_small, b).0 + sc.dp(14)).sum::<i32>() + sc.dp(12);
+            if short_w <= avail_w { (sc.dp(14), sc.dp(4)) } else { (sc.dp(10), sc.dp(3)) }
+        };
 
         let mut cx = bar.x;
-        for (cf, lbl) in cats {
-            let cw = self.measure(self.font_small, &lbl).0 + sc.dp(16);
-            if cx + cw + sc.dp(8) > art_x0 {
-                break;
-            }
+        for (i, (cf, base, _)) in base_cats.into_iter().enumerate() {
+            let lbl = if show_counts { full_lbls[i].as_str() } else { base };
+            let cw = self.measure(self.font_small, lbl).0 + pad;
+            if cx + cw + sc.dp(4) > art_x0 { break; }
             let r = RectI::new(cx, bar.y, cw, sc.dp(26));
             let tone = if self.cat_filter == cf { BtnTone::SoftActive } else { BtnTone::Secondary };
-            self.draw_pill_btn(&r, &lbl, tone, None);
+            self.draw_pill_btn(&r, lbl, tone, None);
             self.zone(r, HitCmd::CatFilter(cf));
-            cx += cw + sc.dp(5);
+            cx += cw + gap;
         }
 
         // Right-aligned Model / Portrait segmented switch on Row 1

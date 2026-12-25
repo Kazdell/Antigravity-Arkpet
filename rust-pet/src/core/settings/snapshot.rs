@@ -104,6 +104,22 @@ const SNAPSHOT_ALLOWED_UI_KEYS: &[&str] = &[
     "currency",
     "favorites",
     "customDisplayNames",
+    "petOpacity",
+    "translucentOnHover",
+    "fpsMode",
+    "windowBlacklist",
+    "taskbarYOffset",
+    "companionScale",
+    "hotkeyGatherAll",
+    "hotkeyNextMonitor",
+    "hotkeyHideShowAll",
+    "musicReactEnabled",
+    "voiceEnabled",
+    "voiceVolume",
+    "chimeVolume",
+    "aiBanterEnabled",
+    "banterIntervalMins",
+    "audioBeatMode",
 ];
 
 pub fn merge_settings_from_snapshot(rt_dir: &Path, snap_val: &Value, prev: &PetSettings) -> PetSettings {
@@ -126,6 +142,14 @@ pub fn merge_settings_from_snapshot(rt_dir: &Path, snap_val: &Value, prev: &PetS
     }
     let mut st: PetSettings = serde_json::from_value(Value::Object(merged)).unwrap_or(disk);
     st.user_title = super::normalize_user_title(&st.user_title);
+    st.pet_opacity = super::clamp_pet_opacity(st.pet_opacity);
+    st.fps_mode = super::normalize_fps_mode(&st.fps_mode);
+    st.taskbar_y_offset = super::clamp_taskbar_y_offset(st.taskbar_y_offset);
+    st.companion_scale = super::clamp_companion_scale(st.companion_scale);
+    st.voice_volume = super::clamp_volume_u8(st.voice_volume);
+    st.chime_volume = super::clamp_volume_u8(st.chime_volume);
+    st.banter_interval_mins = super::clamp_banter_interval_mins(st.banter_interval_mins);
+    st.audio_beat_mode = super::normalize_audio_beat_mode(&st.audio_beat_mode);
     st
 }
 

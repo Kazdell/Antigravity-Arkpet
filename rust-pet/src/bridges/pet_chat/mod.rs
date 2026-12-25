@@ -387,10 +387,13 @@ pub fn spawn_pet_chat(
 }
 
 
+pub mod banter;
 mod config;
 mod prompt;
 #[cfg(test)]
 mod tests;
 
+#[allow(unused_imports)]
+pub use self::banter::*;
 pub use self::config::*;
 pub use self::prompt::*;

@@ -1,4 +1,21 @@
-use crate::core::affinity::bond_badge_label;
+use crate::core::affinity::{bond_badge_label, BondTier, DynamicBondStore};
+
+fn bond_tier_label(tier: BondTier, lang: &str) -> &'static str {
+    match (tier, lang) {
+        (BondTier::Acquaintance, "en") => "Acquaintance",
+        (BondTier::Acquaintance, "zh") => "初识",
+        (BondTier::Acquaintance, _) => "Quen biết",
+        (BondTier::Comrades, "en") => "Comrades",
+        (BondTier::Comrades, "zh") => "战友",
+        (BondTier::Comrades, _) => "Đồng đội",
+        (BondTier::Trusted, "en") => "Trusted",
+        (BondTier::Trusted, "zh") => "信赖",
+        (BondTier::Trusted, _) => "Tin cậy",
+        (BondTier::Inseparable, "en") => "Inseparable",
+        (BondTier::Inseparable, "zh") => "密不可分",
+        (BondTier::Inseparable, _) => "Gắn bó",
+    }
+}
 use crate::platform::gfx::{
     draw_divider_1px, draw_prts_panel, fill_rr, fill_rr_border,
     RectI,
@@ -16,7 +33,7 @@ impl StudioWindow {
     pub(in crate::ui::studio) fn squad_chem_card_rect(&mut self) -> RectI {
         let sc = self.dpi_scale;
         let sw_total = self.layouts().companions.swarm_card;
-        let chem_h = (sw_total.h - sc.dp(234)).clamp(sc.dp(106), sc.dp(166));
+        let chem_h = (sw_total.h - sc.dp(168)).clamp(sc.dp(220), sc.dp(260));
         RectI::new(sw_total.x, sw_total.y, sw_total.w, chem_h)
     }
 
@@ -67,7 +84,7 @@ impl StudioWindow {
         }
 
         let (bw, bh) = self.measure(self.font_badge, badge_txt);
-        let pill_w = (bw + sc.dp(12)).min((row_r.w / 3).max(88));
+        let pill_w = (bw + sc.dp(12)).min((row_r.w * 45 / 100).max(110));
         let pill_h = (bh + sc.dp(4)).max(sc.dp(18));
         let pill_r = RectI::new(
             btn_r.x - pill_w - sc.dp(8),
@@ -265,11 +282,16 @@ impl StudioWindow {
             ry += row_h + row_gap;
         }
 
+        let dynamic_bonds = DynamicBondStore::load(&self.assistant.rt_dir());
+
         for bond in &bonds {
             let (left_name, _, _) = self.resolve_pet_display_and_persona(&bond.left_id);
             let (right_name, _, _) = self.resolve_pet_display_and_persona(&bond.right_id);
             let pair_txt = format!("{left_name} ⚡ {right_name}");
-            let badge_txt = bond_badge_label(&bond.category, &bond.tone, lang);
+            let base_badge = bond_badge_label(&bond.category, &bond.tone, lang);
+            let dyn_score = dynamic_bonds.score(&bond.left_id, &bond.right_id);
+            let dyn_tier = bond_tier_label(dynamic_bonds.tier(&bond.left_id, &bond.right_id), lang);
+            let badge_txt = format!("{base_badge} · {dyn_tier} ({dyn_score})");
             let pill_colors = if bond.is_main_link {
                 (ACCENT_SOFT_BG, ACCENT_SOFT_FG)
             } else {

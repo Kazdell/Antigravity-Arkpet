@@ -433,7 +433,7 @@ impl JobManager {
         Ok(resp)
     }
 
-    fn cancel_job(&self, job_id: &str) -> Result<Value, String> {
+    pub(crate) fn cancel_job(&self, job_id: &str) -> Result<Value, String> {
         let entry = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(job_id).cloned()
             .ok_or_else(|| format!("Job not found: {}", job_id))?;
 
@@ -449,7 +449,7 @@ impl JobManager {
         }))
     }
 
-    fn list_jobs(&self) -> Value {
+    pub(crate) fn list_jobs(&self) -> Value {
         self.prune_expired();
         let entries: Vec<Arc<JobEntry>> = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
         let mut items: Vec<(f64, Value)> = entries.into_iter().map(|entry| {
@@ -466,6 +466,34 @@ impl JobManager {
         items.sort_by(|a, b| b.0.total_cmp(&a.0));
         let jobs: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
         json!({ "ok": true, "count": jobs.len(), "jobs": jobs })
+    }
+
+    pub(crate) fn active_jobs_snapshot(&self) -> Vec<super::super::ActiveJobSnapshot> {
+        self.prune_expired();
+        let entries: Vec<Arc<JobEntry>> = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        let mut items: Vec<(f64, super::super::ActiveJobSnapshot)> = entries.into_iter().map(|entry| {
+            let inner = entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (cmd_preview, _) = truncate_chars(&entry.command, 80);
+            (entry.started_epoch, super::super::ActiveJobSnapshot {
+                job_id: entry.id.clone(),
+                command_preview: cmd_preview,
+                elapsed_secs: entry.elapsed_ms(inner.finished_at) / 1000,
+                status: inner.status.as_str().to_string(),
+            })
+        }).collect();
+        items.sort_by(|a, b| b.0.total_cmp(&a.0));
+        items.into_iter().map(|(_, s)| s).collect()
+    }
+
+    pub(crate) fn request_cancel_job(self: &Arc<Self>, job_id: &str) -> bool {
+        let exists = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).contains_key(job_id);
+        if !exists { return false; }
+        let mgr = Arc::clone(self);
+        let jid = job_id.to_string();
+        let _ = std::thread::Builder::new().name("mcp-job-cancel".into()).spawn(move || {
+            let _ = mgr.cancel_job(&jid);
+        });
+        true
     }
 }
 

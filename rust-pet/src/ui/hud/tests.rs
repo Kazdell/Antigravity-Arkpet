@@ -24,22 +24,56 @@
             settings: &settings,
             desktop_badge: None,
         };
-        let fp1 = compute_hud_cache_fp(&ctx1);
-        assert_eq!(fp1, compute_hud_cache_fp(&ctx1));
+        let fp1 = compute_hud_cache_fp(&ctx1, None);
+        assert_eq!(fp1, compute_hud_cache_fp(&ctx1, None));
 
         let ctx_bub = HudRenderCtx { bubble: Some("bye"), ..ctx1 };
-        assert_ne!(fp1, compute_hud_cache_fp(&ctx_bub));
+        assert_ne!(fp1, compute_hud_cache_fp(&ctx_bub, None));
 
         let ctx_alt = HudRenderCtx { ghost_alt_ring: true, ..ctx1 };
-        assert_ne!(fp1, compute_hud_cache_fp(&ctx_alt));
+        assert_ne!(fp1, compute_hud_cache_fp(&ctx_alt, None));
 
         let ctx_dpi = HudRenderCtx { scale: DpiScale(1.5), ..ctx1 };
-        assert_ne!(fp1, compute_hud_cache_fp(&ctx_dpi));
+        assert_ne!(fp1, compute_hud_cache_fp(&ctx_dpi, None));
 
         let mut metrics2 = metrics.clone();
         metrics2.quota_pct = Some(79.0);
         let ctx_q = HudRenderCtx { metrics: &metrics2, ..ctx1 };
-        assert_ne!(fp1, compute_hud_cache_fp(&ctx_q));
+        assert_ne!(fp1, compute_hud_cache_fp(&ctx_q, None));
+
+        assert_ne!(fp1, compute_hud_cache_fp(&ctx1, Some((0.5, true))));
+        assert_ne!(compute_hud_cache_fp(&ctx1, Some((0.5, true))), compute_hud_cache_fp(&ctx1, Some((0.5, false))));
+    }
+
+    #[test]
+    fn test_pomodoro_ring_renders_without_panic_at_key_ratios() {
+        let mut hud = HudRenderer::new();
+        let settings = PetSettings { desktop_hud_style: "rings".into(), ..PetSettings::default() };
+        let metrics = SnapshotMetrics::default();
+        let ctx = HudRenderCtx {
+            csize: (240, 260),
+            cx: 120.0,
+            head_y: 80.0,
+            foot_off: 200,
+            pet_size: 152,
+            standing_on_bar: false,
+            show_metrics: true,
+            scale: DpiScale::DEFAULT,
+            ghost_alt_ring: false,
+            bubble: None,
+            metrics: &metrics,
+            settings: &settings,
+            desktop_badge: None,
+        };
+        for is_focus in [true, false] {
+            for ratio in [0.0f32, 0.5, 1.0] {
+                let mut buf = vec![0u8; 240 * 260 * 4];
+                hud.set_pomodoro_ring(Some((ratio, is_focus)));
+                hud.draw_hud_cached(&mut buf, &ctx);
+                let alpha_sum: u64 = buf.iter().skip(3).step_by(4).map(|a| *a as u64).sum();
+                assert!(alpha_sum > 0, "pomodoro ring should draw pixels at ratio={ratio}, focus={is_focus}");
+            }
+        }
     }
 
     #[test]

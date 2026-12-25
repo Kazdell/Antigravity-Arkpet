@@ -6,12 +6,13 @@ use std::process::{Command, Stdio};
 use crate::platform::gfx::wide_null;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, LRESULT, MAX_PATH, RECT, WPARAM,
+    CloseHandle, GetLastError, GlobalFree, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+    INVALID_HANDLE_VALUE, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
@@ -197,6 +198,38 @@ pub fn unregister_global_hotkey(hwnd: HWND, id: i32) {
     unsafe {
         UnregisterHotKey(hwnd, id);
     }
+}
+
+/// Returns the primary monitor work-area rectangle (above taskbar).
+pub fn primary_monitor_work_rect() -> RECT {
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            return mi.rcWork;
+        }
+    }
+    RECT { left: 0, top: 0, right: 1920, bottom: 1040 }
+}
+
+/// Enumerates all display monitor work-area rectangles sorted left-to-right, then top-to-bottom.
+pub fn enumerate_monitor_work_rects() -> Vec<RECT> {
+    unsafe extern "system" fn cb(hmon: HMONITOR, _hdc: HDC, _rc: *mut RECT, lparam: LPARAM) -> BOOL {
+        let out = &mut *(lparam as *mut Vec<RECT>);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            out.push(mi.rcWork);
+        }
+        1
+    }
+    let mut rects: Vec<RECT> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(cb), &mut rects as *mut Vec<RECT> as LPARAM);
+    }
+    rects.sort_by_key(|r| (r.left, r.top));
+    rects
 }
 
 pub fn read_clipboard_text() -> Option<String> {
@@ -481,7 +514,10 @@ pub fn os_idle_secs() -> f32 {
 }
 
 
+pub mod audio_voice;
 mod desktop;
+pub mod audio_wasapi;
+pub mod media_gsmtc;
 mod process;
 mod shell;
 #[cfg(test)]

@@ -3,6 +3,7 @@ pub mod approval_queue;
 pub mod assistant;
 pub mod constants;
 pub mod desktop_control;
+pub mod diagnostics;
 pub mod i18n;
 pub mod persona;
 pub mod settings;

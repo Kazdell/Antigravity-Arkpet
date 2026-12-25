@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_MENU,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
     GetWindowLongW, GetWindowRect, LoadCursorW, RegisterClassW, SetWindowLongPtrW, SetWindowLongW,
@@ -228,6 +230,8 @@ pub(super) struct CompanionSlot {
     pub visible_now: bool,
     pub topmost_now: bool,
     pub ghost_now: bool,
+    pub hover_translucent_now: bool,
+    pub companion_scale: u8,
     pub capture_excluded_now: bool,
     pub cached_badge: Option<CachedBadge>,
     pub cached_scr: ScreenMetrics,
@@ -236,6 +240,9 @@ pub(super) struct CompanionSlot {
     pub social_dir: Option<ActorDirective>,
     pub static_render_sig: Option<u64>,
     pub static_head_offset_y: i32,
+    pub handoff: Option<super::handoff::SwarmHandoff>,
+    pub bubble_was_visible: bool,
+    pub pair_highlight: bool,
 }
 
 impl CompanionSlot {
@@ -246,7 +253,8 @@ impl CompanionSlot {
         scr: ScreenMetrics,
         spawn_seq: usize,
     ) -> Self {
-        let (ps, ph, ww, wh) = Self::compute_dims(settings.desktop_size);
+        let companion_scale = settings.companion_scale.clamp(75, 100);
+        let (ps, ph, ww, wh) = Self::compute_dims_scaled(settings.desktop_size, companion_scale);
         let offset_x = ((spawn_seq.wrapping_sub(1) % 4) as i32) * 86 + 120;
         let max_x = (scr.work_right - ww).max(scr.work_left);
         let init_x = (scr.work_left + offset_x).clamp(scr.work_left, max_x) as f32;
@@ -283,17 +291,27 @@ impl CompanionSlot {
             canvas_rgba: vec![0u8; (ww as usize) * (wh as usize) * 4],
             sprite_rgba: Vec::new(), pet_size: ps, pet_h: ph, win_w: ww, win_h: wh,
             particles: Vec::new(), click_streak: 0, last_click_at: None,
-            visible_now: false, topmost_now: false, ghost_now: false, capture_excluded_now: false,
+            visible_now: false, topmost_now: false, ghost_now: false, hover_translucent_now: false,
+            companion_scale, capture_excluded_now: false,
             cached_badge: None, cached_scr: scr, scr_tick: 0,
             last_head_screen_y: init_y as i32 + 24,
             social_dir: None,
             static_render_sig: None,
             static_head_offset_y: 24,
+            handoff: None,
+            bubble_was_visible: false,
+            pair_highlight: false,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn compute_dims(desktop_size: i32) -> (i32, i32, i32, i32) {
-        let ps = desktop_size.clamp(MIN_DESKTOP_SIZE_PX, COMPANION_MAX_SIZE_PX);
+        Self::compute_dims_scaled(desktop_size, 100)
+    }
+
+    pub(super) fn compute_dims_scaled(desktop_size: i32, scale_pct: u8) -> (i32, i32, i32, i32) {
+        let scaled = ((desktop_size as f32) * (scale_pct.clamp(75, 100) as f32) / 100.0).round() as i32;
+        let ps = scaled.clamp(MIN_DESKTOP_SIZE_PX, COMPANION_MAX_SIZE_PX);
         let ph = ((ps as f32) * PET_HEIGHT_ASPECT_RATIO).round() as i32;
         let ww = ((ps as f32) * 1.95).round().max((ps + 96) as f32) as i32;
         let wh = ((ph as f32) * 1.40).round() as i32 + 48;
@@ -305,7 +323,7 @@ impl CompanionSlot {
     }
 
     pub(super) fn resize_if_needed(&mut self, desktop_size: i32, work_top: i32) {
-        let (ps, ph, ww, wh) = Self::compute_dims(desktop_size);
+        let (ps, ph, ww, wh) = Self::compute_dims_scaled(desktop_size, self.companion_scale);
         if ps == self.pet_size && ww == self.win_w && wh == self.win_h {
             return;
         }
@@ -390,15 +408,7 @@ impl CompanionSlot {
         self.sync_topmost_flag(always_on_top, force_topmost || just_shown);
         if want_ghost != self.ghost_now {
             self.ghost_now = want_ghost;
-            unsafe {
-                let mut ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
-                if want_ghost {
-                    ex |= WS_EX_TRANSPARENT;
-                } else {
-                    ex &= !WS_EX_TRANSPARENT;
-                }
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex as i32);
-            }
+            self.apply_transparent_style(self.ghost_now || self.hover_translucent_now);
         }
         true
     }
@@ -418,6 +428,8 @@ impl CompanionSlot {
     ) {
         if self.input.has_moved_pos {
             (self.phys.x, self.phys.y) = (self.input.win_x as f32, self.input.win_y as f32);
+            self.phys.vx =
+                self.input.drag_vx.clamp(-DRAG_THROW_MAX_VEL_PX_SEC, DRAG_THROW_MAX_VEL_PX_SEC);
             self.input.has_moved_pos = false;
         }
         if let Some((was_drag, rx, ry, vx, vy)) = self.input.pending_release.take() {
@@ -513,28 +525,11 @@ impl CompanionSlot {
     }
 
     #[cfg(test)]
-    pub(super) fn select_animation_clip(
-        &self,
-        static_idle: bool,
-        lock_interact_when_working: bool,
-        scr: &ScreenMetrics,
-    ) -> &str {
+    pub(super) fn select_animation_clip(&self, static_idle: bool, lock_when_working: bool, scr: &ScreenMetrics) -> &str {
         let is_grabbed = self.input.dragging && self.input.drag_moved;
         let is_working = self.is_swarm_working();
-        let lock_work = is_working
-            && lock_interact_when_working
-            && !is_grabbed
-            && !self.phys.airborne
-            && self.phys.oneshot_clip.is_none();
-        Self::select_clip_from_fields(
-            &self.phys,
-            &self.player,
-            is_grabbed,
-            is_working,
-            lock_work,
-            static_idle,
-            scr,
-        )
+        let lock_work = is_working && lock_when_working && !is_grabbed && !self.phys.airborne && self.phys.oneshot_clip.is_none();
+        Self::select_clip_from_fields(&self.phys, &self.player, is_grabbed, is_working, lock_work, static_idle, scr)
     }
 
     pub(super) fn render_frame(
@@ -551,7 +546,27 @@ impl CompanionSlot {
         }
         self.particles.retain(|p| p.alpha > 0.02);
 
+        let want_scale = settings.companion_scale.clamp(75, 100);
+        if want_scale != self.companion_scale {
+            self.companion_scale = want_scale;
+            self.resize_if_needed(settings.desktop_size, scr.work_top);
+        }
+
         let is_grabbed = self.input.dragging && self.input.drag_moved;
+        let want_hover_translucent = settings.translucent_on_hover
+            && !settings.ghost_mode
+            && !is_grabbed
+            && !self.hwnd.is_null()
+            && self.is_cursor_over_without_alt();
+        if want_hover_translucent != self.hover_translucent_now {
+            self.hover_translucent_now = want_hover_translucent;
+            self.apply_transparent_style(self.ghost_now || self.hover_translucent_now);
+        }
+        let base_alpha = ((settings.pet_opacity.clamp(35, 100) as u32 * 255 + 50) / 100) as u8;
+        let raw_alpha = if want_hover_translucent { base_alpha.min(72) } else { base_alpha };
+        let handoff_mul = self.handoff.as_ref().map_or(1.0, |h| h.alpha_mul());
+        let effective_alpha = ((raw_alpha as f32) * handoff_mul).round().clamp(0.0, 255.0) as u8;
+
         let is_working = self.is_swarm_working();
         let lock_work = is_working
             && settings.swarm_lock_interact_when_working
@@ -579,6 +594,7 @@ impl CompanionSlot {
         let win_pos = (self.phys.x.round() as i32, self.phys.y.round() as i32);
         let is_calm = !is_grabbed
             && !self.phys.airborne
+            && !self.phys.grab_sway.is_active()
             && self.phys.oneshot_clip.is_none()
             && self.particles.is_empty()
             && self.phys.vx.abs() <= 0.1
@@ -595,6 +611,8 @@ impl CompanionSlot {
             self.swarm_status.hash(&mut h);
             win_pos.hash(&mut h);
             seated.hash(&mut h);
+            effective_alpha.hash(&mut h);
+            self.pair_highlight.hash(&mut h);
             let sig = h.finish();
             if self.static_render_sig == Some(sig) {
                 self.last_head_screen_y = win_pos.1 + self.static_head_offset_y;
@@ -613,17 +631,10 @@ impl CompanionSlot {
         let foot_off = self.foot_offset();
         let max_w = self.win_w.max(base_h as i32) as usize;
         let max_h = (foot_off - 28).max(base_h as i32) as usize;
+        self.player.set_grab_tilt_deg(self.phys.grab_sway.tilt_deg());
         let (sprite_w, sprite_h) = self.player.step_and_render_desktop_rgba(
-            clip,
-            dt,
-            self.phys.facing_left,
-            loop_clip,
-            oneshot_seq,
-            urgent_interrupt,
-            base_h,
-            max_w,
-            max_h,
-            &mut self.sprite_rgba,
+            clip, dt, self.phys.facing_left, loop_clip, oneshot_seq,
+            urgent_interrupt, base_h, max_w, max_h, &mut self.sprite_rgba,
         );
 
         let (vis_top, vbot) = compute_visible_vbounds(&self.sprite_rgba, sprite_w, sprite_h);
@@ -650,25 +661,61 @@ impl CompanionSlot {
             swarm_status: &self.swarm_status,
             particles: &self.particles,
             font_badge,
+            alpha: effective_alpha,
+            pair_highlight: self.pair_highlight,
         };
-        render_companion_frame(
-            self.hwnd,
-            &mut self.surface,
-            &mut self.canvas_rgba,
-            &self.sprite_rgba,
-            mask,
-            &mut self.cached_badge,
-            &ctx,
-        );
+        render_companion_frame(self.hwnd, &mut self.surface, &mut self.canvas_rgba, &self.sprite_rgba, mask, &mut self.cached_badge, &ctx);
+    }
+
+    fn apply_transparent_style(&self, transparent: bool) {
+        if self.hwnd.is_null() { return; }
+        unsafe {
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            let next = if transparent { ex | WS_EX_TRANSPARENT } else { ex & !WS_EX_TRANSPARENT };
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32);
+        }
+    }
+
+    fn is_cursor_over_without_alt(&self) -> bool {
+        unsafe {
+            if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 { return false; }
+            let (mut cur, mut rc) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
+            GetCursorPos(&mut cur) != 0 && GetWindowRect(self.hwnd, &mut rc) != 0
+                && cur.x >= rc.left && cur.x < rc.right && cur.y >= rc.top && cur.y < rc.bottom
+        }
+    }
+
+    pub(super) fn recent_pet_combo(&self) -> u8 {
+        if self.last_click_at.is_some_and(|t| t.elapsed().as_secs_f32() <= 4.0) {
+            self.click_streak.min(255) as u8
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn raise_topmost_once(&self) {
+        if !self.hwnd.is_null() {
+            unsafe {
+                SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
     }
 
     pub(super) fn destroy_window(&mut self) {
         if !self.hwnd.is_null() {
             unsafe {
+                if self.input.dragging {
+                    ReleaseCapture();
+                    self.input.dragging = false;
+                    self.input.drag_moved = false;
+                }
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(self.hwnd);
             }
             self.hwnd = std::ptr::null_mut();
+            self.visible_now = false;
+            self.ghost_now = false;
+            self.hover_translucent_now = false;
         }
     }
 }

@@ -27,7 +27,8 @@ impl StudioWindow {
         let left_w = (clip.w - col_gap) / 2;
         let right_w = clip.w - col_gap - left_w;
         let col_left = RectI::new(clip.x, clip.y, left_w, clip.h);
-        let ctl_h = sc.dp(196);
+        let dive_expanded = self.settings.desktop_control_enabled || self.desktop_session_active();
+        let ctl_h = if dive_expanded { sc.dp(196) } else { sc.dp(92) };
         let ctl_card = RectI::new(clip.x + left_w + col_gap, clip.y, right_w, ctl_h);
         let log_y = ctl_card.y + ctl_card.h + sc.dp(12);
         let log_card = RectI::new(
@@ -86,7 +87,6 @@ impl StudioWindow {
         y += sc.dp(10);
         self.draw_mcp_tunnel_section(col, x0, cw, &mut y, tun);
 
-        let compact_on = mcp_st.get("compactTools").and_then(|v| v.as_bool()).unwrap_or(false);
         let (ws_lbl, ws_tone) = match self.assistant.active_workspace() {
             Some(ws) => {
                 let turbo = if ws.allow_workspace_write && ws.allow_workspace_shell {
@@ -115,29 +115,14 @@ impl StudioWindow {
             ),
         };
         let sy_gap = sc.dp(8);
-        let thin_lbl = if compact_on {
-            self.tr("Thin Schema: 3", "Thin Schema: 3", "精简模式: 3")
-        } else {
-            self.tr("Full Schema", "Full Schema", "完整模式")
-        };
-        let thin_w = (self.measure(self.font_badge, thin_lbl).0 + sc.dp(24)).clamp(sc.dp(120), (cw * 40) / 100);
-        let ws_w = (cw - thin_w - sc.dp(6)).max(sc.dp(120));
         let ws_h = sc.dp(26);
-        let ws_r = RectI::new(x0, y, ws_w, ws_h);
-        let thin_r = RectI::new(x0 + ws_w + sc.dp(6), y, cw - ws_w - sc.dp(6), ws_h);
-        let ws_tr = self.truncate(self.font_badge, &ws_lbl, ws_w - sc.dp(28));
+        let ws_r = RectI::new(x0, y, cw, ws_h);
+        let ws_tr = self.truncate(self.font_badge, &ws_lbl, cw - sc.dp(34));
         self.draw_pill_btn(&ws_r, &ws_tr, ws_tone, Some(IconKind::FolderPlus));
         if matches!(ws_tone, BtnTone::Secondary) && self.assistant.active_workspace().is_some() {
             self.with_pm(|pm| fill_circle(pm, (ws_r.x + ws_r.w) as f32 - sc.dpf(10.0), ws_r.y as f32 + ws_r.h as f32 * 0.5, sc.dpf(3.0), OK_FG));
         }
-        self.draw_pill_btn(
-            &thin_r,
-            thin_lbl,
-            if compact_on { BtnTone::SoftActive } else { BtnTone::Secondary },
-            None,
-        );
         self.zone(ws_r, HitCmd::Tab(StudioTab::Workspaces));
-        self.zone(thin_r, HitCmd::ToggleMcpCompact);
         y += ws_h + sy_gap;
 
         let guide = RectI::new(x0, y, cw, (col.y + col.h - sc.dp(12)) - y);

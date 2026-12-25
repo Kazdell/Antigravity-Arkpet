@@ -12,7 +12,10 @@ impl AppState {
             if !is_grabbed && (self.topmost_tick.is_multiple_of(2) || !self.scr.contains_point(cx, cy)) {
                 self.scr = query_screen_metrics(cx, cy, self.settings.multi_monitor);
                 if self.settings.window_physics {
-                    self.barriers = enumerate_window_barriers(self.hwnd);
+                    self.barriers = crate::engine::physics::enumerate_window_barriers_filtered(
+                        self.hwnd,
+                        &self.settings.window_blacklist,
+                    );
                 } else {
                     self.barriers.clear();
                 }
@@ -32,8 +35,46 @@ impl AppState {
 
         self.drain_telemetry_events();
         self.drain_quick_chat_and_agy();
+        self.sync_pomodoro_hud(now);
         self.sync_prts_overlay_banner();
         self.sync_timer_cadence();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_pomodoro_ring_snapshot(&mut self, ring: Option<(f32, bool)>) {
+        self.hud.set_pomodoro_ring(ring);
+    }
+
+    /// Pure-data HUD hint for long AI/dev runs (no compile-time cross-import on N3 modules).
+    #[allow(dead_code)]
+    pub(crate) fn apply_dev_reaction_hud_hint(&mut self, is_long_ai_run: bool) {
+        if !is_long_ai_run || !self.settings.show_bubble {
+            return;
+        }
+        if self.local_bubble.is_none() {
+            let msg = match self.settings.language.as_str() {
+                "en" => "Deep AI run in progress...",
+                "zh" => "AI 正在深度处理中…",
+                _ => "AI đang xử lý tác vụ dài...",
+            };
+            self.local_bubble = Some((
+                msg.to_string(),
+                Instant::now() + std::time::Duration::from_secs_f32(3.5),
+            ));
+        }
+        self.push_pet_particle((self.win_w as f32) * 0.5, 76.0, crate::core::persona::ParticleKind::TechPulse);
+    }
+
+    pub(super) fn sync_pomodoro_hud(&mut self, now: Instant) {
+        let ring = self.focus_until.and_then(|until| {
+            let total = (self.focus_mins as f32) * 60.0;
+            if total <= 0.0 {
+                return None;
+            }
+            let rem = until.saturating_duration_since(now).as_secs_f32();
+            Some(((rem / total).clamp(0.0, 1.0), true))
+        });
+        self.hud.set_pomodoro_ring(ring);
     }
 
     pub(super) fn sync_prts_overlay_banner(&self) {

@@ -1,5 +1,6 @@
 //! Click-through PRTS annotation overlay (excluded from screen capture, zero wake when hidden).
 
+pub mod props;
 pub mod render;
 
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -19,6 +20,8 @@ use crate::platform::desktop_ctl::capture::set_exclude_from_capture;
 use crate::platform::desktop_ctl::dpi::PhysicalPixels;
 use crate::platform::desktop_ctl::CaptureRect;
 use crate::platform::gfx::{present_layered_surface, wide_null, DibSurface};
+#[allow(unused_imports)]
+pub use props::{PropEntity, PropKind, PropManager};
 pub use render::{OverlayGraphic, SessionHudBanner};
 
 pub const DEFAULT_TTL_MS: u64 = 4500;
@@ -30,6 +33,8 @@ struct State {
     bounds: CaptureRect,
     graphics: Vec<OverlayGraphic>,
     session_banner: Option<(CaptureRect, SessionHudBanner)>,
+    props: Vec<PropEntity>,
+    props_bounds: Option<CaptureRect>,
     ttl_ms: u64,
     hidden_for_capture: bool,
     /// Bumped on every `show` so the window thread re-arms the TTL timer.
@@ -53,6 +58,8 @@ impl AnnotationOverlayHandle {
                 bounds: CaptureRect::new(0, 0, 0, 0),
                 graphics: Vec::new(),
                 session_banner: None,
+                props: Vec::new(),
+                props_bounds: None,
                 ttl_ms: DEFAULT_TTL_MS,
                 hidden_for_capture: false,
                 epoch: 0,
@@ -95,6 +102,26 @@ impl AnnotationOverlayHandle {
                 false
             } else {
                 st.session_banner = banner;
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.notify();
+        }
+    }
+
+    /// Updates shared 2D props rendered on the click-through overlay (auto-hides when empty).
+    #[allow(dead_code)]
+    pub fn set_props(&self, bounds: CaptureRect, props: Vec<PropEntity>) {
+        let changed = if let Ok(mut st) = self.shared.state.lock() {
+            let next_bounds = if props.is_empty() { None } else { Some(bounds) };
+            if st.props == props && st.props_bounds == next_bounds {
+                false
+            } else {
+                st.props = props;
+                st.props_bounds = next_bounds;
                 true
             }
         } else {
@@ -192,11 +219,13 @@ fn window_thread(shared: Arc<Shared>, ready: mpsc::Sender<()>) {
 }
 
 unsafe fn sync_window(hwnd: HWND, ctx: &mut WinCtx) {
-    let (gfx_bounds, graphics, session_banner, ttl, hidden, epoch) = match ctx.shared.state.lock() {
+    let (gfx_bounds, graphics, session_banner, props, props_bounds, ttl, hidden, epoch) = match ctx.shared.state.lock() {
         Ok(st) => (
             st.bounds,
             st.graphics.clone(),
             st.session_banner.clone(),
+            st.props.clone(),
+            st.props_bounds,
             st.ttl_ms,
             st.hidden_for_capture,
             st.epoch,
@@ -206,15 +235,10 @@ unsafe fn sync_window(hwnd: HWND, ctx: &mut WinCtx) {
     let has_gfx = !graphics.is_empty() && gfx_bounds.width > 0 && gfx_bounds.height > 0;
     let active_bounds = if has_gfx {
         gfx_bounds
-    } else if let Some((b_rect, _)) = session_banner.as_ref() {
-        if b_rect.width > 0 && b_rect.height > 0 {
-            *b_rect
-        } else {
-            KillTimer(hwnd, TTL_TIMER_ID);
-            ShowWindow(hwnd, SW_HIDE);
-            ctx.canvas = None;
-            return;
-        }
+    } else if let Some((b_rect, _)) = session_banner.as_ref().filter(|(b, _)| b.width > 0 && b.height > 0) {
+        *b_rect
+    } else if let Some(pb) = props_bounds.filter(|b| !props.is_empty() && b.width > 0 && b.height > 0) {
+        pb
     } else {
         KillTimer(hwnd, TTL_TIMER_ID);
         ShowWindow(hwnd, SW_HIDE);
@@ -240,7 +264,7 @@ unsafe fn sync_window(hwnd: HWND, ctx: &mut WinCtx) {
         .as_ref()
         .filter(|(br, _)| *br == active_bounds || !has_gfx)
         .map(|(_, b)| b);
-    render::render_overlay_with_banner(&mut c.rgba, w as u32, h as u32, &graphics, banner_ref);
+    render::render_overlay_full(&mut c.rgba, w as u32, h as u32, (active_bounds.x, active_bounds.y), &graphics, banner_ref, &props);
     c.surface.present_rgba(&c.rgba);
     present_layered_surface(hwnd, &c.surface, POINT { x: active_bounds.x, y: active_bounds.y });
     SetWindowPos(

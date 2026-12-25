@@ -11,20 +11,20 @@ impl StudioWindow {
         let sc = self.dpi_scale;
         let (box_r, preview_box_h) = Self::preview_box_rect(insp, sc);
         self.with_pm(|pm| {
-            let rc = sc.dpf(RAD_CARD);
-            fill_rr(pm, (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32), rc, BG_INSPECTOR);
+            let rc = sc.dpf(RAD_CTRL);
+            let br = (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32);
+            fill_rr_border(pm, br, rc, BG_INSET, BORDER_SUBTLE);
             fill_ambient_glow(
                 pm,
-                (insp.x as f32 + insp.w as f32 * 0.5, insp.y as f32 + preview_box_h as f32 * 0.52),
+                (box_r.x as f32 + box_r.w as f32 * 0.5, box_r.y as f32 + preview_box_h as f32 * 0.52),
                 (preview_box_h as f32 * 0.95).max(sc.dpf(175.0)),
-                (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32),
+                (br.0 + 1.0, br.1 + 1.0, br.2 - 2.0, br.3 - 2.0),
                 rc,
                 ACCENT_RGB,
                 22,
             );
-            fill_rr(pm, (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32), rc, BG_INSET);
-            fill_dot_matrix(pm, (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32), sc.dpf(14.0), 1.0, PRTS_DOT_MATRIX);
-            stroke_prts_brackets(pm, (box_r.x as f32 + sc.dpf(3.0), box_r.y as f32 + sc.dpf(3.0), box_r.w as f32 - sc.dpf(6.0), box_r.h as f32 - sc.dpf(6.0)), sc.dpf(12.0), 1.5, PRTS_CYAN_RING);
+            fill_dot_matrix(pm, br, sc.dpf(14.0), 1.0, PRTS_DOT_MATRIX);
+            stroke_prts_brackets(pm, (br.0 + sc.dpf(3.0), br.1 + sc.dpf(3.0), br.2 - sc.dpf(6.0), br.3 - sc.dpf(6.0)), sc.dpf(12.0), 1.5, PRTS_CYAN_RING);
         });
         self.render_inspector_preview_content(insp, preview_box_h, false);
         box_r
@@ -43,24 +43,19 @@ impl StudioWindow {
                 BORDER_SUBTLE,
                 ACCENT_PRTS,
             );
+            let br = (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32);
+            fill_rr_border(pm, br, sc.dpf(RAD_CTRL), BG_INSET, BORDER_SUBTLE);
             fill_ambient_glow(
                 pm,
-                (insp.x as f32 + insp.w as f32 * 0.5, insp.y as f32 + preview_box_h as f32 * 0.52),
+                (box_r.x as f32 + box_r.w as f32 * 0.5, box_r.y as f32 + preview_box_h as f32 * 0.52),
                 (preview_box_h as f32 * 0.95).max(sc.dpf(175.0)),
-                (insp.x as f32 + 1.0, insp.y as f32 + 1.0, insp.w as f32 - 2.0, preview_box_h as f32 + sc.dpf(22.0)),
-                sc.dpf(RAD_CARD),
-                ACCENT_RGB,
-                16,
-            );
-            fill_rr_border(
-                pm,
-                (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32),
+                (br.0 + 1.0, br.1 + 1.0, br.2 - 2.0, br.3 - 2.0),
                 sc.dpf(RAD_CTRL),
-                BG_INSET,
-                BORDER_SUBTLE,
+                ACCENT_RGB,
+                22,
             );
-            fill_dot_matrix(pm, (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32), sc.dpf(14.0), 1.0, PRTS_DOT_MATRIX);
-            stroke_prts_brackets(pm, (box_r.x as f32 + sc.dpf(3.0), box_r.y as f32 + sc.dpf(3.0), box_r.w as f32 - sc.dpf(6.0), box_r.h as f32 - sc.dpf(6.0)), sc.dpf(12.0), 1.5, PRTS_CYAN_RING);
+            fill_dot_matrix(pm, br, sc.dpf(14.0), 1.0, PRTS_DOT_MATRIX);
+            stroke_prts_brackets(pm, (br.0 + sc.dpf(3.0), br.1 + sc.dpf(3.0), br.2 - sc.dpf(6.0), br.3 - sc.dpf(6.0)), sc.dpf(12.0), 1.5, PRTS_CYAN_RING);
         });
 
         let title_y = self.draw_inspector_preview(insp, preview_box_h);
@@ -122,18 +117,18 @@ impl StudioWindow {
                 pm,
                 (pill_x as f32, (mid_y - sc.dp(34)) as f32, pill_w as f32, pill_h as f32),
                 sc.dpf(RAD_CTRL),
-                BG_CARD,
-                WARN_FG,
+                BG_INSET,
+                BORDER_SUBTLE,
             );
         });
-        self.draw_text(self.font_badge, badge, pill_x + sc.dp(11), mid_y - sc.dp(34) + (pill_h - bh) / 2, WARN_FG);
+        self.draw_text(self.font_badge, badge, pill_x + sc.dp(11), mid_y - sc.dp(34) + (pill_h - bh) / 2, INK_MUTED);
         let title = match self.lang_code() {
             "en" => format!("{clip_name} animation in development"),
             "zh" => format!("{clip_name} 动作开发中"),
             _ => format!("Động tác {clip_name} đang phát triển"),
         };
         let (tw, _) = self.measure(self.font_h2, &title);
-        self.draw_text(self.font_h2, &title, insp.x + (insp.w - tw) / 2, mid_y - sc.dp(2), INK_PRIMARY);
+        self.draw_text(self.font_h2, &title, insp.x + (insp.w - tw) / 2, mid_y - sc.dp(2), INK_SECONDARY);
         let sub_raw = self.tr(
             "Trang phục này chưa có dữ liệu động tác.",
             "No motion data for this outfit yet.",

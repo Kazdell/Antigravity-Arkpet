@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::os::raw::{c_char, c_float, c_int, c_void};
 use std::path::{Path, PathBuf};
 
@@ -48,8 +49,17 @@ fn split_begin_or_start(anim: &str) -> Option<(&str, &str)> {
 }
 
 
+static RIG_FILES_CACHE: OnceLock<Mutex<HashMap<PathBuf, (PathBuf, PathBuf)>>> = OnceLock::new();
+
 pub fn find_rig_files(cache_root: &Path, ark_key: &str) -> Option<(PathBuf, PathBuf)> {
     let dir = cache_root.join(safe_ark_key(ark_key));
+    if let Ok(map) = RIG_FILES_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if let Some((a, s)) = map.get(&dir) {
+            if a.is_file() && s.is_file() {
+                return Some((a.clone(), s.clone()));
+            }
+        }
+    }
     let rd = std::fs::read_dir(&dir).ok()?;
     let mut atlas: Option<PathBuf> = None;
     let mut skel: Option<PathBuf> = None;
@@ -79,7 +89,11 @@ pub fn find_rig_files(cache_root: &Path, ark_key: &str) -> Option<(PathBuf, Path
         }
     }
     if has_png {
-        Some((atlas?, skel.or(extless)?))
+        let found = (atlas?, skel.or(extless)?);
+        if let Ok(mut map) = RIG_FILES_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            map.insert(dir, found.clone());
+        }
+        Some(found)
     } else {
         None
     }
@@ -184,6 +198,8 @@ fn compile_custom_clip(
 
 pub struct SpinePlayer {
     handle: *mut c_void,
+    // Declared AFTER `handle` so `Drop::drop` destroys `handle` before releasing the shared asset.
+    _shared_asset: Option<Arc<SpineSharedAsset>>,
     pub ark_key: String,
     raw_anim_names: Vec<String>,
     anim_durations: HashMap<String, f32>,
@@ -224,21 +240,8 @@ impl SpinePlayer {
     pub fn load(cache_root: &Path, ark_key: &str, poses: &CustomPoseStore) -> Result<Self, String> {
         let (atlas_p, skel_p) = find_rig_files(cache_root, ark_key)
             .ok_or_else(|| format!("Rig files not found in cache for {ark_key}"))?;
-        let c_atlas = CString::new(atlas_p.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-        let c_skel = CString::new(skel_p.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-
-        let handle = unsafe { sp38_create(c_atlas.as_ptr(), c_skel.as_ptr(), 1.0, 1) };
-        if handle.is_null() {
-            let err = unsafe {
-                let p = sp38_last_error();
-                if p.is_null() {
-                    "Unknown Spine error".to_string()
-                } else {
-                    CStr::from_ptr(p).to_string_lossy().into_owned()
-                }
-            };
-            return Err(err);
-        }
+        let shared_asset = acquire_shared_asset(&atlas_p, &skel_p, 1.0)?;
+        let handle = create_instance_from_asset(&shared_asset, true)?;
 
         unsafe { sp38_set_default_mix(handle, 0.16) };
         let count = unsafe { sp38_anim_count(handle) };
@@ -306,6 +309,7 @@ impl SpinePlayer {
 
         let mut player = Self {
             handle,
+            _shared_asset: Some(shared_asset),
             ark_key: ark_key.to_string(),
             raw_anim_names: anim_names.clone(),
             anim_durations,
@@ -385,12 +389,15 @@ impl SpinePlayer {
     }
 }
 
+mod asset_pool;
 mod ffi;
 mod render;
 #[cfg(test)]
 mod tests;
 mod transitions;
 
+pub use asset_pool::{acquire_shared_asset, SpineSharedAsset};
+use asset_pool::create_instance_from_asset;
 use ffi::*;
 use render::*;
 use transitions::*;

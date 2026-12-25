@@ -11,8 +11,8 @@ use crate::engine::catalog::CatalogVariant;
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{
-    blit_rgba_premul_clipped, fill_rr, fill_rr_border, fill_rr_vgrad, stroke_focus_ring,
-    stroke_top_rim, RectI,
+    blit_rgba_premul_clipped, fill_circle, fill_rr, fill_rr_border, fill_rr_vgrad,
+    stroke_focus_ring, stroke_top_rim, RectI,
 };
 
 use crate::ui::icons::{draw_icon, IconKind};
@@ -363,6 +363,94 @@ impl StudioWindow {
             r.y + ((r.h - th) / 2).max(2),
             fg,
             *r,
+        );
+    }
+
+    pub(super) fn draw_section_kicker(&mut self, rect: RectI, clip: RectI, text: &str) {
+        if rect.y + rect.h <= clip.y + 2 || rect.y >= clip.y + clip.h - 2 {
+            return;
+        }
+        let sc = self.dpi_scale;
+        let (_, th) = self.measure(self.font_badge, text);
+        self.draw_text_clipped(
+            self.font_badge,
+            text,
+            rect.x + sc.dp(14),
+            rect.y + ((rect.h - th) / 2).max(0),
+            INK_MUTED,
+            clip,
+        );
+    }
+
+    /// Draws a thin tiny_skia click-to-jump slider with a cyan knob dot and optional fine-step `-`/`+` buttons.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_slider_row(
+        &mut self,
+        row: RectI,
+        clip: RectI,
+        label: &str,
+        value_txt: &str,
+        ratio: f32,
+        cmd: HitCmd,
+        step_cmds: Option<(HitCmd, HitCmd)>,
+    ) {
+        if row.y < clip.y + 2 || row.y + row.h > clip.y + clip.h - 2 {
+            return;
+        }
+        let sc = self.dpi_scale;
+        let val_w = sc.dp(46);
+        let step_w = sc.dp(22);
+        let gap = sc.dp(4);
+        let val_x = row.x + row.w - val_w - sc.dp(12);
+        let has_steps = step_cmds.is_some();
+        let plus_x = val_x - if has_steps { step_w + gap } else { 0 };
+        let track_w = sc.dp(if has_steps { 104 } else { 132 }).min((row.w - sc.dp(190)).max(sc.dp(64)));
+        let track_x = plus_x - track_w - gap;
+        let left_bound = if has_steps { track_x - step_w - gap } else { track_x };
+        if let Some((minus_cmd, plus_cmd)) = step_cmds {
+            let bh = sc.dp(22).min(row.h - sc.dp(6));
+            let by = row.y + (row.h - bh) / 2;
+            let mr = RectI::new(left_bound, by, step_w, bh);
+            let pr = RectI::new(plus_x, by, step_w, bh);
+            self.draw_pill_btn(&mr, "-", BtnTone::Secondary, None);
+            self.zone(mr, minus_cmd);
+            self.draw_pill_btn(&pr, "+", BtnTone::Secondary, None);
+            self.zone(pr, plus_cmd);
+        }
+        let lbl_tr = self.truncate(self.font_small, label, (left_bound - row.x - sc.dp(20)).max(40));
+        let (_, lh) = self.measure(self.font_small, &lbl_tr);
+        self.draw_text_clipped(
+            self.font_small,
+            &lbl_tr,
+            row.x + sc.dp(14),
+            row.y + (row.h - lh) / 2,
+            INK_PRIMARY,
+            clip,
+        );
+        let hit_r = RectI::new(track_x, row.y + sc.dp(4), track_w, (row.h - sc.dp(8)).max(sc.dp(18)));
+        let hov = hit_r.contains(self.hover_pt.0, self.hover_pt.1);
+        let clamped = ratio.clamp(0.0, 1.0);
+        let th = sc.dpf(4.0);
+        let ty = row.y as f32 + (row.h as f32 - th) * 0.5;
+        let knob_r = sc.dpf(if hov { 6.5 } else { 5.5 });
+        let knob_x = track_x as f32 + knob_r + clamped * (track_w as f32 - knob_r * 2.0).max(1.0);
+        let knob_y = row.y as f32 + row.h as f32 * 0.5;
+        let fill_w = (knob_x - track_x as f32).max(th);
+        self.with_pm(|pm| {
+            fill_rr(pm, (track_x as f32, ty, track_w as f32, th), th * 0.5, BG_INSET);
+            fill_rr(pm, (track_x as f32, ty, fill_w, th), th * 0.5, ACCENT_PRTS);
+            fill_circle(pm, knob_x, knob_y, knob_r, if hov { ACCENT_PRTS_HOV } else { ACCENT_PRTS });
+            fill_circle(pm, knob_x, knob_y, knob_r * 0.42, INK_ON_ACCENT);
+        });
+        self.zone(hit_r, cmd);
+        let (vw, vh) = self.measure(self.font_mono, value_txt);
+        self.draw_text_clipped(
+            self.font_mono,
+            value_txt,
+            val_x + (val_w - vw).max(0),
+            row.y + (row.h - vh) / 2,
+            INK_SECONDARY,
+            clip,
         );
     }
 }

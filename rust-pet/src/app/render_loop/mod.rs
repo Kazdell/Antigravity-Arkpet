@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{Map, Value};
-use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowLongW, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GetCursorPos, GetWindowLongW, GetWindowRect, SetTimer, SetWindowLongW, SetWindowPos,
+    ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use crate::app::{AppState, TIMER_FRAME, TIMER_SYNC};
@@ -20,14 +20,13 @@ use crate::core::constants::{
 };
 use crate::core::persona::ParticleKind;
 use crate::core::settings::{
-    clamp_desktop_size, patch_settings_atomic, push_recent_pet,
+    clamp_desktop_size, clamp_pet_opacity, patch_settings_atomic, push_recent_pet,
 };
 use crate::core::social_director::{apply_social_directive, SocialActorSnapshot};
-use crate::engine::physics::{enumerate_window_barriers, query_screen_metrics, StepCtx};
+use crate::engine::physics::{query_screen_metrics, RoamMode, StepCtx};
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{
-    blit_rgba_premul, compute_visible_vbounds, present_layered_surface, window_dpi_scale,
-    DibSurface,
+    blit_rgba_premul, compute_visible_vbounds, window_dpi_scale, DibSurface,
 };
 use crate::platform::sys::{is_fullscreen_app_active, play_subtle_chime};
 use crate::ui::companions::CompanionStepCtx;
@@ -37,9 +36,15 @@ use crate::ui::hud::HudRenderCtx;
 mod cadence;
 mod hud_sync;
 mod social;
+pub mod wave_runtime;
 
-pub(crate) use cadence::desired_frame_timer_ms;
-use cadence::cached_antigravity_running;
+#[allow(unused_imports)]
+pub(crate) use cadence::{can_skip_dirty_frame, FrameDirtyKey};
+use cadence::{
+    cached_antigravity_running, compute_effective_alpha, desired_frame_timer_ms_ex,
+    get_last_dirty_key, is_on_battery, next_anim_track_q, present_layered_surface_alpha,
+    set_last_dirty_key, HOVER_TRANSLUCENT_ALPHA,
+};
 
 impl AppState {
     pub(crate) fn compute_layout(pet_size: i32, hud_style: &str) -> (i32, i32, i32, i32) {
@@ -92,12 +97,29 @@ impl AppState {
         // Keep 60 FPS for responsive grab/throw/airborne/oneshot/particles; ambient walk stays at smooth 30 FPS.
         let is_active = self.dragging
             || self.phys.airborne
+            || self.phys.grab_sway.is_active()
             || !self.particles.is_empty()
             || self.phys.oneshot_clip.is_some()
             || self.hover_dwell_start.is_some()
             || self.companions.has_active_motion();
-        let want_frame =
-            desired_frame_timer_ms(visible, meeting_dnd, is_active, self.settings.static_idle);
+        let companion_count = self.settings.companion_pets.len()
+            + if self.settings.swarm_companions {
+                self.metrics
+                    .active_swarms
+                    .len()
+                    .min(self.settings.swarm_max_companions.max(0) as usize)
+            } else {
+                0
+            };
+        let want_frame = desired_frame_timer_ms_ex(
+            visible,
+            meeting_dnd,
+            is_active,
+            self.settings.static_idle,
+            &self.settings.fps_mode,
+            is_on_battery(),
+            companion_count,
+        );
         let want_sync = if meeting_dnd {
             TIMER_DND_MS
         } else if visible {
@@ -131,6 +153,7 @@ impl AppState {
         self.win_w = ww;
         self.win_h = wh;
         self.static_render_sig = None;
+        set_last_dirty_key(None);
         self.surface = DibSurface::new(ww, wh);
         self.canvas_rgba.resize((ww as usize) * (wh as usize) * 4, 0);
         self.settings.desktop_size = ps;
@@ -180,15 +203,29 @@ impl AppState {
         }
     }
 
-    fn sync_ghost_clickthrough(&mut self) -> bool {
-        let alt_down = if self.settings.ghost_mode {
+    fn sync_ghost_clickthrough(&mut self) -> (bool, bool) {
+        let need_alt = self.settings.ghost_mode || self.settings.translucent_on_hover;
+        let alt_down = if need_alt {
             unsafe { GetAsyncKeyState(VK_MENU as i32) < 0 }
         } else {
             false
         };
-        let want = self.settings.ghost_mode && !alt_down;
+        let hover_translucent = if !self.settings.ghost_mode
+            && self.settings.translucent_on_hover
+            && !alt_down
+            && !self.dragging
+            && !self.tray_menu.is_open()
+        {
+            let mut pt = POINT { x: 0, y: 0 };
+            let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let ok = unsafe { GetCursorPos(&mut pt) != 0 && GetWindowRect(self.hwnd, &mut wr) != 0 };
+            ok && pt.x >= wr.left && pt.x <= wr.right && pt.y >= wr.top && pt.y <= wr.bottom
+        } else {
+            false
+        };
+        let want = (self.settings.ghost_mode && !alt_down) || hover_translucent;
         self.apply_ghost_clickthrough(want);
-        alt_down
+        (alt_down, hover_translucent)
     }
 
     pub(crate) fn switch_pet_by_id(&mut self, pet_id: &str, _display_name: &str, save_settings: bool) {
@@ -200,6 +237,7 @@ impl AppState {
         self.pinned_action = None;
         self.smooth_vis_bot = 0.0;
         self.static_render_sig = None;
+        set_last_dirty_key(None);
         self.click_streak = 0;
         self.last_click_at = None;
         // Refresh cached avatar sprite immediately so Tray Menu & name never show mismatched previous pet frames.
@@ -288,8 +326,8 @@ impl AppState {
         self.smooth_vis_bot.round() as usize
     }
 
-    fn present_layered_window(&self, pt_dst: POINT) {
-        present_layered_surface(self.hwnd, &self.surface, pt_dst);
+    fn present_layered_window(&self, pt_dst: POINT, alpha: u8) {
+        present_layered_surface_alpha(self.hwnd, &self.surface, pt_dst, alpha);
     }
 
 
@@ -348,7 +386,12 @@ impl AppState {
             phase,
         };
         let prev_roam_mode = self.phys.roam_mode;
+        self.phys.set_taskbar_y_offset(self.settings.taskbar_y_offset);
         self.phys.step(&step_ctx);
+        let cursor_idle_ms = self.last_cursor_t.elapsed().as_millis();
+        self.phys.step_grab_sway(dt, cursor_idle_ms);
+        let shift_held = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x10) < 0 };
+        let _ = self.phys.step_window_snap(&self.barriers, (self.win_w, self.pet_size, foot_off), dt, shift_held);
         if pin_forces_walk
             && self.settings.free_roam
             && !hold_still
@@ -424,8 +467,16 @@ impl AppState {
         }
     }
 
-    fn update_hover_dock(&mut self, now: Instant, alt_down: bool, is_grabbed: bool, foot_off: i32) {
+    fn update_hover_dock(
+        &mut self,
+        now: Instant,
+        alt_down: bool,
+        hover_translucent: bool,
+        is_grabbed: bool,
+        foot_off: i32,
+    ) {
         let can_dock = self.settings.show_hover_dock
+            && !hover_translucent
             && !is_grabbed
             && !self.dragging
             && !self.tray_menu.is_open()
@@ -457,6 +508,7 @@ impl AppState {
                             .as_millis()
                             >= 320));
             if should_show {
+                self.hover_dock.set_language(&self.settings.language);
                 self.hover_dock.show_at(
                     wx + self.win_w / 2,
                     pet_top,
@@ -488,7 +540,7 @@ impl AppState {
             .as_secs_f32()
             .clamp(RENDER_DT_MIN_SECS, RENDER_DT_MAX_SECS);
         self.last_frame_t = now;
-        let ghost_alt_active = self.sync_ghost_clickthrough();
+        let (ghost_alt_active, hover_translucent) = self.sync_ghost_clickthrough();
 
         let is_grabbed = self.dragging && self.drag_moved;
         self.update_grab_bubble(now, is_grabbed);
@@ -498,7 +550,8 @@ impl AppState {
         self.step_companions(dt);
         let ghost_dim = self.settings.ghost_mode && !ghost_alt_active;
         self.step_social_director(dt, ghost_dim);
-        self.update_hover_dock(now, ghost_alt_active, is_grabbed, foot_off);
+        self.update_hover_dock(now, ghost_alt_active, hover_translucent, is_grabbed, foot_off);
+        self.step_wave_runtime(now, dt, foot_off);
         let active_bubble_text = self.current_bubble_text(now);
 
         let has_grab = self.player.has_clip("grab");
@@ -506,6 +559,18 @@ impl AppState {
         let is_main_working = self.antigravity_open
             && self.metrics.source == "hook"
             && is_working_hook_phase(&self.metrics.phase);
+        if !is_grabbed
+            && !self.phys.airborne
+            && self.phys.oneshot_clip.is_none()
+            && self.pinned_action.is_none()
+            && self.phys.roam_mode == RoamMode::Interact
+            && !(is_main_working && self.player.has_clip("work"))
+        {
+            let dur = self.player.clip_duration("interact");
+            if dur > 0.05 {
+                self.phys.roam_duration = dur.clamp(0.4, 2.6);
+            }
+        }
         let clip_owned: String;
         let mut clip = if is_grabbed || self.phys.airborne || self.phys.oneshot_clip.is_some() {
             self.phys.active_clip(is_grabbed, has_grab, has_fall, self.settings.static_idle)
@@ -528,7 +593,12 @@ impl AppState {
         }
 
         let is_oneshot_play = !is_grabbed && !self.phys.airborne && self.phys.oneshot_clip.is_some();
-        let loop_clip = !is_oneshot_play || crate::engine::spine::is_loop_stage_clip(clip);
+        let is_free_interact = clip == "interact" && self.pinned_action.is_none();
+        let loop_clip = if is_free_interact {
+            false
+        } else {
+            !is_oneshot_play || crate::engine::spine::is_loop_stage_clip(clip)
+        };
         let oneshot_seq = if is_oneshot_play { self.phys.oneshot_seq } else { 0 };
         let urgent_interrupt = is_grabbed || self.phys.airborne || self.pinned_action.is_some();
         let base_sh = ((self.pet_h as f32) * 1.06).round().max(1.0) as usize;
@@ -542,55 +612,57 @@ impl AppState {
             x: self.phys.x.round() as i32,
             y: self.phys.y.round() as i32,
         };
-        let is_calm = !is_grabbed
+        let grab_sway_active = is_grabbed || self.phys.grab_sway.is_active();
+        let has_active_particles = !self.particles.is_empty();
+        let has_active_bubble = active_bubble_text.is_some();
+        let has_animated_hud = self.hover_dock.is_visible()
+            || self.hover_dwell_start.is_some()
+            || self.focus_until.is_some()
+            || self.wave_rt.is_live_anim_active()
+            || self.phys.airborne
+            || self.phys.oneshot_clip.is_some();
+        let is_calm = !grab_sway_active
             && !self.phys.airborne
             && self.phys.oneshot_clip.is_none()
-            && self.particles.is_empty()
+            && !has_active_particles
             && self.phys.vx.abs() <= 0.1
             && self.phys.vy.abs() <= 0.1;
-        let static_sig = if is_calm && self.settings.static_idle {
-            let mut mh = DefaultHasher::new();
-            self.metrics_visible().hash(&mut mh);
-            self.antigravity_open.hash(&mut mh);
-            self.phys.standing_bar.is_some().hash(&mut mh);
-            self.settings.hide_metrics_offline.hash(&mut mh);
-            self.settings.pinned_quota_id.hash(&mut mh);
-            self.metrics.quota_pct.map(f32::to_bits).hash(&mut mh);
-            self.metrics.quota_label.hash(&mut mh);
-            self.metrics.ctx_pct.map(f32::to_bits).hash(&mut mh);
-            self.metrics.ctx_cap_label.hash(&mut mh);
-            self.metrics.cache_pct.map(f32::to_bits).hash(&mut mh);
-            self.metrics.phase.hash(&mut mh);
-            self.metrics.source.hash(&mut mh);
-            self.metrics.context_used.hash(&mut mh);
-            self.metrics.context_limit.hash(&mut mh);
-            let metrics_fp = mh.finish();
-
+        let effective_alpha = compute_effective_alpha(self.settings.pet_opacity, ghost_dim, hover_translucent);
+        let hud_sig = {
             let mut h = DefaultHasher::new();
-            clip.hash(&mut h);
-            self.phys.facing_left.hash(&mut h);
-            sprite_w.hash(&mut h);
-            sprite_h.hash(&mut h);
-            self.pet_size.hash(&mut h);
-            self.settings.pet_id.hash(&mut h);
-            self.settings.show_shadow.hash(&mut h);
-            self.settings.desktop_hud_style.hash(&mut h);
-            ghost_alt_active.hash(&mut h);
-            ghost_dim.hash(&mut h);
-            metrics_fp.hash(&mut h);
-            active_bubble_text.as_deref().hash(&mut h);
-            pt_dst.x.hash(&mut h);
-            pt_dst.y.hash(&mut h);
-            let sig = h.finish();
-            if Some(sig) == self.static_render_sig {
-                self.sync_timer_cadence();
-                return;
-            }
-            Some(sig)
-        } else {
-            None
+            (self.metrics_visible(), self.antigravity_open, self.phys.standing_bar.is_some()).hash(&mut h);
+            (self.settings.hide_metrics_offline, &self.settings.pinned_quota_id, &self.settings.pet_id).hash(&mut h);
+            (self.settings.show_shadow, &self.settings.desktop_hud_style, ghost_alt_active, ghost_dim).hash(&mut h);
+            (self.metrics.quota_pct.map(f32::to_bits), &self.metrics.quota_label, self.metrics.ctx_pct.map(f32::to_bits)).hash(&mut h);
+            (&self.metrics.ctx_cap_label, self.metrics.cache_pct.map(f32::to_bits), &self.metrics.phase, &self.metrics.source).hash(&mut h);
+            (self.metrics.context_used, self.metrics.context_limit, sprite_w, sprite_h, self.pet_size, pt_dst.x, pt_dst.y).hash(&mut h);
+            h.finish()
         };
+        let curr_key = FrameDirtyKey {
+            clip: clip.to_string(),
+            track_time_q: next_anim_track_q(is_calm && self.settings.static_idle),
+            facing_left: self.phys.facing_left,
+            opacity: clamp_pet_opacity(self.settings.pet_opacity),
+            hover_dim_alpha: if hover_translucent { HOVER_TRANSLUCENT_ALPHA } else if ghost_dim { 209 } else { 255 },
+            hud_sig,
+            win_w: self.win_w,
+            win_h: self.win_h,
+        };
+        let prev_key = get_last_dirty_key();
+        if can_skip_dirty_frame(prev_key.as_ref(), &curr_key, grab_sway_active, has_active_particles, has_active_bubble, has_animated_hud) {
+            self.sync_timer_cadence();
+            return;
+        }
+        if !grab_sway_active && !has_active_particles && !has_active_bubble && !has_animated_hud
+            && prev_key.as_ref().is_some_and(|p| curr_key.only_alpha_changed(p))
+        {
+            self.present_layered_window(pt_dst, effective_alpha);
+            set_last_dirty_key(Some(curr_key));
+            self.sync_timer_cadence();
+            return;
+        }
 
+        self.player.set_grab_tilt_deg(self.phys.grab_sway.tilt_deg());
         let (sprite_w, sprite_h) = self.player.step_and_render_desktop_rgba(
             clip,
             dt,
@@ -651,14 +723,10 @@ impl AppState {
             ghost_alt_active,
             active_bubble_text.as_deref(),
         );
-        if self.settings.ghost_mode && !ghost_alt_active {
-            for ch in self.canvas_rgba.iter_mut() {
-                *ch = ((*ch as u32 * 209) >> 8) as u8;
-            }
-        }
         self.surface.present_rgba(&self.canvas_rgba);
-        self.present_layered_window(pt_dst);
-        self.static_render_sig = static_sig;
+        self.present_layered_window(pt_dst, effective_alpha);
+        self.static_render_sig = Some(curr_key.hud_sig);
+        set_last_dirty_key(Some(curr_key));
         self.sync_timer_cadence();
     }
 

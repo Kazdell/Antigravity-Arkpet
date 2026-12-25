@@ -3,8 +3,9 @@ use crate::platform::gfx::{
     draw_divider_1px, fill_circle, fill_rr_border, RectI,
 };
 use crate::ui::theme::{
-    DANGER_BORDER, DANGER_SOFT_BG, ERR_FG, HAIRLINE, INK_MUTED, INK_PRIMARY,
-    INK_SECONDARY, OK_FG, RAD_CARD, STATUS_DANGER, WARN_FG,
+    ACCENT_PRTS, BG_INSET, BORDER_SUBTLE, DANGER_BORDER, DANGER_SOFT_BG, ERR_FG, HAIRLINE,
+    INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, OK_SOFT_BG, RAD_CARD, RAD_CTRL, STATUS_DANGER,
+    STATUS_OK_BORDER, WARN_FG,
 };
 
 use super::super::widgets::BtnTone;
@@ -67,43 +68,34 @@ impl StudioWindow {
             self.draw_text_clipped(self.font_badge, st_lbl, right_x - bw, y + sc.dp(2), st_col, card);
             y += sc.dp(23);
 
-            let sub = match self.lang_code() {
-                "en" => format!(
-                    "Remote: {} · Actions: {} · Rev #{} · {}",
-                    if st.remote_enabled { "ON" } else { "OFF" },
-                    st.actions_done,
-                    st.scene_revision,
-                    st.session_id
-                ),
-                "zh" => format!(
-                    "远程控制: {} · 已执行: {} · 版本 #{} · {}",
-                    if st.remote_enabled { "开" } else { "关" },
-                    st.actions_done,
-                    st.scene_revision,
-                    st.session_id
-                ),
-                _ => format!(
-                    "Điều khiển từ xa: {} · Lệnh: {} · Cảnh #{} · {}",
-                    if st.remote_enabled { "BẬT" } else { "TẮT" },
-                    st.actions_done,
-                    st.scene_revision,
-                    st.session_id
-                ),
+            let rem_pill = if st.remote_enabled {
+                self.tr("Remote: BẬT", "Remote: ON", "远程: 开")
+            } else {
+                self.tr("Remote: TẮT", "Remote: OFF", "远程: 关")
             };
+            let act_pill = match self.lang_code() {
+                "en" => format!("{} actions", st.actions_done),
+                "zh" => format!("{} 指令", st.actions_done),
+                _ => format!("{} lệnh", st.actions_done),
+            };
+            let ph = sc.dp(20);
+            let py = y - sc.dp(2);
+            let p1_w = self.measure(self.font_badge, rem_pill).0 + sc.dp(14);
+            let p2_w = self.measure(self.font_badge, &act_pill).0 + sc.dp(14);
+            let p1_r = RectI::new(x0, py, p1_w, ph);
+            let p2_r = RectI::new(x0 + p1_w + sc.dp(6), py, p2_w, ph);
             let ov_w = sc.dp(84);
-            let ov_r = RectI::new(card.x + card.w - sc.dp(14) - ov_w, y - sc.dp(2), ov_w, sc.dp(20));
-            let sub_tr = self.truncate(self.font_small, &sub, (cw - ov_w - sc.dp(8)).max(80));
-            self.draw_text_clipped(
-                self.font_small,
-                &sub_tr,
-                x0,
-                y,
-                if st.remote_enabled { INK_SECONDARY } else { INK_MUTED },
-                card,
-            );
+            let ov_r = RectI::new(card.x + card.w - sc.dp(14) - ov_w, py, ov_w, ph);
+            self.with_pm(|pm| {
+                let (bg1, br1) = if st.remote_enabled { (OK_SOFT_BG, STATUS_OK_BORDER) } else { (BG_INSET, BORDER_SUBTLE) };
+                fill_rr_border(pm, (p1_r.x as f32, p1_r.y as f32, p1_r.w as f32, p1_r.h as f32), sc.dpf(RAD_CTRL), bg1, br1);
+                fill_rr_border(pm, (p2_r.x as f32, p2_r.y as f32, p2_r.w as f32, p2_r.h as f32), sc.dpf(RAD_CTRL), BG_INSET, BORDER_SUBTLE);
+            });
+            self.draw_text_clipped(self.font_badge, rem_pill, p1_r.x + sc.dp(7), py + sc.dp(3), if st.remote_enabled { OK_FG } else { INK_MUTED }, card);
+            self.draw_text_clipped(self.font_badge, &act_pill, p2_r.x + sc.dp(7), py + sc.dp(3), INK_SECONDARY, card);
             self.draw_pill_btn(&ov_r, self.tr("Thử Overlay", "Test Overlay", "测试叠加层"), BtnTone::Secondary, None);
             self.zone(ov_r, HitCmd::TestPrtsOverlay);
-            y += sc.dp(20);
+            y += sc.dp(22);
         } else {
             y += sc.dp(43);
         }
@@ -111,21 +103,36 @@ impl StudioWindow {
         self.with_pm(|pm| draw_divider_1px(pm, (x0 as f32, y as f32), ((x0 + cw) as f32, y as f32), HAIRLINE));
         y += sc.dp(6);
 
-        let toggle_h = sc.dp(30);
-        for (key, lbl, val) in [
-            ("desktopControlEnabled", self.tr("Cho phép AI điều khiển màn hình (PRTS-Dive)", "Allow AI screen control (PRTS-Dive)", "允许 AI 控制屏幕 (PRTS-Dive)"), self.settings.desktop_control_enabled),
-            ("captureExcludePet", self.tr("Ẩn Pet/HUD khỏi ảnh chụp AI", "Hide Pet/HUD from AI screenshots", "在 AI 截图中隐藏宠物/HUD"), self.settings.capture_exclude_pet),
-            ("geminiAutoPaste", self.tr("Tự dán prompt vào Gemini (Ctrl+V)", "Auto-paste prompt into Gemini (Ctrl+V)", "自动将提示词粘贴到 Gemini (Ctrl+V)"), self.settings.gemini_auto_paste),
-            ("geminiAutoSubmit", self.tr("Tự nhấn Enter khi gửi sang Gemini", "Auto-press Enter when sending to Gemini", "发送到 Gemini 时自动按 Enter"), self.settings.gemini_auto_submit),
-        ] {
-            self.draw_clean_toggle_row(
-                RectI::new(card.x + sc.dp(6), y, card.w - sc.dp(12), toggle_h),
-                card,
-                lbl,
-                val,
-                HitCmd::ToggleSetting(key),
-            );
-            y += toggle_h;
+        let expanded = self.settings.desktop_control_enabled || self.desktop_session_active();
+        let toggle_h = if expanded { sc.dp(30) } else { sc.dp(28) };
+        let main_lbl = self.tr(
+            "Cho phép AI điều khiển màn hình (PRTS-Dive)",
+            "Allow AI screen control (PRTS-Dive)",
+            "允许 AI 控制屏幕 (PRTS-Dive)",
+        );
+        self.draw_clean_toggle_row(
+            RectI::new(card.x + sc.dp(6), y, card.w - sc.dp(12), toggle_h),
+            card,
+            main_lbl,
+            self.settings.desktop_control_enabled,
+            HitCmd::ToggleSetting("desktopControlEnabled"),
+        );
+        y += toggle_h;
+        if expanded {
+            for (key, lbl, val) in [
+                ("captureExcludePet", self.tr("Ẩn Pet/HUD khỏi ảnh chụp AI", "Hide Pet/HUD from AI screenshots", "在 AI 截图中隐藏宠物/HUD"), self.settings.capture_exclude_pet),
+                ("geminiAutoPaste", self.tr("Tự dán prompt vào Gemini (Ctrl+V)", "Auto-paste prompt into Gemini (Ctrl+V)", "自动将提示词粘贴到 Gemini (Ctrl+V)"), self.settings.gemini_auto_paste),
+                ("geminiAutoSubmit", self.tr("Tự nhấn Enter khi gửi sang Gemini", "Auto-press Enter when sending to Gemini", "发送到 Gemini 时自动按 Enter"), self.settings.gemini_auto_submit),
+            ] {
+                self.draw_clean_toggle_row(
+                    RectI::new(card.x + sc.dp(6), y, card.w - sc.dp(12), toggle_h),
+                    card,
+                    lbl,
+                    val,
+                    HitCmd::ToggleSetting(key),
+                );
+                y += toggle_h;
+            }
         }
     }
 
@@ -134,6 +141,7 @@ impl StudioWindow {
         let x0 = card.x + sc.dp(14);
         let cw = (card.w - sc.dp(28)).max(160);
         let logs = self.mcp.tool_logs();
+        let active_jobs = crate::bridges::mcp_server::active_jobs();
         let diags = crate::core::diagnostic_logs();
 
         self.draw_text_clipped(
@@ -159,11 +167,29 @@ impl StudioWindow {
         } else {
             sc.dp(34)
         };
+        let vis_jobs = active_jobs.len().min(3) as i32;
+        let jobs_h = if vis_jobs > 0 { sc.dp(10) + vis_jobs * sc.dp(24) } else { 0 };
+        if vis_jobs > 0 {
+            let mut jy = card.y + sc.dp(38);
+            let cancel_w = sc.dp(56);
+            let cancel_h = sc.dp(20);
+            let cancel_lbl = self.tr("Hủy", "Cancel", "取消");
+            for job in active_jobs.iter().take(3) {
+                let btn_r = RectI::new(card.x + card.w - cancel_w - sc.dp(14), jy + sc.dp(1), cancel_w, cancel_h);
+                let line = format!("[{}] {} · {}s · {}", job.job_id, job.command_preview, job.elapsed_secs, job.status);
+                let tr = self.truncate(self.font_small, &line, (btn_r.x - x0 - sc.dp(8)).max(60));
+                self.draw_text_clipped(self.font_small, &tr, x0, jy + sc.dp(3), ACCENT_PRTS, card);
+                self.draw_pill_btn(&btn_r, cancel_lbl, BtnTone::Secondary, None);
+                self.zone(btn_r, HitCmd::CancelMcpJob(job.job_id.clone()));
+                jy += sc.dp(24);
+            }
+            self.with_pm(|pm| draw_divider_1px(pm, (x0 as f32, jy as f32), ((x0 + cw) as f32, jy as f32), HAIRLINE));
+        }
         let list_clip = RectI::new(
             card.x + sc.dp(8),
-            card.y + sc.dp(40),
+            card.y + sc.dp(40) + jobs_h,
             card.w - sc.dp(16),
-            (card.h - sc.dp(52) - diag_h).max(sc.dp(40)),
+            (card.h - sc.dp(52) - diag_h - jobs_h).max(sc.dp(40)),
         );
         if logs.is_empty() {
             self.mcp_log_max_scroll = 0;
@@ -189,21 +215,15 @@ impl StudioWindow {
             let mut ry = list_clip.y - self.mcp_log_scroll;
             for entry in logs.iter().rev() {
                 if ry >= list_clip.y && ry + row_h <= list_clip.y + list_clip.h {
-                    let v_up = entry.verdict.to_ascii_uppercase();
-                    let col = if v_up.contains("ERR") || v_up.contains("DENY") || v_up.contains("BLOCK") || v_up.contains("FAIL") {
-                        ERR_FG
-                    } else if v_up.contains("WARN") || v_up.contains("PAUSE") || v_up.contains("REVIEW") || v_up.contains("STALE") || v_up.contains("TIMEOUT") {
-                        WARN_FG
-                    } else {
-                        OK_FG
-                    };
-                    let (vw, _) = self.measure(self.font_badge, &entry.verdict);
-                    let badge_w = vw.min(sc.dp(92));
+                    let badge_raw = if entry.status.trim().is_empty() { entry.verdict.as_str() } else { entry.status.as_str() };
+                    let col = status_badge_color(badge_raw);
+                    let (vw, _) = self.measure(self.font_badge, badge_raw);
+                    let badge_w = vw.min(sc.dp(96));
                     let text_w = (cw - badge_w - rpad - sc.dp(10)).max(60);
-                    let line = format_mcp_log_line(&entry.ts, &entry.tool, &entry.target);
+                    let line = format_mcp_log_line_with_metrics(&entry.ts, &entry.tool, &entry.target, entry.duration_ms, entry.api_calls, entry.truncated_bytes);
                     let tr = self.truncate(self.font_small, &line, text_w);
                     self.draw_text_clipped(self.font_small, &tr, x0, ry + sc.dp(5), INK_SECONDARY, list_clip);
-                    let v_tr = self.truncate(self.font_badge, &entry.verdict, sc.dp(92));
+                    let v_tr = self.truncate(self.font_badge, badge_raw, sc.dp(96));
                     let (vw2, _) = self.measure(self.font_badge, &v_tr);
                     self.draw_text_clipped(
                         self.font_badge,
@@ -272,6 +292,19 @@ impl StudioWindow {
     }
 }
 
+fn status_badge_color(status: &str) -> [u8; 4] {
+    let up = status.to_ascii_uppercase();
+    if up.contains("ERR") || up.contains("DENY") || up.contains("BLOCK") || up.contains("FAIL") {
+        ERR_FG
+    } else if up.contains("WARN") || up.contains("PAUSE") || up.contains("REVIEW") || up.contains("STALE") || up.contains("TIMEOUT") || up.contains("CANCEL") || up.contains("TRUNC") {
+        WARN_FG
+    } else if up.contains("RUN") {
+        ACCENT_PRTS
+    } else {
+        OK_FG
+    }
+}
+
 fn format_mcp_log_line(ts: &str, tool: &str, target: &str) -> String {
     if target.trim().is_empty() {
         format!("[{ts}] {tool}")
@@ -280,9 +313,35 @@ fn format_mcp_log_line(ts: &str, tool: &str, target: &str) -> String {
     }
 }
 
+fn format_mcp_log_line_with_metrics(
+    ts: &str,
+    tool: &str,
+    target: &str,
+    duration_ms: u64,
+    api_calls: u32,
+    truncated_bytes: usize,
+) -> String {
+    let mut base = format_mcp_log_line(ts, tool, target);
+    let mut parts = Vec::new();
+    if duration_ms > 0 {
+        parts.push(format!("{duration_ms}ms"));
+    }
+    if api_calls > 0 {
+        parts.push(format!("{api_calls} api"));
+    }
+    if truncated_bytes > 0 {
+        parts.push(format!("-{truncated_bytes}B"));
+    }
+    if !parts.is_empty() {
+        base.push_str(" · ");
+        base.push_str(&parts.join(" · "));
+    }
+    base
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_mcp_log_line;
+    use super::{format_mcp_log_line, format_mcp_log_line_with_metrics};
 
     #[test]
     fn test_format_mcp_log_line() {
@@ -290,6 +349,10 @@ mod tests {
         assert_eq!(
             format_mcp_log_line("12:01", "desktop_act", "click (0.50,0.50)"),
             "[12:01] desktop_act · click (0.50,0.50)"
+        );
+        assert_eq!(
+            format_mcp_log_line_with_metrics("12:02", "mcp_execute", "ws_read", 42, 3, 128),
+            "[12:02] mcp_execute · ws_read · 42ms · 3 api · -128B"
         );
     }
 }

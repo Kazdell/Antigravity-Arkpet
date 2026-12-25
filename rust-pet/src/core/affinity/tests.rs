@@ -267,3 +267,41 @@ fn test_additive_extension_loading_and_tolerant_schema() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_dynamic_bond_store_normalization_tiers_and_persistence() {
+    let tmp = std::env::temp_dir().join("desktop_pet_dynamic_bonds_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let mut store = DynamicBondStore::load(&tmp);
+    assert_eq!(store.score("002_amiya", "003_kalts"), 0);
+    assert_eq!(store.tier("002_amiya", "003_kalts"), BondTier::Acquaintance);
+    assert_eq!(BondTier::Acquaintance.label(), "Acquaintance");
+
+    // Self-pair or empty IDs are ignored
+    assert_eq!(store.record_encounter("002_amiya", "ark:002_amiya#skin", 5), 0);
+    assert_eq!(store.record_encounter("", "003_kalts", 5), 0);
+
+    // Order-independent & prefix-stripped normalization
+    assert_eq!(store.record_encounter("ark:002_amiya#1", "003_kalts", 6), 6);
+    assert_eq!(store.record_encounter("003_kalts", "dyn_illust_002_amiya", 4), 10);
+    assert_eq!(store.score("002_amiya", "003_kalts"), 10);
+    assert_eq!(store.tier("003_kalts", "002_amiya"), BondTier::Comrades);
+    assert_eq!(BondTier::Comrades.label(), "Comrades");
+
+    assert_eq!(store.record_encounter("002_amiya", "003_kalts", 20), 30);
+    assert_eq!(store.tier("002_amiya", "003_kalts"), BondTier::Trusted);
+    assert_eq!(BondTier::Trusted.label(), "Trusted");
+
+    assert_eq!(store.record_encounter("002_amiya", "003_kalts", 35), 65);
+    assert_eq!(store.tier("002_amiya", "003_kalts"), BondTier::Inseparable);
+    assert_eq!(BondTier::Inseparable.label(), "Inseparable");
+
+    store.save();
+    let reloaded = DynamicBondStore::load(&tmp);
+    assert_eq!(reloaded.score("003_kalts", "002_amiya"), 65);
+    assert_eq!(reloaded.tier("002_amiya", "003_kalts"), BondTier::Inseparable);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

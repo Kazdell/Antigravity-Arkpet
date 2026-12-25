@@ -20,7 +20,7 @@ pub(super) use http_router::{extract_hostname, read_bounded_body_from_reader};
 #[cfg(test)]
 use http_router::{handle_post_mcp_body, is_valid_mcp_host, resolve_allowed_origin, MAX_BODY_BYTES};
 use http_router::{get_header, is_valid_cf_host, public_origin, send_json, send_oauth_redirect, send_response};
-pub use lifecycle::McpServerHandle;
+pub use lifecycle::{active_jobs, request_cancel_job, McpServerHandle};
 #[cfg(test)]
 use oauth::{is_allowed_oauth_redirect_uri, pkce_s256};
 #[cfg(test)]
@@ -60,6 +60,17 @@ pub(crate) fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ---------- Core Server State ----------
 
+pub const MAX_RECENT_LOGS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveJobSnapshot {
+    pub job_id: String,
+    pub command_preview: String,
+    pub elapsed_secs: u64,
+    pub status: String,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolActivityEntry {
@@ -67,6 +78,10 @@ pub struct ToolActivityEntry {
     pub tool: String,
     pub target: String,
     pub verdict: String,
+    pub duration_ms: u64,
+    pub api_calls: u32,
+    pub truncated_bytes: usize,
+    pub status: String,
 }
 
 pub(super) struct McpState {

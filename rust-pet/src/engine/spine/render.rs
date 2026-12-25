@@ -1,6 +1,40 @@
 use super::*;
 
+const ROOT_BONE_CSTR: &[u8] = b"root\0";
+static GRAB_TILT_BY_HANDLE: OnceLock<Mutex<HashMap<usize, f32>>> = OnceLock::new();
+type AnimBoundsCache = OnceLock<Mutex<HashMap<(String, String), (f32, f32, f32, f32)>>>;
+static ANIM_BOUNDS_CACHE: AnimBoundsCache = OnceLock::new();
+
+fn grab_tilt_map() -> &'static Mutex<HashMap<usize, f32>> {
+    GRAB_TILT_BY_HANDLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 impl SpinePlayer {
+    pub fn set_grab_tilt_deg(&mut self, tilt_screen_deg: f32) {
+        if self.handle.is_null() {
+            return;
+        }
+        let key = self.handle as usize;
+        if let Ok(mut map) = grab_tilt_map().lock() {
+            if !tilt_screen_deg.is_finite() || tilt_screen_deg.abs() < 0.05 {
+                map.remove(&key);
+            } else {
+                map.insert(key, tilt_screen_deg);
+            }
+        }
+    }
+
+    fn grab_tilt_deg(&self) -> f32 {
+        if self.handle.is_null() {
+            return 0.0;
+        }
+        grab_tilt_map()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(self.handle as usize)).copied())
+            .unwrap_or(0.0)
+    }
+
     pub fn ideal_aspect(&self) -> f32 {
         self.vis_aspect
     }
@@ -69,6 +103,12 @@ impl SpinePlayer {
     }
 
     pub(super) fn try_measure_anim_bounds(&self, anim_name: &str) -> Option<(f32, f32, f32, f32)> {
+        let cache_key = (self.ark_key.clone(), anim_name.to_string());
+        if let Ok(map) = ANIM_BOUNDS_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            if let Some(&b) = map.get(&cache_key) {
+                return Some(b);
+            }
+        }
         let c_name = CString::new(anim_name).ok()?;
         let raw_dur = unsafe { sp38_anim_duration(self.handle, c_name.as_ptr()) };
         let dur = if raw_dur > 0.05 { raw_dur.max(0.2) } else { 1.2 };
@@ -96,8 +136,14 @@ impl SpinePlayer {
                 max_y = max_y.max(b.1 + b.3);
             }
         }
-        (max_x > min_x && max_y > min_y)
-            .then(|| (min_x, min_y, (max_x - min_x).max(80.0), (max_y - min_y).max(80.0)))
+        let res = (max_x > min_x && max_y > min_y)
+            .then(|| (min_x, min_y, (max_x - min_x).max(80.0), (max_y - min_y).max(80.0)));
+        if let Some(b) = res {
+            if let Ok(mut map) = ANIM_BOUNDS_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+                map.insert(cache_key, b);
+            }
+        }
+        res
     }
 
     pub(super) fn measure_anim_bounds(&self, anim_name: &str) -> (f32, f32, f32, f32) {
@@ -512,20 +558,51 @@ impl SpinePlayer {
         let px_per_unit = (base_h as f32) / base_vs.max(1.0);
         let base_w = ((base_h as f32) * base_aspect).round() as usize;
         let (_, _, bw, bh) = bounds;
+        let tilt_screen_deg = self.grab_tilt_deg();
+        let tilt_pad_w = if tilt_screen_deg.abs() > 1.0 { 1.08 } else { 1.0 };
         let need_h = (bh * px_per_unit * 1.14).ceil().max(base_h as f32) as usize;
-        let need_w = (bw * px_per_unit * 1.14).ceil().max(base_w as f32) as usize;
+        let need_w = (bw * px_per_unit * 1.14 * tilt_pad_w)
+            .ceil()
+            .max((base_w as f32 * tilt_pad_w).ceil()) as usize;
         let out_h = need_h.clamp(base_h.min(max_h.max(1)), max_h.max(base_h.min(max_h.max(1))));
         let out_w = need_w.clamp(out_h, max_w.max(out_h));
         let headroom = (out_h as f32) / (base_h as f32);
         let target_vs = base_vs * headroom;
         let avail_aspect = (out_w as f32 / out_h.max(1) as f32).max(1.0);
-        let fit_vs = (bh * 1.08).max((bw * 1.08) / avail_aspect);
+        let fit_vs = (bh * 1.08).max((bw * 1.08 * tilt_pad_w) / avail_aspect);
         let cam_vs = if fit_vs > target_vs {
             fit_vs.min(target_vs * 1.14)
         } else {
             target_vs
         };
         let cam = self.anchor_camera_to_bounds(bounds, cam_vs, avail_aspect);
+
+        let mut applied_root_tilt_deg = 0.0f32;
+        let mut applied_root_dx = 0.0f32;
+        if tilt_screen_deg.abs() >= 0.05 {
+            let rot = crate::engine::physics::screen_tilt_to_spine_rot_deg(tilt_screen_deg, flip_x);
+            let body_h = bh.max(self.base_vis_h);
+            let dx = rot.to_radians().sin() * body_h * 0.18;
+            unsafe {
+                sp38_mod_bone(
+                    self.handle,
+                    ROOT_BONE_CSTR.as_ptr().cast::<c_char>(),
+                    0,
+                    dx,
+                    0.0,
+                    rot,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1 | 4,
+                );
+                sp38_update_world(self.handle);
+            }
+            applied_root_tilt_deg = rot;
+            applied_root_dx = dx;
+        }
 
         let need = out_w * out_h * 4;
         if rgba_out.len() != need {
@@ -542,6 +619,23 @@ impl SpinePlayer {
                 cam.2,
                 c_int::from(flip_x),
             );
+            if applied_root_tilt_deg != 0.0 || applied_root_dx != 0.0 {
+                sp38_mod_bone(
+                    self.handle,
+                    ROOT_BONE_CSTR.as_ptr().cast::<c_char>(),
+                    0,
+                    -applied_root_dx,
+                    0.0,
+                    -applied_root_tilt_deg,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1 | 4,
+                );
+                sp38_update_world(self.handle);
+            }
         }
         (out_w, out_h)
     }

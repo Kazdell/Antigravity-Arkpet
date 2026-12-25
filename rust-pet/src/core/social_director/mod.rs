@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::core::affinity::{AffinityStore, EncounterEnding};
 use crate::core::constants::PET_WALK_SPEED_PX_SEC;
@@ -25,6 +25,7 @@ pub struct SocialActorSnapshot {
     pub airborne: bool,
     pub is_busy: bool,
     pub just_landed: bool,
+    pub recent_pet_combo: u8,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -63,6 +64,12 @@ struct ActiveEncounter {
     actor_a: String,
     actor_b: String,
     actor_c: Option<String>,
+    initial_hwnd_a: isize,
+    initial_hwnd_b: isize,
+    initial_hwnd_c: Option<isize>,
+    initial_foot_y_a: f32,
+    initial_foot_y_b: f32,
+    initial_foot_y_c: Option<f32>,
     a_is_left: bool,
     c_is_left_of_pair: bool,
     sep_x_a: Option<f32>,
@@ -82,6 +89,8 @@ pub struct SocialDirector {
     sit_until: HashMap<String, f32>,
     last_variant_by_pair: HashMap<(String, String), usize>,
     recent_squad_pair: Option<(String, String)>,
+    bystander: bystander::BystanderState,
+    squad_modes: squad_modes::SquadModeState,
     rng_state: u64,
 }
 
@@ -108,6 +117,8 @@ impl SocialDirector {
             sit_until: HashMap::new(),
             last_variant_by_pair: HashMap::new(),
             recent_squad_pair: None,
+            bystander: bystander::BystanderState::default(),
+            squad_modes: squad_modes::SquadModeState::default(),
             rng_state: seed.max(1),
         }
     }
@@ -164,12 +175,19 @@ impl SocialDirector {
 }
 
 mod apply;
+mod bystander;
 mod lines;
+pub mod props;
 mod scripts;
+mod squad_modes;
 #[cfg(test)]
 mod tests;
 mod triggers;
 
 pub use apply::apply_social_directive;
+#[allow(unused_imports)]
+pub use props::{PropReaction, PropReactionState, PropTarget};
+#[cfg(test)]
+pub use squad_modes::allocate_cluster_sleep_slots;
 use lines::*;
 use scripts::*;

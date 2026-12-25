@@ -1,11 +1,11 @@
 use tiny_skia::{Color, FillRule, Paint, PixmapMut, Transform};
-use windows_sys::Win32::Foundation::{HWND, POINT};
-use windows_sys::Win32::Graphics::Gdi::HFONT;
+use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
+use windows_sys::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HFONT};
+use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 use crate::core::persona::ReactionParticle;
 use crate::platform::gfx::{
-    blit_rgba_premul, ellipse, fill_circle, fill_rr, present_layered_surface, stroke_rr,
-    DibSurface, GdiTextMask,
+    blit_rgba_premul, ellipse, fill_circle, fill_rr, stroke_rr, DibSurface, GdiTextMask,
 };
 use crate::ui::theme::{AVATAR_RING_BG, INK_PRIMARY};
 
@@ -220,6 +220,8 @@ pub struct SlotRenderCtx<'a> {
     pub swarm_status: &'a str,
     pub particles: &'a [ReactionParticle],
     pub font_badge: HFONT,
+    pub alpha: u8,
+    pub pair_highlight: bool,
 }
 
 pub fn render_companion_frame(
@@ -271,7 +273,19 @@ pub fn render_companion_frame(
 
     crate::ui::particles::draw_reaction_particles(canvas_rgba, (cw, ch), ctx.particles);
 
-    present_layered_slot(hwnd, surface, canvas_rgba, ctx.win_pos, ctx.win_size);
+    if ctx.pair_highlight {
+        if let Some(mut pixmap) = PixmapMut::from_bytes(canvas_rgba, cw as u32, ch as u32) {
+            stroke_rr(
+                &mut pixmap,
+                (6.0, 26.0, (ww - 12).max(24) as f32, (wh - 32).max(24) as f32),
+                14.0,
+                2.0,
+                [0, 229, 255, 220],
+            );
+        }
+    }
+
+    present_layered_slot(hwnd, surface, canvas_rgba, ctx.win_pos, ctx.alpha);
 }
 
 pub fn present_layered_slot(
@@ -279,8 +293,29 @@ pub fn present_layered_slot(
     surface: &mut DibSurface,
     canvas_rgba: &[u8],
     pos: (i32, i32),
-    _size: (i32, i32),
+    alpha: u8,
 ) {
     surface.present_rgba(canvas_rgba);
-    present_layered_surface(hwnd, surface, POINT { x: pos.0, y: pos.1 });
+    let pt_dst = POINT { x: pos.0, y: pos.1 };
+    let sz = SIZE { cx: surface.w, cy: surface.h };
+    let pt_src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: alpha,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    unsafe {
+        UpdateLayeredWindow(
+            hwnd,
+            std::ptr::null_mut(),
+            &pt_dst,
+            &sz,
+            surface.hdc,
+            &pt_src,
+            0 as COLORREF,
+            &blend,
+            ULW_ALPHA,
+        );
+    }
 }

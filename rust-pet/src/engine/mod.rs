@@ -105,6 +105,12 @@ impl PetPlayer {
         }
     }
 
+    pub fn set_grab_tilt_deg(&mut self, tilt_screen_deg: f32) {
+        if let Self::Spine(p) = self {
+            p.set_grab_tilt_deg(tilt_screen_deg);
+        }
+    }
+
     pub fn desktop_canvas_dims(&mut self, clip: &str, base_h: usize, max_w: usize, max_h: usize) -> (usize, usize) {
         match self {
             Self::Spine(p) => p.desktop_canvas_dims(clip, base_h, max_w, max_h),

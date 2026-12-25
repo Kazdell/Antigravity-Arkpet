@@ -118,6 +118,8 @@ fn test_swarm_stand_still_and_lock_interact_when_working() {
         visible_now: false,
         topmost_now: false,
         ghost_now: false,
+        hover_translucent_now: false,
+        companion_scale: 90,
         capture_excluded_now: false,
         cached_badge: None,
         cached_scr: scr,
@@ -126,6 +128,9 @@ fn test_swarm_stand_still_and_lock_interact_when_working() {
         social_dir: None,
         static_render_sig: None,
         static_head_offset_y: 24,
+        bubble_was_visible: false,
+        handoff: None,
+        pair_highlight: false,
     };
 
     assert!(slot.is_swarm_working());

@@ -9,13 +9,13 @@ mod ui;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use serde_json::json;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -30,8 +30,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use app::tray_bridge::{add_tray_icon, load_app_icon};
 use app::{
-    list_all_cached_models, AppState, McpApprovalPrompter, OverlayAdapter, HOTKEY_ID_QUICK_CHAT,
-    TIMER_FRAME, TIMER_SYNC, WM_AGY_EVENT,
+    list_all_cached_models, AppState, McpApprovalPrompter, OverlayAdapter, TIMER_FRAME, TIMER_SYNC,
+    WM_AGY_EVENT,
 };
 use core::desktop_control::{ControlConfig, DesktopController, Win32Backend};
 use platform::desktop_ctl::capture::set_exclude_from_capture;
@@ -60,8 +60,8 @@ use engine::spine::SpinePlayer;
 use engine::PetPlayer;
 use platform::gfx::{wide_null, DibSurface};
 use platform::sys::{
-    enable_per_monitor_dpi, is_antigravity_running, register_global_hotkey,
-    sync_windows_startup_on_launch, unregister_global_hotkey, SingleInstanceGuard,
+    enable_per_monitor_dpi, is_antigravity_running, sync_windows_startup_on_launch,
+    SingleInstanceGuard,
 };
 use ui::approval::ApprovalCardWindow;
 use ui::companions::CompanionManager;
@@ -77,6 +77,16 @@ const WM_MCP_CMD: u32 = WM_APP + 4;
 const WM_TRAY_ACTION: u32 = WM_APP + 6;
 const WM_STUDIO_UI_ACT: u32 = WM_APP + 7;
 const WM_TELEMETRY_READY: u32 = WM_APP + 8;
+
+static BOOT_GUARD: OnceLock<Mutex<(crate::core::diagnostics::BootGuard, Instant)>> = OnceLock::new();
+
+fn mark_boot_guard_clean_exit() {
+    if let Some(lock) = BOOT_GUARD.get() {
+        if let Ok(mut g) = lock.lock() {
+            g.0.mark_clean_exit();
+        }
+    }
+}
 
 fn find_rig_data_root() -> PathBuf {
     let default_d = PathBuf::from(DEFAULT_RIG_DATA_DIR);
@@ -117,8 +127,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     match msg {
         WM_TIMER => {
             if wparam == TIMER_FRAME {
+                let has_comp = !app.settings.companion_pets.is_empty()
+                    || (app.settings.swarm_companions && !app.metrics.active_swarms.is_empty());
+                app.hover_dock.set_has_companions(has_comp);
                 app.render_and_present();
                 app.drain_hover_dock_cmds();
+                if app.hover_dock.take_encounter_requested() {
+                    app.trigger_squad_encounter();
+                }
+                app::hotkeys::flush_debounced_size_save(app);
+                if let Some(lock) = BOOT_GUARD.get() {
+                    if let Ok(mut g) = lock.try_lock() {
+                        let up = g.1.elapsed().as_secs_f32();
+                        g.0.maybe_mark_stable(up);
+                    }
+                }
                 if !app.is_meeting_dnd() {
                     app.poll_approval_and_chat();
                 }
@@ -151,8 +174,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.drain_telemetry_events();
             0
         }
-        WM_HOTKEY if wparam as i32 == HOTKEY_ID_QUICK_CHAT => {
-            app.open_quick_chat(None);
+        WM_HOTKEY => {
+            app::hotkeys::handle_hotkey(app, wparam as i32);
             0
         }
         WM_MBUTTONUP => {
@@ -160,22 +183,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_MOUSEWHEEL => {
-            if GetKeyState(0x12) < 0 {
-                let delta = ((wparam >> 16) as u16) as i16 as i32;
-                let step = if delta.abs() >= 120 {
-                    (delta / 120) * 8
-                } else if delta > 0 {
-                    8
-                } else if delta < 0 {
-                    -8
-                } else {
-                    0
-                };
-                if step != 0 {
-                    let next = core::settings::clamp_desktop_size(app.settings.desktop_size + step);
-                    app.apply_size(next, true);
-                }
-            }
+            app::hotkeys::handle_mouse_wheel(app, wparam);
             0
         }
         WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => {
@@ -185,12 +193,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_CAPTURECHANGED => {
             app.dragging = false;
             app.drag_moved = false;
+            app.companions.clear_pair_drop_target();
             0
         }
         WM_DISPLAYCHANGE => {
-            let cx = app.phys.x.round() as i32 + app.win_w / 2;
-            let cy = app.phys.y.round() as i32 + app.win_h / 2;
-            app.scr = query_screen_metrics(cx, cy, app.settings.multi_monitor);
+            app.on_display_change();
             0
         }
         WM_LBUTTONDBLCLK => {
@@ -254,6 +261,8 @@ unsafe fn handle_mouse_drag(hwnd: HWND, app_ptr: *mut AppState, msg: u32) {
             app.last_cursor_t = now;
             app.phys.x = (pt.x - app.drag_off_x) as f32;
             app.phys.y = (pt.y - app.drag_off_y) as f32;
+            let main_center = (app.phys.x + (app.win_w as f32) * 0.5, app.phys.y + (app.win_h as f32) * 0.5);
+            app.companions.update_main_drag_pair_target(main_center);
         }
         WM_LBUTTONUP if (*app_ptr).dragging => {
             let was_drag = {
@@ -280,6 +289,9 @@ unsafe fn handle_mouse_drag(hwnd: HWND, app_ptr: *mut AppState, msg: u32) {
                 app.phys.standing_bar = None;
                 if app.settings.window_physics {
                     app.phys.try_snap_drop_to_window(&app.barriers, app.win_w, app.pet_size, foot_off);
+                }
+                if let Some(target_id) = app.companions.take_main_pair_drop_target() {
+                    app.trigger_pair_drop("main", &target_id);
                 }
                 return;
             }
@@ -431,7 +443,7 @@ static PANIC_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 unsafe fn cleanup_app_state(hwnd: HWND, state: &mut AppState) {
     PANIC_TRAY_HWND.store(0, Ordering::SeqCst);
-    unregister_global_hotkey(hwnd, HOTKEY_ID_QUICK_CHAT);
+    app::hotkeys::unregister_all_hotkeys(hwnd);
     if let Some(c) = state.agy_cancel.take() {
         c.store(true, Ordering::Relaxed);
     }
@@ -471,6 +483,7 @@ fn main() {
             }
         }
     }));
+    crate::core::diagnostics::install_crash_hook(rt_dir.clone());
     let cache_root = rig_data.join("ark-models").join("cache");
     let poses_path = rig_data.join("spine").join("custom_poses.json");
 
@@ -507,7 +520,16 @@ fn main() {
         }
     };
 
-    let settings = load_settings(&rt_dir);
+    let boot_guard = crate::core::diagnostics::BootGuard::record_startup(&rt_dir);
+    let safe_mode = boot_guard.is_safe_mode();
+    if safe_mode {
+        crate::core::record_diagnostic("boot_guard", "Safe-Mode activated after rapid crashes");
+    }
+    let _ = BOOT_GUARD.set(Mutex::new((boot_guard, Instant::now())));
+    let mut settings = load_settings(&rt_dir);
+    if safe_mode {
+        settings.companion_pets.clear();
+    }
     sync_windows_startup_on_launch(settings.windows_startup);
     let poses = Arc::new(CustomPoseStore::load(&poses_path));
     let personas = Arc::new(PersonaStore::load(&rig_data));
@@ -535,11 +557,12 @@ fn main() {
 
         let (mcp_wake_tx, mcp_rx) = relay_channel(hwnd_raw, WM_MCP_CMD);
         let approval_tx = mcp_wake_tx.clone();
-        let mcp_enabled = assistant
-            .get_mcp_config()
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let mcp_enabled = !safe_mode
+            && assistant
+                .get_mcp_config()
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         let mcp = Arc::new(McpServerHandle::start_with_enabled(
             Arc::clone(&assistant),
             rt_dir.clone(),
@@ -579,18 +602,7 @@ fn main() {
 
         let tb_msg = RegisterWindowMessageW(wide_null("TaskbarCreated").as_ptr());
         let reg_hk = settings.global_hotkey.clone();
-        let hk_disabled = reg_hk.trim().is_empty()
-            || reg_hk.eq_ignore_ascii_case("off")
-            || reg_hk.eq_ignore_ascii_case("none");
-        let hotkey_ok = if hk_disabled {
-            true
-        } else {
-            register_global_hotkey(hwnd, HOTKEY_ID_QUICK_CHAT, &reg_hk)
-        };
-        if !hotkey_ok {
-            crate::core::record_diagnostic("hotkey", &format!("register_global_hotkey failed for '{reg_hk}'"));
-        }
-        crate::core::set_hotkey_registered_ok(hotkey_ok);
+        let hotkey_ok = app::hotkeys::register_all_hotkeys(hwnd, &settings);
 
         let init_hicon = load_app_icon(hinst, 32);
         if !init_hicon.is_null() {
@@ -628,7 +640,7 @@ fn main() {
             agy_cancel: None,
             pet_chat_tx,
             pet_chat_rx,
-            approval_card: ApprovalCardWindow::new(hinst, rt_dir),
+            approval_card: ApprovalCardWindow::new(hinst, rt_dir.clone()),
             companions: CompanionManager::new(hinst, hwnd, cache_root),
             hover_dock: HoverDockOverlay::new(hinst, settings.capture_exclude_pet),
             hover_dwell_start: None,
@@ -711,6 +723,7 @@ fn main() {
             sync_timer_ms: SYNC_TIMER_ONLINE_MS,
             static_render_sig: None,
             static_vis_bounds: (0, 0),
+            wave_rt: crate::app::render_loop::wave_runtime::WaveRuntime::new(&rt_dir),
         });
 
         state.poll_antigravity_sync();
@@ -744,6 +757,7 @@ fn main() {
             if let Err(e) = state.approval_card.dump_sample_png(&out_dir.join("approval_card.png"), &state.settings.language) {
                 crate::core::record_diagnostic("dump_ui", &format!("approval_card: {e}"));
             }
+            mark_boot_guard_clean_exit();
             cleanup_app_state(hwnd, &mut state);
             return;
         }
@@ -764,6 +778,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
+        mark_boot_guard_clean_exit();
         cleanup_app_state(hwnd, &mut state);
     }
 }
