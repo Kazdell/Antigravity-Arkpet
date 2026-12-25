@@ -2,195 +2,141 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
 use serde_json::{json, Value};
 
 use crate::core::assistant::AssistantStore;
 
+pub use super::tunnel_watchdog::{find_cloudflared_exe, find_tailscale_exe};
+use super::tunnel_watchdog::{
+    cached_exe_nonblocking, extract_enable_funnel_url, mcp_url_for_origin, new_silent_command,
+    refresh_status_with, run_ts, FunnelWatchdog, TailscaleState, WatchdogTickFn,
+};
 use super::{extract_hostname, is_valid_cf_host, lock_mutex};
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-fn new_silent_command(exe: &str) -> Command {
-    let mut cmd = Command::new(exe);
-    cmd.stdin(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
-fn find_in_path_or_candidates(names: &[&str], candidates: &[&str]) -> Option<String> {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for name in names {
-                let p = dir.join(name);
-                if p.is_file() { return Some(p.to_string_lossy().into_owned()); }
-            }
-        }
-    }
-    candidates.iter().find(|c| PathBuf::from(c).is_file()).map(|c| (*c).to_string())
-}
-
-pub fn find_tailscale_exe() -> Option<String> {
-    find_in_path_or_candidates(
-        &["tailscale.exe", "tailscale"],
-        &[r"C:\Program Files\Tailscale\tailscale.exe", r"C:\Program Files (x86)\Tailscale\tailscale.exe"],
-    )
-}
-
-pub fn find_cloudflared_exe() -> Option<String> {
-    find_in_path_or_candidates(
-        &["cloudflared.exe", "cloudflared"],
-        &[r"C:\Program Files (x86)\cloudflared\cloudflared.exe", r"C:\Program Files\cloudflared\cloudflared.exe"],
-    )
-}
-
-fn mcp_url_for_origin(origin: &str) -> String {
-    if origin.is_empty() { String::new() } else { format!("{}/mcp", origin) }
-}
 
 fn with_ok_true(mut st: Value) -> Value {
     if let Some(obj) = st.as_object_mut() { obj.insert("ok".into(), Value::Bool(true)); }
     st
 }
 
-struct TailscaleState {
-    cache_ts: Option<Instant>,
-    cache_port: u16,
-    cached: Option<Value>,
-    cached_exe: Option<String>,
-    exe_checked_at: Option<Instant>,
-    last_dns_name: String,
-    last_funnel_active: bool,
-    last_error: String,
-    enable_url: String,
-}
-
 struct TailscaleFunnelManager {
     inner: Arc<Mutex<TailscaleState>>,
     refresh_lock: Arc<Mutex<()>>,
+    funnel_op_lock: Arc<Mutex<()>>,
+    user_desired_funnel: Arc<AtomicBool>,
     refreshing: Arc<AtomicBool>,
     status_seq: Arc<AtomicU64>,
+    watchdog: FunnelWatchdog,
 }
 
 impl TailscaleFunnelManager {
     fn new(status_seq: Arc<AtomicU64>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(TailscaleState {
-                cache_ts: None,
-                cache_port: 0,
-                cached: None,
-                cached_exe: None,
-                exe_checked_at: None,
-                last_dns_name: String::new(),
-                last_funnel_active: false,
-                last_error: String::new(),
-                enable_url: String::new(),
-            })),
+            inner: Arc::new(Mutex::new(TailscaleState::new())),
             refresh_lock: Arc::new(Mutex::new(())),
+            funnel_op_lock: Arc::new(Mutex::new(())),
+            user_desired_funnel: Arc::new(AtomicBool::new(false)),
             refreshing: Arc::new(AtomicBool::new(false)),
             status_seq,
-        }
-    }
-
-    fn cached_exe_nonblocking(inner: &Mutex<TailscaleState>) -> Option<String> {
-        {
-            let g = lock_mutex(inner);
-            if g.exe_checked_at.is_some_and(|ts| ts.elapsed() < Duration::from_secs(60)) {
-                return g.cached_exe.clone();
-            }
-        }
-        let found = find_tailscale_exe();
-        let mut g = lock_mutex(inner);
-        g.cached_exe = found.clone();
-        g.exe_checked_at = Some(Instant::now());
-        found
-    }
-
-    fn run_ts(exe: &str, args: &[&str]) -> (i32, String, String) {
-        match new_silent_command(exe).args(args).output() {
-            Ok(out) => (
-                out.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ),
-            Err(e) => (-1, String::new(), e.to_string()),
+            watchdog: FunnelWatchdog::new(),
         }
     }
 
     fn invalidate_cache(&self) { lock_mutex(&self.inner).cache_ts = None; }
 
-    fn cache_status_into(
-        inner: &Mutex<TailscaleState>,
-        status_seq: &AtomicU64,
-        local_port: u16,
-        res: Value,
-    ) -> Value {
-        let mut g = lock_mutex(inner);
-        let changed = g.cached.as_ref() != Some(&res);
-        g.cached = Some(res.clone());
-        g.cache_port = local_port;
-        g.cache_ts = Some(Instant::now());
-        if changed {
-            status_seq.fetch_add(1, Ordering::Relaxed);
-        }
-        res
+    fn clear_intent(&self) {
+        self.user_desired_funnel.store(false, Ordering::SeqCst);
     }
 
-    fn query_tailscale_backend(exe: &str) -> (bool, String, String) {
-        let (rc, out, _) = Self::run_ts(exe, &["status", "--json"]);
-        if rc != 0 || out.trim().is_empty() { return (false, String::new(), String::new()); }
-        let Ok(st) = serde_json::from_str::<Value>(&out) else { return (false, String::new(), String::new()); };
-        let backend_state = st.get("BackendState").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let dns_name = st.get("Self").and_then(|s| s.get("DNSName")).and_then(|v| v.as_str())
-            .unwrap_or("").trim().trim_end_matches('.').to_string();
-        (backend_state == "Running", backend_state, dns_name)
+    fn shutdown_watchdog(&self) {
+        self.watchdog.shutdown();
     }
 
-    fn find_funnel_proxy_in_cfg(cfg: &Value, port_needle: &str) -> Option<String> {
-        let handlers = cfg.get("Handlers").and_then(|v| v.as_object())?;
-        for hcfg in handlers.values() {
-            let proxy = hcfg.get("Proxy").and_then(|v| v.as_str()).unwrap_or("");
-            if proxy.contains(port_needle) {
-                return Some(proxy.to_string());
+    fn make_watchdog_tick(&self) -> WatchdogTickFn {
+        let inner = Arc::clone(&self.inner);
+        let refresh_lock = Arc::clone(&self.refresh_lock);
+        let op_lock = Arc::clone(&self.funnel_op_lock);
+        let desired = Arc::clone(&self.user_desired_funnel);
+        let status_seq = Arc::clone(&self.status_seq);
+        Arc::new(move |port: u16| {
+            let st = {
+                let _rg = lock_mutex(&refresh_lock);
+                refresh_status_with(&inner, &status_seq, port, true)
+            };
+            if st.get("state").and_then(|v| v.as_str()) == Some("running") {
+                return true;
             }
-        }
-        None
-    }
-
-    fn update_dns_from_host_key(dns_name: &mut String, host_key: &str) {
-        if !dns_name.is_empty() { return; }
-        if let Some((hk, _)) = host_key.rsplit_once(':') {
-            *dns_name = hk.trim().trim_end_matches('.').to_string();
-        }
-    }
-
-    fn query_funnel_active(exe: &str, local_port: u16, dns_name: &mut String) -> (bool, String) {
-        let (rc, out, _) = Self::run_ts(exe, &["funnel", "status", "--json"]);
-        if rc != 0 || out.trim().is_empty() { return (false, String::new()); }
-        let Ok(fst) = serde_json::from_str::<Value>(&out) else { return (false, String::new()); };
-        let has_allow = fst.get("AllowFunnel").and_then(|v| v.as_object())
-            .is_some_and(|m| m.values().any(|v| v.as_bool().unwrap_or(false)));
-        if !has_allow { return (false, String::new()); }
-        let port_needle = format!(":{}", local_port);
-        let Some(web_map) = fst.get("Web").and_then(|v| v.as_object()) else { return (false, String::new()); };
-        for (host_key, cfg) in web_map {
-            if let Some(proxy) = Self::find_funnel_proxy_in_cfg(cfg, &port_needle) {
-                Self::update_dns_from_host_key(dns_name, host_key);
-                return (true, proxy);
+            let logged_in = st.get("loggedIn").and_then(|v| v.as_bool()).unwrap_or(false);
+            let enable_url = st.get("enableFunnelUrl").and_then(|v| v.as_str()).unwrap_or("");
+            let err_str = st.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            if !logged_in || !enable_url.is_empty() || err_str.contains("NeedsLogin") {
+                return false;
             }
+            let _op = lock_mutex(&op_lock);
+            if !desired.load(Ordering::Acquire) {
+                return true;
+            }
+            let Some(exe) = cached_exe_nonblocking(&inner) else { return false; };
+            let (rc, out, err) = run_ts(&exe, &["funnel", "--bg", &port.to_string()]);
+            let combined = format!("{out}\n{err}");
+            if let Some(url) = extract_enable_funnel_url(&combined) {
+                let mut g = lock_mutex(&inner);
+                g.enable_url = url;
+                g.last_error = "Tailscale Funnel is not enabled on this tailnet.".to_string();
+                return false;
+            }
+            if rc != 0 {
+                crate::core::record_diagnostic("tunnel", &format!("watchdog funnel heal rc={rc}"));
+                return false;
+            }
+            lock_mutex(&inner).cache_ts = None;
+            let after = {
+                let _rg = lock_mutex(&refresh_lock);
+                refresh_status_with(&inner, &status_seq, port, true)
+            };
+            after.get("state").and_then(|v| v.as_str()) == Some("running")
+        })
+    }
+
+    fn ensure_watchdog(&self, local_port: u16) {
+        self.watchdog.ensure_running(
+            local_port,
+            Arc::clone(&self.user_desired_funnel),
+            self.make_watchdog_tick(),
+        );
+    }
+
+    fn sync_port_async_if_desired(&self, local_port: u16) {
+        if !self.user_desired_funnel.load(Ordering::Acquire) {
+            return;
         }
-        (false, String::new())
+        let inner = Arc::clone(&self.inner);
+        let refresh_lock = Arc::clone(&self.refresh_lock);
+        let op_lock = Arc::clone(&self.funnel_op_lock);
+        let desired = Arc::clone(&self.user_desired_funnel);
+        let status_seq = Arc::clone(&self.status_seq);
+        let _ = thread::Builder::new()
+            .name("TailscalePortSync".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let _op = lock_mutex(&op_lock);
+                if !desired.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(exe) = cached_exe_nonblocking(&inner) else { return; };
+                let (rc, _, err) = run_ts(&exe, &["funnel", "--bg", &local_port.to_string()]);
+                if rc != 0 {
+                    crate::core::record_diagnostic("tunnel", &format!("port-fallback funnel sync rc={rc}: {err}"));
+                }
+                lock_mutex(&inner).cache_ts = None;
+                let _rg = lock_mutex(&refresh_lock);
+                let _ = refresh_status_with(&inner, &status_seq, local_port, true);
+            });
     }
 
     fn cached_status(&self, local_port: u16) -> Option<Value> {
@@ -240,7 +186,7 @@ impl TailscaleFunnelManager {
             .name("TailscaleProbe".into())
             .spawn(move || {
                 let _guard = lock_mutex(&refresh_lock);
-                let _ = Self::refresh_status_with(&inner, &status_seq, local_port);
+                let _ = refresh_status_with(&inner, &status_seq, local_port, true);
                 refreshing.store(false, Ordering::Release);
             })
             .is_err()
@@ -293,31 +239,11 @@ impl TailscaleFunnelManager {
         matches!(st.get("state").and_then(|v| v.as_str()), Some("starting" | "running"))
     }
 
-    fn resolve_status_fields(
-        logged_in: bool,
-        backend_state: &str,
-        dns_name: &str,
-        funnel_active: bool,
-        last_err: String,
-        enable_url: &mut String,
-    ) -> (String, &'static str, String) {
-        if funnel_active && !dns_name.is_empty() {
-            enable_url.clear();
-            return (format!("https://{}", dns_name), "running", String::new());
-        }
-        if !logged_in {
-            let msg = if !last_err.is_empty() {
-                last_err
-            } else {
-                let bs = if backend_state.is_empty() { "Stopped" } else { backend_state };
-                format!("Tailscale not connected ({}). Open Tailscale and Sign in.", bs)
-            };
-            return (String::new(), "needs_login", msg);
-        }
-        (String::new(), "stopped", last_err)
+    fn status(&self, local_port: u16, force: bool) -> Value {
+        self.status_with_mode(local_port, force, true)
     }
 
-    fn status(&self, local_port: u16, force: bool) -> Value {
+    fn status_with_mode(&self, local_port: u16, force: bool, apply_anti_flap: bool) -> Value {
         if !force {
             if let Some(cached) = self.cached_status(local_port) {
                 return cached;
@@ -329,58 +255,11 @@ impl TailscaleFunnelManager {
                 return cached;
             }
         }
-        self.refresh_status_locked(local_port)
-    }
-
-    fn refresh_status_with(
-        inner: &Mutex<TailscaleState>,
-        status_seq: &AtomicU64,
-        local_port: u16,
-    ) -> Value {
-        let Some(exe) = Self::cached_exe_nonblocking(inner) else {
-            {
-                let mut g = lock_mutex(inner);
-                g.last_funnel_active = false;
-            }
-            return Self::cache_status_into(inner, status_seq, local_port, json!({
-                "provider": "tailscale", "permanent": true, "installed": false, "loggedIn": false,
-                "exePath": "", "dnsName": "", "state": "stopped", "publicOrigin": "",
-                "mcpUrl": "", "error": "", "enableFunnelUrl": "",
-            }));
-        };
-        let (logged_in, backend_state, mut dns_name) = Self::query_tailscale_backend(&exe);
-        let (funnel_active, funnel_target) = if logged_in {
-            Self::query_funnel_active(&exe, local_port, &mut dns_name)
-        } else {
-            (false, String::new())
-        };
-        let (last_err, mut enable_url, prev_dns) = {
-            let mut g = lock_mutex(inner);
-            if !dns_name.is_empty() {
-                g.last_dns_name = dns_name.clone();
-            }
-            g.last_funnel_active = funnel_active;
-            (g.last_error.clone(), g.enable_url.clone(), g.last_dns_name.clone())
-        };
-        if dns_name.is_empty() && !prev_dns.is_empty() && logged_in {
-            dns_name = prev_dns;
-        }
-        let (origin, state, err_msg) = Self::resolve_status_fields(
-            logged_in, &backend_state, &dns_name, funnel_active, last_err, &mut enable_url,
-        );
-        Self::cache_status_into(inner, status_seq, local_port, json!({
-            "provider": "tailscale", "permanent": true, "installed": true, "loggedIn": logged_in,
-            "exePath": exe, "dnsName": dns_name, "state": state, "publicOrigin": origin,
-            "mcpUrl": mcp_url_for_origin(&origin), "proxyTarget": funnel_target,
-            "error": err_msg, "enableFunnelUrl": enable_url,
-        }))
-    }
-
-    fn refresh_status_locked(&self, local_port: u16) -> Value {
-        Self::refresh_status_with(&self.inner, &self.status_seq, local_port)
+        refresh_status_with(&self.inner, &self.status_seq, local_port, apply_anti_flap)
     }
 
     fn start(&self, local_port: u16) -> Value {
+        let _op_guard = lock_mutex(&self.funnel_op_lock);
         let Some(exe) = find_tailscale_exe() else {
             return json!({ "ok": false, "error": "Tailscale is not installed." });
         };
@@ -389,24 +268,25 @@ impl TailscaleFunnelManager {
             let err = st_pre.get("error").and_then(|v| v.as_str()).unwrap_or("Tailscale not logged in");
             return json!({ "ok": false, "error": err });
         }
+        self.user_desired_funnel.store(true, Ordering::SeqCst);
+        self.ensure_watchdog(local_port);
         {
             let mut g = lock_mutex(&self.inner);
             g.last_error.clear();
             g.enable_url.clear();
             g.last_funnel_active = false;
+            g.consecutive_failures = 0;
         }
-        let (rc, out, err) = Self::run_ts(&exe, &["funnel", "--bg", &local_port.to_string()]);
+        let (rc, out, err) = run_ts(&exe, &["funnel", "--bg", &local_port.to_string()]);
         let combined = format!("{}\n{}", out, err);
-        if let Some(pos) = combined.find("https://login.tailscale.com/") {
-            let url: String = combined[pos..].chars()
-                .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>')).collect();
+        if let Some(url) = extract_enable_funnel_url(&combined) {
             let err_msg = "Tailscale Funnel is not enabled on this tailnet. Open the enable link and try again.";
             {
                 let mut g = lock_mutex(&self.inner);
                 g.enable_url = url.clone();
                 g.last_error = err_msg.to_string();
             }
-            let mut after = self.status(local_port, true);
+            let mut after = self.status_with_mode(local_port, true, false);
             if let Some(obj) = after.as_object_mut() {
                 obj.insert("ok".into(), Value::Bool(false));
                 obj.insert("error".into(), Value::String(err_msg.into()));
@@ -419,42 +299,49 @@ impl TailscaleFunnelManager {
                 .unwrap_or("tailscale funnel failed").chars().take(240).collect();
             crate::core::record_diagnostic("tunnel", &format!("tailscale funnel rc={rc}: {msg}"));
             lock_mutex(&self.inner).last_error = msg.clone();
-            let mut after = self.status(local_port, true);
+            let mut after = self.status_with_mode(local_port, true, false);
             if let Some(obj) = after.as_object_mut() {
                 obj.insert("ok".into(), Value::Bool(false));
                 obj.insert("error".into(), Value::String(msg));
             }
             return after;
         }
-        let mut after = self.status(local_port, true);
+        let mut after = self.status_with_mode(local_port, true, false);
         for _ in 0..3 {
             if after.get("state").and_then(|v| v.as_str()) == Some("running") {
                 break;
             }
             thread::sleep(Duration::from_millis(250));
-            after = self.status(local_port, true);
+            after = self.status_with_mode(local_port, true, false);
         }
         let is_running = after.get("state").and_then(|v| v.as_str()) == Some("running");
         if let Some(obj) = after.as_object_mut() { obj.insert("ok".into(), Value::Bool(is_running)); }
         after
     }
 
+    fn reset_state_on_stop(&self) {
+        self.user_desired_funnel.store(false, Ordering::SeqCst);
+        let mut g = lock_mutex(&self.inner);
+        g.last_error.clear();
+        g.enable_url.clear();
+        g.last_funnel_active = false;
+        g.consecutive_failures = 0;
+        g.cache_ts = None;
+    }
+
     fn stop(&self, local_port: u16) -> Value {
-        {
-            let mut g = lock_mutex(&self.inner);
-            g.last_error.clear();
-            g.enable_url.clear();
-            g.last_funnel_active = false;
-        }
+        self.user_desired_funnel.store(false, Ordering::SeqCst);
+        let _op_guard = lock_mutex(&self.funnel_op_lock);
+        self.reset_state_on_stop();
         if let Some(exe) = find_tailscale_exe() {
-            let (rc, _, _) = Self::run_ts(&exe, &["funnel", "--https=443", "off"]);
+            let (rc, _, _) = run_ts(&exe, &["funnel", "--https=443", "off"]);
             self.invalidate_cache();
             if rc != 0 {
-                let _ = Self::run_ts(&exe, &["funnel", "reset"]);
+                let _ = run_ts(&exe, &["funnel", "reset"]);
                 self.invalidate_cache();
             }
         }
-        with_ok_true(self.status(local_port, true))
+        with_ok_true(self.status_with_mode(local_port, true, false))
     }
 }
 
@@ -509,13 +396,8 @@ impl CloudflaredTunnelManager {
 
     fn public_host_fast(&self) -> Option<String> {
         let mut g = lock_mutex(&self.inner);
-        if !Self::is_child_alive(&mut g.child) {
-            return None;
-        }
-        g.public_origin
-            .strip_prefix("https://")
-            .filter(|h| !h.is_empty())
-            .map(extract_hostname)
+        if !Self::is_child_alive(&mut g.child) { return None; }
+        g.public_origin.strip_prefix("https://").filter(|h| !h.is_empty()).map(extract_hostname)
     }
 
     fn is_child_alive(child: &mut Option<Child>) -> bool {
@@ -539,10 +421,7 @@ impl CloudflaredTunnelManager {
     }
 
     fn read_pipe_for_origin<R: std::io::Read>(
-        pipe: R,
-        inner: &Arc<Mutex<CloudflaredInner>>,
-        status_seq: &AtomicU64,
-        mut recent: Option<&mut VecDeque<String>>,
+        pipe: R, inner: &Arc<Mutex<CloudflaredInner>>, status_seq: &AtomicU64, mut recent: Option<&mut VecDeque<String>>,
     ) {
         for line in BufReader::new(pipe).lines().map_while(Result::ok) {
             if let Some(buf) = recent.as_deref_mut() {
@@ -562,11 +441,7 @@ impl CloudflaredTunnelManager {
         }
     }
 
-    fn spawn_watcher(
-        inner: Arc<Mutex<CloudflaredInner>>,
-        status_seq: Arc<AtomicU64>,
-        mut child: Child,
-    ) -> Child {
+    fn spawn_watcher(inner: Arc<Mutex<CloudflaredInner>>, status_seq: Arc<AtomicU64>, mut child: Child) -> Child {
         let (stderr, stdout) = (child.stderr.take(), child.stdout.take());
         thread::Builder::new().name("CloudflaredWatch".into()).spawn(move || {
             let mut recent: VecDeque<String> = VecDeque::with_capacity(8);
@@ -603,7 +478,6 @@ impl CloudflaredTunnelManager {
             g.public_origin.clear();
             g.error.clear();
             g.state = "starting".to_string();
-
             let url_arg = format!("http://127.0.0.1:{}", local_port);
             match new_silent_command(&exe)
                 .args(["tunnel", "--url", &url_arg, "--retries", "8", "--no-autoupdate"])
@@ -611,11 +485,7 @@ impl CloudflaredTunnelManager {
             {
                 Ok(child) => {
                     g.child_job = crate::platform::sys::attach_child_kill_on_close(&child);
-                    g.child = Some(Self::spawn_watcher(
-                        Arc::clone(&self.inner),
-                        Arc::clone(&self.status_seq),
-                        child,
-                    ));
+                    g.child = Some(Self::spawn_watcher(Arc::clone(&self.inner), Arc::clone(&self.status_seq), child));
                     self.status_seq.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(e) => {
@@ -649,16 +519,12 @@ impl CloudflaredTunnelManager {
 fn extract_trycloudflare_url(line: &str) -> Option<String> {
     let mut rest = line;
     while let Some(pos) = rest.find("https://") {
-        let cand: String = rest[pos..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-'))
-            .collect();
+        let cand: String = rest[pos..].chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-')).collect();
         let clean = cand.trim_end_matches('/');
         if let Some(host) = clean.strip_prefix("https://") {
             let hostname = extract_hostname(host);
-            if is_valid_cf_host(&hostname) {
-                return Some(format!("https://{}", hostname));
-            }
+            if is_valid_cf_host(&hostname) { return Some(format!("https://{}", hostname)); }
         }
         rest = &rest[pos + 8..];
     }
@@ -686,7 +552,19 @@ impl PublicTunnelManager {
         if prov == "cloudflared" { "cloudflared".into() } else { "tailscale".into() }
     }
 
-    pub(super) fn warmup(&self, local_port: u16) {
+    pub(super) fn clear_tailscale_intent(&self) {
+        self.tailscale.clear_intent();
+    }
+
+    pub(super) fn shutdown_watchdog(&self) {
+        self.tailscale.shutdown_watchdog();
+    }
+
+    pub(super) fn warmup(&self, local_port: u16, port_fell_back: bool) {
+        self.tailscale.ensure_watchdog(local_port);
+        if port_fell_back {
+            self.tailscale.sync_port_async_if_desired(local_port);
+        }
         self.tailscale.spawn_async_refresh(local_port);
     }
 
@@ -710,12 +588,8 @@ impl PublicTunnelManager {
 
     pub(super) fn allowed_public_hosts(&self, local_port: u16) -> Vec<String> {
         let mut hosts = Vec::with_capacity(2);
-        if let Some(dns) = self.tailscale.dns_name_fast(local_port) {
-            hosts.push(dns);
-        }
-        if let Some(host) = self.cloudflared.public_host_fast() {
-            hosts.push(host);
-        }
+        if let Some(dns) = self.tailscale.dns_name_fast(local_port) { hosts.push(dns); }
+        if let Some(host) = self.cloudflared.public_host_fast() { hosts.push(host); }
         hosts
     }
 
@@ -735,12 +609,17 @@ impl PublicTunnelManager {
             }
             self.tailscale.start(local_port)
         } else {
+            self.tailscale.clear_intent();
             self.cloudflared.start(local_port)
         }
     }
 
     pub(super) fn stop(&self, local_port: u16, provider: Option<&str>, on_app_exit: bool) -> Value {
-        if on_app_exit { return self.cloudflared.stop(); }
+        if on_app_exit {
+            self.tailscale.clear_intent();
+            self.tailscale.shutdown_watchdog();
+            return self.cloudflared.stop();
+        }
         let prov = provider.map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty())
             .unwrap_or_else(|| {
                 self.status(local_port).get("provider").and_then(|v| v.as_str()).unwrap_or("tailscale").to_string()
@@ -784,12 +663,27 @@ mod tests {
         assert_eq!(st["state"], "running");
         assert_eq!(st["dnsName"], "mybox.tailnet.ts.net");
         assert_eq!(st["publicOrigin"], "https://mybox.tailnet.ts.net");
-
         {
             let mut g = lock_mutex(&mgr.inner);
             g.last_funnel_active = false;
         }
         let st2 = mgr.stale_or_empty(37918).unwrap();
         assert_eq!(st2["state"], "stopped");
+    }
+
+    #[test]
+    fn test_tailscale_stop_clears_intent_and_active_immediately() {
+        let mgr = TailscaleFunnelManager::new(Arc::new(AtomicU64::new(1)));
+        mgr.user_desired_funnel.store(true, Ordering::SeqCst);
+        {
+            let mut g = lock_mutex(&mgr.inner);
+            g.last_dns_name = "mybox.tailnet.ts.net".to_string();
+            g.last_funnel_active = true;
+            g.consecutive_failures = 2;
+        }
+        mgr.reset_state_on_stop();
+        assert!(!mgr.user_desired_funnel.load(Ordering::Acquire));
+        assert!(!lock_mutex(&mgr.inner).last_funnel_active);
+        assert_eq!(lock_mutex(&mgr.inner).consecutive_failures, 0);
     }
 }

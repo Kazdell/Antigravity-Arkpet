@@ -1,3 +1,4 @@
+mod anim;
 mod input;
 mod layout;
 mod live;
@@ -23,7 +24,7 @@ use std::time::Instant;
 
 use serde_json::{Map, Value};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
     MonitorFromPoint, SetBkColor, SetTextColor, UpdateWindow, HBRUSH, HDC, HFONT, MONITORINFO,
@@ -31,15 +32,17 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, IsIconic,
-    KillTimer, LoadCursorW, LoadIconW, LoadImageW, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION,
-    IMAGE_ICON, LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_APP,
-    WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
+    GetWindowLongPtrW, IsIconic, IsZoomed, KillTimer, LoadCursorW, LoadIconW, LoadImageW,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, NCCALCSIZE_PARAMS, SIZE_MINIMIZED,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
+    SW_SHOW, WM_APP, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::bridges::mcp_server::McpServerHandle;
@@ -52,6 +55,7 @@ use crate::core::settings::{PetSettings, SnapshotMetrics};
 use crate::engine::catalog::{CatalogGroup, PublicCatalog};
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::PetPlayer;
+use crate::platform::gfx::backdrop::{apply_studio_backdrop, BackdropKind};
 use crate::platform::gfx::{
     make_role_font, wide_null, window_dpi_scale, DibSurface, FontRole, GdiTextMask, RectI,
 };
@@ -84,6 +88,7 @@ pub enum StudioAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudioTab { Catalog, Assistant, Mcp, Workspaces, Companions, Quota, Settings }
 
+pub(in crate::ui::studio) use anim::{StudioAnimState, TIMER_STUDIO_ANIM};
 pub(in crate::ui::studio) use live::{HitZone, ScrollDrag, ScrollTarget, ScrollbarHit};
 pub(in crate::ui::studio) use preview::{CatFilter, CatalogArtMode, CatalogViewMode};
 
@@ -253,6 +258,8 @@ pub struct StudioWindow {
     pub(super) canvas: Vec<u8>,
     pub(super) surf: DibSurface,
     pub(super) tmask: GdiTextMask,
+    pub(super) backdrop: BackdropKind,
+    pub(in crate::ui::studio) anim: StudioAnimState,
 
     pub(super) dpi_scale: DpiScale,
     pub(super) font_h1: HFONT,
@@ -322,6 +329,7 @@ impl StudioWindow {
             dragging: false, drag_off: POINT { x: 0, y: 0 }, scroll_drag: None, scrollbar_tracks: Vec::new(), layout_cache: layout::StudioLayoutCache::default(), hover_pt: (-1, -1), last_click_x: 0, last_hit_rect: RectI::default(), last_hover_sig: None, last_live_fp: 0, full_dirty: true, preview_dirty: false, has_full_frame: false, zones: Vec::new(),
             canvas: Vec::new(),
             surf: DibSurface::empty(), tmask: GdiTextMask::new(1120, 44),
+            backdrop: BackdropKind::OpaqueObsidian, anim: StudioAnimState::new(),
             dpi_scale,
             font_h1: make_role_font(FontRole::Display, dpi_scale.dp(16), true),
             font_h2: make_role_font(FontRole::Text, dpi_scale.dp(13), true),
@@ -424,7 +432,8 @@ impl StudioWindow {
 
             let title = wide_null("Antigravity Pet Studio");
             self.hwnd = CreateWindowExW(
-                WS_EX_APPWINDOW, cls.as_ptr(), title.as_ptr(), WS_POPUP | WS_CLIPCHILDREN | WS_MINIMIZEBOX | WS_SYSMENU,
+                WS_EX_APPWINDOW, cls.as_ptr(), title.as_ptr(),
+                WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
                 sx, sy, self.win_w, self.win_h, std::ptr::null_mut(), std::ptr::null_mut(), self.hinst, self as *mut Self as *mut _,
             );
             if !hicon_big.is_null() {
@@ -451,10 +460,7 @@ impl StudioWindow {
                 SetWindowPos(self.hwnd, std::ptr::null_mut(), sx, sy, self.win_w, self.win_h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             self.restore_rc = RECT { left: sx, top: sy, right: sx + self.win_w, bottom: sy + self.win_h };
-            let dark_mode: u32 = 1;
-            let _ = DwmSetWindowAttribute(self.hwnd, 20, &dark_mode as *const u32 as *const _, std::mem::size_of::<u32>() as u32);
-            let round_pref: u32 = 3; // DWMWCP_ROUNDSMALL (~4px matching RAD_WINDOW)
-            let _ = DwmSetWindowAttribute(self.hwnd, 33, &round_pref as *const u32 as *const _, std::mem::size_of::<u32>() as u32);
+            self.backdrop = apply_studio_backdrop(self.hwnd);
 
             let layouts = self.layouts();
             let cat_l = layouts.catalog;
@@ -588,6 +594,29 @@ impl StudioWindow {
         let this = &mut *ptr;
 
         match msg {
+            WM_NCCALCSIZE => {
+                if wparam != 0 {
+                    if IsZoomed(hwnd) != 0 {
+                        let p = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
+                        let pad = GetSystemMetrics(SM_CXPADDEDBORDER);
+                        let fx = GetSystemMetrics(SM_CXSIZEFRAME) + pad;
+                        let fy = GetSystemMetrics(SM_CYSIZEFRAME) + pad;
+                        p.rgrc[0].left += fx;
+                        p.rgrc[0].top += fy;
+                        p.rgrc[0].right -= fx;
+                        p.rgrc[0].bottom -= fy;
+                    }
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_SETTINGCHANGE => {
+                this.backdrop = apply_studio_backdrop(hwnd);
+                this.anim.refresh_reduced_motion();
+                if !this.anim.is_active() { this.stop_anim_timer(); }
+                this.invalidate();
+                0
+            }
             WM_ERASEBKGND => 1,
             WM_PAINT => {
                 if !this.visible {
@@ -629,6 +658,11 @@ impl StudioWindow {
                 0
             }
             WM_SIZE => {
+                if wparam == SIZE_MINIMIZED as usize {
+                    this.stop_anim_timer();
+                    this.anim.snap_all();
+                    return 0;
+                }
                 let (nw, nh) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
                 if nw > 0 && nh > 0 { this.resize_buffers(nw, nh); }
                 0
@@ -638,6 +672,8 @@ impl StudioWindow {
                 if new_scale != this.dpi_scale {
                     this.dpi_scale = new_scale;
                     this.rebuild_fonts();
+                    this.tmask.clear_cache();
+                    this.anim.snap_all();
                     let sug = &*(lparam as *const RECT);
                     let nw = (sug.right - sug.left).max(640);
                     let nh = (sug.bottom - sug.top).max(480);
@@ -662,7 +698,7 @@ impl StudioWindow {
                 SetBkColor(wparam as HDC, crate::ui::theme::EDIT_BG_COLORREF);
                 this.edit_brush as LRESULT
             }
-            WM_TIMER => { this.handle_preview_timer(wparam); 0 }
+            WM_TIMER => { if wparam == TIMER_STUDIO_ANIM { this.handle_anim_timer(); } else { this.handle_preview_timer(wparam); } 0 }
             WM_MOUSEMOVE => { this.handle_mouse_move(hwnd, lparam); 0 }
             WM_LBUTTONDOWN => { this.handle_click((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32); 0 }
             WM_LBUTTONUP => {
@@ -682,7 +718,7 @@ impl StudioWindow {
             WM_APP_THUMB_READY => { this.thumb_cache.retain(|_, v| v.is_some()); this.invalidate(); 0 }
             WM_APP_MODELS_READY => { this.handle_models_ready(); 0 }
             WM_CLOSE => { this.dispatch_cmd(HitCmd::Close); 0 }
-            WM_DESTROY => { KillTimer(hwnd, TIMER_PREVIEW); this.hwnd = std::ptr::null_mut(); this.visible = false; 0 }
+            WM_DESTROY => { KillTimer(hwnd, TIMER_PREVIEW); KillTimer(hwnd, TIMER_STUDIO_ANIM); this.anim.timer_running = false; this.anim.snap_all(); this.tmask.clear_cache(); this.hwnd = std::ptr::null_mut(); this.visible = false; 0 }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }

@@ -344,8 +344,12 @@ mod tests {
     }
 }
 
+pub mod backdrop;
 mod draw;
+mod dwrite_text;
 mod text;
 
+#[allow(unused_imports)]
+pub use self::backdrop::{apply_studio_backdrop, is_mica_supported_build, BackdropKind};
 pub use self::draw::*;
 pub use self::text::*;

@@ -6,6 +6,14 @@ Mọi thay đổi đáng chú ý của dự án được ghi nhận theo phiên 
 
 ## [Unreleased]
 
+## [0.8.8] — 2026-12-25
+
+### Cải tiến
+- **Giao diện Pet Studio (DirectWrite, Win11 Mica & Easing):** nâng cấp hiển thị chữ sắc nét hơn (tối ưu dấu tiếng Việt/CJK và DPI cao), hỗ trợ nền kính mờ Mica trên Windows 11 (tự fallback Obsidian trên Windows 10), và bổ sung hiệu ứng chuyển động mượt 150ms cho chuyển tab, toggle, hover và cuộn trang.
+- **Độ ổn định & tốc độ MCP Server:** tăng gấp đôi năng lực xử lý đồng thời và giới hạn lệnh cho làm việc đa phiên, bổ sung cơ chế chống rớt kết nối (`403`/timeout CLI), tự động phục hồi Tailscale Funnel an toàn theo ý định người dùng, và cô lập lỗi panic để server không sập.
+
+---
+
 ## [0.8.7] — 2026-12-25
 
 ### Thêm mới

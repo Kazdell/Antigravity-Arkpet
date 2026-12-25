@@ -1,8 +1,8 @@
 //! Background Async Job Runner (`ws_job_start`, `ws_job_poll`, `ws_job_cancel`, `ws_job_list`).
 //!
 //! - Uses `crate::platform::sys::attach_child_kill_on_close` (Windows Job Object) for zero-orphan teardown.
-//! - Shares the 6-process concurrency budget (`state.ws_cmd_inflight`) with `ws_run_command`.
-//! - Enforces `MAX_CONCURRENT_POLLS = 4` so long-polls never starve the 16-worker MCP thread pool.
+//! - Shares the 12-process concurrency budget (`state.ws_cmd_inflight`) with `ws_run_command`.
+//! - Enforces `MAX_CONCURRENT_POLLS = 4` so long-polls never starve the 48-worker MCP thread pool.
 //! - Uses a 256 KB ring buffer per job with a monotonic `offset_bytes` cursor for delta polling.
 
 use std::collections::{HashMap, VecDeque};

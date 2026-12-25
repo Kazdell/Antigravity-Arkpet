@@ -266,10 +266,13 @@ impl StudioWindow {
 
     pub(super) fn draw_icon_btn(&mut self, r: &RectI, ico: IconKind, col: [u8; 4]) {
         let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
+        let hf = self.anim.hover_factor(r);
         let sc = self.dpi_scale;
         self.with_pm(|pm| {
             if hov {
-                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), sc.dpf(RAD_CTRL), BG_BTN_HOV);
+                let mut hc = BG_BTN_HOV;
+                hc[3] = (hc[3] as f32 * hf).round().clamp(0.0, 255.0) as u8;
+                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), sc.dpf(RAD_CTRL), hc);
             }
             draw_icon(
                 pm,
@@ -286,34 +289,33 @@ impl StudioWindow {
         let rect_f = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
         let rad_card = self.dpi_scale.dpf(RAD_CARD);
         let rad_ctrl = self.dpi_scale.dpf(RAD_CTRL);
+        let hf = if hov { self.anim.hover_factor(r) } else { 0.0 };
+        let mix = super::anim::lerp_rgba;
         self.with_pm(|pm| match tone {
             BtnTone::PrimaryCta => {
-                let (top_c, bot_c) = if hov {
-                    (ACCENT_PRTS_HOV, ACCENT_PRTS)
-                } else {
-                    (ACCENT_PRTS, ACCENT_BOT)
-                };
+                let top_c = mix(ACCENT_PRTS, ACCENT_PRTS_HOV, hf);
+                let bot_c = mix(ACCENT_BOT, ACCENT_PRTS, hf);
                 fill_rr_vgrad(pm, rect_f, rad_card, top_c, bot_c);
                 stroke_top_rim(pm, rect_f, rad_card, TOP_RIM_CTA);
             }
             BtnTone::AccentOutline => {
-                let bg = if hov { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG };
-                let brd = if hov { ACCENT_PRTS_HOV } else { ACCENT_RING };
+                let bg = mix(ACCENT_SOFT_BG, ACCENT_SOFT_HOV, hf);
+                let brd = mix(ACCENT_RING, ACCENT_PRTS_HOV, hf);
                 fill_rr_border(pm, rect_f, rad_card, bg, brd);
                 stroke_top_rim(pm, rect_f, rad_card, TOP_RIM);
             }
             BtnTone::SoftActive => {
-                fill_rr_border(pm, rect_f, rad_ctrl, if hov { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG }, ACCENT_RING);
+                fill_rr_border(pm, rect_f, rad_ctrl, mix(ACCENT_SOFT_BG, ACCENT_SOFT_HOV, hf), ACCENT_RING);
                 stroke_top_rim(pm, rect_f, rad_ctrl, TOP_RIM);
             }
             BtnTone::StopAction => {
-                let brd = if hov { STATUS_DANGER } else { BORDER_CONTROL };
-                fill_rr_border(pm, rect_f, rad_ctrl, if hov { DANGER_SOFT_BG } else { BG_ELEVATED }, brd);
+                let brd = mix(BORDER_CONTROL, STATUS_DANGER, hf);
+                fill_rr_border(pm, rect_f, rad_ctrl, mix(BG_ELEVATED, DANGER_SOFT_BG, hf), brd);
                 stroke_top_rim(pm, rect_f, rad_ctrl, TOP_RIM);
             }
             BtnTone::Secondary => {
-                if hov {
-                    fill_rr_border(pm, rect_f, rad_ctrl, BG_BTN_HOV, BORDER_CONTROL);
+                if hf > 0.01 {
+                    fill_rr_border(pm, rect_f, rad_ctrl, mix(BG_BTN, BG_BTN_HOV, hf), BORDER_CONTROL);
                 } else {
                     fill_rr_vgrad(pm, rect_f, rad_ctrl, BG_BTN_TOP, BG_BTN);
                 }

@@ -13,6 +13,7 @@ mod oauth;
 mod rate_limit;
 mod sse;
 mod tools;
+mod tunnel_watchdog;
 mod tunnels;
 mod workspace_tools;
 
@@ -52,7 +53,7 @@ use tunnels::PublicTunnelManager;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const OAUTH_CSRF_TTL_SEC: f64 = 600.0;
-const WORKER_POOL_SIZE: usize = 16;
+const WORKER_POOL_SIZE: usize = 48;
 
 pub(crate) fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -464,7 +465,7 @@ mod tests {
         assert!(!oauth::verify_oauth_client(store.as_ref(), "https://www.gstatic.com/gemini/mcp.json", "secret"));
         assert!(!oauth::verify_oauth_client(store.as_ref(), "random_unregistered", ""));
 
-        for _ in 0..30 {
+        for _ in 0..60 {
             assert!(state.check_register_rate());
         }
         assert!(!state.check_register_rate());

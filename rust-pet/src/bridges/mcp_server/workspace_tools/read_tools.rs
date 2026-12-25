@@ -20,7 +20,7 @@ const MAX_SEARCH_FILES: usize = 2_000;
 const MAX_SEARCH_DURATION: Duration = Duration::from_secs(8);
 const MAX_READ_LINES: usize = 400;
 const MAX_READ_CHARS: usize = 24_000;
-const MAX_WS_SEARCH_INFLIGHT: usize = 4;
+const MAX_WS_SEARCH_INFLIGHT: usize = 16;
 const MAX_READ_BATCH_OPS: usize = 12;
 const MAX_READ_BATCH_CHARS: usize = 36_000;
 

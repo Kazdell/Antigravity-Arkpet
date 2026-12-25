@@ -20,6 +20,38 @@ pub const BG_BTN: [u8; 4] = BG_ELEVATED;
 pub const BG_BTN_TOP: [u8; 4] = [32, 42, 58, 255];     // #202A3A
 pub const BG_BTN_HOV: [u8; 4] = BG_ELEVATED_HOV;
 
+/// Unpremultiplied RGBA canvas background (translucent obsidian when Win11 Mica is active).
+pub fn bg_canvas(mica: bool) -> [u8; 4] {
+    if mica {
+        [11, 14, 20, 180]
+    } else {
+        BG_CANVAS
+    }
+}
+
+/// Unpremultiplied RGBA sidebar rail background (translucent obsidian when Win11 Mica is active).
+pub fn bg_rail(mica: bool) -> [u8; 4] {
+    if mica {
+        [11, 14, 20, 205]
+    } else {
+        BG_RAIL
+    }
+}
+
+/// Unpremultiplied RGBA card surface background (high opacity to preserve WCAG AA/AAA contrast on Mica).
+pub fn bg_surface(mica: bool) -> [u8; 4] {
+    if mica {
+        [18, 23, 33, 220]
+    } else {
+        BG_SURFACE
+    }
+}
+
+#[allow(dead_code)]
+pub const BORDER_SPECULAR: [u8; 4] = [255, 255, 255, 22];
+#[allow(dead_code)]
+pub const ELEVATION_SHADOW: [u8; 4] = [0, 0, 0, 56];
+
 /// Win32 COLORREF (0x00BBGGRR) matching BG_INSET (#080B10) and INK_PRIMARY (#F1F5F9) for child EDIT controls.
 pub const EDIT_BG_COLORREF: u32 = 0x0010_0B08;
 pub const EDIT_FG_COLORREF: u32 = 0x00F9_F5F1;

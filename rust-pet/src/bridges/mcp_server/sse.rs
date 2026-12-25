@@ -9,7 +9,7 @@ use tiny_http::Request;
 use super::http_router::resolve_allowed_origin;
 use super::{lock_mutex, McpState};
 
-pub(super) const MAX_SSE_STREAMS: usize = 32;
+pub(super) const MAX_SSE_STREAMS: usize = 128;
 
 pub(super) struct SseSlotGuard {
     state: Arc<McpState>,
@@ -62,6 +62,7 @@ pub(super) fn spawn_mcp_sse_stream(
     let allowed_origin = resolve_allowed_origin(&origin_hdr, &extra_origins);
     let _ = thread::Builder::new()
         .name("PetMcpSse".into())
+        .stack_size(512 * 1024)
         .spawn(move || {
             let _guard = guard;
             let mut w = req.into_writer();

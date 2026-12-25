@@ -14,7 +14,7 @@ use crate::core::assistant::{new_id, now_epoch_f64, resolve_safe_path, PathAcces
 
 use super::{lock_mutex, McpPetCommand, McpState};
 
-const MAX_AGY_ASK_INFLIGHT: usize = 5;
+const MAX_AGY_ASK_INFLIGHT: usize = 10;
 
 struct InflightGuard<'a>(&'a AtomicUsize);
 

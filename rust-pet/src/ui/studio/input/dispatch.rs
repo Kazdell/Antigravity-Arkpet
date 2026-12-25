@@ -12,7 +12,7 @@ use crate::platform::sys::{
 
 use super::super::{
     HitCmd, StudioAction, StudioWindow,
-    TIMER_PREVIEW,
+    TIMER_PREVIEW, TIMER_STUDIO_ANIM,
 };
 
 impl StudioWindow {
@@ -115,8 +115,12 @@ impl StudioWindow {
                 self.has_full_frame = false;
                 unsafe {
                     KillTimer(self.hwnd, TIMER_PREVIEW);
+                    KillTimer(self.hwnd, TIMER_STUDIO_ANIM);
                     ShowWindow(self.hwnd, SW_HIDE);
                 }
+                self.anim.timer_running = false;
+                self.anim.snap_all();
+                self.tmask.clear_cache();
                 self.preview_player = None;
                 self.preview_key.clear();
                 self.preview_rgba.clear();
@@ -131,7 +135,13 @@ impl StudioWindow {
             HitCmd::Minimize => unsafe { ShowWindow(self.hwnd, SW_MINIMIZE); },
             HitCmd::ToggleMaximize => self.toggle_maximize(),
             HitCmd::Tab(t) => {
+                let prev_y = self.sidebar_tab_y(self.tab);
+                self.anim.set_tab_target(prev_y);
                 self.tab = t;
+                self.anim.clear_scroll();
+                let next_y = self.sidebar_tab_y(t);
+                self.anim.set_tab_target(next_y);
+                self.ensure_anim_timer();
                 self.conv_popover_open = false;
                 self.model_popover_open = false;
                 self.last_assist_fp = 0;

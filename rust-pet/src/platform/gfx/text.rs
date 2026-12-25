@@ -135,6 +135,8 @@ pub struct GdiTextMask {
     bits: *mut u8,
     w: i32,
     h: i32,
+    dwrite: Option<super::dwrite_text::DWriteTextRenderer>,
+    dwrite_init_attempted: bool,
 }
 
 impl GdiTextMask {
@@ -161,8 +163,35 @@ impl GdiTextMask {
                 bits: bits as *mut u8,
                 w,
                 h,
+                dwrite: None,
+                dwrite_init_attempted: false,
             }
         }
+    }
+
+    /// Clears the DirectWrite glyph/layout LRU cache to 0 entries and 0 bytes.
+    pub fn clear_cache(&mut self) {
+        if let Some(dw) = self.dwrite.as_mut() {
+            dw.clear_cache();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cache_len(&self) -> usize {
+        self.dwrite.as_ref().map_or(0, |dw| dw.cache_len())
+    }
+
+    #[cfg(test)]
+    pub fn cache_bytes(&self) -> usize {
+        self.dwrite.as_ref().map_or(0, |dw| dw.cache_bytes())
+    }
+
+    fn ensure_dwrite(&mut self) -> Option<&mut super::dwrite_text::DWriteTextRenderer> {
+        if !self.dwrite_init_attempted {
+            self.dwrite_init_attempted = true;
+            self.dwrite = super::dwrite_text::DWriteTextRenderer::try_new();
+        }
+        self.dwrite.as_mut()
     }
 
     fn clear(&mut self, rw: i32, rh: i32) {
@@ -236,10 +265,24 @@ impl GdiTextMask {
         clip: RectI,
     ) {
         let (font, color) = style;
-        let wide = to_wide(text);
-        if wide.is_empty() || rgba.len() < csize.0 * csize.1 * 4 || clip.w <= 0 || clip.h <= 0 {
+        if text.is_empty() || rgba.len() < csize.0 * csize.1 * 4 || clip.w <= 0 || clip.h <= 0 {
             return;
         }
+        let (cw, ch) = csize;
+        let x_min = clip.x.max(0);
+        let x_max = (clip.x + clip.w).min(cw as i32);
+        let y_min = clip.y.max(0);
+        let y_max = (clip.y + clip.h).min(ch as i32);
+        if x_min >= x_max || y_min >= y_max {
+            return;
+        }
+        if let Some(dw) = self.ensure_dwrite() {
+            if let Some(mask) = dw.rasterize_cached(font, text) {
+                blend_alpha_mask_clipped(rgba, csize, mask, pos, color, (x_min, y_min, x_max, y_max));
+                return;
+            }
+        }
+        let wide = to_wide(text);
         let (tw, th) = self.measure_wide(font, &wide);
         let rw = (tw + 4).clamp(1, self.w);
         let rh = (th + 4).clamp(1, self.h);
@@ -332,10 +375,85 @@ impl Drop for GdiTextMask {
 }
 
 
+fn blend_alpha_mask_clipped(
+    rgba: &mut [u8],
+    csize: (usize, usize),
+    mask: &super::dwrite_text::CachedGlyphMask,
+    pos: (i32, i32),
+    color: [u8; 4],
+    bounds: (i32, i32, i32, i32),
+) {
+    let (cw, _) = csize;
+    let (x_min, y_min, x_max, y_max) = bounds;
+    let base_x = pos.0 + mask.offset_x;
+    let base_y = pos.1 + mask.offset_y;
+    let row_start = (y_min - base_y).max(0) as usize;
+    let row_end = (y_max - base_y).clamp(0, mask.h as i32) as usize;
+    let col_start = (x_min - base_x).max(0) as usize;
+    let col_end = (x_max - base_x).clamp(0, mask.w as i32) as usize;
+    if row_start >= row_end || col_start >= col_end {
+        return;
+    }
+    let cr = color[0] as f32 / 255.0;
+    let cg = color[1] as f32 / 255.0;
+    let cb = color[2] as f32 / 255.0;
+    let ca = color[3] as f32 / 255.0;
+    for row in row_start..row_end {
+        let py = (base_y + row as i32) as usize;
+        let srow = &mask.alpha[row * mask.w..(row + 1) * mask.w];
+        let drow = &mut rgba[py * cw * 4..(py + 1) * cw * 4];
+        for (col, &cov) in srow.iter().enumerate().take(col_end).skip(col_start) {
+            if cov == 0 {
+                continue;
+            }
+            let sa = (cov as f32 / 255.0) * ca;
+            let inv = 1.0 - sa;
+            let di = (base_x + col as i32) as usize * 4;
+            let da = drow[di + 3] as f32 / 255.0;
+            let oa = (sa + da * inv).clamp(0.0, 1.0);
+            drow[di] = ((cr * sa + (drow[di] as f32 / 255.0) * inv).clamp(0.0, oa) * 255.0 + 0.5) as u8;
+            drow[di + 1] = ((cg * sa + (drow[di + 1] as f32 / 255.0) * inv).clamp(0.0, oa) * 255.0 + 0.5) as u8;
+            drow[di + 2] = ((cb * sa + (drow[di + 2] as f32 / 255.0) * inv).clamp(0.0, oa) * 255.0 + 0.5) as u8;
+            drow[di + 3] = (oa * 255.0 + 0.5) as u8;
+        }
+    }
+}
+
 pub fn window_dpi_scale(hwnd: HWND) -> DpiScale {
     if hwnd.is_null() {
         return DpiScale::DEFAULT;
     }
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     DpiScale::from_dpi(dpi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::gfx::dwrite_text::{MAX_CACHE_BYTES, MAX_CACHE_ENTRIES};
+
+    #[test]
+    fn test_dwrite_lru_cache_caps_and_clear_cache_resets_to_zero() {
+        let mut mask = GdiTextMask::new(320, 64);
+        let font = make_role_font(FontRole::Text, 16, false);
+        assert!(!font.is_null());
+        let mut rgba = vec![0u8; 320 * 64 * 4];
+
+        for i in 0..270 {
+            let sample = match i % 3 {
+                0 => format!("Tiếng Việt Ấ Ệ Ữ #{i}"),
+                1 => format!("宠物工坊 25分 #{i}"),
+                _ => format!("Pet Studio 150% #{i}"),
+            };
+            mask.draw_text(&mut rgba, (320, 64), font, &sample, (4, 8), [241, 245, 249, 255]);
+        }
+        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0), "DirectWrite/GDI should paint non-zero alpha");
+        assert!(mask.cache_len() <= MAX_CACHE_ENTRIES);
+        assert!(mask.cache_bytes() <= MAX_CACHE_BYTES);
+
+        mask.clear_cache();
+        assert_eq!(mask.cache_len(), 0);
+        assert_eq!(mask.cache_bytes(), 0);
+        unsafe { DeleteObject(font as _) };
+    }
 }

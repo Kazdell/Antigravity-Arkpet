@@ -297,7 +297,16 @@ impl McpServerHandle {
             .spawn(move || loop {
                 let Some(req) = lock_mutex(&rx_w).recv().ok() else { break };
                 if st_w.stop_flag.load(Ordering::Relaxed) { break; }
-                handle_http_request(req, &st_w);
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_http_request(req, &st_w);
+                })) {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("unknown panic");
+                    crate::core::record_diagnostic("mcp", &format!("worker-{idx} panicked: {msg}"));
+                }
             })
             .ok()
     }
@@ -312,6 +321,12 @@ impl McpServerHandle {
             .spawn(move || {
                 for req in srv_arc.incoming_requests() {
                     if st_acc.stop_flag.load(Ordering::Relaxed) || tx.send(req).is_err() { break; }
+                }
+                if !st_acc.stop_flag.load(Ordering::SeqCst) {
+                    crate::core::record_diagnostic(
+                        "mcp",
+                        "acceptor loop exited unexpectedly while stop_flag=false",
+                    );
                 }
                 st_acc.running.store(false, Ordering::SeqCst);
             })
@@ -371,7 +386,8 @@ impl McpServerHandle {
         }
         *lock_mutex(&self.state.threads) = handles;
         self.state.bump_status_seq();
-        self.state.tunnel.warmup(actual_port);
+        let port_fell_back = actual_port != pref_port;
+        self.state.tunnel.warmup(actual_port, port_fell_back);
         true
     }
 
@@ -401,6 +417,9 @@ impl McpServerHandle {
     }
 
     pub fn set_tunnel_provider(&self, provider: &str) {
+        if provider.eq_ignore_ascii_case("cloudflared") {
+            self.state.tunnel.clear_tailscale_intent();
+        }
         self.state.store.update_mcp_config(&json!({ "tunnelProvider": provider }));
         self.state.bump_status_seq();
     }
@@ -516,6 +535,7 @@ impl McpServerHandle {
         self.state.stop_flag.store(true, Ordering::SeqCst);
         self.state.running.store(false, Ordering::SeqCst);
         self.state.sse_wake_cv.notify_all();
+        self.state.tunnel.shutdown_watchdog();
         if let Some(srv) = lock_mutex(&self.state.server_ref).take() { srv.unblock(); }
         let handles: Vec<JoinHandle<()>> = lock_mutex(&self.state.threads).drain(..).collect();
         if !handles.is_empty() {
@@ -568,6 +588,7 @@ impl McpServerHandle {
 impl Drop for McpServerHandle {
     fn drop(&mut self) {
         self.state.job_manager.cancel_all();
+        self.state.tunnel.shutdown_watchdog();
     }
 }
 

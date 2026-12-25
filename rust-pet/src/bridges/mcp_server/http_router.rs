@@ -492,10 +492,11 @@ fn handle_post_mcp(
         send_json(req, 400, &err, origin_hdr, extra_origins, &[]);
         return 400;
     };
-    if let Err(rate_msg) = state.check_tool_cmd_rate(&session_hdr, count_tool_calls(&body)) {
+    if let Err((rate_msg, retry_after)) = state.check_tool_cmd_rate(&session_hdr, count_tool_calls(&body)) {
         let req_id = body.get("id").cloned().unwrap_or(Value::Null);
         let err = json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32029, "message": rate_msg } });
-        send_json(req, 429, &err, origin_hdr, extra_origins, &[("Retry-After", "5")]);
+        let retry_hdr = retry_after.to_string();
+        send_json(req, 429, &err, origin_hdr, extra_origins, &[("Retry-After", retry_hdr.as_str())]);
         return 429;
     }
     let (status, resp_opt, new_sess) = handle_post_mcp_body(state, &session_hdr, &body, &scopes);

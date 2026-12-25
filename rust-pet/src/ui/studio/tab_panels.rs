@@ -7,8 +7,8 @@ use crate::platform::gfx::{
 };
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    ACCENT_PRTS, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN_HOV, BG_CANVAS, BG_ELEVATED, BG_INSET,
-    BG_RAIL, BG_SURFACE, BORDER_CONTROL, BORDER_INSET, BORDER_SUBTLE, DANGER_BORDER, ERR_BG,
+    bg_canvas, bg_rail, bg_surface, ACCENT_PRTS, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN_HOV,
+    BG_ELEVATED, BG_INSET, BORDER_CONTROL, BORDER_INSET, BORDER_SUBTLE, DANGER_BORDER, ERR_BG,
     ERR_FG, HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, PRTS_CYAN,
     PRTS_CYAN_SOFT, RAD_CARD, RAD_CTRL, STATUS_OK_BORDER, SUCCESS_BANNER_BG, TOGGLE_ON_BG,
     TOP_RIM,
@@ -26,10 +26,13 @@ impl StudioWindow {
         let (ww, wh) = (self.win_w, self.win_h);
         let shell = self.layouts().shell;
 
+        let mica = self.mica_active();
+        let c_rail = bg_rail(mica);
+        let c_canvas = bg_canvas(mica);
         self.with_pm(|pm| {
-            fill_rr(pm, (0.0, 0.0, ww as f32, wh as f32), 0.0, BG_CANVAS);
-            fill_rr(pm, (shell.sidebar.x as f32, shell.sidebar.y as f32, shell.sidebar.w as f32, shell.sidebar.h as f32), 0.0, BG_RAIL);
             let rail_x = shell.sidebar.w as f32;
+            fill_rr(pm, (0.0, 0.0, rail_x, wh as f32), 0.0, c_rail);
+            fill_rr(pm, (rail_x, 0.0, (ww as f32 - rail_x).max(0.0), wh as f32), 0.0, c_canvas);
             draw_divider_1px(pm, (rail_x, 0.0), (rail_x, wh as f32), BORDER_SUBTLE);
             draw_divider_1px(pm, (rail_x, shell.header.h as f32), (ww as f32, shell.header.h as f32), BORDER_SUBTLE);
             stroke_rr(pm, (0.5, 0.5, ww as f32 - 1.0, wh as f32 - 1.0), 0.0, 1.0, BORDER_INSET);
@@ -167,12 +170,13 @@ impl StudioWindow {
                 kchip_w,
                 kchip_h,
             );
+            let kchip_bg = bg_surface(self.mica_active());
             self.with_pm(|pm| {
                 fill_rr_border(
                     pm,
                     (kchip_r.x as f32, kchip_r.y as f32, kchip_r.w as f32, kchip_r.h as f32),
                     s.dpf(2.5),
-                    BG_SURFACE,
+                    kchip_bg,
                     BORDER_SUBTLE,
                 );
             });
@@ -247,8 +251,9 @@ impl StudioWindow {
         let card_h = s.dp(98);
         let card = (card_x as f32, card_y as f32, card_w as f32, card_h as f32);
         let rad = s.dpf(RAD_CARD);
+        let surf = bg_surface(self.mica_active());
         self.with_pm(|pm| {
-            draw_prts_panel(pm, card, rad, s, BG_SURFACE, BORDER_SUBTLE, ACCENT_PRTS);
+            draw_prts_panel(pm, card, rad, s, surf, BORDER_SUBTLE, ACCENT_PRTS);
         });
 
         let av_side = s.dp(40);
@@ -348,12 +353,18 @@ impl StudioWindow {
         let active = self.tab == tab;
         let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
         let rad = s.dpf(RAD_CTRL);
+        let hf = if !active && hov {
+            self.anim.hover_factor(&r)
+        } else {
+            0.0
+        };
         self.with_pm(|pm| {
             if active {
                 fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, PRTS_CYAN_SOFT);
-                fill_rr(pm, (r.x as f32 + s.dpf(2.0), r.y as f32 + s.dpf(6.0), s.dpf(3.0), r.h as f32 - s.dpf(12.0)), s.dpf(1.5), PRTS_CYAN);
             } else if hov {
-                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, HOVER_ROW_BG);
+                let mut hc = HOVER_ROW_BG;
+                hc[3] = (hc[3] as f32 * hf).round().clamp(0.0, 255.0) as u8;
+                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, hc);
             }
             let icol = if active { PRTS_CYAN } else { INK_SECONDARY };
             draw_icon(pm, ico, r.x as f32 + s.dpf(18.0), r.y as f32 + r.h as f32 * 0.5, s.dpf(14.5), icol);
@@ -365,6 +376,26 @@ impl StudioWindow {
             self.draw_text(self.font_mono, badge, r.x + r.w - bw - s.dp(10), r.y + ((r.h - bh) / 2).max(2), if active { ACCENT_SOFT_FG } else { INK_MUTED });
         }
         self.zone(r, HitCmd::Tab(tab));
+    }
+
+    pub(in crate::ui::studio) fn sidebar_tab_y(&self, target: StudioTab) -> f32 {
+        let s = self.dpi_scale;
+        let ny0 = s.dp(168);
+        let item_step = s.dp(34);
+        let grp_hdr_h = s.dp(17);
+        let grp_gap = s.dp(8);
+        let g1_y = ny0 + grp_hdr_h;
+        let g2_y = g1_y + 2 * item_step + grp_gap + grp_hdr_h;
+        let y = match target {
+            StudioTab::Catalog => g1_y,
+            StudioTab::Companions => g1_y + item_step,
+            StudioTab::Quota => g2_y,
+            StudioTab::Assistant => g2_y + item_step,
+            StudioTab::Mcp => g2_y + 2 * item_step,
+            StudioTab::Workspaces => g2_y + 3 * item_step,
+            StudioTab::Settings => g2_y + 4 * item_step,
+        };
+        y as f32
     }
 
     fn draw_sidebar_nav(&mut self, sw: i32) {
@@ -410,15 +441,26 @@ impl StudioWindow {
                 ny += item_step;
             }
         }
+        let target_y = self.sidebar_tab_y(self.tab);
+        let ind_y = self.anim.tab_indicator_y(target_y);
+        self.with_pm(|pm| {
+            fill_rr(
+                pm,
+                (s.dpf(12.0), ind_y + s.dpf(6.0), s.dpf(3.0), item_h as f32 - s.dpf(12.0)),
+                s.dpf(1.5),
+                PRTS_CYAN,
+            );
+        });
     }
 
     fn draw_sidebar_lang(&mut self, sw: i32) {
         let s = self.dpi_scale;
         let ly = self.win_h - s.dp(38);
         let track = RectI::new(s.dp(10), ly, sw - s.dp(20), s.dp(26));
+        let surf = bg_surface(self.mica_active());
         self.with_pm(|pm| {
             draw_divider_1px(pm, (track.x as f32, ly as f32 - s.dpf(7.0)), ((track.x + track.w) as f32, ly as f32 - s.dpf(7.0)), BORDER_SUBTLE);
-            fill_rr_border(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), s.dpf(RAD_CTRL), BG_SURFACE, BORDER_SUBTLE);
+            fill_rr_border(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), s.dpf(RAD_CTRL), surf, BORDER_SUBTLE);
         });
         let lw = (track.w - s.dp(6)) / 3;
         for (i, (code, lbl)) in [("vi", "VI"), ("en", "EN"), ("zh", "中文")].iter().enumerate() {
@@ -492,27 +534,26 @@ impl StudioWindow {
         let sw_y = (r.y + (r.h - sw_h) / 2) as f32;
         let rad = sw_h as f32 * 0.5;
         let knob_r = sc.dpf(6.0);
+        let slide_t = self.anim.toggle_progress(label, val);
+        self.ensure_anim_timer();
+        let hf = self.anim.hover_factor(&r);
         self.with_pm(|pm| {
             if !clean {
                 draw_divider_1px(pm, (r.x as f32 + sc.dpf(8.0), r.y as f32), ((r.x + r.w - sc.dp(8)) as f32, r.y as f32), HAIRLINE);
             }
             if hov {
-                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), sc.dpf(RAD_CTRL), HOVER_ROW_BG);
+                let mut hc = HOVER_ROW_BG;
+                hc[3] = (hc[3] as f32 * hf).round().clamp(0.0, 255.0) as u8;
+                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), sc.dpf(RAD_CTRL), hc);
             }
             let rect = (sw_x, sw_y, sw_w as f32, sw_h as f32);
-            if val {
-                fill_rr(pm, rect, rad, TOGGLE_ON_BG);
-                stroke_top_rim(pm, rect, rad, TOP_RIM);
-                let knob_cx = sw_x + sw_w as f32 - rad;
-                fill_circle(pm, knob_cx, sw_y + rad + 1.0, knob_r, [0, 0, 0, 72]);
-                fill_circle(pm, knob_cx, sw_y + rad, knob_r, INK_PRIMARY);
-            } else {
-                fill_rr(pm, rect, rad, BG_ELEVATED);
-                stroke_top_rim(pm, rect, rad, TOP_RIM);
-                let knob_cx = sw_x + rad;
-                fill_circle(pm, knob_cx, sw_y + rad + 1.0, knob_r, [0, 0, 0, 72]);
-                fill_circle(pm, knob_cx, sw_y + rad, knob_r, INK_SECONDARY);
-            }
+            let track_col = super::anim::lerp_rgba(BG_ELEVATED, TOGGLE_ON_BG, slide_t);
+            fill_rr(pm, rect, rad, track_col);
+            stroke_top_rim(pm, rect, rad, TOP_RIM);
+            let knob_cx = sw_x + rad + (sw_w as f32 - 2.0 * rad) * slide_t;
+            let knob_col = super::anim::lerp_rgba(INK_SECONDARY, INK_PRIMARY, slide_t);
+            fill_circle(pm, knob_cx, sw_y + rad + 1.0, knob_r, [0, 0, 0, 72]);
+            fill_circle(pm, knob_cx, sw_y + rad, knob_r, knob_col);
         });
         let font = if clean { self.font_small } else { self.font_body };
         let (_, th) = self.measure(font, label);

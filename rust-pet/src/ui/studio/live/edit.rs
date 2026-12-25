@@ -3,8 +3,8 @@ use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Controls::WC_EDITW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, PostMessageW, SendMessageW,
-    ES_AUTOHSCROLL, GWLP_USERDATA, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_SETFOCUS, WNDPROC, WS_CHILD, WS_VISIBLE,
+    SetLayeredWindowAttributes, ES_AUTOHSCROLL, GWLP_USERDATA, LWA_ALPHA, WM_CHAR, WM_DESTROY,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SETFOCUS, WNDPROC, WS_CHILD, WS_EX_LAYERED, WS_VISIBLE,
 };
 
 use crate::platform::gfx::{wide_null, RectI};
@@ -88,7 +88,7 @@ impl StudioWindow {
     pub(in crate::ui::studio) unsafe fn spawn_edit(&self, r: RectI, kind: u8) -> HWND {
         let empty = wide_null("");
         let eh = CreateWindowExW(
-            0,
+            WS_EX_LAYERED,
             WC_EDITW,
             empty.as_ptr(),
             WS_CHILD | WS_VISIBLE | (ES_AUTOHSCROLL as u32),
@@ -101,6 +101,9 @@ impl StudioWindow {
             self.hinst,
             std::ptr::null(),
         );
+        if !eh.is_null() {
+            SetLayeredWindowAttributes(eh, 0, 255, LWA_ALPHA);
+        }
         SendMessageW(eh, 0x0030, self.font_body as WPARAM, 1);
         let parent = self.hwnd;
         install_edit_subclass(eh, Some(edit_sub_proc), move |orig_proc| EditHookState {

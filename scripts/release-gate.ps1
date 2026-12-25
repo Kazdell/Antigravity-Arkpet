@@ -79,9 +79,8 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-# P0 #1: Check user release target first, fallback to default release target; fail-fast if missing
+# Check standard release target first; fail-fast if missing
 $ExeCandidates = @(
-    (Join-Path $RustDir 'target\user\release\rust-pet.exe'),
     (Join-Path $RustDir 'target\release\rust-pet.exe')
 )
 $ExeSrc = $ExeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1

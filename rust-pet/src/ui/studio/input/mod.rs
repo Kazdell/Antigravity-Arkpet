@@ -72,6 +72,7 @@ impl StudioWindow {
         for sb in self.scrollbar_tracks.clone() {
             let hit_track = RectI::new(sb.track.x - self.dpi_scale.dp(4), sb.track.y, sb.track.w + self.dpi_scale.dp(8), sb.track.h);
             if sb.thumb.contains(x, y) {
+                self.anim.clear_scroll();
                 let grab_off_y = y - sb.thumb.y;
                 self.scroll_drag = Some(ScrollDrag {
                     target: sb.target,
@@ -85,6 +86,7 @@ impl StudioWindow {
                 return;
             }
             if hit_track.contains(x, y) {
+                self.anim.clear_scroll();
                 let grab_off_y = sb.thumb.h / 2;
                 let avail = (sb.track.h - sb.thumb.h).max(1) as f32;
                 let ratio = ((y - grab_off_y - sb.track.y) as f32 / avail).clamp(0.0, 1.0);
@@ -159,6 +161,7 @@ impl StudioWindow {
     pub(in crate::ui::studio) unsafe fn handle_mouse_move(&mut self, hwnd: HWND, lparam: LPARAM) {
         let (mx, my) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
         if let Some(sd) = self.scroll_drag {
+            self.anim.clear_scroll();
             let avail = (sd.track.h - sd.thumb_h).max(1) as f32;
             let ratio = ((my - sd.grab_off_y - sd.track.y) as f32 / avail).clamp(0.0, 1.0);
             self.apply_scroll_value(sd.target, (ratio * sd.max_scroll as f32).round() as i32);
@@ -186,8 +189,28 @@ impl StudioWindow {
             let sig = self.hover_sig(mx, my);
             if sig != self.last_hover_sig {
                 self.last_hover_sig = sig;
+                self.anim.on_hover_change(sig);
+                self.ensure_anim_timer();
                 self.invalidate();
             }
+        }
+    }
+
+    pub(in crate::ui::studio) fn handle_anim_timer(&mut self) {
+        let active = self.anim.tick_now();
+        if let Some((target, val)) = self.anim.active_scroll_step() {
+            let prev_set = self.set_scroll;
+            self.apply_scroll_value(target, val);
+            // P1 Scroll Guard: never call sync_child_edits() on Catalog/Assistant/Workspaces;
+            // on Settings only when rounded scroll offset moved >= 1px.
+            if target == ScrollTarget::Settings && (self.set_scroll - prev_set).abs() >= 1 {
+                self.sync_child_edits();
+            }
+        }
+        self.invalidate();
+        if !active {
+            self.stop_anim_timer();
+            self.anim.clear_scroll();
         }
     }
 
@@ -198,47 +221,60 @@ impl StudioWindow {
         GetWindowRect(hwnd, &mut rc);
         let layouts = self.layouts();
         let cat_l = layouts.catalog;
-        match self.tab {
+        let wheel_spec: Option<(ScrollTarget, i32, i32, i32)> = match self.tab {
             StudioTab::Catalog if cur.x - rc.left >= cat_l.inspector.x => {
-                self.skin_scroll = (self.skin_scroll + step).clamp(0, self.skin_max_scroll.max(0));
+                Some((ScrollTarget::CatalogSkins, self.skin_scroll, self.skin_max_scroll, step))
             }
             StudioTab::Catalog => {
-                self.grid_scroll = (self.grid_scroll + step).clamp(0, self.grid_max_scroll.max(0));
+                Some((ScrollTarget::CatalogGrid, self.grid_scroll, self.grid_max_scroll, step))
             }
             StudioTab::Assistant => {
                 let ast_l = layouts.assistant;
-                let mx = cur.x - rc.left;
-                if mx >= ast_l.col_right.x {
-                    self.bridge_scroll = (self.bridge_scroll + step).clamp(0, self.bridge_max_scroll.max(0));
+                if cur.x - rc.left >= ast_l.col_right.x {
+                    Some((ScrollTarget::BridgeRelay, self.bridge_scroll, self.bridge_max_scroll, step))
                 } else {
-                    self.assist_scroll = (self.assist_scroll + step).clamp(0, self.assist_max_scroll.max(0));
+                    Some((ScrollTarget::Assistant, self.assist_scroll, self.assist_max_scroll, step))
                 }
             }
             StudioTab::Mcp => {
-                self.mcp_log_scroll = (self.mcp_log_scroll + step).clamp(0, self.mcp_log_max_scroll.max(0));
+                Some((ScrollTarget::McpLogs, self.mcp_log_scroll, self.mcp_log_max_scroll, step))
             }
             StudioTab::Workspaces => {
                 let ws_l = layouts.workspaces;
                 let mx = cur.x - rc.left;
                 if mx >= ws_l.left_col.x && mx <= ws_l.left_col.x + ws_l.left_col.w {
-                    self.ws_list_scroll = (self.ws_list_scroll + step).clamp(0, self.ws_list_max_scroll);
+                    Some((ScrollTarget::WorkspaceList, self.ws_list_scroll, self.ws_list_max_scroll, step))
                 } else {
-                    self.ws_scroll = (self.ws_scroll + step).clamp(0, self.ws_max_scroll);
+                    Some((ScrollTarget::WorkspaceRight, self.ws_scroll, self.ws_max_scroll, step))
                 }
             }
             StudioTab::Quota => {
-                self.quota_scroll = (self.quota_scroll + step).clamp(0, self.quota_max_scroll.max(0));
+                Some((ScrollTarget::Quota, self.quota_scroll, self.quota_max_scroll, step))
             }
             StudioTab::Settings => {
-                self.set_scroll = (self.set_scroll + step).clamp(0, self.set_max_scroll.max(0));
-                self.sync_child_edits();
+                Some((ScrollTarget::Settings, self.set_scroll, self.set_max_scroll, step))
             }
             StudioTab::Companions => {
                 let chem_card = self.squad_chem_card_rect();
                 if chem_card.contains(cur.x - rc.left, cur.y - rc.top) {
-                    self.chem_scroll =
-                        (self.chem_scroll + step / 2).clamp(0, self.chem_max_scroll.max(0));
+                    Some((ScrollTarget::SquadChem, self.chem_scroll, self.chem_max_scroll, step / 2))
+                } else {
+                    None
                 }
+            }
+        };
+        if let Some((target, cur_v, max_v, delta)) = wheel_spec {
+            let base = self.anim.scroll_target_value(target, cur_v);
+            let dest = (base + delta).clamp(0, max_v.max(0));
+            if self.anim.reduced_motion {
+                self.anim.clear_scroll();
+                self.apply_scroll_value(target, dest);
+                if target == ScrollTarget::Settings && (dest - cur_v).abs() >= 1 {
+                    self.sync_child_edits();
+                }
+            } else if dest != cur_v || self.anim.is_active() {
+                self.anim.set_scroll_target(target, cur_v, dest);
+                self.ensure_anim_timer();
             }
         }
         self.invalidate();

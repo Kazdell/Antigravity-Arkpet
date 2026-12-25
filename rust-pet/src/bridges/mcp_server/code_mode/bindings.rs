@@ -145,7 +145,7 @@ impl<'a> SandboxBridge<'a> {
         }
 
         // 2. Rate limiter check
-        if let Err(rate_msg) = self.state.check_tool_cmd_rate(self.session_id, 1) {
+        if let Err((rate_msg, _retry_after)) = self.state.check_tool_cmd_rate(self.session_id, 1) {
             self.state.record_tool_activity(mapped_tool, "code_mode", "rate_limited", call_start.elapsed().as_millis() as u64, call_num, 0);
             let msg = format!("RATE_LIMITED: {}", rate_msg);
             self.set_abort("RATE_LIMITED", msg.clone(), Some(mapped_tool), None, None);

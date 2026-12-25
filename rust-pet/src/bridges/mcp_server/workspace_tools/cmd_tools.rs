@@ -20,7 +20,7 @@ use super::{active_workspace_and_roots, try_acquire_ws_slot};
 pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Shared concurrency budget for synchronous (`ws_run_command`) + background (`ws_job_start`) processes.
-pub(super) const MAX_HEAVY_CMD_INFLIGHT: usize = 6;
+pub(super) const MAX_HEAVY_CMD_INFLIGHT: usize = 12;
 
 const PS5_UTF8_PREFIX: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ";
 

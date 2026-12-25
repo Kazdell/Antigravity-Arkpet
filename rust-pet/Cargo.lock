@@ -966,6 +966,7 @@ dependencies = [
  "tiny-skia",
  "tiny_http",
  "windows",
+ "windows-core",
  "windows-sys",
 ]
 

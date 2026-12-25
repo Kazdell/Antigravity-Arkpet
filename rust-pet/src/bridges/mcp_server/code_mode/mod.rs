@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 
 use super::McpState;
 
-pub(super) const MAX_CONCURRENT_CODE_EXEC: usize = 2;
+pub(super) const MAX_CONCURRENT_CODE_EXEC: usize = 8;
 const DEFAULT_CODE_EXEC_TIMEOUT_SECS: u64 = 30;
 const MAX_CODE_EXEC_TIMEOUT_SECS: u64 = 45;
 const MAX_CODE_INPUT_BYTES: usize = 64 * 1024;
