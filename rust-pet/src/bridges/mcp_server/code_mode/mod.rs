@@ -6,6 +6,10 @@
 
 mod bindings;
 pub(super) mod registry;
+mod rpc;
+pub(super) use self::rpc::handle_jsonrpc_with_session;
+#[cfg(test)]
+pub(super) use self::rpc::handle_jsonrpc;
 mod sandbox;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,7 +18,7 @@ use serde_json::{json, Map, Value};
 
 use super::McpState;
 
-pub(super) const MAX_CONCURRENT_CODE_EXEC: usize = 8;
+pub(super) const MAX_CONCURRENT_CODE_EXEC: usize = 16;
 const DEFAULT_CODE_EXEC_TIMEOUT_SECS: u64 = 30;
 const MAX_CODE_EXEC_TIMEOUT_SECS: u64 = 45;
 const MAX_CODE_INPUT_BYTES: usize = 64 * 1024;
@@ -107,7 +111,6 @@ mod tests {
     use super::*;
     use crate::core::assistant::{new_id, AssistantStore};
     use std::sync::{mpsc, Arc};
-    use std::time::Instant;
 
     fn mk_state_with_workspace(
         allow_write: bool,
@@ -185,10 +188,19 @@ mod tests {
             json!(r#"return api.ws.runCommand({ command: "Start-Sleep -Seconds 30", timeout_secs: 60 });"#),
         );
         args.insert("timeout_secs".into(), json!(4));
-        let started = Instant::now();
-        let out = tool_mcp_execute(&state, &args, &scopes, "sess_ac5b");
-        let elapsed = started.elapsed().as_secs_f64();
-        assert!(elapsed < 12.0, "FFI deadline did not clamp Start-Sleep 30: elapsed={elapsed:.2}s, out={out}");
+        let out = std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let res = tool_mcp_execute(&state, &args, &scopes, "sess_ac5b");
+                let _ = tx.send(res);
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(12))
+                .expect("FFI deadline did not clamp Start-Sleep 30 within 12s")
+        });
+        assert!(
+            out["durationMs"].as_u64().unwrap_or(0) < 12_000,
+            "FFI deadline did not clamp Start-Sleep 30: out={out}"
+        );
         let cmd_timed_out = out["result"]["error"]
             .as_str()
             .unwrap_or("")
@@ -217,6 +229,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// AC5c2: Large `new Array(n)` / `padStart(n)` are charged against the 64 MB cap.
+    #[test]
+    fn test_ac5_array_and_pad_growth_capped() {
+        let (state, dir, _) = mk_state_with_workspace(false, false);
+        let scopes = vec!["pet:read".to_string()];
+        for code in [
+            r#"const a = new Array(20 * 1024 * 1024); return a.length;"#,
+            r#"return "x".padStart(40 * 1024 * 1024, "y").length;"#,
+        ] {
+            let mut args = Map::new();
+            args.insert("code".into(), json!(code));
+            let out = tool_mcp_execute(&state, &args, &scopes, "sess_ac5c2");
+            assert_eq!(out["code"], "MEMORY_LIMIT_EXCEEDED", "code={code} out={out}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// AC5d: Hitting an unapproved write/command inside sandbox fails fast with `APPROVAL_REQUIRED`.
     #[test]
     fn test_ac5_approval_required_fail_fast() {
@@ -231,9 +260,15 @@ mod tests {
                 target.to_string_lossy()
             )),
         );
-        let started = Instant::now();
-        let out = tool_mcp_execute(&state, &args, &scopes, "sess_ac5d");
-        assert!(started.elapsed().as_secs() < 5, "Must fail-fast instead of waiting 120s");
+        let out = std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let res = tool_mcp_execute(&state, &args, &scopes, "sess_ac5d");
+                let _ = tx.send(res);
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("Must fail-fast instead of waiting 120s")
+        });
         assert_eq!(out["ok"], false);
         assert_eq!(out["code"], "APPROVAL_REQUIRED", "Expected APPROVAL_REQUIRED, got: {out}");
         assert_eq!(out["tool"], "ws_write_file");

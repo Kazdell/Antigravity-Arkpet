@@ -3,7 +3,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::OnceLock;
 
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LinearGradient, Paint, Path, PathBuilder, PixmapMut,
+    Color, FillRule, GradientStop, LineCap, Paint, Path, PathBuilder, PixmapMut,
     Point, RadialGradient, SpreadMode, Stroke, Transform,
 };
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, SIZE};
@@ -74,7 +74,7 @@ impl DibSurface {
         }
     }
 
-    pub fn is_valid(&self) -> bool {
+    fn is_valid(&self) -> bool {
         !self.hdc.is_null() && !self.bits.is_null() && self.w > 0 && self.h > 0
     }
 
@@ -82,13 +82,7 @@ impl DibSurface {
         let (w, h) = (w.max(1), h.max(1));
         unsafe {
             let hdc = CreateCompatibleDC(std::ptr::null_mut());
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = w;
-            bmi.bmiHeader.biHeight = -h;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
+            let bmi = make_dib_bmi(w, h);
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
             let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
             let old_bmp = SelectObject(hdc, hbmp as _);
@@ -117,14 +111,7 @@ impl DibSurface {
         }
         let bgra = self.as_mut_slice();
         for (dst, src) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
-            let px = u32::from_ne_bytes(*src);
-            #[cfg(target_endian = "little")]
-            let swizzled =
-                (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
-            #[cfg(target_endian = "big")]
-            let swizzled =
-                (px & 0x00FF_00FF) | ((px & 0xFF00_0000) >> 16) | ((px & 0x0000_FF00) << 16);
-            *dst = swizzled.to_ne_bytes();
+            *dst = swizzle_rgba_to_bgra(*src);
         }
     }
 
@@ -132,31 +119,21 @@ impl DibSurface {
         if !self.is_valid() {
             return;
         }
-        let cw = self.w.max(0);
-        let ch = self.h.max(0);
-        if cw == 0 || ch == 0 {
+        let Some((x0, y0, x1, y1)) = clamp_rect_bounds(rect, self.w, self.h) else {
             return;
-        }
-        let x0 = rect.x.clamp(0, cw) as usize;
-        let x1 = (rect.x + rect.w).clamp(0, cw) as usize;
-        let y0 = rect.y.clamp(0, ch) as usize;
-        let y1 = (rect.y + rect.h).clamp(0, ch) as usize;
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let stride = cw as usize * 4;
+        };
+        let stride = self.w.max(0) as usize * 4;
+        let expected_len = stride * (self.h.max(0) as usize);
         let bgra = self.as_mut_slice();
-        if bgra.len() < (cw as usize) * (ch as usize) * 4 || rgba.len() < bgra.len() {
+        if bgra.len() < expected_len || rgba.len() < bgra.len() {
             return;
         }
         for y in y0..y1 {
             let row_off = y * stride;
             for x in x0..x1 {
                 let s = row_off + x * 4;
-                bgra[s] = rgba[s + 2];
-                bgra[s + 1] = rgba[s + 1];
-                bgra[s + 2] = rgba[s];
-                bgra[s + 3] = rgba[s + 3];
+                let px = swizzle_rgba_to_bgra([rgba[s], rgba[s + 1], rgba[s + 2], rgba[s + 3]]);
+                bgra[s..s + 4].copy_from_slice(&px);
             }
         }
     }
@@ -194,34 +171,63 @@ pub fn blend_premul_pixel(dst_px: &mut [u8], src_px: &[u8]) {
     }
 }
 
+fn make_dib_bmi(w: i32, h: i32) -> BITMAPINFO {
+    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    bmi
+}
+
+#[inline]
+fn swizzle_rgba_to_bgra(src: [u8; 4]) -> [u8; 4] {
+    [src[2], src[1], src[0], src[3]]
+}
+
+fn clamp_rect_bounds(rect: RectI, w: i32, h: i32) -> Option<(usize, usize, usize, usize)> {
+    let (cw, ch) = (w.max(0), h.max(0));
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    let x0 = rect.x.clamp(0, cw) as usize;
+    let x1 = (rect.x + rect.w).clamp(0, cw) as usize;
+    let y0 = rect.y.clamp(0, ch) as usize;
+    let y1 = (rect.y + rect.h).clamp(0, ch) as usize;
+    (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+}
+
+fn scan_alpha_vbounds(rgba: &[u8], w: usize, h: usize, thresh: u8) -> Option<(usize, usize)> {
+    let stride = w * 4;
+    let row_hit = |y: usize| -> bool {
+        let row = &rgba[y * stride..(y + 1) * stride];
+        let mut i = 3;
+        while i < stride {
+            if row[i] >= thresh {
+                return true;
+            }
+            i += 4;
+        }
+        false
+    };
+    let top = (0..h).position(row_hit)?;
+    let bot = (top..h).rposition(row_hit).map_or(top + 1, |y| top + y + 1);
+    Some((top, bot))
+}
+
 pub fn compute_visible_vbounds(rgba: &[u8], w: usize, h: usize) -> (usize, usize) {
     if w == 0 || h == 0 || rgba.len() < w * h * 4 {
         return (0, h);
     }
-    let stride = w * 4;
-    let find_bounds = |thresh: u8| -> Option<(usize, usize)> {
-        let row_hit = |y: usize| -> bool {
-            let row = &rgba[y * stride..(y + 1) * stride];
-            let mut i = 3;
-            while i < stride {
-                if row[i] >= thresh {
-                    return true;
-                }
-                i += 4;
-            }
-            false
-        };
-        let top = (0..h).position(row_hit)?;
-        let bot = (top..h).rposition(row_hit).map_or(top + 1, |y| top + y + 1);
-        Some((top, bot))
-    };
-    if let Some((top, bot)) = find_bounds(96) {
+    if let Some((top, bot)) = scan_alpha_vbounds(rgba, w, h, 96) {
         // Guard against semi-transparent models (e.g., Ethan camo) where only a tiny badge exceeds alpha=96.
         if bot - top >= h / 4 {
             return (top, bot);
         }
     }
-    find_bounds(24).unwrap_or((0, h))
+    scan_alpha_vbounds(rgba, w, h, 24).unwrap_or((0, h))
 }
 
 pub fn present_layered_surface(hwnd: HWND, surface: &DibSurface, pt_dst: POINT) {
@@ -262,6 +268,31 @@ pub fn blit_rgba_premul(
     blit_rgba_premul_clipped(canvas, csize, src, ssize, dst, clip);
 }
 
+fn compute_blit_bounds(
+    cw: usize,
+    ch: usize,
+    sw: usize,
+    sh: usize,
+    dst: (i32, i32),
+    clip: RectI,
+) -> Option<(usize, usize, usize, usize)> {
+    if clip.w <= 0 || clip.h <= 0 {
+        return None;
+    }
+    let cx0 = clip.x.max(0);
+    let cy0 = clip.y.max(0);
+    let cx1 = (clip.x + clip.w).min(cw as i32);
+    let cy1 = (clip.y + clip.h).min(ch as i32);
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return None;
+    }
+    let x_start = (cx0 as i64 - dst.0 as i64).clamp(0, sw as i64) as usize;
+    let x_end = (cx1 as i64 - dst.0 as i64).clamp(0, sw as i64) as usize;
+    let y_start = (cy0 as i64 - dst.1 as i64).clamp(0, sh as i64) as usize;
+    let y_end = (cy1 as i64 - dst.1 as i64).clamp(0, sh as i64) as usize;
+    Some((x_start, x_end, y_start, y_end))
+}
+
 pub fn blit_rgba_premul_clipped(
     canvas: &mut [u8],
     csize: (usize, usize),
@@ -272,20 +303,12 @@ pub fn blit_rgba_premul_clipped(
 ) {
     let (cw, ch) = csize;
     let (sw, sh) = ssize;
-    if src.len() < sw * sh * 4 || canvas.len() < cw * ch * 4 || clip.w <= 0 || clip.h <= 0 {
+    if src.len() < sw * sh * 4 || canvas.len() < cw * ch * 4 {
         return;
     }
-    let cx0 = clip.x.max(0);
-    let cy0 = clip.y.max(0);
-    let cx1 = (clip.x + clip.w).min(cw as i32);
-    let cy1 = (clip.y + clip.h).min(ch as i32);
-    if cx0 >= cx1 || cy0 >= cy1 {
+    let Some((x_start, x_end, y_start, y_end)) = compute_blit_bounds(cw, ch, sw, sh, dst, clip) else {
         return;
-    }
-    let y_start = (cy0 as i64 - dst.1 as i64).clamp(0, sh as i64) as usize;
-    let y_end = (cy1 as i64 - dst.1 as i64).clamp(0, sh as i64) as usize;
-    let x_start = (cx0 as i64 - dst.0 as i64).clamp(0, sw as i64) as usize;
-    let x_end = (cx1 as i64 - dst.0 as i64).clamp(0, sw as i64) as usize;
+    };
 
     for sy in y_start..y_end {
         let dy = (dst.1 as i64 + sy as i64) as usize;
@@ -317,7 +340,6 @@ mod tests {
         let mut prts_pm = prts.as_mut();
         super::fill_dot_matrix(&mut prts_pm, (0.0, 0.0, 48.0, 48.0), 12.0, 1.0, [166, 178, 198, 60]);
         super::stroke_prts_brackets(&mut prts_pm, (2.0, 2.0, 44.0, 44.0), 10.0, 1.5, [56, 189, 248, 200]);
-        super::fill_gradient_hbar(&mut prts_pm, (4.0, 42.0, 40.0, 3.0), 1.0, [245, 158, 11, 255]);
         assert!(prts.data().as_chunks::<4>().0.iter().any(|px| px[3] > 0));
     }
 
@@ -350,6 +372,6 @@ mod dwrite_text;
 mod text;
 
 #[allow(unused_imports)]
-pub use self::backdrop::{apply_studio_backdrop, is_mica_supported_build, BackdropKind};
+pub use self::backdrop::{apply_studio_backdrop, BackdropKind};
 pub use self::draw::*;
 pub use self::text::*;

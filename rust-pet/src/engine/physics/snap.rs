@@ -20,32 +20,8 @@ pub fn apply_taskbar_y_offset(floor_win_y: i32, taskbar_y_offset: i32) -> i32 {
     floor_win_y + clamp_taskbar_y_offset(taskbar_y_offset)
 }
 
-/// Returns `true` if a window's process exe name or title matches any entry in `blacklist`
-/// (case-insensitive exact exe match or title substring match).
-pub fn is_window_blacklisted(exe_name: &str, title: &str, blacklist: &[String]) -> bool {
-    if blacklist.is_empty() {
-        return false;
-    }
-    let exe_low = exe_name.trim().to_ascii_lowercase();
-    let title_low = title.trim().to_ascii_lowercase();
-    for raw in blacklist {
-        let pat = raw.trim().to_ascii_lowercase();
-        if pat.is_empty() {
-            continue;
-        }
-        if !exe_low.is_empty()
-            && (exe_low == pat
-                || exe_low.ends_with(&format!("\\{pat}"))
-                || exe_low.ends_with(&format!("/{pat}")))
-        {
-            return true;
-        }
-        if !title_low.is_empty() && title_low.contains(&pat) {
-            return true;
-        }
-    }
-    false
-}
+#[cfg(test)]
+use crate::platform::sys::is_window_blacklisted;
 
 pub(crate) fn is_barrier_occluded(barriers: &[WindowBarrier], idx: usize, cx: f32) -> bool {
     let cand = barriers[idx];

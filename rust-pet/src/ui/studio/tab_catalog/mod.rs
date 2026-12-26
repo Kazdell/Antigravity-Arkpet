@@ -280,36 +280,7 @@ impl StudioWindow {
         self.draw_filter_row2_pills(bar);
     }
 
-    pub(super) fn catalog_top_strip_height(&self) -> i32 {
-        if self.picking_companion_slot.is_some() {
-            self.dpi_scale.dp(44)
-        } else if !self.settings.recent_pets.is_empty() {
-            self.dpi_scale.dp(42)
-        } else {
-            0
-        }
-    }
 
-    pub(super) fn catalog_grid_metrics(&self, area: RectI) -> (usize, i32, i32, bool) {
-        let sc = self.dpi_scale;
-        let is_wide = area.w >= sc.dp(720);
-        match self.cat_view_mode {
-            CatalogViewMode::Gallery => {
-                let target_w = sc.dp(if is_wide { 194 } else { 152 });
-                let cols = (area.w / target_w).clamp(2, 6) as usize;
-                let card_h = sc.dp(if is_wide { 210 } else { 176 });
-                let thumb = sc.dp(if is_wide { 116 } else { 88 });
-                (cols, card_h, thumb, true)
-            }
-            CatalogViewMode::Cards | CatalogViewMode::Showcase => {
-                let target_w = sc.dp(if is_wide { 280 } else { 226 });
-                let cols = (area.w / target_w).clamp(1, 4) as usize;
-                let card_h = sc.dp(if is_wide { 102 } else { 86 });
-                let thumb = sc.dp(if is_wide { 68 } else { 54 });
-                (cols, card_h, thumb, false)
-            }
-        }
-    }
 
     fn draw_catalog_top_strip(&mut self, area: RectI) -> RectI {
         let strip_h = self.catalog_top_strip_height();

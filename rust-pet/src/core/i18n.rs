@@ -39,14 +39,7 @@ impl I18nStore {
     }
 
     pub fn normalize_lang(lang: &str) -> &'static str {
-        let l = lang.to_ascii_lowercase();
-        if l.starts_with("zh") {
-            "zh"
-        } else if l.starts_with("en") {
-            "en"
-        } else {
-            "vi"
-        }
+        crate::core::normalize_lang(lang)
     }
 
     /// Zero-allocation static UI string selector (`vi` | `en` | `zh`).

@@ -129,6 +129,23 @@ pub fn validate_open_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Clipboard + focus Gemini; with `auto_paste` the verified-focus semantic path pastes (and may press Enter).
+/// A result detail starting with `NOT_PASTED` means the prompt stayed on the clipboard only.
+pub fn handoff_prompt_to_gemini_opts(prompt: &str, auto_paste: bool, auto_enter: bool) -> (bool, String) {
+    let body = prompt.trim();
+    if auto_paste && !body.is_empty() {
+        let action = SemanticAction::GeminiHandoff { prompt: body.to_string(), auto_paste, auto_enter };
+        return match execute_semantic(&mut SystemPlatform, &action) {
+            Ok(msg) => (true, msg),
+            Err(e) => (false, e.to_string()),
+        };
+    }
+    if !body.is_empty() {
+        sys::write_clipboard_text(body);
+    }
+    sys::open_or_focus_gemini_app()
+}
+
 pub fn execute_semantic(p: &mut dyn SemanticPlatform, action: &SemanticAction) -> Result<String, ControlError> {
     let cancel = AtomicBool::new(false);
     let ctx = SemanticCtx { bounds: CaptureRect::new(0, 0, 0, 0), expected_hwnd: None, cancel: &cancel };

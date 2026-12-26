@@ -257,6 +257,7 @@ impl StudioWindow {
         let tun_state = mcp_st.get("tunnel").and_then(|t| t.get("state")).and_then(|v| v.as_str()).unwrap_or("stopped");
         match tun_state {
             "running" => ("MCP: ON · Tunnel: ON", OK_SOFT_BG, OK_FG),
+            "reconnecting" => ("MCP: ON · Tunnel: Reconnecting", crate::ui::theme::AMBER_SOFT_BG, crate::ui::theme::ACCENT_AMBER),
             "starting" => ("MCP: ON · Tunnel: Starting", ACCENT_SOFT_BG, ACCENT_SOFT_FG),
             _ => ("MCP: ON · Local", ACCENT_SOFT_BG, ACCENT_SOFT_FG),
         }

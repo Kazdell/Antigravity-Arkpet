@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 use crate::core::assistant::{format_epoch_hm_dm, format_epoch_ymd_hm, now_epoch_f64, parse_iso_timestamp};
 
 use super::super::{lock_mutex, McpState};
-use super::McpPetCommand;
+use crate::bridges::mcp_server::McpPetCommand;
 
 pub(super) fn tool_get_pet_status(state: &McpState) -> Value {
     let mut st = lock_mutex(&state.pet_status).clone();

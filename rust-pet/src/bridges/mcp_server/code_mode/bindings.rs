@@ -18,7 +18,7 @@ use crate::core::assistant::{
     default_workspace_cwd, path_git_write_guard, resolve_safe_path, PathAccessVerdict,
 };
 
-use super::super::tools::{execute_tool_inner, has_tool_scope};
+use super::super::tools::{execute_leaf_tool, has_tool_scope};
 use super::super::workspace_tools::safety::check_command_needs_approval;
 use super::super::McpState;
 
@@ -144,12 +144,15 @@ impl<'a> SandboxBridge<'a> {
             return Err(msg);
         }
 
-        // 2. Rate limiter check
-        if let Err((rate_msg, _retry_after)) = self.state.check_tool_cmd_rate(self.session_id, 1) {
-            self.state.record_tool_activity(mapped_tool, "code_mode", "rate_limited", call_start.elapsed().as_millis() as u64, call_num, 0);
-            let msg = format!("RATE_LIMITED: {}", rate_msg);
-            self.set_abort("RATE_LIMITED", msg.clone(), Some(mapped_tool), None, None);
-            return Err(msg);
+        // 2. Rate limiter check (the 1st api.* call is already charged by the HTTP router's
+        // tools/call count; only charge subsequent api.* calls so N calls cost max(1, N)).
+        if self.api_calls > 1 {
+            if let Err((rate_msg, _retry_after)) = self.state.check_tool_cmd_rate(self.session_id, 1) {
+                self.state.record_tool_activity(mapped_tool, "code_mode", "rate_limited", call_start.elapsed().as_millis() as u64, call_num, 0);
+                let msg = format!("RATE_LIMITED: {}", rate_msg);
+                self.set_abort("RATE_LIMITED", msg.clone(), Some(mapped_tool), None, None);
+                return Err(msg);
+            }
         }
 
         // 3. Fail-fast approval preflight (never block 120s inside sandbox)
@@ -173,7 +176,7 @@ impl<'a> SandboxBridge<'a> {
         clamp_blocking_tool_timeout(mapped_tool, &mut args, rem_secs);
 
         // 5. Execute underlying tool and capture rich activity telemetry
-        let res = execute_tool_inner(self.state, mapped_tool, &args, self.scopes);
+        let res = execute_leaf_tool(self.state, mapped_tool, &args, self.scopes);
         let dur_ms = call_start.elapsed().as_millis() as u64;
         let ok_flag = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
         let trunc_bytes = res.get("truncatedBytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -235,11 +238,25 @@ fn preflight_requires_approval(
     args: &Map<String, Value>,
 ) -> Option<(String, String)> {
     match tool {
-        "ws_list_dir" | "ws_read_file" | "ws_search_text" | "ws_write_file" | "ws_edit_file" => {
+        "ws_list_dir"
+        | "ws_read_file"
+        | "ws_search_text"
+        | "ws_git_inspect"
+        | "ws_write_file"
+        | "ws_edit_file" => {
             let is_write = matches!(tool, "ws_write_file" | "ws_edit_file");
-            let allow_default = matches!(tool, "ws_list_dir" | "ws_search_text");
+            let allow_default = matches!(tool, "ws_list_dir" | "ws_search_text" | "ws_git_inspect");
             let raw_path = args.get("path").and_then(|v| v.as_str());
             preflight_path_approval(state, tool, raw_path, allow_default, is_write)
+        }
+        "ws_undo_edit" => {
+            let op = args.get("op").or_else(|| args.get("action")).and_then(|v| v.as_str());
+            if op == Some("restore") {
+                let target_path = super::super::workspace_tools::lookup_undo_target_path(state, args)?;
+                preflight_path_approval(state, "ws_undo_edit", Some(&target_path), false, true)
+            } else {
+                None
+            }
         }
         "ws_read_batch" => {
             let ops = args.get("ops").and_then(|v| v.as_array())?;
@@ -392,6 +409,43 @@ pub(super) const JS_SANDBOX_BOOTSTRAP: &str = r#"
     return __origJoin.call(this, sep);
   };
 
+  for (const padFn of ["padStart", "padEnd"]) {
+    const origPad = String.prototype[padFn];
+    String.prototype[padFn] = function(targetLength, padString) {
+      const n = Number(targetLength);
+      if (Number.isFinite(n) && n > 0) __chargeMem(n * 2);
+      return origPad.call(this, targetLength, padString);
+    };
+  }
+
+  const __origStrConcat = String.prototype.concat;
+  String.prototype.concat = function(...parts) {
+    let total = this.length;
+    for (const p of parts) total += String(p).length;
+    if (total > 1024) __chargeMem(total * 2);
+    return __origStrConcat.apply(this, parts);
+  };
+
+  const __origArrConcat = Array.prototype.concat;
+  Array.prototype.concat = function(...parts) {
+    let total = this.length;
+    for (const p of parts) total += Array.isArray(p) ? p.length : 1;
+    if (total > 1024) __chargeMem(total * 8);
+    return __origArrConcat.apply(this, parts);
+  };
+
+  const __OrigArray = globalThis.Array;
+  globalThis.Array = new Proxy(__OrigArray, {
+    construct(target, args, newTarget) {
+      if (args.length === 1 && typeof args[0] === "number") __chargeMem(args[0] * 8);
+      return Reflect.construct(target, args, newTarget);
+    },
+    apply(target, thisArg, args) {
+      if (args.length === 1 && typeof args[0] === "number") __chargeMem(args[0] * 8);
+      return Reflect.apply(target, thisArg, args);
+    },
+  });
+
   const __OrigArrayBuffer = globalThis.ArrayBuffer;
   globalThis.ArrayBuffer = function ArrayBuffer(byteLength, opts) {
     __chargeMem(Number(byteLength));
@@ -447,6 +501,8 @@ pub(super) const JS_SANDBOX_BOOTSTRAP: &str = r#"
       writeFile: __invoke("ws_write_file"),
       writeBatch: __invoke("ws_write_batch"),
       runCommand: __invoke("ws_run_command"),
+      gitInspect: __invoke("ws_git_inspect"),
+      undo: __invoke("ws_undo_edit"),
     }),
     jobs: Object.freeze({
       start: __invoke("ws_job_start"),

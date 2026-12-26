@@ -21,7 +21,7 @@ mod local_time {
         fn _mktime64(tm: *mut Tm) -> i64;
     }
 
-    pub fn local_hhmm_to_epoch(now_epoch: f64, hour: i32, min: i32) -> Option<f64> {
+    pub(super) fn local_hhmm_to_epoch(now_epoch: f64, hour: i32, min: i32) -> Option<f64> {
         let now_i = now_epoch as i64;
         let mut tm = Tm::default();
         // Safety: both pointers are valid stack locals.
@@ -41,7 +41,7 @@ mod local_time {
         Some(target as f64)
     }
 
-    pub fn local_ymd_hms_to_epoch(y: i32, m: i32, d: i32, h: i32, min: i32, sec: i32) -> Option<f64> {
+    pub(super) fn local_ymd_hms_to_epoch(y: i32, m: i32, d: i32, h: i32, min: i32, sec: i32) -> Option<f64> {
         let mut tm = Tm {
             tm_sec: sec, tm_min: min, tm_hour: h,
             tm_mday: d, tm_mon: m - 1, tm_year: y - 1900,
@@ -74,7 +74,7 @@ mod local_time {
 
 #[cfg(not(windows))]
 mod local_time {
-    pub fn local_hhmm_to_epoch(now_epoch: f64, hour: i32, min: i32) -> Option<f64> {
+    pub(super) fn local_hhmm_to_epoch(now_epoch: f64, hour: i32, min: i32) -> Option<f64> {
         let day_sec = 86400i64;
         let now_i = now_epoch as i64;
         let mut target = (now_i - now_i.rem_euclid(day_sec)) + (hour as i64) * 3600 + (min as i64) * 60;
@@ -82,7 +82,7 @@ mod local_time {
         Some(target as f64)
     }
 
-    pub fn local_ymd_hms_to_epoch(year: i32, month: i32, day: i32, hour: i32, min: i32, sec: i32) -> Option<f64> {
+    fn local_ymd_hms_to_epoch(year: i32, month: i32, day: i32, hour: i32, min: i32, sec: i32) -> Option<f64> {
         let y = year as i64 - if month <= 2 { 1 } else { 0 };
         let era = if y >= 0 { y } else { y - 399 } / 400;
         let yoe = y - era * 400;
@@ -104,7 +104,7 @@ pub use local_time::{format_epoch_hm_dm, format_epoch_ymd_hm};
 /// - Plain minutes: `20 nghỉ mắt`
 /// - Clock time: `18:30 đi tập gym` (today, or tomorrow if already passed)
 /// - ISO datetime: `2026-12-11 19:30` or `2026-12-11T19:30:00`
-pub fn parse_reminder_spec(spec: &str, now_epoch: f64) -> Option<(f64, String)> {
+pub(super) fn parse_reminder_spec(spec: &str, now_epoch: f64) -> Option<(f64, String)> {
     let raw = spec.trim();
     if raw.is_empty() { return None; }
 
@@ -203,57 +203,90 @@ fn val_f64(v: &Value, key: &str) -> f64 {
 }
 
 impl AssistantStore {
+    fn sanitize_note_text(text: &str) -> Result<String, String> {
+        let trimmed: String = text.trim().chars().take(2000).collect();
+        if trimmed.is_empty() {
+            return Err("Note text cannot be empty".to_string());
+        }
+        Ok(trimmed)
+    }
+
+    fn sanitize_note_tag(tag: &str) -> String {
+        let clean: String = tag
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' '))
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(24)
+            .collect();
+        if clean.is_empty() { "general".to_string() } else { clean }
+    }
+
+    fn build_note_entry(text: String, tag: String, pinned: bool, now: f64) -> Value {
+        json!({
+            "id": super::new_id("note"),
+            "text": text,
+            "tag": tag,
+            "pinned": pinned,
+            "createdAt": now,
+            "updatedAt": now,
+        })
+    }
+
+    fn insert_front_capped(list: &mut Vec<Value>, entry: Value, cap: usize) {
+        list.insert(0, entry);
+        list.truncate(cap);
+    }
+
     pub fn add_note(&self, text: &str) -> Result<Value, String> {
         self.add_note_with_options(text, "general", false)
     }
 
     pub fn add_note_with_options(&self, text: &str, tag: &str, pinned: bool) -> Result<Value, String> {
-        let trimmed: String = text.trim().chars().take(2000).collect();
-        if trimmed.is_empty() { return Err("Note text cannot be empty".to_string()); }
-        let clean_tag: String = tag.chars()
-            .filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' '))
-            .collect::<String>().trim().chars().take(24).collect();
-        let final_tag = if clean_tag.is_empty() { "general".to_string() } else { clean_tag };
-        let now = now_epoch_f64();
-        let note = json!({
-            "id": super::new_id("note"), "text": trimmed, "tag": final_tag,
-            "pinned": pinned, "createdAt": now, "updatedAt": now,
+        let trimmed = Self::sanitize_note_text(text)?;
+        let final_tag = Self::sanitize_note_tag(tag);
+        let note = Self::build_note_entry(trimmed, final_tag, pinned, now_epoch_f64());
+        self.mutate_and_save(|guard| {
+            let notes = super::ensure_array_mut(&mut guard.data, "notes");
+            Self::insert_front_capped(notes, note.clone(), MAX_NOTES);
+            ((), true)
         });
-        let mut guard = self.lock_inner();
-        let notes = super::ensure_array_mut(&mut guard.data, "notes");
-        notes.insert(0, note.clone());
-        notes.truncate(MAX_NOTES);
-        guard.save();
         Ok(note)
     }
 
     pub fn delete_note(&self, note_id: &str) -> bool {
         let nid = note_id.trim();
-        let mut guard = self.lock_inner();
-        let Some(notes) = guard.data.get_mut("notes").and_then(|v| v.as_array_mut()) else { return false; };
-        let before = notes.len();
-        notes.retain(|n| n.get("id").and_then(|v| v.as_str()) != Some(nid));
-        if notes.len() != before { guard.save(); true } else { false }
+        self.mutate_and_save(|guard| {
+            let Some(notes) = guard.data.get_mut("notes").and_then(|v| v.as_array_mut()) else {
+                return (false, false);
+            };
+            let before = notes.len();
+            notes.retain(|n| n.get("id").and_then(|v| v.as_str()) != Some(nid));
+            let changed = notes.len() != before;
+            (changed, changed)
+        })
     }
 
     pub fn toggle_pin_note(&self, note_id: &str) -> Option<Value> {
         let nid = note_id.trim();
-        let mut guard = self.lock_inner();
         let now = now_epoch_f64();
-        let mut updated = None;
-        if let Some(notes) = guard.data.get_mut("notes").and_then(|v| v.as_array_mut()) {
-            for n in notes.iter_mut() {
-                if n.get("id").and_then(|v| v.as_str()) == Some(nid) {
-                    let cur = n.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
-                    n["pinned"] = Value::Bool(!cur);
-                    n["updatedAt"] = json!(now);
-                    updated = Some(n.clone());
-                    break;
+        self.mutate_and_save(|guard| {
+            let mut updated = None;
+            if let Some(notes) = guard.data.get_mut("notes").and_then(|v| v.as_array_mut()) {
+                for n in notes.iter_mut() {
+                    if n.get("id").and_then(|v| v.as_str()) == Some(nid) {
+                        let cur = n.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+                        n["pinned"] = Value::Bool(!cur);
+                        n["updatedAt"] = json!(now);
+                        updated = Some(n.clone());
+                        break;
+                    }
                 }
             }
-        }
-        if updated.is_some() { guard.save(); }
-        updated
+            let dirty = updated.is_some();
+            (updated, dirty)
+        })
     }
 
     pub fn list_notes(&self, limit: usize) -> Vec<Value> {
@@ -290,18 +323,19 @@ impl AssistantStore {
             "id": super::new_id("rem"), "title": clean_title, "text": clean_title,
             "dueAt": due_at, "status": "pending", "triggered": false, "createdAt": now,
         });
-        let mut guard = self.lock_inner();
-        let rems = super::ensure_array_mut(&mut guard.data, "reminders");
-        rems.push(rem.clone());
-        if rems.len() > MAX_REMINDERS {
-            rems.sort_by(|a, b| {
-                let sa = u8::from(val_str(a, "status") != "pending");
-                let sb = u8::from(val_str(b, "status") != "pending");
-                sa.cmp(&sb).then_with(|| val_f64(b, "createdAt").partial_cmp(&val_f64(a, "createdAt")).unwrap_or(Ordering::Equal))
-            });
-            rems.truncate(MAX_REMINDERS);
-        }
-        guard.save();
+        self.mutate_and_save(|guard| {
+            let rems = super::ensure_array_mut(&mut guard.data, "reminders");
+            rems.push(rem.clone());
+            if rems.len() > MAX_REMINDERS {
+                rems.sort_by(|a, b| {
+                    let sa = u8::from(val_str(a, "status") != "pending");
+                    let sb = u8::from(val_str(b, "status") != "pending");
+                    sa.cmp(&sb).then_with(|| val_f64(b, "createdAt").partial_cmp(&val_f64(a, "createdAt")).unwrap_or(Ordering::Equal))
+                });
+                rems.truncate(MAX_REMINDERS);
+            }
+            ((), true)
+        });
         Ok(rem)
     }
 
@@ -324,26 +358,30 @@ impl AssistantStore {
 
     pub fn complete_reminder(&self, rem_id: &str, done: bool) -> bool {
         let rid = rem_id.trim();
-        let mut guard = self.lock_inner();
         let now = now_epoch_f64();
-        let Some(rems) = guard.data.get_mut("reminders").and_then(|v| v.as_array_mut()) else {
-            return false;
-        };
-        let Some(rem) = rems.iter_mut().find(|r| r.get("id").and_then(|v| v.as_str()) == Some(rid)) else {
-            return false;
-        };
-        Self::apply_reminder_completion(rem, done, now);
-        guard.save();
-        true
+        self.mutate_and_save(|guard| {
+            let Some(rems) = guard.data.get_mut("reminders").and_then(|v| v.as_array_mut()) else {
+                return (false, false);
+            };
+            let Some(rem) = rems.iter_mut().find(|r| r.get("id").and_then(|v| v.as_str()) == Some(rid)) else {
+                return (false, false);
+            };
+            Self::apply_reminder_completion(rem, done, now);
+            (true, true)
+        })
     }
 
     pub fn delete_reminder(&self, rem_id: &str) -> bool {
         let rid = rem_id.trim();
-        let mut guard = self.lock_inner();
-        let Some(rems) = guard.data.get_mut("reminders").and_then(|v| v.as_array_mut()) else { return false; };
-        let before = rems.len();
-        rems.retain(|r| r.get("id").and_then(|v| v.as_str()) != Some(rid));
-        if rems.len() != before { guard.save(); true } else { false }
+        self.mutate_and_save(|guard| {
+            let Some(rems) = guard.data.get_mut("reminders").and_then(|v| v.as_array_mut()) else {
+                return (false, false);
+            };
+            let before = rems.len();
+            rems.retain(|r| r.get("id").and_then(|v| v.as_str()) != Some(rid));
+            let changed = rems.len() != before;
+            (changed, changed)
+        })
     }
 
     pub fn list_reminders(&self, include_done: bool, limit: usize) -> Vec<Value> {
@@ -371,26 +409,26 @@ impl AssistantStore {
 
     pub fn pop_due_reminders(&self) -> Vec<(String, String)> {
         let now = now_epoch_f64();
-        let (mut due, mut dirty) = (Vec::new(), false);
-        let mut guard = self.lock_inner();
-        if let Some(rems) = guard.data.get_mut("reminders").and_then(|v| v.as_array_mut()) {
-            for r in rems.iter_mut() {
-                let status = val_str(r, "status");
-                let triggered = r.get("triggered").and_then(|v| v.as_bool()).unwrap_or(false);
-                let due_at = r.get("dueAt").and_then(|v| v.as_f64()).unwrap_or(f64::MAX);
-                if status == "pending" && !triggered && due_at <= now {
-                    r["status"] = Value::String("fired".into());
-                    r["triggered"] = Value::Bool(true);
-                    r["firedAt"] = json!(now);
-                    let id = val_str(r, "id").to_string();
-                    let text = r.get("title").or_else(|| r.get("text"))
-                        .and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    due.push((id, text));
-                    dirty = true;
+        self.mutate_and_save(|guard| {
+            let (mut due, mut dirty) = (Vec::new(), false);
+            if let Some(rems) = guard.data.get_mut("reminders").and_then(|v| v.as_array_mut()) {
+                for r in rems.iter_mut() {
+                    let status = val_str(r, "status");
+                    let triggered = r.get("triggered").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let due_at = r.get("dueAt").and_then(|v| v.as_f64()).unwrap_or(f64::MAX);
+                    if status == "pending" && !triggered && due_at <= now {
+                        r["status"] = Value::String("fired".into());
+                        r["triggered"] = Value::Bool(true);
+                        r["firedAt"] = json!(now);
+                        let id = val_str(r, "id").to_string();
+                        let text = r.get("title").or_else(|| r.get("text"))
+                            .and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        due.push((id, text));
+                        dirty = true;
+                    }
                 }
             }
-        }
-        if dirty { guard.save(); }
-        due
+            (due, dirty)
+        })
     }
 }

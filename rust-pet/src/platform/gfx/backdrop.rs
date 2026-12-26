@@ -27,7 +27,7 @@ pub enum BackdropKind {
 }
 
 /// Returns true on Windows 11 22H2+ (`build >= 22621`) where `DWMWA_SYSTEMBACKDROP_TYPE` is supported.
-pub fn is_mica_supported_build(build: u32) -> bool {
+fn is_mica_supported_build(build: u32) -> bool {
     build >= 22621
 }
 

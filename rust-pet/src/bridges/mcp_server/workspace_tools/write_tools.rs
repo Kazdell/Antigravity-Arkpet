@@ -1,33 +1,10 @@
 use std::fs;
-use std::io::Write;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Map, Value};
 
 use super::super::McpState;
-use super::safety::{authorize_path_tool, ensure_path_and_parent_safe};
-use super::{auth_err_verdict, MAX_READ_FILE_BYTES};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Writes `bytes` to a sibling temp file then renames it over `path`, so an interrupted write never truncates the target.
-pub(super) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".arkpet_tmp_{}_{}", std::process::id(), seq));
-    let result = (|| {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp_path, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    result
-}
+use super::safety::{atomic_write_bytes, authorize_path_tool, ensure_path_and_parent_safe};
+use super::{active_workspace_and_roots, auth_err_verdict, MAX_READ_FILE_BYTES};
 
 pub(super) fn tool_ws_write_file(state: &McpState, args: &Map<String, Value>) -> (Value, String, &'static str) {
     let raw_path = args.get("path").and_then(|v| v.as_str());
@@ -57,12 +34,17 @@ pub(super) fn tool_ws_write_file(state: &McpState, args: &Map<String, Value>) ->
     if let Err(e) = ensure_path_and_parent_safe(&path) {
         return (json!({ "ok": false, "error": e }), path_str, "denied");
     }
+    let (ws, _) = active_workspace_and_roots(state);
+    let ws_id = ws.as_ref().map(|w| w.id.as_str()).unwrap_or("");
+    let undo_id = super::undo_store::capture_before_write(ws_id, &path, "write_file");
     match atomic_write_bytes(&path, content.as_bytes()) {
-        Ok(()) => (
-            json!({ "ok": true, "path": path_str, "bytesWritten": content.len() }),
-            path.to_string_lossy().to_string(),
-            auth_verdict,
-        ),
+        Ok(()) => {
+            let mut body = json!({ "ok": true, "path": path_str, "bytesWritten": content.len() });
+            if let Some(uid) = undo_id {
+                body["undoId"] = json!(uid);
+            }
+            (body, path.to_string_lossy().to_string(), auth_verdict)
+        }
         Err(e) => (
             json!({ "ok": false, "error": format!("Failed to write file: {}", e) }),
             path_str,
@@ -171,17 +153,22 @@ pub(super) fn tool_ws_edit_file(state: &McpState, args: &Map<String, Value>) -> 
     if let Err(e) = ensure_path_and_parent_safe(&path) {
         return (json!({ "ok": false, "error": e }), path_str, "denied");
     }
+    let (ws, _) = active_workspace_and_roots(state);
+    let ws_id = ws.as_ref().map(|w| w.id.as_str()).unwrap_or("");
+    let undo_id = super::undo_store::capture_before_write(ws_id, &path, "edit_file");
     match atomic_write_bytes(&path, updated.as_bytes()) {
-        Ok(()) => (
-            json!({
+        Ok(()) => {
+            let mut body = json!({
                 "ok": true,
                 "path": path_str,
                 "replacements": total_replacements,
                 "editsApplied": specs.len(),
-            }),
-            path.to_string_lossy().to_string(),
-            auth_verdict,
-        ),
+            });
+            if let Some(uid) = undo_id {
+                body["undoId"] = json!(uid);
+            }
+            (body, path.to_string_lossy().to_string(), auth_verdict)
+        }
         Err(e) => (
             json!({ "ok": false, "error": format!("Failed to write file: {}", e) }),
             path_str,

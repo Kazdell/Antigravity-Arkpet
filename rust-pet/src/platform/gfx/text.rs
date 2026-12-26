@@ -73,25 +73,7 @@ pub(super) fn resolved_font_faces() -> &'static FontFaces {
                 ReleaseDC(std::ptr::null_mut(), hdc);
             }
         }
-        let display = if probe.has_var_display {
-            "Segoe UI Variable Display"
-        } else if probe.has_semibold {
-            "Segoe UI Semibold"
-        } else {
-            "Segoe UI"
-        };
-        let text = if probe.has_var_text {
-            "Segoe UI Variable Text"
-        } else {
-            "Segoe UI"
-        };
-        let mono = if probe.has_cascadia_mono {
-            "Cascadia Mono"
-        } else if probe.has_consolas {
-            "Consolas"
-        } else {
-            "Courier New"
-        };
+        let (display, text, mono) = pick_font_face_names(&probe);
         FontFaces {
             display: wide_null(display),
             text: wide_null(text),
@@ -100,13 +82,39 @@ pub(super) fn resolved_font_faces() -> &'static FontFaces {
     })
 }
 
-pub fn make_role_font(role: FontRole, px: i32, bold: bool) -> HFONT {
-    let faces = resolved_font_faces();
-    let (face, pitch_and_family) = match role {
+fn pick_font_face_names(probe: &FontProbe) -> (&'static str, &'static str, &'static str) {
+    let display = if probe.has_var_display {
+        "Segoe UI Variable Display"
+    } else if probe.has_semibold {
+        "Segoe UI Semibold"
+    } else {
+        "Segoe UI"
+    };
+    let text = if probe.has_var_text {
+        "Segoe UI Variable Text"
+    } else {
+        "Segoe UI"
+    };
+    let mono = if probe.has_cascadia_mono {
+        "Cascadia Mono"
+    } else if probe.has_consolas {
+        "Consolas"
+    } else {
+        "Courier New"
+    };
+    (display, text, mono)
+}
+
+fn role_font_spec(faces: &FontFaces, role: FontRole) -> (&[u16], u32) {
+    match role {
         FontRole::Display => (&faces.display, (DEFAULT_PITCH | FF_SWISS) as u32),
         FontRole::Text => (&faces.text, (DEFAULT_PITCH | FF_SWISS) as u32),
         FontRole::Mono => (&faces.mono, (FIXED_PITCH | FF_MODERN) as u32),
-    };
+    }
+}
+
+pub fn make_role_font(role: FontRole, px: i32, bold: bool) -> HFONT {
+    let (face, pitch_and_family) = role_font_spec(resolved_font_faces(), role);
     unsafe {
         CreateFontW(
             -px,

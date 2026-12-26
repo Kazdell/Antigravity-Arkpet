@@ -10,9 +10,9 @@ mod tab_mcp;
 mod tab_panels;
 mod tab_quota;
 mod tab_settings;
-mod tab_settings_presets;
 mod tab_workspaces;
-pub(in crate::ui::studio) use tab_settings_presets::{SettingsFilter, SettingsPreset};
+pub(in crate::ui::studio) use layout::SettingsFilter;
+pub(in crate::ui::studio) use tab_settings::SettingsPreset;
 mod widgets;
 pub(crate) use widgets::decode_scaled_png_rgba_fit;
 
@@ -72,6 +72,7 @@ const WM_APP_EDIT_ENTER: u32 = WM_APP + 62;
 const WM_APP_EDIT_ESC: u32 = WM_APP + 63;
 pub(super) const WM_APP_THUMB_READY: u32 = WM_APP + 64;
 pub(super) const WM_APP_MODELS_READY: u32 = WM_APP + 65;
+pub(super) const WM_APP_EDIT_FOCUS: u32 = WM_APP + 66;
 
 type ModelsCheckRx = Receiver<Result<(PetChatProvider, Vec<String>), String>>;
 
@@ -89,8 +90,12 @@ pub enum StudioAction {
 pub enum StudioTab { Catalog, Assistant, Mcp, Workspaces, Companions, Quota, Settings }
 
 pub(in crate::ui::studio) use anim::{StudioAnimState, TIMER_STUDIO_ANIM};
-pub(in crate::ui::studio) use live::{HitZone, ScrollDrag, ScrollTarget, ScrollbarHit};
-pub(in crate::ui::studio) use preview::{CatFilter, CatalogArtMode, CatalogViewMode};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui::studio) enum CatFilter { Arknights, Bosses, Favorites, Ready }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui::studio) enum CatalogViewMode { Cards, Gallery, Showcase }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui::studio) enum CatalogArtMode { Model, Portrait }
 
 #[derive(Debug, Clone)]
 pub(in crate::ui::studio) enum HitCmd {
@@ -284,10 +289,6 @@ impl Drop for StudioWindow {
 }
 
 impl StudioWindow {
-    pub fn set_desktop_controller(&mut self, ctl: Arc<DesktopController>) {
-        self.desktop_ctl = Some(ctl);
-    }
-
     /// True while an AI desktop-control session is `Running` or `Paused`.
     pub(super) fn desktop_session_active(&self) -> bool {
         self.desktop_ctl
@@ -306,13 +307,14 @@ impl StudioWindow {
         catalog: Arc<PublicCatalog>,
         affinity: Arc<AffinityStore>,
         personas: Arc<PersonaStore>,
+        desktop_ctl: Arc<DesktopController>,
     ) -> Box<Self> {
         let cache_root = rig_data.join("ark-models").join("cache");
         let edit_brush = unsafe { CreateSolidBrush(crate::ui::theme::EDIT_BG_COLORREF) };
         let dpi_scale = DpiScale::DEFAULT;
 
         Box::new(Self {
-            hwnd: std::ptr::null_mut(), hinst, rig_data, cache_root, assistant, mcp, affinity, personas, action_tx, desktop_ctl: None,
+            hwnd: std::ptr::null_mut(), hinst, rig_data, cache_root, assistant, mcp, affinity, personas, action_tx, desktop_ctl: Some(desktop_ctl),
             edit_search: std::ptr::null_mut(), edit_gemini: std::ptr::null_mut(), edit_note: std::ptr::null_mut(), edit_ws_name: std::ptr::null_mut(), edit_user_title: std::ptr::null_mut(), edit_brush,
             tab: StudioTab::Catalog, cat_filter: CatFilter::Arknights, rarity_filter: 0,
             cat_view_mode: CatalogViewMode::Gallery, cat_art_mode: CatalogArtMode::Portrait, search_query: String::new(),
@@ -715,28 +717,72 @@ impl StudioWindow {
             WM_APP_SEARCH_CHG => { if wparam == 1 { this.sync_child_edits(); this.invalidate(); } else { this.handle_search_changed(); } 0 }
             WM_APP_EDIT_ENTER => { this.handle_edit_enter(wparam); 0 }
             WM_APP_EDIT_ESC => { let _ = this.handle_shortcut_key(0x1B); 0 }
+            WM_APP_EDIT_FOCUS => {
+                let kind = lparam as u8;
+                if wparam != 0 { this.focused_edit = Some(kind); } else if this.focused_edit == Some(kind) { this.focused_edit = None; }
+                this.sync_child_edits(); this.invalidate(); 0
+            }
             WM_APP_THUMB_READY => { this.thumb_cache.retain(|_, v| v.is_some()); this.invalidate(); 0 }
             WM_APP_MODELS_READY => { this.handle_models_ready(); 0 }
             WM_CLOSE => { this.dispatch_cmd(HitCmd::Close); 0 }
-            WM_DESTROY => { KillTimer(hwnd, TIMER_PREVIEW); KillTimer(hwnd, TIMER_STUDIO_ANIM); this.anim.timer_running = false; this.anim.snap_all(); this.tmask.clear_cache(); this.hwnd = std::ptr::null_mut(); this.visible = false; 0 }
+            WM_DESTROY => { KillTimer(hwnd, TIMER_PREVIEW); this.anim.reset_on_close(hwnd); this.tmask.clear_cache(); this.hwnd = std::ptr::null_mut(); this.visible = false; 0 }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::preview::filter_catalog_groups;
-    use super::*;
 
-    #[test]
-    fn test_filter_catalog_groups_rarity_and_search() {
-        let g1 = CatalogGroup { group_id: "g1".into(), series: "arknights".into(), name: "Ceobe".into(), rarity: 6, is_custom: false, any_baked: true, search_text: "ceobe honey biscuit 6".into(), variants: vec![] };
-        let g2 = CatalogGroup { group_id: "g2".into(), series: "arknights".into(), name: "Fang".into(), rarity: 3, is_custom: false, any_baked: true, search_text: "fang 3".into(), variants: vec![] };
-        let src = vec![&g1, &g2];
-        assert_eq!(filter_catalog_groups(&src, "", 0).len(), 2);
-        assert_eq!(filter_catalog_groups(&src, "ceobe", 6).len(), 1);
-        assert_eq!(filter_catalog_groups(&src, "", 3).len(), 1);
-        assert_eq!(filter_catalog_groups(&src, "ceobe", 3).len(), 0);
+#[derive(Debug, Clone)]
+pub(in crate::ui::studio) struct HitZone {
+    pub rect: RectI,
+    pub cmd: HitCmd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui::studio) enum ScrollTarget {
+    CatalogGrid,
+    CatalogSkins,
+    Assistant,
+    BridgeRelay,
+    McpLogs,
+    WorkspaceList,
+    WorkspaceRight,
+    Quota,
+    Settings,
+    SquadChem,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::ui::studio) struct ScrollbarHit {
+    pub target: ScrollTarget,
+    pub track: RectI,
+    pub thumb: RectI,
+    pub max_scroll: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::ui::studio) struct ScrollDrag {
+    pub target: ScrollTarget,
+    pub track: RectI,
+    pub thumb_h: i32,
+    pub grab_off_y: i32,
+    pub max_scroll: i32,
+}
+
+impl StudioWindow {
+    pub(in crate::ui::studio) fn resolve_pet_display_and_persona(
+        &self,
+        pet_id: &str,
+    ) -> (String, String, i32) {
+        if let Some(v) = self.catalog.as_ref().and_then(|c| c.by_id.get(pet_id)) {
+            return (v.name.clone(), v.series.clone(), v.rarity);
+        }
+        let canon = self.affinity.canonical_key(pet_id);
+        let fallback = if canon.is_empty() {
+            pet_id.to_string()
+        } else {
+            canon
+        };
+        (fallback, String::new(), 0)
     }
 }

@@ -101,6 +101,20 @@ const CATALOG: &[MethodDoc] = &[
         keywords: "shell powershell cmd cargo test build clippy run command",
         scope: ScopeRule::WriteOr("ws:write"),
     },
+    MethodDoc {
+        ns: "ws",
+        name: "gitInspect",
+        sig: "gitInspect(a:{action:\"status\"|\"diff\"|\"log\"|\"branch\"|\"show\",path?:string,staged?:boolean,stat_only?:boolean,file?:string,rev?:string,limit?:number}): {stdout:string,exitCode:number};",
+        keywords: "git status diff log branch show inspect readonly",
+        scope: ScopeRule::WriteOr("ws:read"),
+    },
+    MethodDoc {
+        ns: "ws",
+        name: "undo",
+        sig: "undo(a?:{op?:\"list\"|\"restore\",id?:string,path?:string,limit?:number}): {ok:boolean,entries?:any[]};",
+        keywords: "undo restore backup revert snapshot edit history",
+        scope: ScopeRule::WriteOr("ws:write"),
+    },
     // jobs
     MethodDoc {
         ns: "jobs",

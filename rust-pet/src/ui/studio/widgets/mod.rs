@@ -1,3 +1,6 @@
+mod controls;
+mod edit;
+
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
@@ -11,16 +14,16 @@ use crate::engine::catalog::CatalogVariant;
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{
-    blit_rgba_premul_clipped, fill_circle, fill_rr, fill_rr_border, fill_rr_vgrad,
-    stroke_focus_ring, stroke_top_rim, RectI,
+    blit_rgba_premul_clipped, fill_circle, fill_rr, fill_rr_border,
+    stroke_focus_ring, RectI,
 };
 
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    ACCENT_BOT, ACCENT_PRTS, ACCENT_PRTS_HOV, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG,
-    ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN, BG_BTN_HOV, BG_BTN_TOP, BG_ELEVATED, BG_INSET,
-    BORDER_CONTROL, DANGER_SOFT_BG, INK_MUTED, INK_ON_ACCENT, INK_PRIMARY, INK_SECONDARY,
-    RAD_CARD, RAD_CTRL, STATUS_DANGER, TOP_RIM, TOP_RIM_CTA,
+    ACCENT_PRTS, ACCENT_PRTS_HOV, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG,
+    ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN_HOV, BG_ELEVATED, BG_INSET,
+    BORDER_CONTROL, BORDER_SUBTLE, DANGER_SOFT_BG, INK_MUTED, INK_ON_ACCENT, INK_PRIMARY,
+    INK_SECONDARY, RAD_CARD, RAD_CTRL, STATUS_DANGER,
 };
 use super::{CatalogArtMode, HitCmd, HitZone, ScrollTarget, ScrollbarHit, StudioWindow, WM_APP_THUMB_READY};
 
@@ -293,33 +296,24 @@ impl StudioWindow {
         let mix = super::anim::lerp_rgba;
         self.with_pm(|pm| match tone {
             BtnTone::PrimaryCta => {
-                let top_c = mix(ACCENT_PRTS, ACCENT_PRTS_HOV, hf);
-                let bot_c = mix(ACCENT_BOT, ACCENT_PRTS, hf);
-                fill_rr_vgrad(pm, rect_f, rad_card, top_c, bot_c);
-                stroke_top_rim(pm, rect_f, rad_card, TOP_RIM_CTA);
+                fill_rr(pm, rect_f, rad_card, mix(ACCENT_PRTS, ACCENT_PRTS_HOV, hf));
             }
             BtnTone::AccentOutline => {
                 let bg = mix(ACCENT_SOFT_BG, ACCENT_SOFT_HOV, hf);
                 let brd = mix(ACCENT_RING, ACCENT_PRTS_HOV, hf);
                 fill_rr_border(pm, rect_f, rad_card, bg, brd);
-                stroke_top_rim(pm, rect_f, rad_card, TOP_RIM);
             }
             BtnTone::SoftActive => {
                 fill_rr_border(pm, rect_f, rad_ctrl, mix(ACCENT_SOFT_BG, ACCENT_SOFT_HOV, hf), ACCENT_RING);
-                stroke_top_rim(pm, rect_f, rad_ctrl, TOP_RIM);
             }
             BtnTone::StopAction => {
                 let brd = mix(BORDER_CONTROL, STATUS_DANGER, hf);
                 fill_rr_border(pm, rect_f, rad_ctrl, mix(BG_ELEVATED, DANGER_SOFT_BG, hf), brd);
-                stroke_top_rim(pm, rect_f, rad_ctrl, TOP_RIM);
             }
             BtnTone::Secondary => {
-                if hf > 0.01 {
-                    fill_rr_border(pm, rect_f, rad_ctrl, mix(BG_BTN, BG_BTN_HOV, hf), BORDER_CONTROL);
-                } else {
-                    fill_rr_vgrad(pm, rect_f, rad_ctrl, BG_BTN_TOP, BG_BTN);
-                }
-                stroke_top_rim(pm, rect_f, rad_ctrl, TOP_RIM);
+                let bg = mix(BG_ELEVATED, BG_BTN_HOV, hf);
+                let brd = mix(BORDER_SUBTLE, BORDER_CONTROL, hf);
+                fill_rr_border(pm, rect_f, rad_ctrl, bg, brd);
             }
         });
         match tone {

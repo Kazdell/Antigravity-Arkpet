@@ -97,7 +97,6 @@ impl AppState {
                     "running": running,
                     "enabled": cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
                     "port": port,
-                    "compactTools": cfg.get("mcpCompactTools").and_then(|v| v.as_bool()).unwrap_or(false),
                     "remoteEnabled": remote,
                 })
             }

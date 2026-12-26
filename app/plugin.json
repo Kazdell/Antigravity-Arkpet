@@ -1,7 +1,7 @@
 {
   "name": "antigravity-pet-monitor",
   "displayName": "Antigravity ArkPet",
-  "version": "1.0.0",
+  "version": "0.8.9",
   "description": "Arknights Spine 3.8 desktop pet and Antigravity IDE companion (inspired by isHarryh/Ark-Pets & isHarryh/Ark-Models).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": []

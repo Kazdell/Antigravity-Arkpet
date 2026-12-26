@@ -147,6 +147,23 @@ pub struct QuickChatWindow {
 }
 
 impl QuickChatWindow {
+    pub(super) fn get_edit_text(&self) -> String {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+        if self.edit_hwnd.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let len = GetWindowTextLengthW(self.edit_hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            GetWindowTextW(self.edit_hwnd, buf.as_mut_ptr(), len + 1);
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..end])
+        }
+    }
+
     pub fn new(hinstance: HINSTANCE, owner: HWND) -> Self {
         Self {
             hinstance,

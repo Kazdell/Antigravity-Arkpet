@@ -27,11 +27,12 @@ pub const DEFAULT_MCP_PORT: u16 = 37918;
 pub(super) const MAX_NOTES: usize = 200;
 pub(super) const MAX_REMINDERS: usize = 200;
 const MAX_OAUTH_CLIENTS: usize = 50;
-const MAX_OAUTH_TOKENS: usize = 25;
-const MAX_MCP_SESSIONS: usize = 64;
+const MAX_OAUTH_TOKENS: usize = 64;
+const MAX_MCP_SESSIONS: usize = 128;
 const MCP_SESSION_TTL_SEC: f64 = 7.0 * 86400.0;
 const OAUTH_ACCESS_TTL_SEC: f64 = 30.0 * 86400.0;
 const OAUTH_CODE_TTL_SEC: f64 = 180.0;
+pub(super) const OAUTH_REFRESH_GRACE_SECS: f64 = 60.0;
 
 pub fn now_epoch_f64() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
@@ -117,7 +118,7 @@ fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
 
 const PASSCODE_PBKDF2_ROUNDS: u32 = 100_000;
 
-pub fn hash_passcode(passcode: &str) -> String {
+fn hash_passcode(passcode: &str) -> String {
     let mut salt = [0u8; 16];
     getrandom::getrandom(&mut salt).expect("OS CSPRNG (getrandom) failed");
     let dk = pbkdf2_hmac_sha256(passcode.as_bytes(), &salt, PASSCODE_PBKDF2_ROUNDS);
@@ -175,9 +176,10 @@ fn default_state() -> Value {
             "enabled": false, "port": DEFAULT_MCP_PORT,
             "token": random_urlsafe_token(24), "urlToken": random_urlsafe_token(24),
             "urlKeyEnabled": false, "tunnelProvider": "tailscale",
+            "tunnelDesired": false, "lastTailscaleDns": "", "mcpStatelessFallback": false,
             "passcodeHash": "", "allowedOrigins": default_allowed_origins(),
             "oauthClientId": "antigravity-pet-mcp", "oauthClients": {}, "oauthTokens": [],
-            "mcpSessions": {}, "mcpCompactTools": false
+            "mcpSessions": {}
         }
     })
 }
@@ -186,10 +188,11 @@ pub(super) struct StoreInner {
     path: PathBuf,
     pub(super) data: Value,
     auth_codes: HashMap<String, Value>,
+    rev: u64,
 }
 
 impl StoreInner {
-    pub(super) fn save(&self) {
+    fn save_initial(&self) {
         let _ = crate::core::write_json_atomic(&self.path, &self.data, true);
     }
 
@@ -198,7 +201,7 @@ impl StoreInner {
         self.data.get("mcp").and_then(|v| v.as_object()).unwrap_or_else(|| EMPTY.get_or_init(Map::new))
     }
 
-    fn with_mcp_mut<R>(&mut self, f: impl FnOnce(&mut Map<String, Value>) -> R) -> Option<R> {
+    pub(super) fn with_mcp_mut<R>(&mut self, f: impl FnOnce(&mut Map<String, Value>) -> R) -> Option<R> {
         if !self.data.is_object() { self.data = json!({}); }
         ensure_map_object_mut(self.data.as_object_mut()?, "mcp").map(f)
     }
@@ -207,12 +210,43 @@ impl StoreInner {
 #[derive(Clone)]
 pub struct AssistantStore {
     inner: Arc<Mutex<StoreInner>>,
+    save_lock: Arc<Mutex<u64>>,
 }
 
 impl AssistantStore {
     pub(super) fn lock_inner(&self) -> MutexGuard<'_, StoreInner> { lock_mutex(&self.inner) }
 
-    #[allow(dead_code)]
+    /// Runs `f` under `self.inner`, releases `self.inner`, and only then writes to disk under
+    /// `self.save_lock`. Snapshots the latest `data` after acquiring `save_lock` so concurrent
+    /// writers can never overwrite newer mutations with an older snapshot.
+    pub(super) fn mutate_and_save<R>(&self, f: impl FnOnce(&mut StoreInner) -> (R, bool)) -> R {
+        let (res, dirty) = {
+            let mut guard = self.lock_inner();
+            let (res, dirty) = f(&mut guard);
+            if dirty {
+                guard.rev = guard.rev.wrapping_add(1);
+            }
+            (res, dirty)
+        };
+        if dirty {
+            let mut saved_rev = lock_mutex(&self.save_lock);
+            let snapshot = {
+                let guard = self.lock_inner();
+                if *saved_rev == guard.rev {
+                    None
+                } else {
+                    Some((guard.rev, guard.path.clone(), guard.data.clone()))
+                }
+            };
+            if let Some((rev, path, data)) = snapshot {
+                if crate::core::write_json_atomic(&path, &data, true) {
+                    *saved_rev = rev;
+                }
+            }
+        }
+        res
+    }
+
     pub fn rt_dir(&self) -> PathBuf {
         self.lock_inner()
             .path
@@ -264,9 +298,12 @@ impl AssistantStore {
             if Self::normalize_mcp_defaults(mcp) { changed = true; }
         }
 
-        let inner = StoreInner { path, data: state, auth_codes: HashMap::new() };
-        if changed { inner.save(); }
-        Self { inner: Arc::new(Mutex::new(inner)) }
+        let inner = StoreInner { path, data: state, auth_codes: HashMap::new(), rev: 0 };
+        if changed { inner.save_initial(); }
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+            save_lock: Arc::new(Mutex::new(0)),
+        }
     }
 
     fn normalize_mcp_defaults(mcp: &mut Map<String, Value>) -> bool {
@@ -302,10 +339,6 @@ impl AssistantStore {
         }
         if !mcp.get("mcpSessions").is_some_and(|v| v.is_object()) {
             mcp.insert("mcpSessions".into(), json!({}));
-            changed = true;
-        }
-        if !mcp.get("mcpCompactTools").is_some_and(|v| v.is_boolean()) {
-            mcp.insert("mcpCompactTools".into(), Value::Bool(false));
             changed = true;
         }
         if !mcp.get("allowedOrigins").is_some_and(|v| v.is_array()) {
@@ -353,27 +386,18 @@ impl AssistantStore {
             "urlToken": mcp.get("urlToken").and_then(|v| v.as_str()).unwrap_or(""),
             "urlKeyEnabled": mcp.get("urlKeyEnabled").and_then(|v| v.as_bool()).unwrap_or(false),
             "tunnelProvider": mcp.get("tunnelProvider").and_then(|v| v.as_str()).unwrap_or("tailscale"),
+            "tunnelDesired": mcp.get("tunnelDesired").and_then(|v| v.as_bool()).unwrap_or(false),
+            "lastTailscaleDns": mcp.get("lastTailscaleDns").and_then(|v| v.as_str()).unwrap_or(""),
+            "mcpStatelessFallback": mcp.get("mcpStatelessFallback").and_then(|v| v.as_bool()).unwrap_or(false),
             "passcodeConfigured": passcode_configured, "allowedOrigins": allowed_origins,
             "oauthClientId": mcp.get("oauthClientId").and_then(|v| v.as_str()).unwrap_or("antigravity-pet-mcp"),
             "oauthConnectedCount": active_oauth,
-            "mcpCompactTools": mcp.get("mcpCompactTools").and_then(|v| v.as_bool()).unwrap_or(false),
         })
-    }
-
-    pub fn is_compact_mcp_tools(&self) -> bool {
-        self.lock_inner()
-            .mcp_obj()
-            .get("mcpCompactTools")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
     }
 
     fn apply_mcp_config_patch(mcp: &mut Map<String, Value>, patch: &Value) {
         if let Some(enabled) = patch.get("enabled").and_then(|v| v.as_bool()) {
             mcp.insert("enabled".into(), Value::Bool(enabled));
-        }
-        if let Some(compact) = patch.get("mcpCompactTools").and_then(|v| v.as_bool()) {
-            mcp.insert("mcpCompactTools".into(), Value::Bool(compact));
         }
         if let Some(port) = patch.get("port").and_then(|v| v.as_u64()).filter(|p| (1024..=65535).contains(p)) {
             mcp.insert("port".into(), json!(port));
@@ -381,6 +405,15 @@ impl AssistantStore {
         if let Some(prov) = patch.get("tunnelProvider").and_then(|v| v.as_str()) {
             let p = prov.trim().to_ascii_lowercase();
             if p == "tailscale" || p == "cloudflared" { mcp.insert("tunnelProvider".into(), Value::String(p)); }
+        }
+        if let Some(desired) = patch.get("tunnelDesired").and_then(|v| v.as_bool()) {
+            mcp.insert("tunnelDesired".into(), Value::Bool(desired));
+        }
+        if let Some(dns) = patch.get("lastTailscaleDns").and_then(|v| v.as_str()) {
+            mcp.insert("lastTailscaleDns".into(), Value::String(dns.trim().to_string()));
+        }
+        if let Some(fb) = patch.get("mcpStatelessFallback").and_then(|v| v.as_bool()) {
+            mcp.insert("mcpStatelessFallback".into(), Value::Bool(fb));
         }
         Self::apply_mcp_security_patch(mcp, patch);
     }
@@ -412,12 +445,75 @@ impl AssistantStore {
     }
 
     pub fn update_mcp_config(&self, patch: &Value) -> Value {
-        {
-            let mut guard = self.lock_inner();
+        self.mutate_and_save(|guard| {
             guard.with_mcp_mut(|mcp| Self::apply_mcp_config_patch(mcp, patch));
-            guard.save();
-        }
+            ((), true)
+        });
         self.get_mcp_config()
+    }
+
+    pub fn get_tunnel_desired(&self) -> bool {
+        self.lock_inner()
+            .mcp_obj()
+            .get("tunnelDesired")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn mcp_stateless_fallback(&self) -> bool {
+        self.lock_inner()
+            .mcp_obj()
+            .get("mcpStatelessFallback")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn set_tunnel_desired(&self, desired: bool) {
+        self.mutate_and_save(|guard| {
+            let cur = guard
+                .mcp_obj()
+                .get("tunnelDesired")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if cur == desired {
+                return ((), false);
+            }
+            guard.with_mcp_mut(|mcp| {
+                mcp.insert("tunnelDesired".into(), Value::Bool(desired));
+            });
+            ((), true)
+        });
+    }
+
+    pub fn get_last_tailscale_dns(&self) -> String {
+        self.lock_inner()
+            .mcp_obj()
+            .get("lastTailscaleDns")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    }
+
+    pub fn set_last_tailscale_dns(&self, dns: &str) {
+        let clean = dns.trim();
+        if clean.is_empty() {
+            return;
+        }
+        self.mutate_and_save(|guard| {
+            let cur = guard
+                .mcp_obj()
+                .get("lastTailscaleDns")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if cur == clean {
+                return ((), false);
+            }
+            guard.with_mcp_mut(|mcp| {
+                mcp.insert("lastTailscaleDns".into(), Value::String(clean.to_string()));
+            });
+            ((), true)
+        });
     }
 
     #[cfg(test)]
@@ -465,41 +561,41 @@ impl AssistantStore {
             .ok_or_else(|| "client_id required".to_string())?;
 
         let now = now_epoch_f64();
-        let mut guard = self.lock_inner();
-        let active_cids: std::collections::HashSet<String> = guard
-            .mcp_obj()
-            .get("oauthTokens")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter(|t| t.get("expiresAt").and_then(|v| v.as_f64()).unwrap_or(0.0) > now)
-                    .filter_map(|t| t.get("clientId").and_then(|v| v.as_str()).map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        self.mutate_and_save(|guard| {
+            let active_cids: std::collections::HashSet<String> = guard
+                .mcp_obj()
+                .get("oauthTokens")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|t| t.get("expiresAt").and_then(|v| v.as_f64()).unwrap_or(0.0) > now)
+                        .filter_map(|t| t.get("clientId").and_then(|v| v.as_str()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
 
-        guard.with_mcp_mut(|mcp| {
-            if let Some(clients) = ensure_map_object_mut(mcp, "oauthClients") {
-                if !clients.contains_key(&cid) && clients.len() >= MAX_OAUTH_CLIENTS {
-                    let mut cands: Vec<(bool, f64, String)> = clients
-                        .iter()
-                        .map(|(k, v)| {
-                            let is_active = active_cids.contains(k);
-                            let ts = v.get("createdAt").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                            (is_active, ts, k.clone())
-                        })
-                        .collect();
-                    cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-                    let need_remove = clients.len() - MAX_OAUTH_CLIENTS + 1;
-                    for (_, _, old_k) in cands.into_iter().take(need_remove) {
-                        clients.remove(&old_k);
+            guard.with_mcp_mut(|mcp| {
+                if let Some(clients) = ensure_map_object_mut(mcp, "oauthClients") {
+                    if !clients.contains_key(&cid) && clients.len() >= MAX_OAUTH_CLIENTS {
+                        let mut cands: Vec<(bool, f64, String)> = clients
+                            .iter()
+                            .map(|(k, v)| {
+                                let is_active = active_cids.contains(k);
+                                let ts = v.get("createdAt").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                (is_active, ts, k.clone())
+                            })
+                            .collect();
+                        cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+                        let need_remove = clients.len() - MAX_OAUTH_CLIENTS + 1;
+                        for (_, _, old_k) in cands.into_iter().take(need_remove) {
+                            clients.remove(&old_k);
+                        }
                     }
+                    clients.insert(cid, record.clone());
                 }
-                clients.insert(cid, record.clone());
-            }
-        });
-        guard.save();
-        Ok(record)
+            });
+            (Ok(record), true)
+        })
     }
 
     pub fn load_mcp_sessions(&self) -> HashMap<String, f64> {
@@ -522,25 +618,26 @@ impl AssistantStore {
             return;
         }
         let now = now_epoch_f64();
-        let mut guard = self.lock_inner();
-        guard.with_mcp_mut(|mcp| {
-            if let Some(sessions) = ensure_map_object_mut(mcp, "mcpSessions") {
-                sessions.retain(|_, v| v.as_f64().unwrap_or(0.0) > now);
-                if !sessions.contains_key(sid_t) && sessions.len() >= MAX_MCP_SESSIONS {
-                    let mut by_exp: Vec<(f64, String)> = sessions
-                        .iter()
-                        .map(|(k, v)| (v.as_f64().unwrap_or(0.0), k.clone()))
-                        .collect();
-                    by_exp.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    let need = sessions.len() - MAX_MCP_SESSIONS + 1;
-                    for (_, old_k) in by_exp.into_iter().take(need) {
-                        sessions.remove(&old_k);
+        self.mutate_and_save(|guard| {
+            guard.with_mcp_mut(|mcp| {
+                if let Some(sessions) = ensure_map_object_mut(mcp, "mcpSessions") {
+                    sessions.retain(|_, v| v.as_f64().unwrap_or(0.0) > now);
+                    if !sessions.contains_key(sid_t) && sessions.len() >= MAX_MCP_SESSIONS {
+                        let mut by_exp: Vec<(f64, String)> = sessions
+                            .iter()
+                            .map(|(k, v)| (v.as_f64().unwrap_or(0.0), k.clone()))
+                            .collect();
+                        by_exp.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        let need = sessions.len() - MAX_MCP_SESSIONS + 1;
+                        for (_, old_k) in by_exp.into_iter().take(need) {
+                            sessions.remove(&old_k);
+                        }
                     }
+                    sessions.insert(sid_t.to_string(), json!(now + MCP_SESSION_TTL_SEC));
                 }
-                sessions.insert(sid_t.to_string(), json!(now + MCP_SESSION_TTL_SEC));
-            }
+            });
+            ((), true)
         });
-        guard.save();
     }
 
     pub fn remove_mcp_session(&self, sid: &str) {
@@ -548,18 +645,17 @@ impl AssistantStore {
         if sid_t.is_empty() {
             return;
         }
-        let mut guard = self.lock_inner();
-        let removed = guard
-            .with_mcp_mut(|mcp| {
-                mcp.get_mut("mcpSessions")
-                    .and_then(|v| v.as_object_mut())
-                    .and_then(|m| m.remove(sid_t))
-                    .is_some()
-            })
-            .unwrap_or(false);
-        if removed {
-            guard.save();
-        }
+        self.mutate_and_save(|guard| {
+            let removed = guard
+                .with_mcp_mut(|mcp| {
+                    mcp.get_mut("mcpSessions")
+                        .and_then(|v| v.as_object_mut())
+                        .and_then(|m| m.remove(sid_t))
+                        .is_some()
+                })
+                .unwrap_or(false);
+            ((), removed)
+        });
     }
 
 }

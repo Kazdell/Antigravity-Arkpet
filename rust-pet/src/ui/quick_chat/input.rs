@@ -3,7 +3,7 @@ use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Controls::EM_SETSEL;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, PostMessageW,
+    DefWindowProcW, GetWindowLongPtrW, PostMessageW,
     SendMessageW, SetWindowTextW, GWLP_USERDATA, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_KILLFOCUS,
     WM_SETFOCUS, WM_USER, WNDPROC,
 };
@@ -111,22 +111,6 @@ pub(super) unsafe extern "system" fn edit_subclass_proc(
 }
 
 impl QuickChatWindow {
-    pub(super) fn get_edit_text(&self) -> String {
-        if self.edit_hwnd.is_null() {
-            return String::new();
-        }
-        unsafe {
-            let len = GetWindowTextLengthW(self.edit_hwnd);
-            if len <= 0 {
-                return String::new();
-            }
-            let mut buf = vec![0u16; (len + 1) as usize];
-            GetWindowTextW(self.edit_hwnd, buf.as_mut_ptr(), len + 1);
-            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            String::from_utf16_lossy(&buf[..end])
-        }
-    }
-
     pub(super) fn set_edit_text(&self, text: &str) {
         if self.edit_hwnd.is_null() {
             return;

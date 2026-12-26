@@ -29,36 +29,41 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-pub fn is_bridge_task_done(status: &str, title: &str) -> bool {
+fn is_bridge_task_done(status: &str, title: &str) -> bool {
     status == "replied" || title.to_ascii_uppercase().contains("DONE")
 }
 
-fn update_task_in_store(
-    store: &AssistantStore,
-    id: &str,
-    mut f: impl FnMut(&mut BridgeTask),
-) -> Result<BridgeTask, String> {
-    let id = id.trim();
-    if id.is_empty() {
-        return Err("bridge task id is required".to_string());
-    }
-    let mut guard = store.lock_inner();
-    let arr = ensure_array_mut(&mut guard.data, "bridgeTasks");
-    for item in arr.iter_mut() {
-        let Ok(mut task) = serde_json::from_value::<BridgeTask>(item.clone()) else {
-            continue;
-        };
-        if task.id == id {
-            f(&mut task);
-            *item = serde_json::to_value(&task).map_err(|e| e.to_string())?;
-            guard.save();
-            return Ok(task);
-        }
-    }
-    Err(format!("bridge task not found: {id}"))
-}
-
 impl AssistantStore {
+    fn update_task_in_store(
+        &self,
+        id: &str,
+        mut f: impl FnMut(&mut BridgeTask),
+    ) -> Result<BridgeTask, String> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err("bridge task id is required".to_string());
+        }
+        self.mutate_and_save(|guard| {
+            let arr = ensure_array_mut(&mut guard.data, "bridgeTasks");
+            for item in arr.iter_mut() {
+                let Ok(mut task) = serde_json::from_value::<BridgeTask>(item.clone()) else {
+                    continue;
+                };
+                if task.id == id {
+                    f(&mut task);
+                    match serde_json::to_value(&task) {
+                        Ok(v) => {
+                            *item = v;
+                            return (Ok(task), true);
+                        }
+                        Err(e) => return (Err(e.to_string()), false),
+                    }
+                }
+            }
+            (Err(format!("bridge task not found: {id}")), false)
+        })
+    }
+
     pub fn create_bridge_task(
         &self,
         from: &str,
@@ -95,14 +100,15 @@ impl AssistantStore {
         };
 
         let val = serde_json::to_value(&task).map_err(|e| e.to_string())?;
-        let mut guard = self.lock_inner();
-        let arr = ensure_array_mut(&mut guard.data, "bridgeTasks");
-        arr.push(val);
-        if arr.len() > MAX_BRIDGE_TASKS {
-            let excess = arr.len() - MAX_BRIDGE_TASKS;
-            arr.drain(..excess);
-        }
-        guard.save();
+        self.mutate_and_save(|guard| {
+            let arr = ensure_array_mut(&mut guard.data, "bridgeTasks");
+            arr.push(val);
+            if arr.len() > MAX_BRIDGE_TASKS {
+                let excess = arr.len() - MAX_BRIDGE_TASKS;
+                arr.drain(..excess);
+            }
+            ((), true)
+        });
         Ok(task)
     }
 
@@ -144,7 +150,7 @@ impl AssistantStore {
             return Err("bridge task reply is required".to_string());
         }
         let reply_truncated = truncate_chars(reply, MAX_BODY_CHARS);
-        update_task_in_store(self, id, |task| {
+        self.update_task_in_store(id, |task| {
             task.status = "replied".to_string();
             task.reply = reply_truncated.clone();
             task.updated_at = now_epoch_f64();
@@ -152,33 +158,31 @@ impl AssistantStore {
     }
 
     pub fn close_bridge_task(&self, id: &str) -> Result<BridgeTask, String> {
-        update_task_in_store(self, id, |task| {
+        self.update_task_in_store(id, |task| {
             task.status = "closed".to_string();
             task.updated_at = now_epoch_f64();
         })
     }
     pub fn close_done_bridge_tasks(&self) -> usize {
-        let mut guard = self.lock_inner();
-        let arr = ensure_array_mut(&mut guard.data, "bridgeTasks");
         let now = now_epoch_f64();
-        let mut closed = 0usize;
-        for item in arr.iter_mut() {
-            let Ok(mut task) = serde_json::from_value::<BridgeTask>(item.clone()) else {
-                continue;
-            };
-            if task.status != "closed" && is_bridge_task_done(&task.status, &task.title) {
-                task.status = "closed".to_string();
-                task.updated_at = now;
-                if let Ok(val) = serde_json::to_value(&task) {
-                    *item = val;
-                    closed += 1;
+        self.mutate_and_save(|guard| {
+            let arr = ensure_array_mut(&mut guard.data, "bridgeTasks");
+            let mut closed = 0usize;
+            for item in arr.iter_mut() {
+                let Ok(mut task) = serde_json::from_value::<BridgeTask>(item.clone()) else {
+                    continue;
+                };
+                if task.status != "closed" && is_bridge_task_done(&task.status, &task.title) {
+                    task.status = "closed".to_string();
+                    task.updated_at = now;
+                    if let Ok(val) = serde_json::to_value(&task) {
+                        *item = val;
+                        closed += 1;
+                    }
                 }
             }
-        }
-        if closed > 0 {
-            guard.save();
-        }
-        closed
+            (closed, closed > 0)
+        })
     }
 }
 

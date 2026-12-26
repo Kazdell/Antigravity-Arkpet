@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     KillTimer, SetTimer, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
 };
@@ -114,14 +115,14 @@ impl Tween {
 
 pub(in crate::ui::studio) struct StudioAnimState {
     pub reduced_motion: bool,
-    pub timer_running: bool,
+    timer_running: bool,
     tab_y: Option<Tween>,
     hover_rect: Option<(i32, i32, i32, i32)>,
     hover_alpha: Tween,
     toggles: HashMap<String, Tween>,
     scroll_target: Option<ScrollTarget>,
     scroll_tween: Tween,
-    pub last_tick: Instant,
+    last_tick: Instant,
 }
 
 impl StudioAnimState {
@@ -265,6 +266,26 @@ impl StudioAnimState {
         self.scroll_tween.snap();
         self.scroll_target = None;
     }
+
+    pub fn ensure_timer(&mut self, hwnd: HWND) {
+        if self.is_active() && !self.timer_running && !hwnd.is_null() {
+            self.last_tick = Instant::now();
+            unsafe { SetTimer(hwnd, TIMER_STUDIO_ANIM, STUDIO_ANIM_INTERVAL_MS, None) };
+            self.timer_running = true;
+        }
+    }
+
+    pub fn stop_timer(&mut self, hwnd: HWND) {
+        if !hwnd.is_null() {
+            unsafe { KillTimer(hwnd, TIMER_STUDIO_ANIM) };
+        }
+        self.timer_running = false;
+    }
+
+    pub fn reset_on_close(&mut self, hwnd: HWND) {
+        self.stop_timer(hwnd);
+        self.snap_all();
+    }
 }
 
 impl StudioWindow {
@@ -273,18 +294,11 @@ impl StudioWindow {
     }
 
     pub(super) fn ensure_anim_timer(&mut self) {
-        if self.anim.is_active() && !self.anim.timer_running && !self.hwnd.is_null() {
-            self.anim.last_tick = Instant::now();
-            unsafe { SetTimer(self.hwnd, TIMER_STUDIO_ANIM, STUDIO_ANIM_INTERVAL_MS, None) };
-            self.anim.timer_running = true;
-        }
+        self.anim.ensure_timer(self.hwnd);
     }
 
     pub(super) fn stop_anim_timer(&mut self) {
-        if !self.hwnd.is_null() {
-            unsafe { KillTimer(self.hwnd, TIMER_STUDIO_ANIM) };
-        }
-        self.anim.timer_running = false;
+        self.anim.stop_timer(self.hwnd);
     }
 }
 

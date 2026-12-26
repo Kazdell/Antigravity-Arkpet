@@ -4,7 +4,7 @@ use serde_json::{json, Map};
 
 use super::super::{lock_mutex, McpState};
 use super::schema::mcp_tools_schema_ref;
-use super::{execute_tool, has_tool_scope, mcp_tools_schema};
+use super::{execute_leaf_tool as execute_tool, has_tool_scope, mcp_tools_schema};
 use crate::core::assistant::{new_id, AssistantStore};
 
 fn mk_state() -> McpState {
@@ -174,42 +174,3 @@ fn test_mcp_batch_auto_envelope_and_compact_output() {
     assert!(out["results"][1].get("envelope").is_none(), "compact mode omits per-step envelope");
 }
 
-/// Code Mode Only: `tools/list` always returns ONLY `[mcp_search, mcp_execute]`, while
-/// `tools/call` still permits direct underlying tool calls for 1-step manual approval.
-#[test]
-fn test_code_mode_only_tools_list_and_direct_call_passthrough() {
-    let state = mk_state();
-    let scopes = vec!["pet:read".to_string(), "pet:write".to_string()];
-
-    // 1. tools/list returns ONLY [mcp_search, mcp_execute]
-    let list_resp = super::handle_jsonrpc(
-        &state,
-        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
-        &scopes,
-    )
-    .unwrap();
-    let list_arr = list_resp["result"]["tools"].as_array().unwrap();
-    let names: Vec<&str> = list_arr.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names, ["mcp_search", "mcp_execute"]);
-
-    let exec_desc = list_arr
-        .iter()
-        .find(|t| t["name"] == "mcp_execute")
-        .and_then(|t| t["description"].as_str())
-        .unwrap_or("");
-    assert!(exec_desc.contains("ES2023") && exec_desc.contains("TypeScript"));
-
-    // 2. Direct underlying tool call still works (1-step manual approval after APPROVAL_REQUIRED)
-    let resp = super::handle_jsonrpc(
-        &state,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": { "name": "get_pet_status", "arguments": {} }
-        }),
-        &scopes,
-    )
-    .unwrap();
-    assert_eq!(resp["result"]["isError"], false);
-}

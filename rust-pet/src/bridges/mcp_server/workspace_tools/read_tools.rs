@@ -344,21 +344,35 @@ pub(super) fn tool_ws_search_text(state: &McpState, args: &Map<String, Value>) -
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200) as usize;
     let query_lower = query.to_ascii_lowercase();
 
-    let (matches, files_scanned, budget_exhausted) = if root.is_file() {
+    let (matches, files_scanned, budget_exhausted, engine) = if root.is_file() {
         let mut m = Vec::new();
         let base = root.parent().unwrap_or(&root);
         search_in_file(&root, base, query, &query_lower, case_sensitive, limit, &mut m);
-        (m, 1usize, false)
+        (m, 1usize, false, "walker")
     } else if root.is_dir() {
-        search_dir_bounded(
+        match super::search_rg::try_search_with_rg(
             &root,
             query,
-            &query_lower,
             case_sensitive,
             limit,
-            MAX_SEARCH_FILES,
             MAX_SEARCH_DURATION,
-        )
+        ) {
+            super::search_rg::RgSearchOutcome::Done { matches, truncated } => {
+                (matches, 0usize, truncated, "ripgrep")
+            }
+            super::search_rg::RgSearchOutcome::Fallback => {
+                let (m, scanned, exhausted) = search_dir_bounded(
+                    &root,
+                    query,
+                    &query_lower,
+                    case_sensitive,
+                    limit,
+                    MAX_SEARCH_FILES,
+                    MAX_SEARCH_DURATION,
+                );
+                (m, scanned, exhausted, "walker")
+            }
+        }
     } else {
         return (
             json!({ "ok": false, "error": format!("Path not found: {}", root.display()) }),
@@ -369,6 +383,7 @@ pub(super) fn tool_ws_search_text(state: &McpState, args: &Map<String, Value>) -
 
     let mut body = json!({
         "ok": true,
+        "engine": engine,
         "root": root.to_string_lossy(),
         "count": matches.len(),
         "filesScanned": files_scanned,

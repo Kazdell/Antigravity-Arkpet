@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
@@ -6,20 +7,18 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tiny_http::{Request, Server};
 
-use crate::core::assistant::{
-    format_epoch_hm_dm, now_epoch_f64, random_urlsafe_token, AssistantStore, DEFAULT_MCP_PORT,
-};
+use crate::core::assistant::{AssistantStore, DEFAULT_MCP_PORT};
 
-use super::http_router::handle_http_request;
-use super::oauth::parse_query_params;
+use super::http_router::{handle_http_request, route_max_body_bytes};
+use super::http_transport;
 use super::rate_limit::{
     ToolRateLimiter, MAX_CMDS_PER_CHAT_PER_MIN, MAX_CONCURRENT_CHATS, MAX_GLOBAL_CMDS_PER_MIN,
 };
-use super::tools::{mcp_tools_schema, McpPetCommand};
+use super::tools::mcp_code_mode_tools_schema;
+use super::McpPetCommand;
 use super::tunnels::PublicTunnelManager;
-use super::{lock_mutex, ActiveJobSnapshot, McpState, ToolActivityEntry, MAX_RECENT_LOGS, OAUTH_CSRF_TTL_SEC, WORKER_POOL_SIZE};
+use super::{lock_mutex, ActiveJobSnapshot, McpState, ToolActivityEntry, WORKER_POOL_SIZE};
 
 static ACTIVE_JOB_MANAGER: OnceLock<Mutex<Option<Arc<super::workspace_tools::JobManager>>>> = OnceLock::new();
 
@@ -36,202 +35,6 @@ pub fn request_cancel_job(job_id: &str) -> bool {
     let mgr = lock_mutex(active_job_mgr_slot()).clone();
     mgr.is_some_and(|m| m.request_cancel_job(job_id))
 }
-
-fn normalize_activity_status(verdict: &str) -> &'static str {
-    match verdict.trim().to_ascii_lowercase().as_str() {
-        "ok" | "allowed" => "ok",
-        "approval_required" => "approval_required",
-        "denied" | "blocked" => "denied",
-        _ => "error",
-    }
-}
-
-impl McpState {
-    pub(super) fn issue_csrf(&self) -> String {
-        let now = now_epoch_f64();
-        let nonce = random_urlsafe_token(20);
-        let mut g = lock_mutex(&self.csrf_nonces);
-        g.retain(|_, exp| *exp > now);
-        g.insert(nonce.clone(), now + OAUTH_CSRF_TTL_SEC);
-        nonce
-    }
-
-    pub(super) fn consume_csrf(&self, nonce: &str) -> bool {
-        let now = now_epoch_f64();
-        lock_mutex(&self.csrf_nonces).remove(nonce.trim()).is_some_and(|exp| exp > now)
-    }
-
-    pub(super) fn extract_query_key(query_str: &str) -> Option<String> {
-        if query_str.is_empty() {
-            return None;
-        }
-        parse_query_params(query_str)
-            .remove("key")
-            .filter(|k| !k.trim().is_empty())
-    }
-
-    pub(super) fn bump_status_seq(&self) {
-        self.status_seq.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(super) fn verify_request_token(&self, req: &Request, query_str: &str) -> Option<Vec<String>> {
-        let mut cand = String::new();
-        for h in req.headers() {
-            if h.field.equiv("Authorization") {
-                let val = h.value.as_str().trim();
-                if val.len() > 7 && val[..7].eq_ignore_ascii_case("bearer ") {
-                    cand = val[7..].trim().to_string();
-                    break;
-                }
-            } else if h.field.equiv("X-API-Key") && cand.is_empty() {
-                cand = h.value.as_str().trim().to_string();
-            }
-        }
-        if !cand.is_empty() {
-            if let Some(scopes) = self.store.verify_bearer_token(&cand) {
-                return Some(scopes);
-            }
-        }
-        if let Some(k) = Self::extract_query_key(query_str) {
-            if self.store.verify_url_key(&k) {
-                return Some(vec!["pet:read".into(), "pet:write".into()]);
-            }
-        }
-        None
-    }
-
-    pub(super) fn record_access_log(&self, method: &str, raw_url: &str, status: u16) {
-        let masked = match raw_url.split_once('?') {
-            Some((path, qs)) => {
-                let masked_qs: Vec<String> = qs
-                    .split('&')
-                    .map(|part| {
-                        if part.starts_with("key=") {
-                            "key=***".to_string()
-                        } else {
-                            part.to_string()
-                        }
-                    })
-                    .collect();
-                format!("{}?{}", path, masked_qs.join("&"))
-            }
-            None => raw_url.to_string(),
-        };
-        let ts = format_epoch_hm_dm(now_epoch_f64());
-        let line = format!("[{}] {} {} -> {}", ts, method, masked, status);
-        let mut g = lock_mutex(&self.access_logs);
-        if g.len() >= 40 {
-            g.pop_front();
-        }
-        g.push_back(line);
-        self.bump_status_seq();
-    }
-
-    pub(super) fn record_tool_log(&self, tool: &str, target: &str, verdict: &str) {
-        self.record_tool_activity(tool, target, verdict, 0, 1, 0);
-    }
-
-    pub(super) fn record_tool_activity(
-        &self,
-        tool: &str,
-        target: &str,
-        verdict: &str,
-        duration_ms: u64,
-        api_calls: u32,
-        truncated_bytes: usize,
-    ) {
-        let ts = format_epoch_hm_dm(now_epoch_f64());
-        let clean_target = target.trim();
-        let truncated_target = if let Some((idx, _)) = clean_target.char_indices().nth(64) {
-            let cut = clean_target
-                .char_indices()
-                .nth(61)
-                .map(|(i, _)| i)
-                .unwrap_or(idx);
-            format!("{}...", &clean_target[..cut])
-        } else {
-            clean_target.to_string()
-        };
-        let entry = ToolActivityEntry {
-            ts,
-            tool: tool.to_string(),
-            target: truncated_target,
-            verdict: verdict.to_string(),
-            duration_ms,
-            api_calls,
-            truncated_bytes,
-            status: normalize_activity_status(verdict).to_string(),
-        };
-        let mut g = lock_mutex(&self.tool_logs);
-        while g.len() >= MAX_RECENT_LOGS {
-            g.pop_front();
-        }
-        g.push_back(entry);
-        self.bump_status_seq();
-    }
-
-    /// Queue a JSON-RPC notification for all connected SSE streams (cap 64) and wake them.
-    pub(super) fn push_sse_event(&self, event_name: &str, payload: Value) {
-        let frame = json!({ "jsonrpc": "2.0", "method": event_name, "params": payload });
-        let seq = self.sse_event_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        {
-            let mut q = lock_mutex(&self.sse_events);
-            while q.len() >= 64 {
-                q.pop_front();
-            }
-            q.push_back((seq, frame.to_string()));
-        }
-        let _g = lock_mutex(&self.sse_wake_lock);
-        self.sse_wake_cv.notify_all();
-    }
-
-    pub(super) fn desktop_ctrl(&self) -> Option<Arc<crate::core::desktop_control::DesktopController>> {
-        lock_mutex(&self.desktop_ctl).clone()
-    }
-
-    #[cfg(test)]
-    pub(super) fn new_for_test(store: Arc<AssistantStore>, cmd_tx: mpsc::Sender<McpPetCommand>) -> Self {
-        let status_seq = Arc::new(AtomicU64::new(1));
-        Self {
-            tunnel: PublicTunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq)),
-            store,
-            cmd_tx,
-            pet_status: Mutex::new(json!({ "petId": "amiya" })),
-            pet_catalog: Mutex::new(json!([])),
-            csrf_nonces: Mutex::new(HashMap::new()),
-            active_sessions: Mutex::new(HashMap::new()),
-            auth_fail_state: Mutex::new((0, 0.0)),
-            register_timestamps: Mutex::new(VecDeque::new()),
-            authorize_timestamps: Mutex::new(VecDeque::new()),
-            token_timestamps: Mutex::new(VecDeque::new()),
-            tool_rate_limiter: Mutex::new(ToolRateLimiter::default()),
-            sse_streams: AtomicUsize::new(0),
-            sse_wake_lock: Mutex::new(()),
-            sse_wake_cv: Condvar::new(),
-            sse_events: Mutex::new(VecDeque::new()),
-            sse_event_seq: AtomicU64::new(0),
-            desktop_ctl: Mutex::new(None),
-            access_logs: Mutex::new(VecDeque::with_capacity(40)),
-            tool_logs: Mutex::new(VecDeque::with_capacity(40)),
-            bound_port: AtomicU16::new(DEFAULT_MCP_PORT),
-            running: AtomicBool::new(false),
-            status_seq,
-            call_count: AtomicU64::new(0),
-            agy_ask_inflight: AtomicUsize::new(0),
-            ws_cmd_inflight: Arc::new(AtomicUsize::new(0)),
-            code_exec_inflight: Arc::new(AtomicUsize::new(0)),
-            ws_search_inflight: AtomicUsize::new(0),
-            job_manager: Arc::new(super::workspace_tools::JobManager::new()),
-            last_tool_name: Mutex::new(String::new()),
-            last_call_at: Mutex::new(0.0),
-            server_ref: Mutex::new(None),
-            stop_flag: AtomicBool::new(false),
-            threads: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-// ---------- Public Handle ----------
 
 pub struct McpServerHandle {
     pub(super) state: Arc<McpState>,
@@ -277,7 +80,8 @@ impl McpServerHandle {
             ws_search_inflight: AtomicUsize::new(0),
             job_manager: Arc::new(super::workspace_tools::JobManager::new()),
             last_tool_name: Mutex::new(String::new()), last_call_at: Mutex::new(0.0),
-            server_ref: Mutex::new(None), stop_flag: AtomicBool::new(false), threads: Mutex::new(Vec::new()),
+            bound_addr: Mutex::new(None), acceptor_thread: Mutex::new(None),
+            stop_flag: AtomicBool::new(false), threads: Mutex::new(Vec::new()),
         });
         *lock_mutex(active_job_mgr_slot()) = Some(Arc::clone(&state.job_manager));
         let handle = Self { state };
@@ -289,16 +93,18 @@ impl McpServerHandle {
 
     fn spawn_mcp_worker(
         idx: usize,
-        rx_w: Arc<Mutex<mpsc::Receiver<Request>>>,
+        rx_w: Arc<Mutex<mpsc::Receiver<TcpStream>>>,
         st_w: Arc<McpState>,
     ) -> Option<JoinHandle<()>> {
         thread::Builder::new()
             .name(format!("PetMcpWorker-{}", idx))
             .spawn(move || loop {
-                let Some(req) = lock_mutex(&rx_w).recv().ok() else { break };
-                if st_w.stop_flag.load(Ordering::Relaxed) { break; }
+                let Some(stream) = lock_mutex(&rx_w).recv().ok() else { break };
+                if st_w.stop_flag.load(Ordering::Acquire) { break; }
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    handle_http_request(req, &st_w);
+                    if let Ok(req) = http_transport::read_request(stream, route_max_body_bytes) {
+                        handle_http_request(req, &st_w);
+                    }
                 })) {
                     let msg = payload
                         .downcast_ref::<&str>()
@@ -312,16 +118,38 @@ impl McpServerHandle {
     }
 
     fn spawn_mcp_acceptor(
-        srv_arc: Arc<Server>,
-        tx: mpsc::SyncSender<Request>,
+        listener: TcpListener,
+        tx: mpsc::SyncSender<TcpStream>,
         st_acc: Arc<McpState>,
     ) -> Option<JoinHandle<()>> {
         thread::Builder::new()
             .name("PetMcpAcceptor".into())
             .spawn(move || {
-                for req in srv_arc.incoming_requests() {
-                    if st_acc.stop_flag.load(Ordering::Relaxed) || tx.send(req).is_err() { break; }
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if st_acc.stop_flag.load(Ordering::Acquire) {
+                                drop(stream);
+                                break;
+                            }
+                            match tx.try_send(stream) {
+                                Ok(()) => {}
+                                Err(mpsc::TrySendError::Full(mut s)) => {
+                                    http_transport::send_plain_error(&mut s, 503, "Server busy");
+                                }
+                                Err(mpsc::TrySendError::Disconnected(_)) => break,
+                            }
+                        }
+                        Err(_) => {
+                            if st_acc.stop_flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
                 }
+                drop(listener);
+                drop(tx);
                 if !st_acc.stop_flag.load(Ordering::SeqCst) {
                     crate::core::record_diagnostic(
                         "mcp",
@@ -338,18 +166,18 @@ impl McpServerHandle {
         let pref_port = cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MCP_PORT as u64) as u16;
         let mut bound = None;
         for attempt in 0..15 {
-            if let Ok(srv) = Server::http(("127.0.0.1", pref_port)) {
-                bound = Some(srv);
+            if let Ok(l) = TcpListener::bind(("127.0.0.1", pref_port)) {
+                bound = Some(l);
                 break;
             }
             if attempt < 14 {
                 thread::sleep(Duration::from_millis(100));
             }
         }
-        let srv = match bound {
-            Some(s) => s,
+        let listener = match bound {
+            Some(l) => l,
             None => {
-                let Ok(s) = Server::http(("127.0.0.1", 0)) else {
+                let Ok(l) = TcpListener::bind(("127.0.0.1", 0)) else {
                     self.state.running.store(false, Ordering::SeqCst);
                     crate::core::record_diagnostic(
                         "mcp",
@@ -357,33 +185,34 @@ impl McpServerHandle {
                     );
                     return false;
                 };
-                let fb_port = s.server_addr().to_ip().map(|a| a.port()).unwrap_or(0);
+                let fb_port = l.local_addr().map(|a| a.port()).unwrap_or(0);
                 crate::core::record_diagnostic(
                     "mcp",
                     &format!("preferred port {pref_port} unavailable; fell back to 127.0.0.1:{fb_port}"),
                 );
-                s
+                l
             }
         };
-        let actual_port = srv.server_addr().to_ip().map(|a| a.port()).unwrap_or(pref_port);
-        let srv_arc = Arc::new(srv);
+        let actual_addr = listener
+            .local_addr()
+            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], pref_port)));
+        let actual_port = actual_addr.port();
 
         self.state.stop_flag.store(false, Ordering::SeqCst);
         self.state.bound_port.store(actual_port, Ordering::SeqCst);
         self.state.running.store(true, Ordering::SeqCst);
-        *lock_mutex(&self.state.server_ref) = Some(Arc::clone(&srv_arc));
+        *lock_mutex(&self.state.bound_addr) = Some(actual_addr);
 
-        let (tx, rx) = mpsc::sync_channel::<Request>(512);
+        let (tx, rx) = mpsc::sync_channel::<TcpStream>(512);
         let rx_arc = Arc::new(Mutex::new(rx));
-        let mut handles = Vec::with_capacity(WORKER_POOL_SIZE + 1);
+        let mut handles = Vec::with_capacity(WORKER_POOL_SIZE);
         for i in 0..WORKER_POOL_SIZE {
             if let Some(jh) = Self::spawn_mcp_worker(i, Arc::clone(&rx_arc), Arc::clone(&self.state)) {
                 handles.push(jh);
             }
         }
-        if let Some(jh) = Self::spawn_mcp_acceptor(srv_arc, tx, Arc::clone(&self.state)) {
-            handles.push(jh);
-        }
+        let acc_jh = Self::spawn_mcp_acceptor(listener, tx, Arc::clone(&self.state));
+        *lock_mutex(&self.state.acceptor_thread) = acc_jh;
         *lock_mutex(&self.state.threads) = handles;
         self.state.bump_status_seq();
         let port_fell_back = actual_port != pref_port;
@@ -416,9 +245,43 @@ impl McpServerHandle {
         res
     }
 
+    /// Non-blocking tunnel start/stop for Studio UI thread, guarded by `tunnel_op_inflight`.
+    pub fn toggle_tunnel_async(self: &Arc<Self>, start: bool, provider: Option<String>) -> Value {
+        if !self.state.tunnel.try_acquire_op() {
+            return json!({ "ok": false, "error": "Tunnel operation already in progress" });
+        }
+        self.state.bump_status_seq();
+        let handle = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("PetTunnelOp".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                struct OpGuard(Arc<McpState>);
+                impl Drop for OpGuard {
+                    fn drop(&mut self) {
+                        self.0.tunnel.release_op();
+                        self.0.bump_status_seq();
+                    }
+                }
+                let _guard = OpGuard(Arc::clone(&handle.state));
+                let prov = provider.as_deref();
+                if start {
+                    let _ = handle.start_tunnel(prov);
+                } else {
+                    let _ = handle.stop_tunnel(prov);
+                }
+            });
+        if spawned.is_err() {
+            self.state.tunnel.release_op();
+            self.state.bump_status_seq();
+            return json!({ "ok": false, "error": "Failed to spawn tunnel worker thread" });
+        }
+        json!({ "ok": true, "pending": true })
+    }
+
     pub fn set_tunnel_provider(&self, provider: &str) {
         if provider.eq_ignore_ascii_case("cloudflared") {
-            self.state.tunnel.clear_tailscale_intent();
+            self.state.tunnel.clear_tailscale_intent_persisted();
         }
         self.state.store.update_mcp_config(&json!({ "tunnelProvider": provider }));
         self.state.bump_status_seq();
@@ -451,16 +314,6 @@ impl McpServerHandle {
         lock_mutex(&self.state.tool_logs).iter().cloned().collect()
     }
 
-    #[allow(dead_code)]
-    pub fn active_jobs(&self) -> Vec<ActiveJobSnapshot> {
-        self.state.job_manager.active_jobs_snapshot()
-    }
-
-    #[allow(dead_code)]
-    pub fn request_cancel_job(&self, job_id: &str) -> bool {
-        self.state.job_manager.request_cancel_job(job_id)
-    }
-
     pub fn revoke_oauth(&self) -> usize {
         let n = self.state.store.revoke_all_oauth();
         self.state.bump_status_seq();
@@ -481,8 +334,7 @@ impl McpServerHandle {
         } else {
             cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MCP_PORT as u64) as u16
         };
-        let compact_tools = cfg.get("mcpCompactTools").and_then(|v| v.as_bool()).unwrap_or(false);
-        let tools_val = mcp_tools_schema(compact_tools);
+        let tools_val = mcp_code_mode_tools_schema();
         let tools_summary: Vec<Value> = tools_val
             .as_array()
             .map(|arr| {
@@ -507,7 +359,6 @@ impl McpServerHandle {
 
         json!({
             "enabled": cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
-            "compactTools": compact_tools,
             "running": running, "port": port, "localUrl": format!("http://127.0.0.1:{}/mcp", port),
             "token": cfg.get("token").and_then(|v| v.as_str()).unwrap_or(""),
             "urlToken": cfg.get("urlToken").and_then(|v| v.as_str()).unwrap_or(""),
@@ -531,12 +382,22 @@ impl McpServerHandle {
         })
     }
 
-    fn shutdown_listener(&self) {
+    pub(super) fn shutdown_listener(&self) {
         self.state.stop_flag.store(true, Ordering::SeqCst);
         self.state.running.store(false, Ordering::SeqCst);
-        self.state.sse_wake_cv.notify_all();
+        {
+            let _g = lock_mutex(&self.state.sse_wake_lock);
+            self.state.sse_wake_cv.notify_all();
+        }
         self.state.tunnel.shutdown_watchdog();
-        if let Some(srv) = lock_mutex(&self.state.server_ref).take() { srv.unblock(); }
+        // Wake blocking TcpListener::accept() on Windows via dummy self-connect,
+        // then join acceptor FIRST so TcpListener & tx drop before waiting on workers.
+        if let Some(addr) = lock_mutex(&self.state.bound_addr).take() {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(250));
+        }
+        if let Some(acc) = lock_mutex(&self.state.acceptor_thread).take() {
+            let _ = acc.join();
+        }
         let handles: Vec<JoinHandle<()>> = lock_mutex(&self.state.threads).drain(..).collect();
         if !handles.is_empty() {
             let total = handles.len();
@@ -589,6 +450,7 @@ impl Drop for McpServerHandle {
     fn drop(&mut self) {
         self.state.job_manager.cancel_all();
         self.state.tunnel.shutdown_watchdog();
+        self.shutdown_listener();
     }
 }
 
@@ -647,6 +509,32 @@ mod tests {
         drop(br);
 
         srv.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_status_json_reports_code_mode_and_tunnel_wave8_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust_pet_status_json_{}",
+            crate::core::assistant::new_id("s")
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        store.set_tunnel_desired(true);
+        let (tx, _rx) = mpsc::channel();
+        let srv = McpServerHandle::start_with_enabled(store, dir.clone(), tx, json!({}), false);
+        let st = srv.status_json();
+        assert_eq!(st["toolCount"], 2);
+        let names: Vec<&str> = st["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(names, vec!["mcp_search", "mcp_execute"]);
+        assert!(st.get("compactTools").is_none());
+        assert_eq!(st["tunnel"]["opInflight"], false);
+        assert_eq!(st["tunnel"]["tunnelDesired"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -22,7 +22,7 @@ use crate::core::persona::ParticleKind;
 use crate::core::settings::{
     clamp_desktop_size, clamp_pet_opacity, patch_settings_atomic, push_recent_pet,
 };
-use crate::core::social_director::{apply_social_directive, SocialActorSnapshot};
+use crate::engine::social_director::{apply_social_directive, SocialActorSnapshot};
 use crate::engine::physics::{query_screen_metrics, RoamMode, StepCtx};
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{

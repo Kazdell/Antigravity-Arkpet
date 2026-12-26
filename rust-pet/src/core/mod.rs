@@ -7,7 +7,6 @@ pub mod diagnostics;
 pub mod i18n;
 pub mod persona;
 pub mod settings;
-pub mod social_director;
 pub mod spine_import;
 pub mod telemetry;
 pub mod thumb_io;
@@ -87,6 +86,18 @@ pub fn diagnostic_logs() -> Vec<String> {
         return Vec::new();
     };
     logs.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+}
+
+/// Normalizes a locale tag to one of `zh` | `en` | `vi` (default).
+pub fn normalize_lang(lang: &str) -> &'static str {
+    let l = lang.to_ascii_lowercase();
+    if l.starts_with("zh") {
+        "zh"
+    } else if l.starts_with("en") {
+        "en"
+    } else {
+        "vi"
+    }
 }
 
 pub fn safe_ark_key(key: &str) -> String {

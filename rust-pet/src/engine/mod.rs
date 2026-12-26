@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod physics;
 pub mod poses;
+pub mod social_director;
 pub mod spine;
 
 use std::path::Path;
@@ -228,3 +229,4 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 0));
     }
 }
+

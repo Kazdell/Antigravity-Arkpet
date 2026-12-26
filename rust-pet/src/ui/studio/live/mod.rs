@@ -1,156 +1,21 @@
-use std::collections::{hash_map::DefaultHasher, HashSet};
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 use serde_json::{Map, Value};
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowTextLengthW, GetWindowTextW, SetWindowPos, SetWindowTextW, ShowWindow,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 
 use crate::bridges::pet_chat::{load_pet_chat_config, save_pet_chat_config, PetChatProvider};
 use crate::core::affinity::bond_badge_label;
 use crate::core::persona::{render_quote_template_with_user, PersonaArchetype, ReactionParticle};
 use crate::core::settings::{clamp_desktop_size, PetSettings, SnapshotMetrics};
-use crate::platform::gfx::{wide_null, RectI};
 use crate::platform::sys::{open_folder_in_explorer, pick_folder_dialog, write_clipboard_text};
 
 use super::{HitCmd, StudioAction, StudioTab, StudioWindow};
 
-mod edit;
-
-#[derive(Debug, Clone)]
-pub(super) struct HitZone {
-    pub rect: RectI,
-    pub cmd: HitCmd,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ScrollTarget {
-    CatalogGrid,
-    CatalogSkins,
-    Assistant,
-    BridgeRelay,
-    McpLogs,
-    WorkspaceList,
-    WorkspaceRight,
-    Quota,
-    Settings,
-    SquadChem,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ScrollbarHit {
-    pub target: ScrollTarget,
-    pub track: RectI,
-    pub thumb: RectI,
-    pub max_scroll: i32,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ScrollDrag {
-    pub target: ScrollTarget,
-    pub track: RectI,
-    pub thumb_h: i32,
-    pub grab_off_y: i32,
-    pub max_scroll: i32,
-}
 
 impl StudioWindow {
-    pub(super) fn sync_child_edits(&mut self) {
-        if self.hwnd.is_null() {
-            return;
-        }
-        let layouts = self.layouts();
-        let cat_l = layouts.catalog;
-        let ast_l = layouts.assistant;
-        let ws_l = layouts.workspaces;
-        let (_, ut_edit_r, _, _, ut_in_view) = self.settings_user_title_rects();
-        unsafe {
-            let focused = GetFocus();
-            for (eh, r, on_tab) in [
-                (self.edit_user_title, ut_edit_r, self.tab == StudioTab::Settings && ut_in_view),
-                (self.edit_search, cat_l.search_edit, self.tab == StudioTab::Catalog),
-                (self.edit_gemini, ast_l.gemini_edit, self.tab == StudioTab::Assistant),
-                (self.edit_note, ast_l.note_edit, self.tab == StudioTab::Assistant),
-                (self.edit_ws_name, ws_l.name_edit, self.tab == StudioTab::Workspaces),
-            ] {
-                if !eh.is_null() {
-                    SetWindowPos(eh, std::ptr::null_mut(), r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_NOZORDER);
-                    let show = on_tab && (focused == eh || GetWindowTextLengthW(eh) > 0);
-                    ShowWindow(eh, if show { SW_SHOW } else { SW_HIDE });
-                }
-            }
-        }
-    }
 
-    pub(super) fn edit_has_text(&self, kind: u8) -> bool {
-        let eh = match kind {
-            1 => self.edit_gemini,
-            2 => self.edit_note,
-            3 => self.edit_ws_name,
-            4 => self.edit_user_title,
-            _ => self.edit_search,
-        };
-        !eh.is_null() && unsafe { GetFocus() == eh || GetWindowTextLengthW(eh) > 0 }
-    }
-
-    /// Single layout formula for the "Pet Calls You" row: (box, edit, save, reset, in_clip_view).
-    pub(super) fn settings_user_title_rects(&mut self) -> (RectI, RectI, RectI, RectI, bool) {
-        let sc = self.dpi_scale;
-        let content = self.layouts().shell.content;
-        let clip = RectI::new(content.x + sc.dp(18), content.y + sc.dp(10), content.w - sc.dp(36), content.h - sc.dp(20));
-        let inner_w = clip.w - sc.dp(18);
-        let left_w = (inner_w - sc.dp(12)) / 2;
-        let h = super::tab_settings_presets::compute_settings_card_heights(sc, false, false, false);
-        let btn_h = sc.dp(28).max(28);
-        let cy = clip.y - self.set_scroll + h.top_bar_h + h.hdr_h + (h.row_h - btn_h) / 2;
-        let right = clip.x + left_w - sc.dp(12);
-        let reset_r = RectI::new(right - sc.dp(74), cy, sc.dp(74), btn_h);
-        let save_r = RectI::new(reset_r.x - sc.dp(6) - sc.dp(50), cy, sc.dp(50), btn_h);
-        let box_r = RectI::new(save_r.x - sc.dp(6) - sc.dp(110), cy, sc.dp(110), btn_h);
-        let edit_r = RectI::new(box_r.x + sc.dp(8), box_r.y + sc.dp(5), (box_r.w - sc.dp(16)).max(8), (box_r.h - sc.dp(10)).max(8));
-        let in_view = self.settings_filter == super::SettingsFilter::Basic && cy >= clip.y + 2 && cy + btn_h <= clip.y + clip.h - 2;
-        (box_r, edit_r, save_r, reset_r, in_view)
-    }
-
-    /// Mirror `settings.user_title` into the edit unless the user is typing in it.
-    pub(super) fn sync_user_title_edit(&mut self) {
-        let eh = self.edit_user_title;
-        if eh.is_null() || unsafe { GetFocus() == eh } {
-            return;
-        }
-        if self.read_edit(eh) != self.settings.user_title {
-            unsafe { SetWindowTextW(eh, wide_null(&self.settings.user_title).as_ptr()) };
-        }
-    }
-
-    pub(super) fn read_edit(&self, eh: HWND) -> String {
-        if eh.is_null() {
-            return String::new();
-        }
-        unsafe {
-            let n = GetWindowTextLengthW(eh);
-            if n <= 0 {
-                return String::new();
-            }
-            let mut buf = vec![0u16; (n as usize) + 2];
-            let got = GetWindowTextW(eh, buf.as_mut_ptr(), buf.len() as i32);
-            if got <= 0 {
-                String::new()
-            } else {
-                String::from_utf16_lossy(&buf[..got as usize]).trim().to_string()
-            }
-        }
-    }
-
-    pub(super) fn clear_edit(&self, eh: HWND) {
-        if !eh.is_null() {
-            unsafe { SetWindowTextW(eh, wide_null("").as_ptr()) };
-        }
-    }
 
     pub(super) fn compute_live_fingerprint(
         settings: &PetSettings,
@@ -231,30 +96,6 @@ impl StudioWindow {
         h.finish()
     }
 
-    pub(super) fn compute_assist_ui_fp(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.mcp.is_running().hash(&mut h);
-        self.mcp.status_seq().hash(&mut h);
-        crate::core::diagnostic_seq().hash(&mut h);
-        self.assistant.oauth_connected_count().hash(&mut h);
-        self.assistant.is_compact_mcp_tools().hash(&mut h);
-        let ws = self.assistant.active_workspace();
-        ws.as_ref().map(|w| w.id.as_str()).unwrap_or("").hash(&mut h);
-        ws.as_ref().map(|w| (w.allow_workspace_write, w.allow_workspace_shell)).hash(&mut h);
-        let banner_alive = self
-            .banner_msg
-            .as_ref()
-            .is_some_and(|(_, _, until)| Instant::now() < *until);
-        banner_alive.hash(&mut h);
-        self.desktop_ctl
-            .as_ref()
-            .map(|c| {
-                let s = c.status();
-                (s.state as u8, s.remote_enabled, s.actions_done)
-            })
-            .hash(&mut h);
-        h.finish()
-    }
 
     pub(super) fn dispatch_workspace_cmd(&mut self, cmd: HitCmd) {
         match cmd {
@@ -340,9 +181,6 @@ impl StudioWindow {
         }
     }
 
-    pub(super) fn active_swarm_workers(&self) -> Vec<(String, String, String)> {
-        merge_active_swarm_workers(&self.metrics)
-    }
 
     pub(super) fn handle_hotkey_capture_key(&mut self, vk: u32) -> bool {
         if !self.hotkey_capture_active {
@@ -642,32 +480,6 @@ mod mcp_actions;
 mod tests;
 
 
-pub(super) fn merge_active_swarm_workers(metrics: &SnapshotMetrics) -> Vec<(String, String, String)> {
-    let mut out = Vec::with_capacity(metrics.active_swarms.len() + metrics.active_agents.len());
-    let mut seen = HashSet::new();
-    for (id, lbl, st) in &metrics.active_swarms {
-        if seen.insert(id.clone()) {
-            out.push((id.clone(), lbl.clone(), st.clone()));
-        }
-    }
-    for ag in &metrics.active_agents {
-        if ag.is_subagent
-            && matches!(
-                ag.status.as_str(),
-                "thinking" | "coding" | "running" | "waiting" | "working"
-            )
-            && seen.insert(ag.id.clone())
-        {
-            let lbl = if ag.title.trim().is_empty() {
-                ag.id.clone()
-            } else {
-                ag.title.clone()
-            };
-            out.push((ag.id.clone(), lbl, ag.status.clone()));
-        }
-    }
-    out
-}
 
 pub(super) fn vk_to_hotkey_name(vk: u32) -> Option<String> {
     let s = match vk {

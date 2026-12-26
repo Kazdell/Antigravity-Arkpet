@@ -1,298 +1,23 @@
-use std::io::Read;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use flate2::read::GzDecoder;
 use serde_json::{json, Value};
-use tiny_http::{Header, Method, Request, Response, StatusCode};
 
 use crate::core::assistant::{now_epoch_f64, random_urlsafe_token};
 
+use super::http_transport::{
+    get_header, is_valid_mcp_host, read_bounded_body_with_limit,
+    send_err, send_json, send_response, send_unauthorized, HttpRequest,
+    MAX_BODY_BYTES, MAX_MCP_AUTH_BODY_BYTES,
+};
 use super::oauth::{
-    encode_query_params, handle_oauth_auth_server_metadata, handle_oauth_authorize_get,
+    handle_oauth_auth_server_metadata, handle_oauth_authorize_get,
     handle_oauth_authorize_post, handle_oauth_protected_resource, handle_oauth_register_post,
     handle_oauth_token_post,
 };
 use super::sse::{spawn_mcp_sse_stream, SseSlotGuard};
-use super::tools::handle_jsonrpc_with_session;
+use super::code_mode::handle_jsonrpc_with_session;
 use super::{lock_mutex, McpState};
-
-pub const MAX_BODY_BYTES: usize = 262_144; // 256 KB (OAuth & public routes)
-pub const MAX_MCP_AUTH_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MB (authenticated /mcp)
-
-// ---------- Security & Validation Helpers ----------
-
-fn is_valid_label(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-pub(super) fn is_valid_cf_host(hostname: &str) -> bool {
-    hostname.strip_suffix(".trycloudflare.com").is_some_and(is_valid_label)
-}
-
-pub fn extract_hostname(host_header: &str) -> String {
-    let h = host_header.trim().to_ascii_lowercase();
-    if h.starts_with('[') {
-        if let Some(end) = h.find(']') {
-            return h[..=end].to_string();
-        }
-    }
-    if let Some((hostname, port)) = h.rsplit_once(':') {
-        if port.bytes().all(|b| b.is_ascii_digit()) {
-            return hostname.to_string();
-        }
-    }
-    h
-}
-
-fn split_host_and_validate_port(host: &str) -> Option<&str> {
-    if host.starts_with('[') {
-        let end = host.find(']')?;
-        let after = &host[end + 1..];
-        if !after.is_empty() {
-            let port = after.strip_prefix(':')?;
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-        }
-        return Some(&host[..=end]);
-    }
-    if let Some((h, port)) = host.rsplit_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        return Some(h);
-    }
-    Some(host)
-}
-
-pub fn is_valid_mcp_host(host_header: &str, allow_tunnel: bool, extra_hosts: &[String]) -> bool {
-    let host = host_header.trim().to_ascii_lowercase();
-    if host.is_empty() {
-        return false;
-    }
-    let Some(hostname) = split_host_and_validate_port(&host) else {
-        return false;
-    };
-    if matches!(hostname, "127.0.0.1" | "localhost" | "[::1]") {
-        return true;
-    }
-    allow_tunnel
-        && extra_hosts
-            .iter()
-            .any(|eh| !eh.is_empty() && hostname == eh.trim().to_ascii_lowercase())
-}
-
-fn is_allowed_http_origin(lower: &str) -> bool {
-    let Some(rest) = lower.strip_prefix("http://").filter(|r| !r.contains('/') && !r.contains('@')) else {
-        return false;
-    };
-    matches!(extract_hostname(rest).as_str(), "127.0.0.1" | "localhost" | "[::1]")
-}
-
-pub fn resolve_allowed_origin(origin_header: &str, extra_origins: &[String]) -> Option<String> {
-    let origin = origin_header.trim();
-    if origin.is_empty() {
-        return None;
-    }
-    let lower = origin.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "https://gemini.google.com"
-            | "https://aistudio.google.com"
-            | "https://claude.ai"
-            | "https://chatgpt.com"
-            | "https://chat.openai.com"
-    ) || is_allowed_http_origin(&lower)
-    {
-        return Some(origin.to_string());
-    }
-    extra_origins
-        .iter()
-        .any(|eo| !eo.is_empty() && lower == eo.trim().to_ascii_lowercase())
-        .then(|| origin.to_string())
-}
-
-pub fn read_bounded_body_from_reader<R: Read>(
-    reader: R,
-    content_encoding: &str,
-) -> Result<Vec<u8>, (u16, &'static str)> {
-    read_bounded_body_with_limit(reader, content_encoding, MAX_BODY_BYTES)
-}
-
-pub fn read_bounded_body_with_limit<R: Read>(
-    reader: R,
-    content_encoding: &str,
-    max_bytes: usize,
-) -> Result<Vec<u8>, (u16, &'static str)> {
-    let mut raw = Vec::new();
-    reader
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|_| (400, "Failed to read request body"))?;
-    if raw.len() > max_bytes {
-        return Err((413, "Payload too large"));
-    }
-
-    if content_encoding.trim().eq_ignore_ascii_case("gzip") {
-        let mut out = Vec::new();
-        GzDecoder::new(&raw[..])
-            .take((max_bytes + 1) as u64)
-            .read_to_end(&mut out)
-            .map_err(|_| (400, "Invalid gzip body"))?;
-        if out.len() > max_bytes {
-            return Err((413, "Decompressed payload too large"));
-        }
-        return Ok(out);
-    }
-    Ok(raw)
-}
-
-// ---------- HTTP Response & Request Routing Helpers ----------
-
-pub(super) fn get_header(req: &Request, name: &str) -> String {
-    req.headers()
-        .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str().to_string())
-        .unwrap_or_default()
-}
-
-pub(super) fn public_origin(req: &Request, state: &McpState, bound_port: u16) -> String {
-    let mut host_hdr = get_header(req, "Host").trim().to_string();
-    let hostname = extract_hostname(&host_hdr);
-    let extra_hosts = state.tunnel.allowed_public_hosts(bound_port);
-    let behind_matched_tunnel = !hostname.is_empty()
-        && extra_hosts
-            .iter()
-            .any(|eh| !eh.is_empty() && hostname == eh.trim().to_ascii_lowercase());
-    let scheme = if behind_matched_tunnel {
-        let xf_proto = get_header(req, "X-Forwarded-Proto")
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if xf_proto == "http" || xf_proto == "https" {
-            xf_proto
-        } else if hostname.ends_with(".ts.net") || hostname.ends_with(".trycloudflare.com") {
-            "https".into()
-        } else {
-            "http".into()
-        }
-    } else {
-        "http".into()
-    };
-    if !host_hdr.is_empty() {
-        if scheme == "https" && host_hdr.ends_with(":443") {
-            host_hdr.truncate(host_hdr.len() - 4);
-        }
-        format!("{}://{}", scheme, host_hdr)
-    } else {
-        format!("http://127.0.0.1:{}", bound_port)
-    }
-}
-
-pub(super) fn send_response(
-    req: Request,
-    status: u16,
-    body: Vec<u8>,
-    ctype: &str,
-    origin_hdr: &str,
-    extra_origins: &[String],
-    extra_headers: &[(&str, &str)],
-) {
-    let payload = if *req.method() == Method::Head { Vec::new() } else { body };
-    let mut resp = Response::from_data(payload).with_status_code(StatusCode(status));
-    let mut add_hdr = |k: &str, v: &str| {
-        if let Ok(h) = Header::from_bytes(k, v) {
-            resp.add_header(h);
-        }
-    };
-    add_hdr("Content-Type", ctype);
-    add_hdr("Cache-Control", "no-store");
-    add_hdr("X-Content-Type-Options", "nosniff");
-    if let Some(allowed) = resolve_allowed_origin(origin_hdr, extra_origins) {
-        add_hdr("Access-Control-Allow-Origin", &allowed);
-        add_hdr("Vary", "Origin");
-    }
-    add_hdr("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS");
-    add_hdr(
-        "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, X-API-Key",
-    );
-    add_hdr("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id");
-    for (k, v) in extra_headers {
-        add_hdr(k, v);
-    }
-    let _ = req.respond(resp);
-}
-
-pub(super) fn send_json(
-    req: Request,
-    status: u16,
-    val: &Value,
-    origin_hdr: &str,
-    extra_origins: &[String],
-    extra_headers: &[(&str, &str)],
-) {
-    let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
-    send_response(
-        req,
-        status,
-        bytes,
-        "application/json; charset=utf-8",
-        origin_hdr,
-        extra_origins,
-        extra_headers,
-    );
-}
-
-fn send_err(req: Request, status: u16, msg: &str, origin_hdr: &str, extra_origins: &[String]) {
-    send_json(req, status, &json!({ "error": msg }), origin_hdr, extra_origins, &[]);
-}
-
-fn send_unauthorized(
-    req: Request,
-    state: &McpState,
-    bound_port: u16,
-    origin_hdr: &str,
-    extra_origins: &[String],
-) {
-    let www_auth = format!(
-        "Bearer realm=\"antigravity-pet\", resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
-        public_origin(&req, state, bound_port)
-    );
-    let body = json!({ "error": "invalid_token", "error_description": "OAuth Bearer token required" });
-    send_json(
-        req,
-        401,
-        &body,
-        origin_hdr,
-        extra_origins,
-        &[("WWW-Authenticate", &www_auth)],
-    );
-}
-
-pub(super) fn send_oauth_redirect(
-    req: Request,
-    redirect_uri: &str,
-    params: &[(&str, &str)],
-    origin_hdr: &str,
-    extra_origins: &[String],
-) {
-    let sep = if redirect_uri.contains('?') { '&' } else { '?' };
-    let loc = format!("{}{}{}", redirect_uri, sep, encode_query_params(params));
-    send_response(
-        req,
-        303,
-        Vec::new(),
-        "text/plain",
-        origin_hdr,
-        extra_origins,
-        &[("Location", &loc)],
-    );
-}
 
 fn extra_allowed_origins(state: &McpState, origin_hdr: &str) -> Vec<String> {
     if origin_hdr.trim().is_empty() {
@@ -306,7 +31,7 @@ fn is_mcp_path(path: &str) -> bool {
 }
 
 fn handle_get_head(
-    req: Request,
+    req: HttpRequest,
     state: &Arc<McpState>,
     port: u16,
     path: &str,
@@ -347,7 +72,7 @@ fn handle_get_head(
         let accepts_sse = get_header(&req, "Accept")
             .to_ascii_lowercase()
             .contains("text/event-stream");
-        if *req.method() == Method::Get && accepts_sse {
+        if req.method().eq_ignore_ascii_case("GET") && accepts_sse {
             let sess = get_header(&req, "Mcp-Session-Id").trim().to_string();
             if !sess.is_empty() && !lock_mutex(&state.active_sessions).contains_key(&sess) {
                 send_err(req, 404, "Session not found or expired", origin_hdr, extra_origins);
@@ -376,6 +101,24 @@ fn handle_get_head(
     }
 }
 
+fn is_valid_session_id(sid: &str) -> bool {
+    (1..=128).contains(&sid.len())
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn rehydrate_or_init_session(state: &McpState, sid: &str) {
+    let now = now_epoch_f64();
+    let mut active_sessions = lock_mutex(&state.active_sessions);
+    let prev = active_sessions.get(sid).copied();
+    prune_and_insert_session(&mut active_sessions, sid, now);
+    drop(active_sessions);
+    if prev.is_none_or(|t| now - t > 300.0) {
+        state.store.record_mcp_session(sid);
+    }
+}
+
 pub(super) fn handle_post_mcp_body(
     state: &McpState,
     session_hdr: &str,
@@ -387,13 +130,27 @@ pub(super) fn handle_post_mcp_body(
         let has_init = arr
             .iter()
             .any(|i| i.get("method").and_then(|v| v.as_str()) == Some("initialize"));
+        let mut rehydrated_sid = None;
         if !has_init && !sess_trimmed.is_empty() && !lock_mutex(&state.active_sessions).contains_key(sess_trimmed) {
-            let err = json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": { "code": -32001, "message": "Session not found or expired" }
-            });
-            return (404, Some(err), None);
+            if state.store.mcp_stateless_fallback() {
+                if !is_valid_session_id(sess_trimmed) {
+                    let err = json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32600, "message": "Invalid Mcp-Session-Id" }
+                    });
+                    return (400, Some(err), None);
+                }
+                rehydrate_or_init_session(state, sess_trimmed);
+                rehydrated_sid = Some(sess_trimmed.to_string());
+            } else {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32001, "message": "Session not found or expired" }
+                });
+                return (404, Some(err), None);
+            }
         }
         let init_sid = if has_init {
             let sid = if sess_trimmed.is_empty() {
@@ -401,57 +158,91 @@ pub(super) fn handle_post_mcp_body(
             } else {
                 sess_trimmed.to_string()
             };
-            let now = now_epoch_f64();
-            let prev = lock_mutex(&state.active_sessions).insert(sid.clone(), now);
-            if prev.is_none_or(|t| now - t > 300.0) {
-                state.store.record_mcp_session(&sid);
-            }
+            rehydrate_or_init_session(state, &sid);
             Some(sid)
         } else {
             None
         };
-        let eff_sess = init_sid.as_deref().unwrap_or(sess_trimmed);
+        let out_sid = init_sid.or(rehydrated_sid);
+        let eff_sess = out_sid.as_deref().unwrap_or(sess_trimmed);
         let responses: Vec<Value> = arr
             .iter()
             .filter(|i| i.is_object())
             .filter_map(|i| handle_jsonrpc_with_session(state, i, scopes, eff_sess))
             .collect();
         if responses.is_empty() {
-            return (202, None, init_sid);
+            return (202, None, out_sid);
         }
-        return (200, Some(Value::Array(responses)), init_sid);
+        return (200, Some(Value::Array(responses)), out_sid);
     }
     if !body.is_object() {
         let err = json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "Invalid Request" } });
         return (400, Some(err), None);
     }
     let is_init = body.get("method").and_then(|v| v.as_str()) == Some("initialize");
+    let mut rehydrated_sid = None;
     if !is_init && !sess_trimmed.is_empty() && !lock_mutex(&state.active_sessions).contains_key(sess_trimmed) {
         let req_id = body.get("id").cloned().unwrap_or(Value::Null);
-        let err = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": { "code": -32001, "message": "Session not found or expired" }
-        });
-        return (404, Some(err), None);
+        if state.store.mcp_stateless_fallback() {
+            if !is_valid_session_id(sess_trimmed) {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32600, "message": "Invalid Mcp-Session-Id" }
+                });
+                return (400, Some(err), None);
+            }
+            rehydrate_or_init_session(state, sess_trimmed);
+            rehydrated_sid = Some(sess_trimmed.to_string());
+        } else {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32001, "message": "Session not found or expired" }
+            });
+            return (404, Some(err), None);
+        }
     }
-    let sess_id = if sess_trimmed.is_empty() {
-        format!("pet_{}", random_urlsafe_token(8))
+    let sess_id = if is_init {
+        let sid = if sess_trimmed.is_empty() {
+            format!("pet_{}", random_urlsafe_token(8))
+        } else {
+            sess_trimmed.to_string()
+        };
+        rehydrate_or_init_session(state, &sid);
+        sid
     } else {
         sess_trimmed.to_string()
     };
-    if is_init {
-        let now = now_epoch_f64();
-        let prev = lock_mutex(&state.active_sessions).insert(sess_id.clone(), now);
-        if prev.is_none_or(|t| now - t > 300.0) {
-            state.store.record_mcp_session(&sess_id);
+    let out_sid = if is_init {
+        Some(sess_id.clone())
+    } else {
+        rehydrated_sid
+    };
+    match handle_jsonrpc_with_session(state, body, scopes, &sess_id) {
+        None => (202, None, out_sid),
+        Some(resp) => (200, Some(resp), out_sid),
+    }
+}
+
+fn prune_and_insert_session(
+    sessions: &mut std::collections::HashMap<String, f64>,
+    sid: &str,
+    now: f64,
+) {
+    const MAX_RAM_SESSIONS: usize = 128;
+    const RAM_SESSION_TTL_SEC: f64 = 86_400.0;
+    sessions.retain(|_, ts| now - *ts <= RAM_SESSION_TTL_SEC);
+    if !sessions.contains_key(sid) && sessions.len() >= MAX_RAM_SESSIONS {
+        if let Some(oldest_k) = sessions
+            .iter()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(k, _)| k.clone())
+        {
+            sessions.remove(&oldest_k);
         }
     }
-    match handle_jsonrpc_with_session(state, body, scopes, &sess_id) {
-        None => (202, None, None),
-        Some(resp) if is_init => (200, Some(resp), Some(sess_id)),
-        Some(resp) => (200, Some(resp), None),
-    }
+    sessions.insert(sid.to_string(), now);
 }
 
 fn count_tool_calls(body: &Value) -> usize {
@@ -467,7 +258,7 @@ fn count_tool_calls(body: &Value) -> usize {
 }
 
 fn handle_post_mcp(
-    mut req: Request,
+    req: HttpRequest,
     state: &McpState,
     port: u16,
     query_str: &str,
@@ -480,7 +271,7 @@ fn handle_post_mcp(
         return 401;
     };
     let session_hdr = get_header(&req, "Mcp-Session-Id");
-    let raw = match read_bounded_body_with_limit(req.as_reader(), content_encoding, MAX_MCP_AUTH_BODY_BYTES) {
+    let raw = match read_bounded_body_with_limit(req.body(), content_encoding, MAX_MCP_AUTH_BODY_BYTES) {
         Ok(b) => b,
         Err((st, msg)) => {
             send_err(req, st, msg, origin_hdr, extra_origins);
@@ -510,7 +301,17 @@ fn handle_post_mcp(
     status
 }
 
-pub(super) fn handle_http_request(req: Request, state: &Arc<McpState>) {
+pub(super) fn route_max_body_bytes(method: &str, url: &str) -> usize {
+    if method.eq_ignore_ascii_case("POST") {
+        let path = url.split_once('?').map(|(p, _)| p).unwrap_or(url);
+        if matches!(path, "/mcp" | "/mcp/" | "/") {
+            return MAX_MCP_AUTH_BODY_BYTES;
+        }
+    }
+    MAX_BODY_BYTES
+}
+
+pub(super) fn handle_http_request(req: HttpRequest, state: &Arc<McpState>) {
     let origin_hdr = get_header(&req, "Origin");
     let host_hdr = get_header(&req, "Host");
     let extra_origins = extra_allowed_origins(state, &origin_hdr);
@@ -521,7 +322,7 @@ pub(super) fn handle_http_request(req: Request, state: &Arc<McpState>) {
     if !is_valid_mcp_host(&host_hdr, allow_tun, &extra_hosts) {
         let safe_host: String = host_hdr.chars().take(64).collect();
         state.record_access_log(
-            req.method().as_str(),
+            req.method(),
             &format!("{} [Host:{}]", req.url(), safe_host),
             403,
         );
@@ -529,18 +330,18 @@ pub(super) fn handle_http_request(req: Request, state: &Arc<McpState>) {
     }
 
     let url = req.url().to_string();
-    let method_str = req.method().as_str().to_string();
+    let method_str = req.method().to_ascii_uppercase();
     let (path_str, query_str) = url.split_once('?').unwrap_or((&url, ""));
     let path = path_str.to_string();
     let query = query_str.to_string();
 
-    let status = match req.method() {
-        Method::Options => {
+    let status = match method_str.as_str() {
+        "OPTIONS" => {
             send_response(req, 204, Vec::new(), "text/plain", &origin_hdr, &extra_origins, &[]);
             204
         }
-        Method::Get | Method::Head => handle_get_head(req, state, port, &path, &query, &origin_hdr, &extra_origins),
-        Method::Delete => {
+        "GET" | "HEAD" => handle_get_head(req, state, port, &path, &query, &origin_hdr, &extra_origins),
+        "DELETE" => {
             if is_mcp_path(&path) && state.verify_request_token(&req, &query).is_none() {
                 send_unauthorized(req, state, port, &origin_hdr, &extra_origins);
                 401
@@ -549,6 +350,7 @@ pub(super) fn handle_http_request(req: Request, state: &Arc<McpState>) {
                 if !sess.trim().is_empty() {
                     lock_mutex(&state.active_sessions).remove(sess.trim());
                     state.store.remove_mcp_session(sess.trim());
+                    let _g = lock_mutex(&state.sse_wake_lock);
                     state.sse_wake_cv.notify_all();
                 }
                 send_response(req, 204, Vec::new(), "text/plain", &origin_hdr, &extra_origins, &[]);
@@ -558,7 +360,7 @@ pub(super) fn handle_http_request(req: Request, state: &Arc<McpState>) {
                 404
             }
         }
-        Method::Post => {
+        "POST" => {
             let enc = get_header(&req, "Content-Encoding");
             match path.as_str() {
                 "/oauth/register" => handle_oauth_register_post(req, state, &enc, &origin_hdr, &extra_origins),

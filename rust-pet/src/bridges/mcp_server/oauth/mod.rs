@@ -6,14 +6,14 @@ use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tiny_http::Request;
 
 use crate::core::assistant::{constant_time_eq_str, now_epoch_f64, random_urlsafe_token};
 
-use super::{
-    extract_hostname, get_header, mcp_tools_schema, public_origin, read_bounded_body_from_reader,
-    send_json, send_oauth_redirect, send_response, McpState,
+use super::http_transport::{
+    extract_hostname, get_header, parse_query_params, public_origin, read_bounded_body_from_reader,
+    send_json, send_oauth_redirect, send_response, url_decode_component, HttpRequest,
 };
+use super::{mcp_code_mode_tools_schema, McpState};
 
 pub fn pkce_s256(verifier: &str) -> String {
     let digest = Sha256::digest(verifier.as_bytes());
@@ -55,79 +55,9 @@ pub fn is_allowed_oauth_redirect_uri(uri: &str) -> bool {
         || matches!(host.as_str(), "claude.ai" | "chatgpt.com" | "chat.openai.com")
 }
 
-fn url_encode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
-
-fn url_decode_component(s: &str) -> String {
-    let mut bytes = Vec::with_capacity(s.len());
-    let raw = s.as_bytes();
-    let mut i = 0;
-    while i < raw.len() {
-        match raw[i] {
-            b'+' => {
-                bytes.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < raw.len() => {
-                if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
-                    bytes.push((hi << 4) | lo);
-                    i += 3;
-                } else {
-                    bytes.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                bytes.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-pub(super) fn parse_query_params(qs: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for pair in qs.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(url_decode_component(k), url_decode_component(v));
-    }
-    map
-}
-
-pub(super) fn encode_query_params(params: &[(&str, &str)]) -> String {
-    params
-        .iter()
-        .map(|(k, v)| format!("{}={}", url_encode_component(k), url_encode_component(v)))
-        .collect::<Vec<_>>()
-        .join("&")
-}
 
 fn oauth_err(
-    req: Request, status: u16, err: &str, desc: Option<&str>, origin_hdr: &str, extra_origins: &[String],
+    req: HttpRequest, status: u16, err: &str, desc: Option<&str>, origin_hdr: &str, extra_origins: &[String],
 ) {
     let body = match desc {
         Some(d) => json!({ "error": err, "error_description": d }),
@@ -137,7 +67,7 @@ fn oauth_err(
 }
 
 pub(super) fn handle_oauth_protected_resource(
-    req: Request,
+    req: HttpRequest,
     state: &McpState,
     port: u16,
     origin_hdr: &str,
@@ -155,7 +85,7 @@ pub(super) fn handle_oauth_protected_resource(
 }
 
 pub(super) fn handle_oauth_auth_server_metadata(
-    req: Request,
+    req: HttpRequest,
     state: &McpState,
     port: u16,
     origin_hdr: &str,
@@ -193,7 +123,7 @@ fn validate_client_redirect_uri(state: &McpState, client_id: &str, redirect_uri:
 }
 
 pub(super) fn handle_oauth_authorize_get(
-    req: Request,
+    req: HttpRequest,
     state: &McpState,
     port: u16,
     query_str: &str,
@@ -243,7 +173,7 @@ pub(super) fn handle_oauth_authorize_get(
 }
 
 pub(super) fn handle_oauth_register_post(
-    mut req: Request,
+    req: HttpRequest,
     state: &McpState,
     content_encoding: &str,
     origin_hdr: &str,
@@ -253,7 +183,7 @@ pub(super) fn handle_oauth_register_post(
         oauth_err(req, 429, "too_many_requests", Some("Client registration rate limit exceeded"), origin_hdr, extra_origins);
         return 429;
     }
-    let raw = match read_bounded_body_from_reader(req.as_reader(), content_encoding) {
+    let raw = match read_bounded_body_from_reader(req.body(), content_encoding) {
         Ok(b) => b,
         Err((st, msg)) => {
             send_json(req, st, &json!({ "error": msg }), origin_hdr, extra_origins, &[]);
@@ -327,7 +257,7 @@ pub(super) fn handle_oauth_register_post(
 }
 
 pub(super) fn handle_oauth_authorize_post(
-    mut req: Request,
+    req: HttpRequest,
     state: &McpState,
     port: u16,
     content_encoding: &str,
@@ -338,7 +268,7 @@ pub(super) fn handle_oauth_authorize_post(
         oauth_err(req, 429, "too_many_requests", Some("Authorization rate limit exceeded"), origin_hdr, extra_origins);
         return 429;
     }
-    let raw = match read_bounded_body_from_reader(req.as_reader(), content_encoding) {
+    let raw = match read_bounded_body_from_reader(req.body(), content_encoding) {
         Ok(b) => b,
         Err((st, msg)) => {
             send_json(req, st, &json!({ "error": msg }), origin_hdr, extra_origins, &[]);
@@ -462,7 +392,7 @@ fn extract_basic_client_creds(
 }
 
 fn handle_auth_code_grant(
-    req: Request,
+    req: HttpRequest,
     state: &McpState,
     params: &HashMap<String, String>,
     client_id: &str,
@@ -535,7 +465,7 @@ fn handle_auth_code_grant(
 }
 
 pub(super) fn handle_oauth_token_post(
-    mut req: Request,
+    req: HttpRequest,
     state: &McpState,
     content_encoding: &str,
     origin_hdr: &str,
@@ -547,7 +477,7 @@ pub(super) fn handle_oauth_token_post(
         oauth_err(req, 429, "too_many_requests", Some("Token request rate limit exceeded"), origin_hdr, extra_origins);
         return 429;
     }
-    let raw = match read_bounded_body_from_reader(req.as_reader(), content_encoding) {
+    let raw = match read_bounded_body_from_reader(req.body(), content_encoding) {
         Ok(b) => b,
         Err((st, msg)) => {
             send_json(req, st, &json!({ "error": msg }), origin_hdr, extra_origins, &[]);

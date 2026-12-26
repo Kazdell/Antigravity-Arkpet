@@ -4,20 +4,16 @@
 // Surface hierarchy (0 card-in-card nesting)
 pub const BG_CANVAS: [u8; 4] = [11, 14, 20, 255];      // #0B0E14
 pub const BG_SURFACE: [u8; 4] = [18, 23, 33, 255];     // #121721
-pub const BG_SURFACE_TOP: [u8; 4] = [23, 29, 42, 255]; // #171D2A
 pub const BG_ELEVATED: [u8; 4] = [26, 34, 48, 255];    // #1A2230
 pub const BG_ELEVATED_HOV: [u8; 4] = [36, 46, 66, 255]; // #242E42
 pub const BG_INSET: [u8; 4] = [8, 11, 16, 255];        // #080B10
 
 // Backward-compatible surface aliases mapped to PRTS tokens
 pub const BG_RAIL: [u8; 4] = BG_CANVAS;
-#[allow(dead_code)]
-pub const BG_INSPECTOR: [u8; 4] = BG_SURFACE;
 pub const BG_CARD: [u8; 4] = BG_SURFACE;
 pub const BG_CARD_HOV: [u8; 4] = BG_ELEVATED;
 pub const BG_CARD_SEL: [u8; 4] = BG_ELEVATED;
 pub const BG_BTN: [u8; 4] = BG_ELEVATED;
-pub const BG_BTN_TOP: [u8; 4] = [32, 42, 58, 255];     // #202A3A
 pub const BG_BTN_HOV: [u8; 4] = BG_ELEVATED_HOV;
 
 /// Unpremultiplied RGBA canvas background (translucent obsidian when Win11 Mica is active).
@@ -47,11 +43,6 @@ pub fn bg_surface(mica: bool) -> [u8; 4] {
     }
 }
 
-#[allow(dead_code)]
-pub const BORDER_SPECULAR: [u8; 4] = [255, 255, 255, 22];
-#[allow(dead_code)]
-pub const ELEVATION_SHADOW: [u8; 4] = [0, 0, 0, 56];
-
 /// Win32 COLORREF (0x00BBGGRR) matching BG_INSET (#080B10) and INK_PRIMARY (#F1F5F9) for child EDIT controls.
 pub const EDIT_BG_COLORREF: u32 = 0x0010_0B08;
 pub const EDIT_FG_COLORREF: u32 = 0x00F9_F5F1;
@@ -68,7 +59,6 @@ pub const INK_ON_ACCENT: [u8; 4] = [6, 19, 26, 255];     // #06131A
 pub const ACCENT_PRTS: [u8; 4] = [34, 211, 238, 255];    // #22D3EE (9.93:1 on BG_SURFACE)
 pub const ACCENT_PRTS_HOV: [u8; 4] = [56, 189, 248, 255]; // #38BDF8
 pub const ACCENT_TOP: [u8; 4] = ACCENT_PRTS;
-pub const ACCENT_BOT: [u8; 4] = [20, 184, 212, 255];     // #14B8D4
 pub const ACCENT_RGB: [u8; 3] = [34, 211, 238];
 pub const ACCENT_SOFT_BG: [u8; 4] = [34, 211, 238, 33];
 pub const ACCENT_SOFT_HOV: [u8; 4] = [34, 211, 238, 54];
@@ -98,12 +88,8 @@ pub const ERR_FG: [u8; 4] = [254, 226, 226, 255];
 // Structural 1px borders & dividers
 pub const BORDER_SUBTLE: [u8; 4] = [35, 45, 63, 255];    // #232D3F
 pub const BORDER_CONTROL: [u8; 4] = [86, 104, 130, 255]; // #566882 (3.16:1 UI AA)
-#[allow(dead_code)]
-pub const BORDER_CONTROL_HI: [u8; 4] = [104, 125, 156, 255]; // #687D9C
 pub const HAIRLINE: [u8; 4] = BORDER_SUBTLE;
 pub const BORDER_INSET: [u8; 4] = BORDER_SUBTLE;
-pub const TOP_RIM: [u8; 4] = [255, 255, 255, 18];
-pub const TOP_RIM_CTA: [u8; 4] = [255, 255, 255, 56];
 
 // PRTS Rhodes Tactical aliases
 pub const PRTS_CYAN: [u8; 4] = ACCENT_PRTS;
@@ -163,14 +149,10 @@ pub const RAD_WINDOW: f32 = 5.0;
 pub const RAD_CARD: f32 = 8.0;
 #[allow(dead_code)]
 pub const RAD_CTRL: f32 = 6.0;
-#[allow(dead_code)]
-pub const RAD_PILL: f32 = 999.0;
 
 // Shared spacing rhythm tokens
 #[allow(dead_code)]
 pub const ROW_H_DP: i32 = 34;
-#[allow(dead_code)]
-pub const CARD_PAD_DP: i32 = 16;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]

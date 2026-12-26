@@ -65,7 +65,11 @@ impl StudioWindow {
     ) {
         let pref_prov = tun.and_then(|t| t.get("preferredProvider")).and_then(|v| v.as_str()).unwrap_or("tailscale");
         let t_state = tun.and_then(|t| t.get("state")).and_then(|v| v.as_str()).unwrap_or("stopped");
-        let t_active = matches!(t_state, "running" | "starting");
+        let op_inflight = tun.and_then(|t| t.get("opInflight")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let tunnel_desired = tun.and_then(|t| t.get("tunnelDesired")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let reconnect_attempt = tun.and_then(|t| t.get("reconnectAttempt")).and_then(|v| v.as_u64()).unwrap_or(0);
+        let max_reconnect = tun.and_then(|t| t.get("maxReconnectAttempts")).and_then(|v| v.as_u64()).unwrap_or(5);
+        let t_active = matches!(t_state, "running" | "starting" | "reconnecting");
         let t_mcp_url = tun.and_then(|t| t.get("mcpUrl")).and_then(|v| v.as_str()).unwrap_or("");
         let t_err = tun.and_then(|t| t.get("error")).and_then(|v| v.as_str()).unwrap_or("");
         let enable_url = tun.and_then(|t| t.get("enableFunnelUrl")).and_then(|v| v.as_str()).unwrap_or("");
@@ -93,13 +97,40 @@ impl StudioWindow {
         }
         *y += sc.dp(30);
 
-        let (prov_msg, prov_col) = Self::tunnel_provider_status(&self.settings.language, pref_prov, t_state, prov_installed, prov_logged_in);
-        let prov_tr = self.truncate(self.font_small, prov_msg, cw);
+        let (prov_msg, prov_col) = if op_inflight {
+            (
+                self.tr("Đang xử lý kết nối Tunnel...", "Updating tunnel state...", "正在更新隧道状态...").to_string(),
+                ACCENT_SOFT_FG,
+            )
+        } else if t_state == "reconnecting" {
+            let msg = match self.lang_code() {
+                "en" => format!("Cloudflare disconnected · Auto-reconnecting (attempt {reconnect_attempt}/{max_reconnect})..."),
+                "zh" => format!("Cloudflare 已断开 · 正在自动重连（第 {reconnect_attempt}/{max_reconnect} 次）..."),
+                _ => format!("Cloudflare mất kết nối · Đang tự kết nối lại (lần {reconnect_attempt}/{max_reconnect})..."),
+            };
+            (msg, WARN_FG)
+        } else if t_state == "running" && pref_prov != "cloudflared" && tunnel_desired {
+            (
+                self.tr("Tailscale Funnel đang mở · Auto-Heal ON", "Tailscale Funnel active · Auto-Heal ON", "Tailscale Funnel 已开启 · 自动恢复").to_string(),
+                OK_FG,
+            )
+        } else {
+            let (m, c) = Self::tunnel_provider_status(&self.settings.language, pref_prov, t_state, prov_installed, prov_logged_in);
+            (m.to_string(), c)
+        };
+        let prov_tr = self.truncate(self.font_small, &prov_msg, cw);
         self.draw_text_clipped(self.font_small, &prov_tr, x0, *y, prov_col, col);
         *y += sc.dp(24);
 
         let tun_h = sc.dp(30);
-        if !enable_url.is_empty() {
+        if op_inflight {
+            let b_busy = RectI::new(x0, *y, cw, tun_h);
+            self.draw_pill_btn(&b_busy, self.tr("Đang xử lý Tunnel...", "Updating Tunnel...", "正在处理隧道..."), BtnTone::Secondary, None);
+        } else if t_state == "reconnecting" {
+            let b_stop = RectI::new(x0, *y, cw, tun_h);
+            self.draw_pill_btn(&b_stop, self.tr("Dừng tự kết nối lại", "Stop Reconnecting", "停止自动重连"), BtnTone::StopAction, None);
+            self.zone(b_stop, HitCmd::ToggleTunnel);
+        } else if !enable_url.is_empty() {
             let half = (cw - sc.dp(8)) / 2;
             let b_retry = RectI::new(x0, *y, half, tun_h);
             let b_link = RectI::new(x0 + half + sc.dp(8), *y, cw - half - sc.dp(8), tun_h);
@@ -124,11 +155,11 @@ impl StudioWindow {
         }
         *y += sc.dp(38);
 
-        let (t_lbl, t_col) = if !t_mcp_url.is_empty() {
-            (format!("HTTPS: {t_mcp_url}"), OK_FG)
+        let (t_lbl, t_col, t_font) = if !t_mcp_url.is_empty() {
+            (format!("HTTPS: {t_mcp_url}"), OK_FG, self.font_mono)
         } else if !t_err.is_empty() {
             let err_prefix = self.tr("Lỗi", "Error", "错误");
-            (format!("{err_prefix}: {t_err}"), ERR_FG)
+            (format!("{err_prefix}: {t_err}"), ERR_FG, self.font_small)
         } else {
             (
                 self.tr(
@@ -138,10 +169,11 @@ impl StudioWindow {
                 )
                 .to_string(),
                 INK_MUTED,
+                self.font_small,
             )
         };
-        let t_tr = self.truncate(self.font_small, &t_lbl, cw);
-        self.draw_text_clipped(self.font_small, &t_tr, x0, *y, t_col, col);
+        let t_tr = self.truncate(t_font, &t_lbl, cw);
+        self.draw_text_clipped(t_font, &t_tr, x0, *y, t_col, col);
         *y += sc.dp(24);
     }
 

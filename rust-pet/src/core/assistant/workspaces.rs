@@ -84,7 +84,31 @@ pub fn tool_supports_folder_rule(tool: &str) -> bool {
             | "ws_write_file"
             | "ws_edit_file"
             | "ws_write_batch"
+            | "ws_git_inspect"
+            | "ws_undo_edit"
     )
+}
+
+fn is_secret_path_segment(part: &str) -> bool {
+    if matches!(
+        part,
+        ".env.example" | ".env.sample" | ".env.template" | ".env.dist" | ".env.defaults"
+    ) || part.ends_with(".env.example")
+        || part.ends_with(".env.sample")
+        || part.ends_with(".env.template")
+        || part.ends_with(".env.dist")
+        || part.ends_with(".env.defaults")
+    {
+        return false;
+    }
+    part == ".env"
+        || part.starts_with(".env.")
+        || part.ends_with(".env")
+        || part.ends_with(".pem")
+        || part.ends_with(".key")
+        || part.ends_with(".p12")
+        || part.ends_with(".pfx")
+        || matches!(part, "id_rsa" | "id_ed25519" | "id_ecdsa")
 }
 
 /// Hard-deny sensitive system/credential paths regardless of workspace roots.
@@ -118,7 +142,7 @@ pub fn path_is_hard_denied(p: &Path) -> bool {
     }
 
     for part in stripped.split('\\').filter(|s| !s.is_empty()) {
-        if part == ".env" || (part.starts_with(".env.") && part != ".env.example") {
+        if is_secret_path_segment(part) {
             return true;
         }
         if matches!(
@@ -318,119 +342,118 @@ impl AssistantStore {
             created_at: now_epoch_f64(),
         };
 
-        let mut guard = self.lock_inner();
-        let mut list = parse_workspaces(&guard.data);
-        list.push(ws.clone());
-        write_workspaces(&mut guard.data, &list);
-        guard.data["activeWorkspaceId"] = json!(ws.id);
-        guard.save();
+        self.mutate_and_save(|guard| {
+            let mut list = parse_workspaces(&guard.data);
+            list.push(ws.clone());
+            write_workspaces(&mut guard.data, &list);
+            guard.data["activeWorkspaceId"] = json!(ws.id);
+            ((), true)
+        });
         Ok(ws)
     }
 
     pub fn set_active_workspace(&self, id: &str) -> bool {
         let target_id = id.trim();
-        let mut guard = self.lock_inner();
-        let exists = parse_workspaces(&guard.data).iter().any(|w| w.id == target_id);
-        if !exists {
-            return false;
-        }
-        guard.data["activeWorkspaceId"] = json!(target_id);
-        guard.save();
-        true
+        self.mutate_and_save(|guard| {
+            let exists = parse_workspaces(&guard.data).iter().any(|w| w.id == target_id);
+            if !exists {
+                return (false, false);
+            }
+            guard.data["activeWorkspaceId"] = json!(target_id);
+            (true, true)
+        })
     }
 
     /// Disable the currently active workspace so MCP tools operate with no active project.
     pub fn disable_active_workspace(&self) -> bool {
-        let mut guard = self.lock_inner();
-        let prev = guard
-            .data
-            .get("activeWorkspaceId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if prev.is_empty() {
-            return false;
-        }
-        guard.data["activeWorkspaceId"] = json!("");
-        guard.save();
-        true
+        self.mutate_and_save(|guard| {
+            let prev = guard
+                .data
+                .get("activeWorkspaceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if prev.is_empty() {
+                return (false, false);
+            }
+            guard.data["activeWorkspaceId"] = json!("");
+            (true, true)
+        })
     }
 
     /// Remove all saved allow rules from a workspace project.
     pub fn clear_saved_allow_rules(&self, id: &str) -> bool {
         let target_id = id.trim();
-        let mut guard = self.lock_inner();
-        let mut list = parse_workspaces(&guard.data);
-        let Some(ws) = list.iter_mut().find(|w| w.id == target_id) else {
-            return false;
-        };
-        if ws.saved_allow_rules.is_empty() {
-            return false;
-        }
-        ws.saved_allow_rules.clear();
-        write_workspaces(&mut guard.data, &list);
-        guard.save();
-        true
+        self.mutate_and_save(|guard| {
+            let mut list = parse_workspaces(&guard.data);
+            let Some(ws) = list.iter_mut().find(|w| w.id == target_id) else {
+                return (false, false);
+            };
+            if ws.saved_allow_rules.is_empty() {
+                return (false, false);
+            }
+            ws.saved_allow_rules.clear();
+            write_workspaces(&mut guard.data, &list);
+            (true, true)
+        })
     }
 
     pub fn delete_workspace(&self, id: &str) -> bool {
         let target_id = id.trim();
-        let mut guard = self.lock_inner();
-        let mut list = parse_workspaces(&guard.data);
-        let before = list.len();
-        list.retain(|w| w.id != target_id);
-        if list.len() == before {
-            return false;
-        }
-        write_workspaces(&mut guard.data, &list);
-        let current_active = guard
-            .data
-            .get("activeWorkspaceId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if current_active == target_id {
-            let next_active = list.first().map(|w| w.id.as_str()).unwrap_or("");
-            guard.data["activeWorkspaceId"] = json!(next_active);
-        }
-        guard.save();
-        true
+        self.mutate_and_save(|guard| {
+            let mut list = parse_workspaces(&guard.data);
+            let before = list.len();
+            list.retain(|w| w.id != target_id);
+            if list.len() == before {
+                return (false, false);
+            }
+            write_workspaces(&mut guard.data, &list);
+            let current_active = guard
+                .data
+                .get("activeWorkspaceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if current_active == target_id {
+                let next_active = list.first().map(|w| w.id.as_str()).unwrap_or("");
+                guard.data["activeWorkspaceId"] = json!(next_active);
+            }
+            (true, true)
+        })
     }
 
     pub fn add_workspace_root(&self, id: &str, folder: &str) -> Result<WorkspaceProject, String> {
         let clean = clean_root_path(folder)?;
         let clean_key = normalize_match_str(&clean);
 
-        let mut guard = self.lock_inner();
-        let mut list = parse_workspaces(&guard.data);
-        let ws = list
-            .iter_mut()
-            .find(|w| w.id == id.trim())
-            .ok_or_else(|| "workspace not found".to_string())?;
-
-        if !ws.roots.iter().any(|r| normalize_match_str(r) == clean_key) {
-            ws.roots.push(clean);
-        }
-        let updated = ws.clone();
-        write_workspaces(&mut guard.data, &list);
-        guard.save();
-        Ok(updated)
+        self.mutate_and_save(|guard| {
+            let mut list = parse_workspaces(&guard.data);
+            let Some(ws) = list.iter_mut().find(|w| w.id == id.trim()) else {
+                return (Err("workspace not found".to_string()), false);
+            };
+            if !ws.roots.iter().any(|r| normalize_match_str(r) == clean_key) {
+                ws.roots.push(clean);
+            }
+            let updated = ws.clone();
+            write_workspaces(&mut guard.data, &list);
+            (Ok(updated), true)
+        })
     }
 
     pub fn remove_workspace_root(&self, id: &str, folder: &str) -> bool {
         let target_key = normalize_match_str(folder);
-        let mut guard = self.lock_inner();
-        let mut list = parse_workspaces(&guard.data);
-        let Some(ws) = list.iter_mut().find(|w| w.id == id.trim()) else {
-            return false;
-        };
-        let before = ws.roots.len();
-        ws.roots.retain(|r| normalize_match_str(r) != target_key);
-        if ws.roots.len() == before {
-            return false;
-        }
-        write_workspaces(&mut guard.data, &list);
-        guard.save();
-        true
+        self.mutate_and_save(|guard| {
+            let mut list = parse_workspaces(&guard.data);
+            let Some(ws) = list.iter_mut().find(|w| w.id == id.trim()) else {
+                return (false, false);
+            };
+            let before = ws.roots.len();
+            ws.roots.retain(|r| normalize_match_str(r) != target_key);
+            if ws.roots.len() == before {
+                return (false, false);
+            }
+            write_workspaces(&mut guard.data, &list);
+            (true, true)
+        })
     }
 
     pub fn update_workspace_flags(
@@ -439,20 +462,20 @@ impl AssistantStore {
         allow_write: Option<bool>,
         allow_shell: Option<bool>,
     ) -> bool {
-        let mut guard = self.lock_inner();
-        let mut list = parse_workspaces(&guard.data);
-        let Some(ws) = list.iter_mut().find(|w| w.id == id.trim()) else {
-            return false;
-        };
-        if let Some(w) = allow_write {
-            ws.allow_workspace_write = w;
-        }
-        if let Some(s) = allow_shell {
-            ws.allow_workspace_shell = s;
-        }
-        write_workspaces(&mut guard.data, &list);
-        guard.save();
-        true
+        self.mutate_and_save(|guard| {
+            let mut list = parse_workspaces(&guard.data);
+            let Some(ws) = list.iter_mut().find(|w| w.id == id.trim()) else {
+                return (false, false);
+            };
+            if let Some(w) = allow_write {
+                ws.allow_workspace_write = w;
+            }
+            if let Some(s) = allow_shell {
+                ws.allow_workspace_shell = s;
+            }
+            write_workspaces(&mut guard.data, &list);
+            (true, true)
+        })
     }
 
     pub fn add_saved_allow_rule(
@@ -481,32 +504,31 @@ impl AssistantStore {
             cwd: clean_cwd.to_string(),
         };
 
-        let mut guard = self.lock_inner();
-        let mut list = parse_workspaces(&guard.data);
-        let ws = list
-            .iter_mut()
-            .find(|w| w.id == id.trim())
-            .ok_or_else(|| "workspace not found".to_string())?;
-        ws.saved_allow_rules.push(rule.clone());
-        write_workspaces(&mut guard.data, &list);
-        guard.save();
-        Ok(rule)
+        self.mutate_and_save(|guard| {
+            let mut list = parse_workspaces(&guard.data);
+            let Some(ws) = list.iter_mut().find(|w| w.id == id.trim()) else {
+                return (Err("workspace not found".to_string()), false);
+            };
+            ws.saved_allow_rules.push(rule.clone());
+            write_workspaces(&mut guard.data, &list);
+            (Ok(rule), true)
+        })
     }
 
     pub fn remove_saved_allow_rule(&self, id: &str, rule_id: &str) -> bool {
-        let mut guard = self.lock_inner();
-        let mut list = parse_workspaces(&guard.data);
-        let Some(ws) = list.iter_mut().find(|w| w.id == id.trim()) else {
-            return false;
-        };
-        let before = ws.saved_allow_rules.len();
-        ws.saved_allow_rules.retain(|r| r.id != rule_id.trim());
-        if ws.saved_allow_rules.len() == before {
-            return false;
-        }
-        write_workspaces(&mut guard.data, &list);
-        guard.save();
-        true
+        self.mutate_and_save(|guard| {
+            let mut list = parse_workspaces(&guard.data);
+            let Some(ws) = list.iter_mut().find(|w| w.id == id.trim()) else {
+                return (false, false);
+            };
+            let before = ws.saved_allow_rules.len();
+            ws.saved_allow_rules.retain(|r| r.id != rule_id.trim());
+            if ws.saved_allow_rules.len() == before {
+                return (false, false);
+            }
+            write_workspaces(&mut guard.data, &list);
+            (true, true)
+        })
     }
 
     pub fn matches_saved_allow(&self, id: &str, tool: &str, target: &str, cwd: &str) -> bool {

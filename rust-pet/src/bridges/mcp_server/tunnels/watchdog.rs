@@ -1,6 +1,7 @@
 //! Tailscale Funnel Watchdog, Anti-Flap Probe Logic, and Timeout-Safe CLI Runner.
 
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -10,7 +11,9 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-use super::lock_mutex;
+use crate::core::assistant::AssistantStore;
+
+use super::super::lock_mutex;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -18,7 +21,109 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub(super) const TS_CMD_TIMEOUT_SECS: u64 = 8;
 pub(super) const ANTI_FLAP_FAILURE_THRESHOLD: u32 = 3;
 pub(super) const WATCHDOG_BASE_INTERVAL_SECS: u64 = 30;
-pub(super) const WATCHDOG_MAX_BACKOFF_SECS: u64 = 300;
+pub(super) const WATCHDOG_RECOVERY_RESET_SECS: u64 = 15;
+pub(super) const WATCHDOG_MAX_BACKOFF_SECS: u64 = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BackendProbe {
+    Running { dns_name: String },
+    NotLoggedIn { backend_state: String, dns_name: String },
+    CliTimeout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeResult {
+    Active,
+    MissingHandler,
+    CliTimeout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WatchdogTickOutcome {
+    pub(super) ok: bool,
+    pub(super) login_recovered: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WatchdogAction {
+    Healthy,
+    SkipNotLoggedIn,
+    SkipHealthUnhealthy { log_diagnostic: bool },
+    SkipCliTimeout,
+    HealBgOnly,
+    HealResetAndBg,
+}
+
+#[derive(Default)]
+pub(super) struct WatchdogHealState {
+    pub(super) consecutive_missing_handler: u32,
+    pub(super) consecutive_health_failures: u32,
+    pub(super) prev_logged_in: Option<bool>,
+}
+
+impl WatchdogHealState {
+    pub(super) fn decide(
+        &mut self,
+        logged_in: bool,
+        needs_enable_or_login: bool,
+        probe: ProbeResult,
+        local_health_ok: bool,
+    ) -> (WatchdogAction, bool) {
+        let login_recovered = self.prev_logged_in == Some(false) && logged_in;
+        self.prev_logged_in = Some(logged_in);
+
+        if !local_health_ok {
+            self.consecutive_health_failures = self.consecutive_health_failures.saturating_add(1);
+            let log_diagnostic = self.consecutive_health_failures >= 2;
+            return (WatchdogAction::SkipHealthUnhealthy { log_diagnostic }, login_recovered);
+        }
+        self.consecutive_health_failures = 0;
+
+        if probe == ProbeResult::Active {
+            self.consecutive_missing_handler = 0;
+            return (WatchdogAction::Healthy, login_recovered);
+        }
+        if !logged_in || needs_enable_or_login {
+            self.consecutive_missing_handler = 0;
+            return (WatchdogAction::SkipNotLoggedIn, login_recovered);
+        }
+        if probe == ProbeResult::CliTimeout {
+            return (WatchdogAction::SkipCliTimeout, login_recovered);
+        }
+
+        // ProbeResult::MissingHandler && logged_in && local_health_ok
+        self.consecutive_missing_handler = self.consecutive_missing_handler.saturating_add(1);
+        let action = if self.consecutive_missing_handler >= 2 {
+            WatchdogAction::HealResetAndBg
+        } else {
+            WatchdogAction::HealBgOnly
+        };
+        (action, login_recovered)
+    }
+}
+
+/// Probes `http://127.0.0.1:<port>/health` with a strict 1s timeout.
+pub(super) fn probe_local_health(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+}
 
 pub(super) fn new_silent_command(exe: &str) -> Command {
     let mut cmd = Command::new(exe);
@@ -31,7 +136,7 @@ pub(super) fn new_silent_command(exe: &str) -> Command {
 /// Execute a `tailscale` CLI command with an explicit wall-clock timeout,
 /// Windows Job Object orphan guard, and concurrent stdout/stderr pipe draining
 /// to avoid anonymous pipe deadlocks on Windows.
-pub(super) fn run_ts_with_timeout(exe: &str, args: &[&str], timeout: Duration) -> (i32, String, String) {
+fn run_ts_checked(exe: &str, args: &[&str], timeout: Duration) -> (i32, bool, String, String) {
     let mut child = match new_silent_command(exe)
         .args(args)
         .stdout(Stdio::piped())
@@ -39,7 +144,7 @@ pub(super) fn run_ts_with_timeout(exe: &str, args: &[&str], timeout: Duration) -
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => return (-1, String::new(), e.to_string()),
+        Err(e) => return (-1, false, String::new(), e.to_string()),
     };
 
     let _job = crate::platform::sys::attach_child_kill_on_close(&child);
@@ -116,11 +221,12 @@ pub(super) fn run_ts_with_timeout(exe: &str, args: &[&str], timeout: Duration) -
         }
     }
 
-    (exit_code, stdout, stderr)
+    (exit_code, timed_out, stdout, stderr)
 }
 
 pub(super) fn run_ts(exe: &str, args: &[&str]) -> (i32, String, String) {
-    run_ts_with_timeout(exe, args, Duration::from_secs(TS_CMD_TIMEOUT_SECS))
+    let (rc, _, out, err) = run_ts_checked(exe, args, Duration::from_secs(TS_CMD_TIMEOUT_SECS));
+    (rc, out, err)
 }
 
 /// Anti-flap state transition for background Funnel probes:
@@ -140,11 +246,13 @@ pub(super) fn apply_probe_outcome(
     prev_active && *consecutive_failures < ANTI_FLAP_FAILURE_THRESHOLD
 }
 
-/// Progressive watchdog backoff: 30s -> 60s -> 120s -> 240s -> cap 300s;
-/// resets to 30s whenever a probe succeeds.
-pub(super) fn next_backoff_secs(current_secs: u64, probe_ok: bool) -> u64 {
-    if probe_ok {
+/// Progressive watchdog backoff: 30s -> 60s -> cap 120s;
+/// resets to 30s on success, or 15s immediately when `loggedIn` recovers `false -> true`.
+pub(super) fn next_backoff_secs(current_secs: u64, outcome: WatchdogTickOutcome) -> u64 {
+    if outcome.ok {
         WATCHDOG_BASE_INTERVAL_SECS
+    } else if outcome.login_recovered {
+        WATCHDOG_RECOVERY_RESET_SECS
     } else {
         current_secs
             .max(WATCHDOG_BASE_INTERVAL_SECS)
@@ -153,7 +261,7 @@ pub(super) fn next_backoff_secs(current_secs: u64, probe_ok: bool) -> u64 {
     }
 }
 
-pub(super) type WatchdogTickFn = Arc<dyn Fn(u16) -> bool + Send + Sync>;
+pub(super) type WatchdogTickFn = Arc<dyn Fn(u16) -> WatchdogTickOutcome + Send + Sync>;
 
 pub(super) struct FunnelWatchdog {
     stop_flag: Arc<AtomicBool>,
@@ -214,8 +322,8 @@ impl FunnelWatchdog {
                     if cur_port == 0 {
                         continue;
                     }
-                    let ok = tick_fn(cur_port);
-                    interval = next_backoff_secs(interval, ok);
+                    let outcome = tick_fn(cur_port);
+                    interval = next_backoff_secs(interval, outcome);
                 }
             })
             .ok();
@@ -241,25 +349,48 @@ impl Drop for FunnelWatchdog {
     }
 }
 
-pub(super) fn query_tailscale_backend(exe: &str) -> (bool, String, String) {
-    let (rc, out, _) = run_ts(exe, &["status", "--json"]);
-    if rc != 0 || out.trim().is_empty() { return (false, String::new(), String::new()); }
-    let Ok(st) = serde_json::from_str::<serde_json::Value>(&out) else { return (false, String::new(), String::new()); };
+pub(super) fn query_tailscale_backend(exe: &str) -> BackendProbe {
+    let (rc, timed_out, out, _) =
+        run_ts_checked(exe, &["status", "--json"], Duration::from_secs(TS_CMD_TIMEOUT_SECS));
+    if timed_out || rc < 0 {
+        return BackendProbe::CliTimeout;
+    }
+    if rc != 0 || out.trim().is_empty() {
+        return BackendProbe::NotLoggedIn {
+            backend_state: String::new(),
+            dns_name: String::new(),
+        };
+    }
+    let Ok(st) = serde_json::from_str::<serde_json::Value>(&out) else {
+        return BackendProbe::CliTimeout;
+    };
     let backend_state = st.get("BackendState").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let dns_name = st.get("Self").and_then(|s| s.get("DNSName")).and_then(|v| v.as_str())
         .unwrap_or("").trim().trim_end_matches('.').to_string();
-    (backend_state == "Running", backend_state, dns_name)
+    if backend_state == "Running" {
+        BackendProbe::Running { dns_name }
+    } else {
+        BackendProbe::NotLoggedIn { backend_state, dns_name }
+    }
 }
 
-pub(super) fn query_funnel_active(exe: &str, local_port: u16, dns_name: &mut String) -> (bool, String) {
+pub(super) fn query_funnel_active(exe: &str, local_port: u16, dns_name: &mut String) -> (ProbeResult, String) {
     let (rc, out, _) = run_ts(exe, &["funnel", "status", "--json"]);
-    if rc != 0 || out.trim().is_empty() { return (false, String::new()); }
-    let Ok(fst) = serde_json::from_str::<serde_json::Value>(&out) else { return (false, String::new()); };
+    if rc != 0 || out.trim().is_empty() {
+        return (ProbeResult::CliTimeout, String::new());
+    }
+    let Ok(fst) = serde_json::from_str::<serde_json::Value>(&out) else {
+        return (ProbeResult::CliTimeout, String::new());
+    };
     let has_allow = fst.get("AllowFunnel").and_then(|v| v.as_object())
         .is_some_and(|m| m.values().any(|v| v.as_bool().unwrap_or(false)));
-    if !has_allow { return (false, String::new()); }
+    if !has_allow {
+        return (ProbeResult::MissingHandler, String::new());
+    }
     let port_needle = format!(":{}", local_port);
-    let Some(web_map) = fst.get("Web").and_then(|v| v.as_object()) else { return (false, String::new()); };
+    let Some(web_map) = fst.get("Web").and_then(|v| v.as_object()) else {
+        return (ProbeResult::MissingHandler, String::new());
+    };
     for (host_key, cfg) in web_map {
         let Some(handlers) = cfg.get("Handlers").and_then(|v| v.as_object()) else { continue; };
         for hcfg in handlers.values() {
@@ -270,11 +401,11 @@ pub(super) fn query_funnel_active(exe: &str, local_port: u16, dns_name: &mut Str
                         *dns_name = hk.trim().trim_end_matches('.').to_string();
                     }
                 }
-                return (true, proxy.to_string());
+                return (ProbeResult::Active, proxy.to_string());
             }
         }
     }
-    (false, String::new())
+    (ProbeResult::MissingHandler, String::new())
 }
 
 pub(super) fn extract_enable_funnel_url(combined: &str) -> Option<String> {
@@ -327,17 +458,37 @@ pub(super) struct TailscaleState {
     pub(super) exe_checked_at: Option<Instant>,
     pub(super) last_dns_name: String,
     pub(super) last_funnel_active: bool,
+    pub(super) raw_funnel_active: bool,
+    pub(super) raw_logged_in: bool,
+    pub(super) raw_needs_login: bool,
+    pub(super) last_probe_result: ProbeResult,
     pub(super) consecutive_failures: u32,
     pub(super) last_error: String,
     pub(super) enable_url: String,
 }
 
 impl TailscaleState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new_with_persisted(tunnel_desired: bool, last_dns_name: String) -> Self {
+        let cold_active = tunnel_desired && !last_dns_name.trim().is_empty();
         Self {
-            cache_ts: None, cache_port: 0, cached: None, cached_exe: None, exe_checked_at: None,
-            last_dns_name: String::new(), last_funnel_active: false, consecutive_failures: 0,
-            last_error: String::new(), enable_url: String::new(),
+            cache_ts: None,
+            cache_port: 0,
+            cached: None,
+            cached_exe: None,
+            exe_checked_at: None,
+            last_dns_name: last_dns_name.trim().to_string(),
+            last_funnel_active: cold_active,
+            raw_funnel_active: cold_active,
+            raw_logged_in: cold_active,
+            raw_needs_login: false,
+            last_probe_result: if cold_active {
+                ProbeResult::Active
+            } else {
+                ProbeResult::MissingHandler
+            },
+            consecutive_failures: 0,
+            last_error: String::new(),
+            enable_url: String::new(),
         }
     }
 }
@@ -385,13 +536,61 @@ fn resolve_status_fields(
     (String::new(), "stopped", last_err)
 }
 
+pub(super) fn apply_refresh_probe(
+    g: &mut TailscaleState,
+    backend: BackendProbe,
+    funnel_probe: Option<(ProbeResult, String)>,
+    apply_anti_flap: bool,
+) -> (bool, bool, String, String, String) {
+    let (backend_state, mut dns_name, probe_result, funnel_target) = match backend {
+        BackendProbe::CliTimeout => (String::new(), String::new(), ProbeResult::CliTimeout, String::new()),
+        BackendProbe::NotLoggedIn { backend_state, dns_name } => {
+            g.raw_logged_in = false;
+            g.raw_needs_login = true;
+            (backend_state, dns_name, ProbeResult::MissingHandler, String::new())
+        }
+        BackendProbe::Running { dns_name } => {
+            g.raw_logged_in = true;
+            g.raw_needs_login = false;
+            let (pr, target) = funnel_probe.unwrap_or((ProbeResult::MissingHandler, String::new()));
+            ("Running".to_string(), dns_name, pr, target)
+        }
+    };
+    let raw_funnel_active = probe_result == ProbeResult::Active;
+    if !dns_name.is_empty() {
+        g.last_dns_name = dns_name.clone();
+    }
+    g.raw_funnel_active = raw_funnel_active;
+    g.last_probe_result = probe_result;
+    let eff = if apply_anti_flap {
+        apply_probe_outcome(g.last_funnel_active, &mut g.consecutive_failures, raw_funnel_active)
+    } else {
+        g.consecutive_failures = 0;
+        raw_funnel_active
+    };
+    g.last_funnel_active = eff;
+    let display_logged_in = g.raw_logged_in || eff;
+    if dns_name.is_empty() && !g.last_dns_name.is_empty() && display_logged_in {
+        dns_name = g.last_dns_name.clone();
+    }
+    (eff, display_logged_in, backend_state, dns_name, funnel_target)
+}
+
 pub(super) fn refresh_status_with(
-    inner: &Mutex<TailscaleState>, status_seq: &AtomicU64, local_port: u16, apply_anti_flap: bool,
+    inner: &Mutex<TailscaleState>,
+    status_seq: &AtomicU64,
+    store: Option<&AssistantStore>,
+    local_port: u16,
+    apply_anti_flap: bool,
 ) -> Value {
     let Some(exe) = cached_exe_nonblocking(inner) else {
         {
             let mut g = lock_mutex(inner);
             g.last_funnel_active = false;
+            g.raw_funnel_active = false;
+            g.raw_logged_in = false;
+            g.raw_needs_login = false;
+            g.last_probe_result = ProbeResult::MissingHandler;
             g.consecutive_failures = 0;
         }
         return cache_status_into(inner, status_seq, local_port, json!({
@@ -400,26 +599,22 @@ pub(super) fn refresh_status_with(
             "mcpUrl": "", "error": "", "enableFunnelUrl": "",
         }));
     };
-    let (mut logged_in, backend_state, mut dns_name) = query_tailscale_backend(&exe);
-    let (raw_funnel_active, funnel_target) = if logged_in {
-        query_funnel_active(&exe, local_port, &mut dns_name)
-    } else {
-        (false, String::new())
+    let mut backend = query_tailscale_backend(&exe);
+    let funnel_probe = match &mut backend {
+        BackendProbe::Running { dns_name } => Some(query_funnel_active(&exe, local_port, dns_name)),
+        _ => None,
     };
-    let (effective_active, last_err, mut enable_url, prev_dns) = {
+    let (effective_active, logged_in, backend_state, dns_name, funnel_target, last_err, mut enable_url) = {
         let mut g = lock_mutex(inner);
-        if !dns_name.is_empty() { g.last_dns_name = dns_name.clone(); }
-        let eff = if apply_anti_flap {
-            apply_probe_outcome(g.last_funnel_active, &mut g.consecutive_failures, raw_funnel_active)
-        } else {
-            g.consecutive_failures = 0;
-            raw_funnel_active
-        };
-        g.last_funnel_active = eff;
-        (eff, g.last_error.clone(), g.enable_url.clone(), g.last_dns_name.clone())
+        let (eff, disp_in, bstate, dns, target) =
+            apply_refresh_probe(&mut g, backend, funnel_probe, apply_anti_flap);
+        (eff, disp_in, bstate, dns, target, g.last_error.clone(), g.enable_url.clone())
     };
-    if dns_name.is_empty() && !prev_dns.is_empty() && (logged_in || effective_active) { dns_name = prev_dns; }
-    if effective_active && !logged_in { logged_in = true; }
+    if !dns_name.is_empty() {
+        if let Some(st) = store {
+            st.set_last_tailscale_dns(&dns_name);
+        }
+    }
     let (origin, state, err_msg) = resolve_status_fields(
         logged_in, &backend_state, &dns_name, effective_active, last_err, &mut enable_url,
     );
@@ -431,70 +626,7 @@ pub(super) fn refresh_status_with(
     }))
 }
 
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-
-    #[test]
-    fn test_anti_flap_grace_period_keeps_active_for_two_failures_and_drops_on_third() {
-        let mut fails = 0u32;
-        assert!(apply_probe_outcome(true, &mut fails, false));
-        assert_eq!(fails, 1);
-        assert!(apply_probe_outcome(true, &mut fails, false));
-        assert_eq!(fails, 2);
-        assert!(!apply_probe_outcome(true, &mut fails, false));
-        assert_eq!(fails, 3);
-
-        // Recovery resets consecutive failure counter
-        assert!(apply_probe_outcome(false, &mut fails, true));
-        assert_eq!(fails, 0);
-    }
-
-    #[test]
-    fn test_backoff_progression_and_reset() {
-        assert_eq!(next_backoff_secs(30, false), 60);
-        assert_eq!(next_backoff_secs(60, false), 120);
-        assert_eq!(next_backoff_secs(120, false), 240);
-        assert_eq!(next_backoff_secs(240, false), 300);
-        assert_eq!(next_backoff_secs(300, false), 300);
-        assert_eq!(next_backoff_secs(300, true), 30);
-    }
-
-    #[test]
-    fn test_watchdog_condvar_shutdown_under_100ms_and_skips_when_not_desired() {
-        let wd = FunnelWatchdog::new();
-        let desired = Arc::new(AtomicBool::new(false));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_c = Arc::clone(&calls);
-
-        wd.ensure_running(
-            37918,
-            Arc::clone(&desired),
-            Arc::new(move |_| {
-                calls_c.fetch_add(1, Ordering::SeqCst);
-                true
-            }),
-        );
-
-        // Wake the condvar once while user_desired == false
-        {
-            let _g = lock_mutex(&wd.wake_lock);
-            wd.wake_cv.notify_all();
-        }
-        thread::sleep(Duration::from_millis(20));
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            0,
-            "watchdog must not auto-heal when user_desired_funnel is false"
-        );
-
-        let t0 = Instant::now();
-        wd.shutdown();
-        assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "watchdog shutdown took {:?}, expected < 100ms",
-            t0.elapsed()
-        );
-    }
-}
+#[path = "watchdog_tests.rs"]
+mod watchdog_tests;

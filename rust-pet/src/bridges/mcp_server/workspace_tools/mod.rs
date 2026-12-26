@@ -1,13 +1,17 @@
 //! Workspace & Shell MCP Tools with Project-Scoped Policy & Approval Gate.
 
 mod cmd_tools;
+mod git_tools;
 mod jobs;
 mod output_filter;
 mod read_tools;
 pub(super) mod safety;
+mod search_rg;
+mod undo_store;
 mod write_tools;
 
 pub(super) use jobs::JobManager;
+pub(crate) use undo_store::lookup_undo_target_path;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -340,6 +344,37 @@ pub(super) fn workspace_tools_schema() -> Value {
                 "properties": {},
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "ws_git_inspect",
+            "description": "Read-only Git inspection (status, diff, log, branch, show) with secret exclusions and no shell approval.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "diff", "log", "branch", "show"] },
+                    "path": { "type": "string" },
+                    "staged": { "type": "boolean" },
+                    "stat_only": { "type": "boolean" },
+                    "file": { "type": "string" },
+                    "rev": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ws_undo_edit",
+            "description": "List or restore automatic pre-edit/pre-write workspace file snapshots (rolling 50 entries).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["list", "restore"] },
+                    "id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -358,6 +393,8 @@ pub(super) fn execute_workspace_tool(state: &McpState, name: &str, args: &Map<St
         "ws_write_file" => write_tools::tool_ws_write_file(state, args),
         "ws_edit_file" => write_tools::tool_ws_edit_file(state, args),
         "ws_write_batch" => write_tools::tool_ws_write_batch(state, args),
+        "ws_git_inspect" => git_tools::tool_ws_git_inspect(state, args),
+        "ws_undo_edit" => undo_store::tool_ws_undo_edit(state, args),
         "ws_run_command" => cmd_tools::tool_ws_run_command(state, args),
         "ws_job_start" => jobs::tool_ws_job_start(state, args),
         "ws_job_poll" => jobs::tool_ws_job_poll(state, args),
@@ -387,7 +424,7 @@ mod tests {
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
-    fn setup_ws_test() -> (PathBuf, PathBuf, Arc<AssistantStore>, McpState, mpsc::Receiver<McpPetCommand>) {
+    pub(super) fn setup_ws_test() -> (PathBuf, PathBuf, Arc<AssistantStore>, McpState, mpsc::Receiver<McpPetCommand>) {
         let base = std::env::temp_dir().join(format!("rust_pet_ws_test_{}", new_id("w")));
         let data_dir = base.join("data");
         let ws_dir = base.join("project");

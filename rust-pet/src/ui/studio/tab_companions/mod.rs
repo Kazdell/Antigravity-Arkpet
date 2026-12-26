@@ -16,21 +16,6 @@ use super::{HitCmd, StudioWindow};
 mod chemistry;
 
 impl StudioWindow {
-    pub(in crate::ui::studio) fn resolve_pet_display_and_persona(
-        &self,
-        pet_id: &str,
-    ) -> (String, String, i32) {
-        if let Some(v) = self.catalog.as_ref().and_then(|c| c.by_id.get(pet_id)) {
-            return (v.name.clone(), v.series.clone(), v.rarity);
-        }
-        let canon = self.affinity.canonical_key(pet_id);
-        let fallback = if canon.is_empty() {
-            pet_id.to_string()
-        } else {
-            canon
-        };
-        (fallback, String::new(), 0)
-    }
 
     pub(in crate::ui::studio) fn draw_tab_companions(&mut self, _content: RectI) {
         let l = self.layouts().companions;

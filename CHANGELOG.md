@@ -6,6 +6,13 @@ Mọi thay đổi đáng chú ý của dự án được ghi nhận theo phiên 
 
 ## [Unreleased]
 
+## [0.8.9] — 2026-12-26
+
+### Cải tiến
+- **MCP đa phiên & tự phục hồi kết nối:** Nâng cấp tầng HTTP xử lý mượt nhiều phiên chat song song, tự nén Gzip phản hồi, hỗ trợ khôi phục phiên tùy chọn sau khi khởi động lại và tự động kết nối lại Tailscale/Cloudflare ổn định hơn.
+- **Công cụ Workspace nhanh & an toàn hơn:** Thêm kiểm tra Git chỉ đọc không cần duyệt shell, tự động sao lưu trước khi sửa để hoàn tác nhanh, tăng tốc tìm kiếm mã nguồn bằng Ripgrep và mở rộng chặn file bí mật.
+- **Pet Studio & hệ thống:** Chuyển điều khiển Studio sang phong cách phẳng gọn gàng hơn, hiển thị trạng thái MCP Code Mode trực quan và dọn gọn kiến trúc mã nguồn cùng tài liệu.
+
 ## [0.8.8] — 2026-12-25
 
 ### Cải tiến

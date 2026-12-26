@@ -6,9 +6,9 @@ use crate::core::assistant::now_epoch_f64;
 use super::{lock_mutex, McpState};
 
 pub(super) const MAX_CONCURRENT_CHATS: usize = 20;
-pub(super) const MAX_CMDS_PER_CHAT_PER_MIN: usize = 240;
-pub(super) const MAX_ANON_CMDS_PER_MIN: usize = 48;
-pub(super) const MAX_GLOBAL_CMDS_PER_MIN: usize = 1200;
+pub(super) const MAX_CMDS_PER_CHAT_PER_MIN: usize = 360;
+pub(super) const MAX_ANON_CMDS_PER_MIN: usize = 240;
+pub(super) const MAX_GLOBAL_CMDS_PER_MIN: usize = 1800;
 
 const RATE_WINDOW_SECS: f64 = 60.0;
 
@@ -174,7 +174,7 @@ mod tests {
             assert!(state.check_tool_cmd_rate("", 1).is_ok());
         }
         let (msg, retry) = state.check_tool_cmd_rate("", 1).unwrap_err();
-        assert!(msg.contains("48/min"), "unexpected msg: {msg}");
+        assert!(msg.contains("240/min"), "unexpected msg: {msg}");
         assert!((1..=60).contains(&retry), "retry_after out of bounds: {retry}");
 
         // Verify compute_retry_after_secs clamping directly

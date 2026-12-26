@@ -189,7 +189,7 @@ impl StudioWindow {
             ws.roots.join(", ")
         };
         let prompt = format!(
-            "Project: {}\nWorkspace roots: {}\n\nUse the Desktop Pet MCP workspace tools (`ws_project_info`, `ws_list_dir`, `ws_read_file`, `ws_search_text`, `ws_edit_file`, `ws_run_command`) to inspect and work on this project.",
+            "Project: {}\nWorkspace roots: {}\n\nUse the Desktop Pet MCP Code Mode tools (`mcp_search` to discover APIs, `mcp_execute` to run JS with `api.ws.projectInfo`, `api.ws.list`, `api.ws.read`, `api.ws.search`, `api.ws.edit`, `api.ws.runCommand`, and `api.jobs.start`/`poll` for long commands) to inspect and work on this project.",
             ws.name, roots_txt
         );
         if write_clipboard_text(&prompt) {
@@ -208,7 +208,7 @@ impl StudioWindow {
             self.mcp.stop();
             self.assistant.update_mcp_config(&serde_json::json!({"enabled": false}));
             self.set_banner(
-                self.tr("Đã tắt MCP Server & dừng Cloudflare Tunnel.", "Stopped MCP Server & Cloudflare Tunnel.", "已停止 MCP 服务器与内网穿透隧道。"),
+                self.tr("Đã tắt MCP Server & dừng Public Tunnel.", "Stopped MCP Server & Public Tunnel.", "已停止 MCP 服务器与公网隧道。"),
                 true,
             );
         } else {
@@ -231,14 +231,20 @@ impl StudioWindow {
         let st = self.mcp.status_json();
         let active = matches!(
             st.get("tunnel").and_then(|t| t.get("state")).and_then(|v| v.as_str()),
-            Some("running" | "starting")
+            Some("running" | "starting" | "reconnecting")
         );
         if active {
-            let _ = self.mcp.stop_tunnel(None);
-            self.set_banner(
-                self.tr("Đã dừng Public HTTPS Tunnel.", "Stopped Public HTTPS Tunnel.", "已停止公网 HTTPS 隧道。"),
-                true,
-            );
+            let r = self.mcp.toggle_tunnel_async(false, None);
+            let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let msg = if ok {
+                self.tr("Đang dừng Public HTTPS Tunnel...", "Stopping Public HTTPS Tunnel...", "正在停止公网 HTTPS 隧道...").to_string()
+            } else {
+                r.get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Tunnel operation already in progress")
+                    .to_string()
+            };
+            self.set_banner(msg, ok);
         } else {
             if !self.mcp.is_running() {
                 self.assistant.update_mcp_config(&serde_json::json!({"enabled": true}));
@@ -250,7 +256,7 @@ impl StudioWindow {
                     return;
                 }
             }
-            let r = self.mcp.start_tunnel(None);
+            let r = self.mcp.toggle_tunnel_async(true, None);
             let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
             let msg = if ok {
                 self.tr("Đang khởi chạy Public HTTPS Tunnel (vui lòng đợi vài giây)...", "Starting Public HTTPS Tunnel (please wait a few seconds)...", "正在启动公网 HTTPS 隧道（请稍候数秒）...").to_string()

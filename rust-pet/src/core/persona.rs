@@ -4,7 +4,6 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::core::constants::DEFAULT_USER_TITLE;
-use crate::core::i18n::I18nStore;
 use crate::core::settings::normalize_user_title;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -39,7 +38,7 @@ impl PersonaArchetype {
 
     #[allow(dead_code)]
     pub fn display_label(self, lang: &str) -> &'static str {
-        match I18nStore::normalize_lang(lang) {
+        match crate::core::normalize_lang(lang) {
             "en" => match self {
                 Self::GentleWarm => "Gentle & Warm",
                 Self::CheerfulEnergetic => "Cheerful & Energetic",
@@ -118,7 +117,7 @@ impl VoiceRegister {
     }
 
     pub fn pronouns(self, lang: &str) -> (&'static str, &'static str) {
-        match I18nStore::normalize_lang(lang) {
+        match crate::core::normalize_lang(lang) {
             "en" => match self {
                 Self::Automaton => ("this unit", "Doctor"),
                 Self::Overlord => ("I", "you"),
@@ -147,7 +146,7 @@ impl VoiceRegister {
         if clean.is_empty()
             || clean.chars().any(|c| c.is_control() || c == '<' || c == '>')
             || clean.chars().count() > 32
-            || (I18nStore::normalize_lang(lang) == "zh"
+            || (crate::core::normalize_lang(lang) == "zh"
                 && clean.eq_ignore_ascii_case(DEFAULT_USER_TITLE))
         {
             return self.pronouns(lang).1;
@@ -401,7 +400,7 @@ impl PersonaStore {
     ) -> Option<&'a [String]> {
         let exact_key = strip_raw_id(pet_id);
         let base_key = Self::extract_base_char_key(pet_id);
-        let lc = I18nStore::normalize_lang(lang);
+        let lc = crate::core::normalize_lang(lang);
 
         let events = self
             .hero_overrides

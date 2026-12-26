@@ -2,14 +2,15 @@ use serde_json::{Map, Value};
 
 use crate::core::i18n::I18nStore;
 use crate::core::settings::PetSettings;
-use crate::platform::gfx::{fill_rr, fill_rr_border, stroke_top_rim, RectI};
+use crate::platform::gfx::{fill_rr, fill_rr_border, RectI};
 use crate::ui::theme::{
-    DpiScale, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN, BG_BTN_HOV, BG_INSET,
-    BG_SURFACE, BORDER_SUBTLE, INK_MUTED, INK_PRIMARY, INK_SECONDARY, RAD_CARD, RAD_CTRL,
-    ROW_H_DP, TOP_RIM,
+    ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN, BG_BTN_HOV, BG_INSET,
+    BG_SURFACE, BORDER_CONTROL, BORDER_SUBTLE, INK_MUTED, INK_PRIMARY, INK_SECONDARY, RAD_CARD,
+    RAD_CTRL,
 };
 
-use super::widgets::BtnTone;
+use super::super::widgets::BtnTone;
+use super::super::SettingsFilter;
 use super::{HitCmd, StudioWindow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,58 +20,6 @@ pub(in crate::ui::studio) enum SettingsPreset {
     EcoLaptop,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(in crate::ui::studio) enum SettingsFilter {
-    #[default]
-    Basic,
-    Advanced,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::ui::studio) struct SettingsCardHeights {
-    pub top_bar_h: i32,
-    pub hdr_h: i32,
-    pub row_h: i32,
-    pub hud_h: i32,
-    pub ide_h: i32,
-    pub perf_h: i32,
-    pub pc_h: i32,
-    pub adv_phys_h: i32,
-    pub adv_ai_h: i32,
-}
-
-/// Single layout formula shared by `draw_tab_settings` and `settings_user_title_rects`.
-pub(in crate::ui::studio) fn compute_settings_card_heights(
-    sc: DpiScale,
-    hud_off: bool,
-    is_ollama: bool,
-    hk_failed: bool,
-) -> SettingsCardHeights {
-    let top_bar_h = sc.dp(54 + 8 + 30 + 12);
-    let hdr_h = sc.dp(42);
-    let row_h = sc.dp(ROW_H_DP).max(30);
-    let pad_b = sc.dp(12);
-    let kicker_h = sc.dp(22);
-    let hud_rows = if hud_off { 6 } else { 8 };
-    let hud_h = hdr_h + row_h * hud_rows + pad_b;
-    let ide_h = hdr_h + row_h * 5 + sc.dp(46) + pad_b + if hk_failed { sc.dp(30) } else { 0 };
-    let perf_h = hdr_h + row_h * 8 + pad_b;
-    let pc_rows = if is_ollama { 3 } else { 4 };
-    let pc_h = hdr_h + row_h * pc_rows + pad_b;
-    let adv_phys_h = hdr_h + kicker_h + row_h * 5 + pad_b;
-    let adv_ai_h = hdr_h + kicker_h * 2 + row_h * 7 + pad_b;
-    SettingsCardHeights {
-        top_bar_h,
-        hdr_h,
-        row_h,
-        hud_h,
-        ide_h,
-        perf_h,
-        pc_h,
-        adv_phys_h,
-        adv_ai_h,
-    }
-}
 
 /// Returns the preset matching the current `PetSettings`, if any.
 pub(in crate::ui::studio) fn active_matching_preset(s: &PetSettings) -> Option<SettingsPreset> {
@@ -248,9 +197,6 @@ impl StudioWindow {
                 self.with_pm(|pm| {
                     let rf = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
                     fill_rr_border(pm, rf, sc.dpf(RAD_CARD), bg, brd);
-                    if is_act {
-                        stroke_top_rim(pm, rf, sc.dpf(RAD_CARD), TOP_RIM);
-                    }
                 });
                 let t_tr = self.truncate(self.font_small, title, cw - sc.dp(24));
                 let s_tr = self.truncate(self.font_badge, sub, cw - sc.dp(24));
@@ -294,10 +240,13 @@ impl StudioWindow {
                 if on || hov {
                     self.with_pm(|pm| {
                         let rf = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
-                        fill_rr(pm, rf, sc.dpf(RAD_CTRL), if on { BG_BTN_HOV } else { BG_BTN });
-                        if on {
-                            stroke_top_rim(pm, rf, sc.dpf(RAD_CTRL), TOP_RIM);
-                        }
+                        fill_rr_border(
+                            pm,
+                            rf,
+                            sc.dpf(RAD_CTRL),
+                            if on { BG_BTN_HOV } else { BG_BTN },
+                            if on { BORDER_CONTROL } else { BORDER_SUBTLE },
+                        );
                     });
                 }
                 let (tw, th) = self.measure(self.font_badge, lbl);
@@ -461,10 +410,10 @@ mod tests {
 
     #[test]
     fn test_compute_settings_card_heights_contextual_disclosure() {
-        let sc = DpiScale::DEFAULT;
-        let full = compute_settings_card_heights(sc, false, false, false);
-        let hud_off = compute_settings_card_heights(sc, true, false, false);
-        let ollama = compute_settings_card_heights(sc, false, true, false);
+        let sc = crate::ui::theme::DpiScale::DEFAULT;
+        let full = crate::ui::studio::layout::compute_settings_card_heights(sc, false, false, false);
+        let hud_off = crate::ui::studio::layout::compute_settings_card_heights(sc, true, false, false);
+        let ollama = crate::ui::studio::layout::compute_settings_card_heights(sc, false, true, false);
         assert!(hud_off.hud_h < full.hud_h);
         assert_eq!(full.hud_h - hud_off.hud_h, full.row_h * 2);
         assert!(ollama.pc_h < full.pc_h);

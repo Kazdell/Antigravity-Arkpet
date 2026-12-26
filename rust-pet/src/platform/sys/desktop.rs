@@ -231,30 +231,6 @@ pub fn open_or_focus_gemini_app() -> (bool, String) {
     }
 }
 
-#[allow(dead_code)]
-pub fn handoff_prompt_to_gemini(prompt: &str) -> (bool, String) {
-    handoff_prompt_to_gemini_opts(prompt, false, false)
-}
-
-/// Clipboard + focus Gemini; with `auto_paste` the verified-focus semantic path pastes (and may press Enter).
-/// A result detail starting with `NOT_PASTED` means the prompt stayed on the clipboard only.
-pub fn handoff_prompt_to_gemini_opts(prompt: &str, auto_paste: bool, auto_enter: bool) -> (bool, String) {
-    let body = prompt.trim();
-    if auto_paste && !body.is_empty() {
-        use crate::core::desktop_control::semantic::{execute_semantic, SystemPlatform};
-        use crate::core::desktop_control::state::SemanticAction;
-        let action = SemanticAction::GeminiHandoff { prompt: body.to_string(), auto_paste, auto_enter };
-        return match execute_semantic(&mut SystemPlatform, &action) {
-            Ok(msg) => (true, msg),
-            Err(e) => (false, e.to_string()),
-        };
-    }
-    if !body.is_empty() {
-        write_clipboard_text(body);
-    }
-    open_or_focus_gemini_app()
-}
-
 pub fn play_subtle_chime() {
     std::thread::spawn(|| unsafe {
         MessageBeep(MB_ICONASTERISK);
@@ -346,6 +322,32 @@ pub fn is_hwnd_blacklisted(hwnd: HWND, blacklist: &[String]) -> bool {
         return false;
     }
     let (exe, title) = query_window_identity(hwnd);
-    crate::engine::physics::is_window_blacklisted(&exe, &title, blacklist)
+    is_window_blacklisted(&exe, &title, blacklist)
+}
+
+/// Case-insensitive match of exe name (exact / path suffix) or title substring against `blacklist`.
+pub fn is_window_blacklisted(exe_name: &str, title: &str, blacklist: &[String]) -> bool {
+    if blacklist.is_empty() {
+        return false;
+    }
+    let exe_low = exe_name.trim().to_ascii_lowercase();
+    let title_low = title.trim().to_ascii_lowercase();
+    for raw in blacklist {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if !exe_low.is_empty()
+            && (exe_low == pat
+                || exe_low.ends_with(&format!("\\{pat}"))
+                || exe_low.ends_with(&format!("/{pat}")))
+        {
+            return true;
+        }
+        if !title_low.is_empty() && title_low.contains(&pat) {
+            return true;
+        }
+    }
+    false
 }
 

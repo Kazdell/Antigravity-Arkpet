@@ -74,9 +74,193 @@ fn test_store_oauth_lifecycle() {
     let rotated = store.refresh_access_token(rt, "pet_cli_abc").unwrap();
     let new_at = rotated["access_token"].as_str().unwrap();
     assert_ne!(at, new_at);
-    assert!(store.verify_bearer_token(at).is_none());
+    // Wave 8: previous access token remains valid during the 60s grace window
+    assert!(store.verify_bearer_token(at).is_some());
     assert!(store.verify_bearer_token(new_at).is_some());
     assert_eq!(store.revoke_all_oauth(), 1);
     assert_eq!(store.oauth_connected_count(), 0);
+    // Revoke immediately invalidates both current and grace-window tokens
+    assert!(store.verify_bearer_token(at).is_none());
+    assert!(store.verify_bearer_token(new_at).is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_oauth_5_thread_refresh_race_and_grace_expiry() {
+    use std::sync::Barrier;
+
+    let dir = temp_dir("oauth_race");
+    let store = Arc::new(AssistantStore::load(&dir));
+    let pair = store.create_token_pair("pet_cli_race", "pet:read pet:write");
+    let at1 = pair["access_token"].as_str().unwrap().to_string();
+    let rt1 = pair["refresh_token"].as_str().unwrap().to_string();
+
+    let barrier = Arc::new(Barrier::new(5));
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let st = Arc::clone(&store);
+        let b = Arc::clone(&barrier);
+        let rt = rt1.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            assert_eq!(st.find_refresh_token_client_id(&rt).as_deref(), Some("pet_cli_race"));
+            st.refresh_access_token(&rt, "pet_cli_race")
+        }));
+    }
+
+    let results: Vec<Value> = handles
+        .into_iter()
+        .map(|h| h.join().unwrap().expect("all 5 concurrent refreshes must succeed"))
+        .collect();
+
+    let first_at2 = results[0]["access_token"].as_str().unwrap().to_string();
+    let first_rt2 = results[0]["refresh_token"].as_str().unwrap().to_string();
+    assert_ne!(first_at2, at1);
+    assert_ne!(first_rt2, rt1);
+    for r in &results {
+        assert_eq!(r["access_token"].as_str().unwrap(), first_at2);
+        assert_eq!(r["refresh_token"].as_str().unwrap(), first_rt2);
+    }
+
+    // Both old and new access tokens work during grace window
+    assert!(store.verify_bearer_token(&at1).is_some());
+    assert!(store.verify_bearer_token(&first_at2).is_some());
+    assert_eq!(store.find_refresh_token_client_id(&rt1).as_deref(), Some("pet_cli_race"));
+
+    // Simulate grace expiry by setting prevGraceUntil in the past
+    store.mutate_and_save(|guard| {
+        guard.with_mcp_mut(|mcp| {
+            if let Some(arr) = mcp.get_mut("oauthTokens").and_then(|v| v.as_array_mut()) {
+                for t in arr.iter_mut() {
+                    t["prevGraceUntil"] = json!(now_epoch_f64() - 1.0);
+                }
+            }
+        });
+        ((), true)
+    });
+    assert!(store.find_refresh_token_client_id(&rt1).is_none());
+    assert!(store.refresh_access_token(&rt1, "pet_cli_race").is_none());
+    assert!(store.verify_bearer_token(&at1).is_none());
+    assert!(store.verify_bearer_token(&first_at2).is_some());
+
+    // rotateToken clears all OAuth tokens including grace records
+    let rotated_again = store.refresh_access_token(&first_rt2, "pet_cli_race").unwrap();
+    let at3 = rotated_again["access_token"].as_str().unwrap().to_string();
+    assert!(store.verify_bearer_token(&first_at2).is_some());
+    store.update_mcp_config(&json!({ "rotateToken": true }));
+    assert!(store.verify_bearer_token(&first_at2).is_none());
+    assert!(store.verify_bearer_token(&at3).is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_store_concurrent_reads_and_mutate_and_save_no_deadlock_or_corrupt_json() {
+    let dir = temp_dir("lock_contention");
+    let store = Arc::new(AssistantStore::load(&dir));
+    let master_tok = store.get_mcp_config()["token"].as_str().unwrap().to_string();
+
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let st = Arc::clone(&store);
+        let tok = master_tok.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..40 {
+                assert!(st.verify_bearer_token(&tok).is_some());
+                let _ = st.active_workspace();
+            }
+        }));
+    }
+    for w in 0..5 {
+        let st = Arc::clone(&store);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..15 {
+                st.record_mcp_session(&format!("sess_{w}_{i}"));
+                let _ = st.add_note(&format!("note {w}-{i}"));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let raw = fs::read_to_string(dir.join("assistant.json")).unwrap();
+    let parsed: Value = serde_json::from_str(&raw).expect("assistant.json must be valid JSON");
+    assert!(parsed["notes"].as_array().unwrap().len() >= 5);
+    assert!(parsed["mcp"]["mcpSessions"].as_object().unwrap().len() >= 5);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_store_backward_compat_and_tunnel_desired_persistence() {
+    let dir = temp_dir("tunnel_persist");
+    // Write legacy assistant.json without tunnelDesired / lastTailscaleDns
+    let legacy = json!({
+        "version": 1,
+        "notes": [],
+        "reminders": [],
+        "mcp": { "enabled": true, "port": 37918, "token": "legacy_tok_1234567890" }
+    });
+    fs::write(dir.join("assistant.json"), serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+
+    let store = AssistantStore::load(&dir);
+    assert!(!store.get_tunnel_desired());
+    assert_eq!(store.get_last_tailscale_dns(), "");
+
+    store.set_tunnel_desired(true);
+    store.set_last_tailscale_dns("mybox.tailnet.ts.net");
+
+    let reloaded = AssistantStore::load(&dir);
+    assert!(reloaded.get_tunnel_desired());
+    assert_eq!(reloaded.get_last_tailscale_dns(), "mybox.tailnet.ts.net");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_w9_2_secret_file_denylist_and_template_whitelist() {
+    let denied = [
+        r"C:\project\.env",
+        r"C:\project\.env.local",
+        r"C:\project\prod.env",
+        r"C:\project\subdir\server.pem",
+        r"C:\project\cert.key",
+        r"C:\project\wallet.p12",
+        r"C:\project\cert.pfx",
+        r"C:\project\subdir\id_rsa",
+        r"C:\project\id_ed25519",
+        r"C:\project\id_ecdsa",
+    ];
+    for p in denied {
+        assert!(path_is_hard_denied(Path::new(p)), "expected denied: {p}");
+    }
+    let allowed = [
+        r"C:\project\.env.example",
+        r"C:\project\.env.sample",
+        r"C:\project\.env.template",
+        r"C:\project\.env.dist",
+        r"C:\project\.env.defaults",
+        r"C:\project\prod.env.example",
+        r"C:\project\id_rsa.pub",
+        r"C:\project\id_rsa_test.rs",
+    ];
+    for p in allowed {
+        assert!(!path_is_hard_denied(Path::new(p)), "expected allowed: {p}");
+    }
+}
+
+#[test]
+fn test_w9_6_mcp_stateless_fallback_default_and_persist() {
+    let dir = temp_dir("stateless_fallback");
+    let store = AssistantStore::load(&dir);
+    assert!(!store.mcp_stateless_fallback());
+    assert_eq!(store.get_mcp_config()["mcpStatelessFallback"], false);
+
+    let updated = store.update_mcp_config(&json!({ "mcpStatelessFallback": true }));
+    assert_eq!(updated["mcpStatelessFallback"], true);
+    assert!(store.mcp_stateless_fallback());
+
+    let reloaded = AssistantStore::load(&dir);
+    assert!(reloaded.mcp_stateless_fallback());
     let _ = fs::remove_dir_all(&dir);
 }

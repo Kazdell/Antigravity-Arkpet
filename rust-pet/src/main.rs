@@ -49,7 +49,7 @@ use core::constants::{
 use core::i18n::{find_app_root, I18nStore};
 use core::persona::{ParticleKind, PersonaStore};
 use core::settings::{load_settings, runtime_dir, PetSettings};
-use core::social_director::SocialDirector;
+use engine::social_director::SocialDirector;
 use engine::catalog::load_catalog;
 use engine::physics::{
     enumerate_window_barriers, query_screen_metrics, PetPhysics, ScreenMetrics,
@@ -290,7 +290,7 @@ unsafe fn handle_mouse_drag(hwnd: HWND, app_ptr: *mut AppState, msg: u32) {
                 if app.settings.window_physics {
                     app.phys.try_snap_drop_to_window(&app.barriers, app.win_w, app.pet_size, foot_off);
                 }
-                if let Some(target_id) = app.companions.take_main_pair_drop_target() {
+                if let Some(target_id) = app.companions.finish_main_pair_drop() {
                     app.trigger_pair_drop("main", &target_id);
                 }
                 return;
@@ -647,21 +647,18 @@ fn main() {
             hover_leave_start: None,
             tray_menu: TrayMenuWindow::new(hinst, tray_wake_tx),
             tray_rx,
-            studio_win: {
-                let mut win = StudioWindow::new(
-                    hinst,
-                    rig_data,
-                    assistant,
-                    mcp,
-                    st_wake_tx,
-                    poses,
-                    Arc::clone(&catalog),
-                    Arc::clone(&affinity),
-                    Arc::clone(&personas),
-                );
-                win.set_desktop_controller(Arc::clone(&desktop_ctl));
-                win
-            },
+            studio_win: StudioWindow::new(
+                hinst,
+                rig_data,
+                assistant,
+                mcp,
+                st_wake_tx,
+                poses,
+                Arc::clone(&catalog),
+                Arc::clone(&affinity),
+                Arc::clone(&personas),
+                Arc::clone(&desktop_ctl),
+            ),
             studio_ui_rx,
             tray_nid: nid,
             tray_hicon: init_hicon,
@@ -724,6 +721,7 @@ fn main() {
             static_render_sig: None,
             static_vis_bounds: (0, 0),
             wave_rt: crate::app::render_loop::wave_runtime::WaveRuntime::new(&rt_dir),
+            last_topology_key: String::new(),
         });
 
         state.poll_antigravity_sync();

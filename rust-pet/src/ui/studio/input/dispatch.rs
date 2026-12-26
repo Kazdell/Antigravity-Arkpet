@@ -12,7 +12,7 @@ use crate::platform::sys::{
 
 use super::super::{
     HitCmd, StudioAction, StudioWindow,
-    TIMER_PREVIEW, TIMER_STUDIO_ANIM,
+    TIMER_PREVIEW,
 };
 
 impl StudioWindow {
@@ -115,11 +115,9 @@ impl StudioWindow {
                 self.has_full_frame = false;
                 unsafe {
                     KillTimer(self.hwnd, TIMER_PREVIEW);
-                    KillTimer(self.hwnd, TIMER_STUDIO_ANIM);
                     ShowWindow(self.hwnd, SW_HIDE);
                 }
-                self.anim.timer_running = false;
-                self.anim.snap_all();
+                self.anim.reset_on_close(self.hwnd);
                 self.tmask.clear_cache();
                 self.preview_player = None;
                 self.preview_key.clear();
@@ -372,7 +370,7 @@ impl StudioWindow {
             }
             HitCmd::ToggleSetting(k) => self.toggle_setting(k),
             HitCmd::ApplySettingsPreset(preset) => {
-                let patch = crate::ui::studio::tab_settings_presets::apply_settings_preset(&mut self.settings, preset);
+                let patch = crate::ui::studio::tab_settings::apply_settings_preset(&mut self.settings, preset);
                 let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(patch));
                 self.set_banner(self.tr("Đã áp dụng Preset cài đặt!", "Settings preset applied!", "已应用设置预设！"), true);
                 self.invalidate();

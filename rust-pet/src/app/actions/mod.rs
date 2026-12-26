@@ -2,12 +2,12 @@ mod chat_actions;
 mod ipc_actions;
 mod menu_actions;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
 
 use crate::app::{AppState, HOTKEY_ID_QUICK_CHAT};
 use crate::core::settings::{
-    load_settings, patch_settings_atomic, PetSettings, SnapshotMetrics,
+    load_settings, PetSettings, SnapshotMetrics,
 };
 use crate::platform::desktop_ctl::capture::set_exclude_from_capture;
 use crate::platform::sys::{register_global_hotkey, unregister_global_hotkey};
@@ -20,12 +20,6 @@ impl AppState {
         self.pet_count_dirty = false;
         self.patch_setting("petCount", Value::from(self.settings.pet_count));
         true
-    }
-
-    pub(crate) fn patch_setting(&self, key: &str, value: Value) {
-        let mut m = Map::new();
-        m.insert(key.into(), value);
-        patch_settings_atomic(&self.rt_dir, m);
     }
 
     pub(crate) fn set_visible(&mut self, vis: bool) {

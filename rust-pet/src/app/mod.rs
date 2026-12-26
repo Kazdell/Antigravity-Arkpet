@@ -50,7 +50,7 @@ use crate::ui::overlay::{AnnotationOverlayHandle, OverlayGraphic};
 use crate::core::i18n::I18nStore;
 use crate::core::persona::{ParticleKind, PersonaSpec, PersonaStore, ReactionParticle};
 use crate::core::settings::{PetSettings, SnapshotMetrics};
-use crate::core::social_director::{ActorDirective, SocialDirector};
+use crate::engine::social_director::{ActorDirective, SocialDirector};
 use crate::engine::catalog::PublicCatalog;
 use crate::engine::physics::{PetPhysics, ScreenMetrics, WindowBarrier};
 use crate::engine::poses::CustomPoseStore;
@@ -162,9 +162,16 @@ pub(crate) struct AppState {
     pub(crate) static_render_sig: Option<u64>,
     pub(crate) static_vis_bounds: (usize, usize),
     pub(crate) wave_rt: crate::app::render_loop::wave_runtime::WaveRuntime,
+    pub(crate) last_topology_key: String,
 }
 
 impl AppState {
+    pub(crate) fn patch_setting(&self, key: &str, value: serde_json::Value) {
+        let mut m = serde_json::Map::new();
+        m.insert(key.into(), value);
+        crate::core::settings::patch_settings_atomic(&self.rt_dir, m);
+    }
+
     pub(crate) fn current_persona(&self) -> PersonaSpec {
         let (name, series, rarity) = if let Some(entry) = self.find_catalog_entry(&self.settings.pet_id) {
             (entry.name.as_str(), entry.series.as_str(), entry.rarity)
@@ -246,7 +253,7 @@ impl AppState {
     /// Called on `WM_DISPLAYCHANGE` to persist/restore pet placement across monitor topologies.
     pub(crate) fn on_display_change(&mut self) {
         let rects = self.current_monitor_work_rects();
-        let mut prev_key = self.wave_rt.last_topology_key.clone();
+        let mut prev_key = self.last_topology_key.clone();
         if self.check_topology_change(&mut prev_key).is_some() {
             let mut store = layout_memory::LayoutMemoryStore::load(&self.rt_dir);
             if let Some((rx, ry)) = store.restore_position(&rects, self.win_w, self.win_h) {
@@ -262,7 +269,7 @@ impl AppState {
                 );
                 let _ = store.save(&self.rt_dir);
             }
-            self.wave_rt.last_topology_key = prev_key;
+            self.last_topology_key = prev_key;
         }
     }
 

@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use super::gate::*;
 use super::owner::takeover_decision;
@@ -61,17 +61,24 @@ struct MockBackend {
     plat: MockPlat,
     hwnd: Option<isize>,
     released: Arc<AtomicUsize>,
+    cancel_wake: Arc<(Mutex<()>, Condvar)>,
+    entered_tx: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl DesktopBackend for MockBackend {
     fn perform(&mut self, a: &DesktopAction, _b: CaptureRect, cancel: &AtomicBool) -> Result<(), String> {
         if let DesktopAction::Wait { ms } = a {
-            let end = Instant::now() + Duration::from_millis(*ms);
-            while Instant::now() < end {
-                if cancel.load(Ordering::Acquire) {
-                    return Err("cancelled".into());
-                }
-                std::thread::sleep(Duration::from_millis(5));
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let g = self.cancel_wake.0.lock().unwrap();
+            let _ = self.cancel_wake.1.wait_timeout_while(
+                g,
+                Duration::from_millis(*ms),
+                |_| !cancel.load(Ordering::Acquire),
+            );
+            if cancel.load(Ordering::Acquire) {
+                return Err("cancelled".into());
             }
         }
         self.plat.log.lock().unwrap().push(format!("{a:?}"));
@@ -88,8 +95,11 @@ impl DesktopBackend for MockBackend {
     }
     fn releaser(&self) -> Arc<dyn Fn() + Send + Sync> {
         let n = self.released.clone();
+        let wake = self.cancel_wake.clone();
         Arc::new(move || {
             n.fetch_add(1, Ordering::SeqCst);
+            let _g = wake.0.lock().unwrap();
+            wake.1.notify_all();
         })
     }
 }
@@ -106,20 +116,32 @@ struct Prompter {
     approve: bool,
     block_until_cancel: bool,
     on_prompt: Option<Box<dyn Fn() + Send + Sync>>,
+    cancel_wake: Arc<(Mutex<()>, Condvar)>,
+    entered_tx: Mutex<Option<mpsc::Sender<()>>>,
 }
 impl Prompter {
     fn new(approve: bool) -> Self {
-        Self { approve, block_until_cancel: false, on_prompt: None }
+        Self {
+            approve,
+            block_until_cancel: false,
+            on_prompt: None,
+            cancel_wake: Arc::default(),
+            entered_tx: Mutex::new(None),
+        }
     }
 }
 impl ApprovalPrompter for Prompter {
     fn request_approval(&self, _s: &str, _d: &str, _t: &str, cancel: &AtomicBool) -> Result<(), String> {
+        if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
         if let Some(h) = &self.on_prompt {
             h();
         }
         if self.block_until_cancel {
+            let mut g = self.cancel_wake.0.lock().unwrap();
             while !cancel.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(5));
+                g = self.cancel_wake.1.wait(g).unwrap();
             }
             return Err("cancelled".into());
         }
@@ -138,12 +160,22 @@ fn fixture(approve: bool) -> Fixture {
 }
 
 fn fixture_with(prompter: Prompter) -> Fixture {
+    fixture_with_backend_hook(prompter, None)
+}
+
+fn fixture_with_backend_hook(
+    prompter: Prompter,
+    entered_tx: Option<mpsc::Sender<()>>,
+) -> Fixture {
     let log: Log = Arc::default();
     let released = Arc::new(AtomicUsize::new(0));
+    let cancel_wake = prompter.cancel_wake.clone();
     let backend = MockBackend {
         plat: MockPlat { log: log.clone(), ..Default::default() },
         hwnd: Some(7),
         released: released.clone(),
+        cancel_wake,
+        entered_tx: Mutex::new(entered_tx),
     };
     let cfg = ControlConfig { remote_enabled: true, ..Default::default() };
     let ctl = DesktopController::new(Box::new(backend), Arc::new(NullOverlay), Arc::new(prompter), cfg);
@@ -299,7 +331,7 @@ fn gemini_handoff_pastes_when_verified() {
 #[test]
 fn takeover_pointer_pauses_and_double_esc_stops() {
     let w = Duration::from_millis(400);
-    let t0 = Instant::now();
+    let t0 = Duration::ZERO;
     let mut esc = None;
     assert_eq!(takeover_decision(TakeoverSignal::PointerMoved, &mut esc, t0, w), Some(SessionState::Paused));
     assert_eq!(takeover_decision(TakeoverSignal::EscapePressed, &mut esc, t0, w), None);
@@ -458,34 +490,37 @@ fn resume_with_approval_requires_paused_and_approval() {
 
 #[test]
 fn pause_cancels_inflight_wait_and_drop_does_not_hang() {
-    let f = fixture(true);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let f = fixture_with_backend_hook(Prompter::new(true), Some(entered_tx));
     f.ctl.begin_session("s", 1).unwrap();
     let ctl = Arc::new(f.ctl);
     let c2 = ctl.clone();
-    let h = std::thread::spawn(move || c2.execute(env(1), DesktopAction::Wait { ms: 5000 }));
-    while !ctl.is_busy() {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let t0 = Instant::now();
+    let (done_tx, done_rx) = mpsc::channel();
+    let h = std::thread::spawn(move || {
+        let _ = done_tx.send(c2.execute(env(1), DesktopAction::Wait { ms: 5000 }));
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).expect("wait action did not start");
     ctl.pause().unwrap();
-    assert_eq!(h.join().unwrap().unwrap_err(), ControlError::Cancelled);
-    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(2)).expect("cancel hung").unwrap_err(),
+        ControlError::Cancelled
+    );
+    h.join().unwrap();
     assert!(!ctl.is_busy());
 }
 
 #[test]
 fn pause_cancels_pending_approval() {
+    let (entered_tx, entered_rx) = mpsc::channel();
     let mut p = Prompter::new(true);
     p.block_until_cancel = true;
+    p.entered_tx = Mutex::new(Some(entered_tx));
     let f = fixture_with(p);
     f.ctl.begin_session("s", 1).unwrap();
     let ctl = &f.ctl;
     std::thread::scope(|s| {
         let h = s.spawn(|| ctl.execute(env(1), key(&["alt", "f4"])));
-        while !ctl.is_busy() {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        std::thread::sleep(Duration::from_millis(30));
+        entered_rx.recv_timeout(Duration::from_secs(2)).expect("approval prompt did not start");
         ctl.pause().unwrap();
         assert_eq!(h.join().unwrap().unwrap_err(), ControlError::Cancelled);
     });
@@ -551,6 +586,8 @@ fn wait_ignores_active_hwnd_and_focus_refreshes_expected_hwnd() {
         plat: MockPlat { log, focus_ok: true, ..Default::default() },
         hwnd: Some(7),
         released,
+        cancel_wake: Arc::default(),
+        entered_tx: Mutex::new(None),
     };
     let cfg = ControlConfig { remote_enabled: true, ..Default::default() };
     let ctl = DesktopController::new(Box::new(backend), Arc::new(NullOverlay), Arc::new(Prompter::new(true)), cfg);

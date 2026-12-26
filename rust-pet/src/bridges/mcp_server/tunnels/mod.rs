@@ -1,30 +1,35 @@
-//! Tunnel Managers: Tailscale Funnel & Cloudflare Quick Tunnel.
+//! Tunnel Managers: Tailscale Funnel & PublicTunnelManager (delegates Cloudflare to `tunnel_cf.rs`).
 
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use crate::core::assistant::AssistantStore;
 
-pub use super::tunnel_watchdog::{find_cloudflared_exe, find_tailscale_exe};
-use super::tunnel_watchdog::{
-    cached_exe_nonblocking, extract_enable_funnel_url, mcp_url_for_origin, new_silent_command,
-    refresh_status_with, run_ts, FunnelWatchdog, TailscaleState, WatchdogTickFn,
+mod cf;
+mod watchdog;
+
+use super::lock_mutex;
+use self::cf::CloudflaredTunnelManager;
+use self::watchdog::find_tailscale_exe;
+use self::watchdog::{
+    cached_exe_nonblocking, extract_enable_funnel_url, mcp_url_for_origin, probe_local_health,
+    refresh_status_with, run_ts, FunnelWatchdog, ProbeResult, TailscaleState, WatchdogAction,
+    WatchdogHealState, WatchdogTickFn, WatchdogTickOutcome,
 };
-use super::{extract_hostname, is_valid_cf_host, lock_mutex};
 
 fn with_ok_true(mut st: Value) -> Value {
-    if let Some(obj) = st.as_object_mut() { obj.insert("ok".into(), Value::Bool(true)); }
+    if let Some(obj) = st.as_object_mut() {
+        obj.insert("ok".into(), Value::Bool(true));
+    }
     st
 }
 
 struct TailscaleFunnelManager {
+    store: Arc<AssistantStore>,
     inner: Arc<Mutex<TailscaleState>>,
     refresh_lock: Arc<Mutex<()>>,
     funnel_op_lock: Arc<Mutex<()>>,
@@ -35,22 +40,43 @@ struct TailscaleFunnelManager {
 }
 
 impl TailscaleFunnelManager {
-    fn new(status_seq: Arc<AtomicU64>) -> Self {
+    fn new(store: Arc<AssistantStore>, status_seq: Arc<AtomicU64>) -> Self {
+        let persisted_desired = store.get_tunnel_desired();
+        let persisted_dns = store.get_last_tailscale_dns();
         Self {
-            inner: Arc::new(Mutex::new(TailscaleState::new())),
+            store,
+            inner: Arc::new(Mutex::new(TailscaleState::new_with_persisted(
+                persisted_desired,
+                persisted_dns,
+            ))),
             refresh_lock: Arc::new(Mutex::new(())),
             funnel_op_lock: Arc::new(Mutex::new(())),
-            user_desired_funnel: Arc::new(AtomicBool::new(false)),
+            user_desired_funnel: Arc::new(AtomicBool::new(persisted_desired)),
             refreshing: Arc::new(AtomicBool::new(false)),
             status_seq,
             watchdog: FunnelWatchdog::new(),
         }
     }
 
-    fn invalidate_cache(&self) { lock_mutex(&self.inner).cache_ts = None; }
+    fn invalidate_cache(&self) {
+        lock_mutex(&self.inner).cache_ts = None;
+    }
 
-    fn clear_intent(&self) {
+    /// Stops watchdog healing in RAM only (used on `on_app_exit = true`); NEVER writes `tunnelDesired = false` to disk.
+    fn clear_intent_in_memory(&self) {
         self.user_desired_funnel.store(false, Ordering::SeqCst);
+    }
+
+    /// Re-hydrates RAM intent from persisted `assistant.json` (used when listener restarts in the same session).
+    fn sync_intent_from_store(&self) {
+        let desired = self.store.get_tunnel_desired();
+        self.user_desired_funnel.store(desired, Ordering::SeqCst);
+    }
+
+    /// Updates both RAM flag and persisted `assistant.json` `tunnelDesired` (used on explicit user actions).
+    fn set_desired_persisted(&self, desired: bool) {
+        self.user_desired_funnel.store(desired, Ordering::SeqCst);
+        self.store.set_tunnel_desired(desired);
     }
 
     fn shutdown_watchdog(&self) {
@@ -58,48 +84,98 @@ impl TailscaleFunnelManager {
     }
 
     fn make_watchdog_tick(&self) -> WatchdogTickFn {
+        let store = Arc::clone(&self.store);
         let inner = Arc::clone(&self.inner);
         let refresh_lock = Arc::clone(&self.refresh_lock);
         let op_lock = Arc::clone(&self.funnel_op_lock);
         let desired = Arc::clone(&self.user_desired_funnel);
         let status_seq = Arc::clone(&self.status_seq);
+        let heal_state = Arc::new(Mutex::new(WatchdogHealState::default()));
+
         Arc::new(move |port: u16| {
-            let st = {
+            let _st = {
                 let _rg = lock_mutex(&refresh_lock);
-                refresh_status_with(&inner, &status_seq, port, true)
+                refresh_status_with(&inner, &status_seq, Some(store.as_ref()), port, true)
             };
-            if st.get("state").and_then(|v| v.as_str()) == Some("running") {
-                return true;
-            }
-            let logged_in = st.get("loggedIn").and_then(|v| v.as_bool()).unwrap_or(false);
-            let enable_url = st.get("enableFunnelUrl").and_then(|v| v.as_str()).unwrap_or("");
-            let err_str = st.get("error").and_then(|v| v.as_str()).unwrap_or("");
-            if !logged_in || !enable_url.is_empty() || err_str.contains("NeedsLogin") {
-                return false;
-            }
-            let _op = lock_mutex(&op_lock);
-            if !desired.load(Ordering::Acquire) {
-                return true;
-            }
-            let Some(exe) = cached_exe_nonblocking(&inner) else { return false; };
-            let (rc, out, err) = run_ts(&exe, &["funnel", "--bg", &port.to_string()]);
-            let combined = format!("{out}\n{err}");
-            if let Some(url) = extract_enable_funnel_url(&combined) {
-                let mut g = lock_mutex(&inner);
-                g.enable_url = url;
-                g.last_error = "Tailscale Funnel is not enabled on this tailnet.".to_string();
-                return false;
-            }
-            if rc != 0 {
-                crate::core::record_diagnostic("tunnel", &format!("watchdog funnel heal rc={rc}"));
-                return false;
-            }
-            lock_mutex(&inner).cache_ts = None;
-            let after = {
-                let _rg = lock_mutex(&refresh_lock);
-                refresh_status_with(&inner, &status_seq, port, true)
+            let (raw_active, probe_res, logged_in, needs_enable_or_login) = {
+                let g = lock_mutex(&inner);
+                (
+                    g.raw_funnel_active,
+                    g.last_probe_result,
+                    g.raw_logged_in,
+                    g.raw_needs_login
+                        || !g.enable_url.is_empty()
+                        || g.last_error.contains("NeedsLogin"),
+                )
             };
-            after.get("state").and_then(|v| v.as_str()) == Some("running")
+            let local_health_ok = probe_local_health(port);
+
+            let effective_probe = if raw_active { ProbeResult::Active } else { probe_res };
+            let (action, login_recovered) = lock_mutex(&heal_state).decide(
+                logged_in,
+                needs_enable_or_login,
+                effective_probe,
+                local_health_ok,
+            );
+
+            match action {
+                WatchdogAction::Healthy => WatchdogTickOutcome { ok: true, login_recovered },
+                WatchdogAction::SkipNotLoggedIn | WatchdogAction::SkipCliTimeout => {
+                    WatchdogTickOutcome { ok: false, login_recovered }
+                }
+                WatchdogAction::SkipHealthUnhealthy { log_diagnostic } => {
+                    if log_diagnostic {
+                        crate::core::record_diagnostic(
+                            "tunnel",
+                            &format!(
+                                "watchdog: local 127.0.0.1:{port}/health failed consecutively; skipping funnel off"
+                            ),
+                        );
+                    }
+                    WatchdogTickOutcome { ok: false, login_recovered }
+                }
+                WatchdogAction::HealBgOnly | WatchdogAction::HealResetAndBg => {
+                    let _op = lock_mutex(&op_lock);
+                    if !desired.load(Ordering::Acquire) {
+                        return WatchdogTickOutcome { ok: true, login_recovered };
+                    }
+                    let Some(exe) = cached_exe_nonblocking(&inner) else {
+                        return WatchdogTickOutcome { ok: false, login_recovered };
+                    };
+                    if action == WatchdogAction::HealResetAndBg {
+                        crate::core::record_diagnostic(
+                            "tunnel",
+                            "watchdog escalating after 2x MissingHandler: funnel off + --bg",
+                        );
+                        let (off_rc, _, _) = run_ts(&exe, &["funnel", "--https=443", "off"]);
+                        if off_rc != 0 {
+                            let _ = run_ts(&exe, &["funnel", "reset"]);
+                        }
+                    }
+                    let (rc, out, err) = run_ts(&exe, &["funnel", "--bg", &port.to_string()]);
+                    let combined = format!("{out}\n{err}");
+                    if let Some(url) = extract_enable_funnel_url(&combined) {
+                        let mut g = lock_mutex(&inner);
+                        g.enable_url = url;
+                        g.last_error = "Tailscale Funnel is not enabled on this tailnet.".to_string();
+                        return WatchdogTickOutcome { ok: false, login_recovered };
+                    }
+                    if rc != 0 {
+                        crate::core::record_diagnostic("tunnel", &format!("watchdog funnel heal rc={rc}"));
+                        return WatchdogTickOutcome { ok: false, login_recovered };
+                    }
+                    lock_mutex(&inner).cache_ts = None;
+                    {
+                        let _rg = lock_mutex(&refresh_lock);
+                        let _ = refresh_status_with(&inner, &status_seq, Some(store.as_ref()), port, true);
+                    }
+                    let healed = lock_mutex(&inner).raw_funnel_active;
+                    if healed {
+                        lock_mutex(&heal_state).consecutive_missing_handler = 0;
+                    }
+                    WatchdogTickOutcome { ok: healed, login_recovered }
+                }
+            }
         })
     }
 
@@ -115,6 +191,7 @@ impl TailscaleFunnelManager {
         if !self.user_desired_funnel.load(Ordering::Acquire) {
             return;
         }
+        let store = Arc::clone(&self.store);
         let inner = Arc::clone(&self.inner);
         let refresh_lock = Arc::clone(&self.refresh_lock);
         let op_lock = Arc::clone(&self.funnel_op_lock);
@@ -135,7 +212,7 @@ impl TailscaleFunnelManager {
                 }
                 lock_mutex(&inner).cache_ts = None;
                 let _rg = lock_mutex(&refresh_lock);
-                let _ = refresh_status_with(&inner, &status_seq, local_port, true);
+                let _ = refresh_status_with(&inner, &status_seq, Some(store.as_ref()), local_port, true);
             });
     }
 
@@ -178,6 +255,7 @@ impl TailscaleFunnelManager {
         {
             return;
         }
+        let store = Arc::clone(&self.store);
         let inner = Arc::clone(&self.inner);
         let refresh_lock = Arc::clone(&self.refresh_lock);
         let refreshing = Arc::clone(&self.refreshing);
@@ -186,7 +264,7 @@ impl TailscaleFunnelManager {
             .name("TailscaleProbe".into())
             .spawn(move || {
                 let _guard = lock_mutex(&refresh_lock);
-                let _ = refresh_status_with(&inner, &status_seq, local_port, true);
+                let _ = refresh_status_with(&inner, &status_seq, Some(store.as_ref()), local_port, true);
                 refreshing.store(false, Ordering::Release);
             })
             .is_err()
@@ -217,6 +295,9 @@ impl TailscaleFunnelManager {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
             }
+            if !g.last_dns_name.is_empty() {
+                return Some(g.last_dns_name.clone());
+            }
         }
         self.status_nonblocking(local_port)
             .get("dnsName")
@@ -233,6 +314,9 @@ impl TailscaleFunnelManager {
                     .and_then(|c| c.get("state"))
                     .and_then(|v| v.as_str())
                     .is_some_and(|s| s == "running" || s == "starting");
+            }
+            if g.cached.is_none() && g.last_funnel_active && !g.last_dns_name.is_empty() {
+                return true;
             }
         }
         let st = self.status_nonblocking(local_port);
@@ -255,7 +339,13 @@ impl TailscaleFunnelManager {
                 return cached;
             }
         }
-        refresh_status_with(&self.inner, &self.status_seq, local_port, apply_anti_flap)
+        refresh_status_with(
+            &self.inner,
+            &self.status_seq,
+            Some(self.store.as_ref()),
+            local_port,
+            apply_anti_flap,
+        )
     }
 
     fn start(&self, local_port: u16) -> Value {
@@ -268,13 +358,13 @@ impl TailscaleFunnelManager {
             let err = st_pre.get("error").and_then(|v| v.as_str()).unwrap_or("Tailscale not logged in");
             return json!({ "ok": false, "error": err });
         }
-        self.user_desired_funnel.store(true, Ordering::SeqCst);
-        self.ensure_watchdog(local_port);
+        self.set_desired_persisted(true);
         {
             let mut g = lock_mutex(&self.inner);
             g.last_error.clear();
             g.enable_url.clear();
             g.last_funnel_active = false;
+            g.raw_funnel_active = false;
             g.consecutive_failures = 0;
         }
         let (rc, out, err) = run_ts(&exe, &["funnel", "--bg", &local_port.to_string()]);
@@ -315,22 +405,26 @@ impl TailscaleFunnelManager {
             after = self.status_with_mode(local_port, true, false);
         }
         let is_running = after.get("state").and_then(|v| v.as_str()) == Some("running");
-        if let Some(obj) = after.as_object_mut() { obj.insert("ok".into(), Value::Bool(is_running)); }
+        self.ensure_watchdog(local_port);
+        if let Some(obj) = after.as_object_mut() {
+            obj.insert("ok".into(), Value::Bool(is_running));
+        }
         after
     }
 
     fn reset_state_on_stop(&self) {
-        self.user_desired_funnel.store(false, Ordering::SeqCst);
+        self.set_desired_persisted(false);
         let mut g = lock_mutex(&self.inner);
         g.last_error.clear();
         g.enable_url.clear();
         g.last_funnel_active = false;
+        g.raw_funnel_active = false;
         g.consecutive_failures = 0;
         g.cache_ts = None;
     }
 
     fn stop(&self, local_port: u16) -> Value {
-        self.user_desired_funnel.store(false, Ordering::SeqCst);
+        self.set_desired_persisted(false);
         let _op_guard = lock_mutex(&self.funnel_op_lock);
         self.reset_state_on_stop();
         if let Some(exe) = find_tailscale_exe() {
@@ -345,205 +439,31 @@ impl TailscaleFunnelManager {
     }
 }
 
-struct CloudflaredInner {
-    child: Option<Child>,
-    child_job: Option<crate::platform::sys::ChildJobGuard>,
-    public_origin: String,
-    state: String,
-    error: String,
-    cached_exe: Option<String>,
-    exe_checked_at: Option<Instant>,
-}
-
-struct CloudflaredTunnelManager {
-    inner: Arc<Mutex<CloudflaredInner>>,
-    status_seq: Arc<AtomicU64>,
-}
-
-impl CloudflaredTunnelManager {
-    fn new(status_seq: Arc<AtomicU64>) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(CloudflaredInner {
-                child: None, child_job: None, public_origin: String::new(),
-                state: "stopped".to_string(), error: String::new(),
-                cached_exe: None, exe_checked_at: None,
-            })),
-            status_seq,
-        }
-    }
-
-    fn cached_exe_locked(g: &mut CloudflaredInner) -> Option<String> {
-        if let Some(ts) = g.exe_checked_at {
-            if ts.elapsed() < Duration::from_secs(60) {
-                return g.cached_exe.clone();
-            }
-        }
-        let found = find_cloudflared_exe();
-        g.cached_exe = found.clone();
-        g.exe_checked_at = Some(Instant::now());
-        found
-    }
-
-    fn is_active_fast(&self) -> bool {
-        let mut g = lock_mutex(&self.inner);
-        let alive = Self::is_child_alive(&mut g.child);
-        if !alive && (g.state == "starting" || g.state == "running") {
-            g.state = "stopped".to_string();
-            g.public_origin.clear();
-        }
-        alive && (g.state == "starting" || g.state == "running")
-    }
-
-    fn public_host_fast(&self) -> Option<String> {
-        let mut g = lock_mutex(&self.inner);
-        if !Self::is_child_alive(&mut g.child) { return None; }
-        g.public_origin.strip_prefix("https://").filter(|h| !h.is_empty()).map(extract_hostname)
-    }
-
-    fn is_child_alive(child: &mut Option<Child>) -> bool {
-        child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
-    }
-
-    fn status(&self) -> Value {
-        let mut g = lock_mutex(&self.inner);
-        let exe = Self::cached_exe_locked(&mut g);
-        let alive = Self::is_child_alive(&mut g.child);
-        if !alive && (g.state == "starting" || g.state == "running") {
-            g.state = "stopped".to_string();
-            g.public_origin.clear();
-        }
-        let origin = if alive { g.public_origin.clone() } else { String::new() };
-        json!({
-            "provider": "cloudflared", "permanent": false, "installed": exe.is_some(),
-            "exePath": exe.unwrap_or_default(), "state": g.state,
-            "publicOrigin": origin, "mcpUrl": mcp_url_for_origin(&origin), "error": g.error,
-        })
-    }
-
-    fn read_pipe_for_origin<R: std::io::Read>(
-        pipe: R, inner: &Arc<Mutex<CloudflaredInner>>, status_seq: &AtomicU64, mut recent: Option<&mut VecDeque<String>>,
-    ) {
-        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-            if let Some(buf) = recent.as_deref_mut() {
-                let trimmed = line.trim().to_string();
-                if !trimmed.is_empty() {
-                    if buf.len() == 8 { buf.pop_front(); }
-                    buf.push_back(trimmed);
-                }
-            }
-            if let Some(origin) = extract_trycloudflare_url(&line) {
-                let mut g = lock_mutex(inner);
-                g.public_origin = origin;
-                g.state = "running".to_string();
-                g.error.clear();
-                status_seq.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    fn spawn_watcher(inner: Arc<Mutex<CloudflaredInner>>, status_seq: Arc<AtomicU64>, mut child: Child) -> Child {
-        let (stderr, stdout) = (child.stderr.take(), child.stdout.take());
-        thread::Builder::new().name("CloudflaredWatch".into()).spawn(move || {
-            let mut recent: VecDeque<String> = VecDeque::with_capacity(8);
-            if let Some(p) = stderr { Self::read_pipe_for_origin(p, &inner, &status_seq, Some(&mut recent)); }
-            if let Some(p) = stdout { Self::read_pipe_for_origin(p, &inner, &status_seq, None); }
-            let mut g = lock_mutex(&inner);
-            if g.state == "starting" {
-                g.state = "error".to_string();
-                let err_msg = recent.back()
-                    .map(|s| format!("Tunnel exited early: {}", &s[..s.len().min(180)]))
-                    .unwrap_or_else(|| "Tunnel exited before URL was assigned".to_string());
-                crate::core::record_diagnostic("tunnel", &format!("cloudflared: {err_msg}"));
-                g.error = err_msg;
-            } else if g.state == "running" {
-                g.state = "stopped".to_string();
-            }
-            g.child_job = None;
-            g.public_origin.clear();
-            status_seq.fetch_add(1, Ordering::Relaxed);
-        }).ok();
-        child
-    }
-
-    fn start(&self, local_port: u16) -> Value {
-        let Some(exe) = find_cloudflared_exe() else {
-            return json!({ "ok": false, "error": "cloudflared.exe not installed" });
-        };
-        {
-            let mut g = lock_mutex(&self.inner);
-            if Self::is_child_alive(&mut g.child) {
-                drop(g);
-                return with_ok_true(self.status());
-            }
-            g.public_origin.clear();
-            g.error.clear();
-            g.state = "starting".to_string();
-            let url_arg = format!("http://127.0.0.1:{}", local_port);
-            match new_silent_command(&exe)
-                .args(["tunnel", "--url", &url_arg, "--retries", "8", "--no-autoupdate"])
-                .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
-            {
-                Ok(child) => {
-                    g.child_job = crate::platform::sys::attach_child_kill_on_close(&child);
-                    g.child = Some(Self::spawn_watcher(Arc::clone(&self.inner), Arc::clone(&self.status_seq), child));
-                    self.status_seq.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    g.state = "error".to_string();
-                    g.error = e.to_string();
-                    g.child = None;
-                    g.child_job = None;
-                    crate::core::record_diagnostic("tunnel", &format!("cloudflared spawn failed: {e}"));
-                    self.status_seq.fetch_add(1, Ordering::Relaxed);
-                    return json!({ "ok": false, "error": g.error });
-                }
-            }
-        }
-        with_ok_true(self.status())
-    }
-
-    fn stop(&self) -> Value {
-        let (child, _job) = {
-            let mut g = lock_mutex(&self.inner);
-            g.public_origin.clear();
-            g.state = "stopped".to_string();
-            g.error.clear();
-            (g.child.take(), g.child_job.take())
-        };
-        if let Some(mut c) = child { let _ = c.kill(); let _ = c.wait(); }
-        self.status_seq.fetch_add(1, Ordering::Relaxed);
-        with_ok_true(self.status())
-    }
-}
-
-fn extract_trycloudflare_url(line: &str) -> Option<String> {
-    let mut rest = line;
-    while let Some(pos) = rest.find("https://") {
-        let cand: String = rest[pos..].chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-')).collect();
-        let clean = cand.trim_end_matches('/');
-        if let Some(host) = clean.strip_prefix("https://") {
-            let hostname = extract_hostname(host);
-            if is_valid_cf_host(&hostname) { return Some(format!("https://{}", hostname)); }
-        }
-        rest = &rest[pos + 8..];
-    }
-    None
-}
-
 pub(super) struct PublicTunnelManager {
     store: Arc<AssistantStore>,
     tailscale: TailscaleFunnelManager,
     cloudflared: CloudflaredTunnelManager,
+    tunnel_op_inflight: AtomicBool,
 }
 
 impl PublicTunnelManager {
     pub(super) fn new(store: Arc<AssistantStore>, status_seq: Arc<AtomicU64>) -> Self {
         Self {
-            store,
-            tailscale: TailscaleFunnelManager::new(Arc::clone(&status_seq)),
+            tailscale: TailscaleFunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq)),
             cloudflared: CloudflaredTunnelManager::new(status_seq),
+            store,
+            tunnel_op_inflight: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn try_acquire_op(&self) -> bool {
+        self.tunnel_op_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(super) fn release_op(&self) {
+        self.tunnel_op_inflight.store(false, Ordering::Release);
     }
 
     fn active_provider(&self) -> String {
@@ -552,8 +472,8 @@ impl PublicTunnelManager {
         if prov == "cloudflared" { "cloudflared".into() } else { "tailscale".into() }
     }
 
-    pub(super) fn clear_tailscale_intent(&self) {
-        self.tailscale.clear_intent();
+    pub(super) fn clear_tailscale_intent_persisted(&self) {
+        self.tailscale.set_desired_persisted(false);
     }
 
     pub(super) fn shutdown_watchdog(&self) {
@@ -561,6 +481,7 @@ impl PublicTunnelManager {
     }
 
     pub(super) fn warmup(&self, local_port: u16, port_fell_back: bool) {
+        self.tailscale.sync_intent_from_store();
         self.tailscale.ensure_watchdog(local_port);
         if port_fell_back {
             self.tailscale.sync_port_async_if_desired(local_port);
@@ -571,7 +492,12 @@ impl PublicTunnelManager {
     pub(super) fn status(&self, local_port: u16) -> Value {
         let pref = self.active_provider();
         let (ts, cf) = (self.tailscale.status_nonblocking(local_port), self.cloudflared.status());
-        let active = |v: &Value| matches!(v.get("state").and_then(|s| s.as_str()), Some("running" | "starting"));
+        let active = |v: &Value| {
+            matches!(
+                v.get("state").and_then(|s| s.as_str()),
+                Some("running" | "starting" | "reconnecting")
+            )
+        };
         let mut chosen = if pref == "tailscale" {
             if !active(&ts) && active(&cf) { cf.clone() } else { ts.clone() }
         } else if !active(&cf) && active(&ts) {
@@ -581,6 +507,8 @@ impl PublicTunnelManager {
         };
         if let Some(obj) = chosen.as_object_mut() {
             obj.insert("preferredProvider".into(), Value::String(pref));
+            obj.insert("opInflight".into(), Value::Bool(self.tunnel_op_inflight.load(Ordering::Acquire)));
+            obj.insert("tunnelDesired".into(), Value::Bool(self.store.get_tunnel_desired()));
             obj.insert("providers".into(), json!({ "tailscale": ts, "cloudflared": cf }));
         }
         chosen
@@ -603,20 +531,20 @@ impl PublicTunnelManager {
             .unwrap_or_else(|| self.active_provider());
         self.store.update_mcp_config(&json!({ "tunnelProvider": prov }));
         if prov == "tailscale" {
-            let cf_state = self.cloudflared.status();
-            if matches!(cf_state.get("state").and_then(|v| v.as_str()), Some("starting" | "running")) {
+            if self.cloudflared.is_desired_or_active() {
                 self.cloudflared.stop();
             }
             self.tailscale.start(local_port)
         } else {
-            self.tailscale.clear_intent();
+            self.tailscale.set_desired_persisted(false);
             self.cloudflared.start(local_port)
         }
     }
 
     pub(super) fn stop(&self, local_port: u16, provider: Option<&str>, on_app_exit: bool) -> Value {
         if on_app_exit {
-            self.tailscale.clear_intent();
+            // Preserve persisted `tunnelDesired` across app restarts / deploy-release.ps1
+            self.tailscale.clear_intent_in_memory();
             self.tailscale.shutdown_watchdog();
             return self.cloudflared.stop();
         }
@@ -631,27 +559,21 @@ impl PublicTunnelManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridges::mcp_server::http_transport::is_valid_mcp_host;
 
-    #[test]
-    fn test_extract_trycloudflare_url_handles_slash_and_table_pipes() {
-        assert_eq!(
-            extract_trycloudflare_url("2026-12-14 INF |  https://demo-pet-123.trycloudflare.com  |"),
-            Some("https://demo-pet-123.trycloudflare.com".to_string())
-        );
-        assert_eq!(
-            extract_trycloudflare_url("Forwarding https://abc-99.trycloudflare.com/ -> localhost"),
-            Some("https://abc-99.trycloudflare.com".to_string())
-        );
-        assert_eq!(
-            extract_trycloudflare_url("See https://example.com and https://ok-1.trycloudflare.com"),
-            Some("https://ok-1.trycloudflare.com".to_string())
-        );
-        assert_eq!(extract_trycloudflare_url("https://bad.sub.trycloudflare.com"), None);
+    fn mk_store(tag: &str) -> (std::path::PathBuf, Arc<AssistantStore>) {
+        let dir = std::env::temp_dir().join(format!(
+            "rust_pet_tunnel_test_{tag}_{}",
+            crate::core::assistant::new_id("t")
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        (dir.clone(), Arc::new(AssistantStore::load(&dir)))
     }
 
     #[test]
     fn test_tailscale_stale_cache_preserves_active_state_during_refresh() {
-        let mgr = TailscaleFunnelManager::new(Arc::new(AtomicU64::new(1)));
+        let (dir, store) = mk_store("stale");
+        let mgr = TailscaleFunnelManager::new(store, Arc::new(AtomicU64::new(1)));
         {
             let mut g = lock_mutex(&mgr.inner);
             g.cache_port = 37918;
@@ -669,12 +591,15 @@ mod tests {
         }
         let st2 = mgr.stale_or_empty(37918).unwrap();
         assert_eq!(st2["state"], "stopped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_tailscale_stop_clears_intent_and_active_immediately() {
-        let mgr = TailscaleFunnelManager::new(Arc::new(AtomicU64::new(1)));
-        mgr.user_desired_funnel.store(true, Ordering::SeqCst);
+        let (dir, store) = mk_store("stop");
+        store.set_tunnel_desired(true);
+        let mgr = TailscaleFunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)));
+        assert!(mgr.user_desired_funnel.load(Ordering::Acquire));
         {
             let mut g = lock_mutex(&mgr.inner);
             g.last_dns_name = "mybox.tailnet.ts.net".to_string();
@@ -683,7 +608,75 @@ mod tests {
         }
         mgr.reset_state_on_stop();
         assert!(!mgr.user_desired_funnel.load(Ordering::Acquire));
+        assert!(!store.get_tunnel_desired());
         assert!(!lock_mutex(&mgr.inner).last_funnel_active);
         assert_eq!(lock_mutex(&mgr.inner).consecutive_failures, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_on_app_exit_preserves_tunnel_desired_while_user_stop_clears_it() {
+        let (dir, store) = mk_store("persist_exit");
+        store.set_tunnel_desired(true);
+        store.set_last_tailscale_dns("mybox.tailnet.ts.net");
+        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)));
+        assert!(tunnel.tailscale.user_desired_funnel.load(Ordering::Acquire));
+
+        // App exit clears RAM intent only; assistant.json keeps tunnelDesired = true
+        let _ = tunnel.stop(37918, None, true);
+        assert!(!tunnel.tailscale.user_desired_funnel.load(Ordering::Acquire));
+        assert!(store.get_tunnel_desired(), "on_app_exit must preserve tunnelDesired=true in store");
+        let reloaded = AssistantStore::load(&dir);
+        assert!(reloaded.get_tunnel_desired(), "on_app_exit must preserve tunnelDesired=true on disk");
+
+        // Explicit user stop clears persisted intent
+        let tunnel2 = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)));
+        tunnel2.tailscale.reset_state_on_stop();
+        assert!(!store.get_tunnel_desired());
+        let reloaded2 = AssistantStore::load(&dir);
+        assert!(!reloaded2.get_tunnel_desired());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cold_start_403_prevented_when_tunnel_desired_and_dns_persisted() {
+        let (dir, store) = mk_store("cold_403");
+        store.set_tunnel_desired(true);
+        store.set_last_tailscale_dns("mybox.tailnet.ts.net");
+        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)));
+        // cached is None on cold-start
+        assert!(lock_mutex(&tunnel.tailscale.inner).cached.is_none());
+
+        let allow = tunnel.is_any_tunnel_allowed(37918);
+        let hosts = tunnel.allowed_public_hosts(37918);
+        assert!(allow, "is_any_tunnel_allowed must be true on cold-start");
+        assert!(
+            is_valid_mcp_host("mybox.tailnet.ts.net", allow, &hosts),
+            "Host validation must pass on cold-start without 403"
+        );
+        assert!(!is_valid_mcp_host("evil.example.com", allow, &hosts));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_warmup_restores_tunnel_desired_after_stop_restart_in_same_session() {
+        let (dir, store) = mk_store("warmup_restore");
+        store.set_tunnel_desired(true);
+        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)));
+        assert!(tunnel.tailscale.user_desired_funnel.load(Ordering::Acquire));
+
+        // Toggling MCP server OFF clears RAM intent via on_app_exit=true
+        let _ = tunnel.stop(37918, None, true);
+        assert!(!tunnel.tailscale.user_desired_funnel.load(Ordering::Acquire));
+        assert!(store.get_tunnel_desired());
+
+        // Toggling MCP server back ON calls warmup(), which must restore RAM intent from store
+        tunnel.tailscale.sync_intent_from_store();
+        assert!(
+            tunnel.tailscale.user_desired_funnel.load(Ordering::Acquire),
+            "warmup must restore user_desired_funnel from persisted store"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

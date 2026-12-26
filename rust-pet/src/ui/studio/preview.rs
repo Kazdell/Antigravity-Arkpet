@@ -19,32 +19,12 @@ use crate::core::spine_import::import_custom_spine_folder;
 use crate::engine::catalog::CatalogGroup;
 use crate::engine::PetPlayer;
 use crate::platform::gfx::DibSurface;
-use crate::platform::sys::{
-    handoff_prompt_to_gemini_opts, pick_folder_dialog, read_clipboard_text, write_clipboard_text,
-};
+use crate::core::desktop_control::semantic::handoff_prompt_to_gemini_opts;
+use crate::platform::sys::{pick_folder_dialog, read_clipboard_text, write_clipboard_text};
 
 use super::{StudioAction, StudioTab, StudioWindow, TIMER_PREVIEW, WM_APP_MODELS_READY};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CatFilter {
-    Arknights,
-    Bosses,
-    Favorites,
-    Ready,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CatalogViewMode {
-    Cards,
-    Gallery,
-    Showcase,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CatalogArtMode {
-    Model,
-    Portrait,
-}
+use super::CatFilter;
 
 impl StudioWindow {
     pub(super) fn invalidate_preview_only(&mut self) {
@@ -308,7 +288,7 @@ impl StudioWindow {
         self.win_w = w;
         self.win_h = h;
         let need_len = (w as usize) * (h as usize) * 4;
-        if !self.surf.is_valid() || self.surf.w != w || self.surf.h != h {
+        if self.surf.w <= 0 || self.surf.h <= 0 || self.surf.w != w || self.surf.h != h {
             self.surf = DibSurface::new(w, h);
         }
         if self.canvas.len() != need_len {
@@ -318,7 +298,7 @@ impl StudioWindow {
 
     pub(super) fn resize_buffers(&mut self, w: i32, h: i32) {
         let (nw, nh) = (w.max(640), h.max(480));
-        if nw == self.win_w && nh == self.win_h && self.surf.is_valid() {
+        if nw == self.win_w && nh == self.win_h && self.surf.w > 0 && self.surf.h > 0 {
             return;
         }
         self.win_w = nw;
@@ -608,4 +588,79 @@ mod tests {
         assert_eq!(bosses.len(), 1);
         assert_eq!(bosses[0].name, "Patriot");
     }
+}
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Instant;
+
+impl StudioWindow {
+    pub(in crate::ui::studio) fn compute_assist_ui_fp(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.mcp.is_running().hash(&mut h);
+        self.mcp.status_seq().hash(&mut h);
+        crate::core::diagnostic_seq().hash(&mut h);
+        self.assistant.oauth_connected_count().hash(&mut h);
+        let ws = self.assistant.active_workspace();
+        ws.as_ref().map(|w| w.id.as_str()).unwrap_or("").hash(&mut h);
+        ws.as_ref().map(|w| (w.allow_workspace_write, w.allow_workspace_shell)).hash(&mut h);
+        let banner_alive = self
+            .banner_msg
+            .as_ref()
+            .is_some_and(|(_, _, until)| Instant::now() < *until);
+        banner_alive.hash(&mut h);
+        self.desktop_ctl
+            .as_ref()
+            .map(|c| {
+                let s = c.status();
+                (s.state as u8, s.remote_enabled, s.actions_done)
+            })
+            .hash(&mut h);
+        h.finish()
+    }
+    pub(in crate::ui::studio) fn active_swarm_workers(&self) -> Vec<(String, String, String)> {
+        merge_active_swarm_workers(&self.metrics)
+    }
+}
+
+#[cfg(test)]
+mod studio_filter_tests {
+    use super::*;
+
+    #[test]
+    fn test_filter_catalog_groups_rarity_and_search() {
+        let g1 = CatalogGroup { group_id: "g1".into(), series: "arknights".into(), name: "Ceobe".into(), rarity: 6, is_custom: false, any_baked: true, search_text: "ceobe honey biscuit 6".into(), variants: vec![] };
+        let g2 = CatalogGroup { group_id: "g2".into(), series: "arknights".into(), name: "Fang".into(), rarity: 3, is_custom: false, any_baked: true, search_text: "fang 3".into(), variants: vec![] };
+        let src = vec![&g1, &g2];
+        assert_eq!(filter_catalog_groups(&src, "", 0).len(), 2);
+        assert_eq!(filter_catalog_groups(&src, "ceobe", 6).len(), 1);
+        assert_eq!(filter_catalog_groups(&src, "", 3).len(), 1);
+        assert_eq!(filter_catalog_groups(&src, "ceobe", 3).len(), 0);
+    }
+}
+
+pub(in crate::ui::studio) fn merge_active_swarm_workers(metrics: &super::SnapshotMetrics) -> Vec<(String, String, String)> {
+    let mut out = Vec::with_capacity(metrics.active_swarms.len() + metrics.active_agents.len());
+    let mut seen = HashSet::new();
+    for (id, lbl, st) in &metrics.active_swarms {
+        if seen.insert(id.clone()) {
+            out.push((id.clone(), lbl.clone(), st.clone()));
+        }
+    }
+    for ag in &metrics.active_agents {
+        if ag.is_subagent
+            && matches!(
+                ag.status.as_str(),
+                "thinking" | "coding" | "running" | "waiting" | "working"
+            )
+            && seen.insert(ag.id.clone())
+        {
+            let lbl = if ag.title.trim().is_empty() {
+                ag.id.clone()
+            } else {
+                ag.title.clone()
+            };
+            out.push((ag.id.clone(), lbl, ag.status.clone()));
+        }
+    }
+    out
 }

@@ -23,7 +23,7 @@ use crate::core::desktop_control::{ControlError, DesktopController, SceneEnvelop
 use crate::platform::desktop_ctl::CaptureRect;
 use crate::platform::desktop_ctl::dpi;
 
-use super::tools::McpPetCommand;
+use super::McpPetCommand;
 use super::McpState;
 
 mod observe;

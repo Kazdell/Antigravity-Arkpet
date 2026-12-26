@@ -86,7 +86,7 @@ pub(super) fn render_oauth_consent_html(
         })
         .collect();
 
-    let tools = mcp_tools_schema(state.store.is_compact_mcp_tools());
+    let tools = mcp_code_mode_tools_schema();
     let tools_arr = tools.as_array();
     let tools_count = tools_arr.map(|a| a.len()).unwrap_or(0);
     let tools_html: String = tools_arr

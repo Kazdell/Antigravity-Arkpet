@@ -3,7 +3,7 @@
 use serde_json::{json, Map, Value};
 
 use super::super::McpState;
-use super::{execute_tool_inner, has_tool_scope};
+use super::has_tool_scope;
 
 const MAX_MCP_BATCH_STEPS: usize = 64;
 const MAX_MCP_BATCH_OUTPUT_CHARS: usize = 44_000;
@@ -141,7 +141,12 @@ pub(super) fn extract_mcp_image(res: &mut Value) -> Option<Value> {
         .cloned()
 }
 
-pub(super) fn tool_mcp_batch(state: &McpState, args: &Map<String, Value>, scopes: &[String]) -> Value {
+pub(super) fn tool_mcp_batch(
+    state: &McpState,
+    args: &Map<String, Value>,
+    scopes: &[String],
+    exec_single: fn(&McpState, &str, &Map<String, Value>, &[String]) -> Value,
+) -> Value {
     let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
         return json!({ "ok": false, "error": "steps array is required" });
     };
@@ -197,7 +202,7 @@ pub(super) fn tool_mcp_batch(state: &McpState, args: &Map<String, Value>, scopes
                     step_args.insert("envelope".into(), env.clone());
                 }
             }
-            execute_tool_inner(state, step_tool, &step_args, scopes)
+            exec_single(state, step_tool, &step_args, scopes)
         };
         let mut step_res = step_res;
         if let Some(img) = extract_mcp_image(&mut step_res) {

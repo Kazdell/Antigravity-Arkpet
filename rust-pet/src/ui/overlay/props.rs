@@ -152,8 +152,9 @@ impl PropManager {
         self.retarget_generation
     }
 
-    pub fn props(&self) -> &[PropEntity] {
-        &self.props
+    /// Pushes a snapshot of all live props to the annotation overlay.
+    pub fn push_to_overlay(&self, overlay: &super::AnnotationOverlayHandle, bounds: crate::platform::desktop_ctl::CaptureRect) {
+        overlay.set_props(bounds, self.props.clone());
     }
 
     pub fn active_prop(&self) -> Option<&PropEntity> {
@@ -308,11 +309,11 @@ mod tests {
         assert_eq!(mgr.retarget_generation(), 2);
 
         assert!(mgr.bounce_back_near(70.0, 80.0, 25.0));
-        assert!(mgr.props()[0].vx > 0.0 && mgr.props()[0].vy < 0.0);
+        assert!(mgr.props[0].vx > 0.0 && mgr.props[0].vy < 0.0);
 
         let mut buf = vec![0u8; 200 * 160 * 4];
         let mut pm = PixmapMut::from_bytes(&mut buf, 200, 160).unwrap();
-        draw_props(&mut pm, (0, 0), mgr.props());
+        draw_props(&mut pm, (0, 0), &mgr.props);
         let alpha_sum: u64 = buf.iter().skip(3).step_by(4).map(|a| *a as u64).sum();
         assert!(alpha_sum > 0);
     }

@@ -11,7 +11,7 @@ use crate::ui::theme::{
     ACCENT_TOP, AVATAR_RING_BG, BG_BTN, BG_BTN_HOV, BG_CARD, BG_CARD_SEL, BG_INSET,
     BORDER_CONTROL, BORDER_SUBTLE, ERR_BG, FOCUS_RING, HAIRLINE, HOVER_ROW_BG, INK_MUTED,
     INK_ON_ACCENT, INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, RARITY_BOSS,
-    SEMANTIC_DANGER, STATUS_OFFLINE_DOT, TOGGLE_ON_BG, TOP_RIM, WARN_FG,
+    SEMANTIC_DANGER, STATUS_OFFLINE_DOT, TOGGLE_ON_BG, WARN_FG,
 };
 
 pub(super) const fn rgb(c: [u8; 4]) -> [u8; 3] {
@@ -511,7 +511,7 @@ impl<'a> TrayRenderCtx<'a> {
         let rad = sc.dpf(RAD_CARD - 1.0);
         if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
             fill_rr(&mut pm, (dx as f32, dy as f32, box_sz as f32, box_sz as f32), rad, BG_INSET);
-            stroke_rr(&mut pm, (dx as f32, dy as f32, box_sz as f32, box_sz as f32), rad, 1.0, TOP_RIM);
+            stroke_rr(&mut pm, (dx as f32, dy as f32, box_sz as f32, box_sz as f32), rad, 1.0, BORDER_SUBTLE);
         }
         if !self.try_blit_avatar_crop(dx, dy, box_sz, snap) {
             if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {

@@ -30,12 +30,6 @@ use super::super::widgets::BtnTone;
 use super::super::{HitCmd, ScrollTarget, StudioWindow};
 
 impl StudioWindow {
-    pub(in crate::ui::studio) fn squad_chem_card_rect(&mut self) -> RectI {
-        let sc = self.dpi_scale;
-        let sw_total = self.layouts().companions.swarm_card;
-        let chem_h = (sw_total.h - sc.dp(168)).clamp(sc.dp(220), sc.dp(260));
-        RectI::new(sw_total.x, sw_total.y, sw_total.w, chem_h)
-    }
 
     #[allow(clippy::too_many_arguments)]
     pub(in crate::ui::studio) fn draw_chem_action_row(

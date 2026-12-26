@@ -24,145 +24,30 @@ const SUPPORTED_VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2
 
 const FALLBACK_TOOLS = Object.freeze([
   {
-    name: 'desktop_status',
-    description: 'Cheap desktop-control status: state, pauseReason, remoteEnabled, sessionId, ids and actionsDone. No screenshot.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-    annotations: { title: 'Desktop Control Status', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: 'desktop_windows',
-    description: 'List visible top-level windows (z-order) with hwnd/exe/title/bounds/norm. No session or envelope needed; remote control must be ON.',
+    name: 'mcp_search',
+    description: 'Search Desktop Pet MCP Code Mode APIs (`ws`, `jobs`, `desktop`, `pet`, `bridge`, `agy`) and return TypeScript declarations + JS usage examples.',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Case-insensitive substring of title or exe.' },
-        limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
+        query: { type: 'string', description: 'Optional keyword search.' },
+        namespace: { type: 'string', enum: ['ws', 'jobs', 'desktop', 'pet', 'bridge', 'agy'] },
       },
       additionalProperties: false,
     },
-    annotations: { title: 'List Desktop Windows', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Search MCP APIs', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
-    name: 'desktop_inspect_ui',
-    description: 'Text-only UI element list (role/name/bounds/center, normalized 0..1) of the foreground or given window. No envelope needed.',
+    name: 'mcp_execute',
+    description: 'Execute pure ES2023 JavaScript in a sandboxed QuickJS/Boa context with access to `api.*` bindings discovered via `mcp_search`.',
     inputSchema: {
       type: 'object',
       properties: {
-        hwnd: { type: 'integer', description: 'Default: foreground window.' },
-        max_elements: { type: 'integer', minimum: 1, maximum: 120, default: 50 },
+        code: { type: 'string', description: 'Pure ES2023 JavaScript body returning JSON-serializable output.' },
       },
+      required: ['code'],
       additionalProperties: false,
     },
-    annotations: { title: 'Inspect Window UI', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: 'desktop_observe',
-    description: 'Screenshot (PNG) + top visible windows + active window + scene envelope for desktop_act. Needs remote control ON.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        monitor_id: { type: 'string' },
-        max_size: { type: 'array', items: { type: 'integer' }, minItems: 2, maxItems: 2 },
-        auto_start: { type: 'boolean', default: false },
-        include_windows: { type: 'boolean', default: true },
-        include_image: { type: 'boolean', default: true },
-      },
-      additionalProperties: false,
-    },
-    annotations: { title: 'Observe Desktop', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: 'desktop_focus_window',
-    description: 'Bring the first window whose title/exe contains `query` to the foreground. Remote control must be ON.',
-    inputSchema: {
-      type: 'object',
-      properties: { query: { type: 'string' } },
-      required: ['query'],
-      additionalProperties: false,
-    },
-    annotations: { title: 'Focus Desktop Window', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-  },
-  {
-    name: 'desktop_open_url',
-    description: 'Open an http(s) URL in the default browser; localhost/LAN URLs ask for local approval. Remote control must be ON.',
-    inputSchema: {
-      type: 'object',
-      properties: { url: { type: 'string' } },
-      required: ['url'],
-      additionalProperties: false,
-    },
-    annotations: { title: 'Open URL in Browser', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-  },
-  {
-    name: 'desktop_act',
-    description: 'Execute exactly one physical `action` or `semantic` action inside a running session with a fresh envelope.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        envelope: { type: 'object' },
-        action: { type: 'object' },
-        semantic: { type: 'object' },
-      },
-      required: ['envelope'],
-      additionalProperties: false,
-    },
-    annotations: { title: 'Act on Desktop', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  },
-  {
-    name: 'overlay_annotate',
-    description: 'Draw temporary annotations (max 24, normalized coords) over the monitor; empty `shapes` clears the overlay.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        shapes: { type: 'array', maxItems: 24, items: { type: 'object' } },
-        envelope: { type: 'object' },
-        monitor_id: { type: 'string' },
-        ttl_ms: { type: 'integer', minimum: 100, maximum: 60000, default: 4500 },
-      },
-      required: ['shapes'],
-      additionalProperties: false,
-    },
-    annotations: { title: 'Annotate Desktop Overlay', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  },
-  {
-    name: 'desktop_session',
-    description: 'Session control: start (optionally observe:true), resume (needs local approval), stop, status.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        op: { type: 'string', enum: ['start', 'resume', 'stop', 'status'] },
-        observe: { type: 'boolean', default: false },
-        monitor_id: { type: 'string' },
-        max_size: { type: 'array', items: { type: 'integer' }, minItems: 2, maxItems: 2 },
-      },
-      required: ['op'],
-      additionalProperties: false,
-    },
-    annotations: { title: 'Desktop Control Session', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  },
-  {
-    name: 'mcp_batch',
-    description: 'Run up to 64 sequential steps of ANY tool in ONE call, chaining outputs via `$0.field` or `$last.path`.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        steps: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              tool: { type: 'string' },
-              args: { type: 'object' },
-            },
-            required: ['tool'],
-          },
-        },
-        stop_on_error: { type: 'boolean', default: true },
-      },
-      required: ['steps'],
-      additionalProperties: false,
-    },
-    annotations: { title: 'Universal MCP Pipeline Batch', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    annotations: { title: 'Execute MCP Code Mode Script', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   },
 ]);
 
@@ -462,15 +347,47 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
       return { res, cfg };
     } catch (err) {
       if (allowRetry) {
-        cache.invalidate();
-        if (err?.status !== 401) {
-          await new Promise((r) => setTimeout(r, 150));
-        }
-        const refreshed = await resolveRuntimeConfig(env, cache);
-        if (!refreshed.token) return { error: 'CONFIG_MISSING', cfg: refreshed };
-        if (err?.status === 401 || (refreshed.enabled && refreshed.running !== false)) {
+        if (err?.status === 401) {
+          cache.invalidate();
+          const refreshed = await resolveRuntimeConfig(env, cache);
+          if (!refreshed.token) return { error: 'CONFIG_MISSING', cfg: refreshed };
           upstreamSessionId = '';
           return forwardWithRetry(payload, timeoutMs, { allowRetry: false, lazyInit });
+        }
+        const errCode = String(err?.code || err?.cause?.code || '').toUpperCase();
+        const retryable = !err?.status && err?.message !== 'RESPONSE_TOO_LARGE' && (
+          !errCode
+          || ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNABORTED', 'UND_ERR_CONNECT_TIMEOUT', 'FETCH_ERROR']
+            .includes(errCode)
+        );
+        if (retryable) {
+          const backoffs = [150, 400, 800];
+          let lastErr = err;
+          for (const delayMs of backoffs) {
+            cache.invalidate();
+            await new Promise((r) => setTimeout(r, delayMs));
+            const refreshed = await resolveRuntimeConfig(env, cache);
+            syncEndpointKey(refreshed);
+            if (!refreshed.hasConfig || !refreshed.token) {
+              return { error: 'CONFIG_MISSING', cfg: refreshed };
+            }
+            if (!refreshed.enabled) {
+              return { error: 'MCP_DISABLED', cfg: refreshed };
+            }
+            if (refreshed.running === false) {
+              // Listener may be mid-restart while enabled=true; keep retrying within backoff budget.
+              continue;
+            }
+            upstreamSessionId = '';
+            try {
+              const res = await doSend(refreshed);
+              if (res.sessionId) upstreamSessionId = res.sessionId;
+              return { res, cfg: refreshed };
+            } catch (retryErr) {
+              lastErr = retryErr;
+            }
+          }
+          return { error: 'PET_OFFLINE', cause: lastErr?.code || lastErr?.cause?.code || 'UNREACHABLE', cfg };
         }
       }
       return { error: 'PET_OFFLINE', cause: err?.code || 'UNREACHABLE', cfg };
@@ -597,21 +514,51 @@ function startStdioBridge() {
     notify: (note) => writeMessage(note),
   });
 
+  let inflightCount = 0;
+  let stdinClosed = false;
+  let drainTimer = null;
+  const maybeExitAfterDrain = () => {
+    if (stdinClosed && inflightCount === 0) {
+      if (drainTimer) clearTimeout(drainTimer);
+      process.exit(0);
+    }
+  };
+  const internalErr = (item, err) => ({
+    jsonrpc: '2.0',
+    id: item?.id ?? null,
+    error: { code: -32603, message: `Bridge internal error: ${err?.message || String(err)}` },
+  });
+
   const dispatch = (parsed, mode) => {
+    inflightCount += 1;
+    const done = () => {
+      inflightCount -= 1;
+      maybeExitAfterDrain();
+    };
     if (Array.isArray(parsed)) {
-      Promise.all(parsed.map((item) => handleMessage(item)))
+      Promise.all(
+        parsed.map((item) =>
+          handleMessage(item).catch((err) => (item?.id !== undefined ? internalErr(item, err) : null))
+        )
+      )
         .then((results) => {
           const out = results.filter(Boolean);
           if (out.length > 0) writeMessage(out, mode);
         })
-        .catch(() => {});
+        .catch(() => {
+          // Per-item errors already mapped to JSON-RPC -32603 above
+        })
+        .finally(done);
       return;
     }
     handleMessage(parsed)
       .then((resp) => {
         if (resp) writeMessage(resp, mode);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (parsed?.id !== undefined) writeMessage(internalErr(parsed, err), mode);
+      })
+      .finally(done);
   };
 
   const drainBuffer = () => {
@@ -674,16 +621,26 @@ function startStdioBridge() {
     }
   };
 
-  const exitClean = () => process.exit(0);
+  const exitOnSignal = () => process.exit(0);
+  const onStdinClose = () => {
+    if (stdinClosed) return;
+    stdinClosed = true;
+    if (inflightCount === 0) {
+      process.exit(0);
+      return;
+    }
+    drainTimer = setTimeout(() => process.exit(0), 5000);
+    drainTimer.unref?.();
+  };
   process.stdin.on('data', (chunk) => {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
     rawBuffer = rawBuffer.length === 0 ? buf : Buffer.concat([rawBuffer, buf]);
     drainBuffer();
   });
-  process.stdin.on('end', exitClean);
-  process.stdin.on('close', exitClean);
-  process.on('SIGTERM', exitClean);
-  process.on('SIGINT', exitClean);
+  process.stdin.on('end', onStdinClose);
+  process.stdin.on('close', onStdinClose);
+  process.on('SIGTERM', exitOnSignal);
+  process.on('SIGINT', exitOnSignal);
   process.stdin.resume();
 }
 

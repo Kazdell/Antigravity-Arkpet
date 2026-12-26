@@ -136,13 +136,12 @@ impl StudioWindow {
         }
     }
 
-    pub(in crate::ui::studio) fn draw_mcp_activity_card(&mut self, card: RectI) {
+    pub(in crate::ui::studio) fn draw_mcp_activity_card(&mut self, card: RectI, diags: &[String]) {
         let sc = self.dpi_scale;
         let x0 = card.x + sc.dp(14);
         let cw = (card.w - sc.dp(28)).max(160);
         let logs = self.mcp.tool_logs();
         let active_jobs = crate::bridges::mcp_server::active_jobs();
-        let diags = crate::core::diagnostic_logs();
 
         self.draw_text_clipped(
             self.font_h2,
@@ -157,8 +156,8 @@ impl StudioWindow {
             "zh" => format!("{} 条", logs.len()),
             _ => format!("{} lượt", logs.len()),
         };
-        let (tw, _) = self.measure(self.font_badge, &count_lbl);
-        self.draw_text_clipped(self.font_badge, &count_lbl, card.x + card.w - tw - sc.dp(14), card.y + sc.dp(14), INK_MUTED, card);
+        let (tw, _) = self.measure(self.font_mono, &count_lbl);
+        self.draw_text_clipped(self.font_mono, &count_lbl, card.x + card.w - tw - sc.dp(14), card.y + sc.dp(15), INK_MUTED, card);
 
         let diag_h = if diags.is_empty() {
             0
@@ -177,8 +176,8 @@ impl StudioWindow {
             for job in active_jobs.iter().take(3) {
                 let btn_r = RectI::new(card.x + card.w - cancel_w - sc.dp(14), jy + sc.dp(1), cancel_w, cancel_h);
                 let line = format!("[{}] {} · {}s · {}", job.job_id, job.command_preview, job.elapsed_secs, job.status);
-                let tr = self.truncate(self.font_small, &line, (btn_r.x - x0 - sc.dp(8)).max(60));
-                self.draw_text_clipped(self.font_small, &tr, x0, jy + sc.dp(3), ACCENT_PRTS, card);
+                let tr = self.truncate(self.font_mono, &line, (btn_r.x - x0 - sc.dp(8)).max(60));
+                self.draw_text_clipped(self.font_mono, &tr, x0, jy + sc.dp(4), ACCENT_PRTS, card);
                 self.draw_pill_btn(&btn_r, cancel_lbl, BtnTone::Secondary, None);
                 self.zone(btn_r, HitCmd::CancelMcpJob(job.job_id.clone()));
                 jy += sc.dp(24);
@@ -221,8 +220,8 @@ impl StudioWindow {
                     let badge_w = vw.min(sc.dp(96));
                     let text_w = (cw - badge_w - rpad - sc.dp(10)).max(60);
                     let line = format_mcp_log_line_with_metrics(&entry.ts, &entry.tool, &entry.target, entry.duration_ms, entry.api_calls, entry.truncated_bytes);
-                    let tr = self.truncate(self.font_small, &line, text_w);
-                    self.draw_text_clipped(self.font_small, &tr, x0, ry + sc.dp(5), INK_SECONDARY, list_clip);
+                    let tr = self.truncate(self.font_mono, &line, text_w);
+                    self.draw_text_clipped(self.font_mono, &tr, x0, ry + sc.dp(6), INK_SECONDARY, list_clip);
                     let v_tr = self.truncate(self.font_badge, badge_raw, sc.dp(96));
                     let (vw2, _) = self.measure(self.font_badge, &v_tr);
                     self.draw_text_clipped(
@@ -268,8 +267,8 @@ impl StudioWindow {
 
             let msg = format!("DIAG ({}): {last_diag}", diags.len());
             let head_w = (exp_r.x - box_r.x - sc.dp(14)).max(60);
-            let tr = self.truncate(self.font_badge, &msg, head_w);
-            self.draw_text_clipped(self.font_badge, &tr, box_r.x + sc.dp(8), box_r.y + sc.dp(9), STATUS_DANGER, box_r);
+            let tr = self.truncate(self.font_mono, &msg, head_w);
+            self.draw_text_clipped(self.font_mono, &tr, box_r.x + sc.dp(8), box_r.y + sc.dp(10), STATUS_DANGER, box_r);
 
             if self.diag_expanded {
                 let div_y = box_r.y + sc.dp(31);

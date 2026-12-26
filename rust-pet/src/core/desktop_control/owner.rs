@@ -382,15 +382,15 @@ pub(crate) fn overlay_for_action(action: &DesktopAction) -> Option<(Vec<OverlayS
 /// Maps a takeover signal to the state to enter (double-Esc within the window stops).
 pub(crate) fn takeover_decision(
     sig: TakeoverSignal,
-    last_esc: &mut Option<Instant>,
-    now: Instant,
+    last_esc: &mut Option<Duration>,
+    now: Duration,
     window: Duration,
 ) -> Option<SessionState> {
     match sig {
         TakeoverSignal::None => None,
         TakeoverSignal::PointerMoved | TakeoverSignal::PhysicalKeyOrClick => Some(SessionState::Paused),
         TakeoverSignal::EscapePressed => {
-            let double = last_esc.is_some_and(|t| now.duration_since(t) <= window);
+            let double = last_esc.is_some_and(|t| now.saturating_sub(t) <= window);
             *last_esc = if double { None } else { Some(now) };
             double.then_some(SessionState::Stopped)
         }
@@ -416,6 +416,7 @@ pub(crate) fn sampler_loop(shared: Arc<Shared>, mut src: Box<dyn TakeoverSource>
     let window = Duration::from_millis(shared.cfg.esc_window_ms);
     let interval = Duration::from_millis(shared.cfg.poll_interval_ms);
     let (mut last_esc, mut was_busy) = (None, false);
+    let loop_start = Instant::now();
     src.sync();
     loop {
         let was_idle = shared.lock().state != SessionState::Running;
@@ -441,7 +442,7 @@ pub(crate) fn sampler_loop(shared: Arc<Shared>, mut src: Box<dyn TakeoverSource>
                 sig = TakeoverSignal::None;
             }
         }
-        if let Some(to) = takeover_decision(sig, &mut last_esc, Instant::now(), window) {
+        if let Some(to) = takeover_decision(sig, &mut last_esc, loop_start.elapsed(), window) {
             let _ = shared.transition_reason(None, to, Some(takeover_reason(sig)));
         }
         std::thread::sleep(interval);

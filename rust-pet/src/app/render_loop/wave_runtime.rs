@@ -1,26 +1,30 @@
 //! Live runtime wiring for Wave 3-5 modules (Pomodoro, GSMTC/WASAPI, Voice, 2D Props,
 //! Foreground App Profiles, Dev Reactions, AI Banter, and Crash Diagnostics Context).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use crate::app::AppState;
 use crate::bridges::pet_chat::banter::{BanterContext, BanterDecision, BanterScheduler};
-use crate::core::assistant::pomodoro::{PomodoroEvent, PomodoroPhase, PomodoroPreset, PomodoroTimer};
+use crate::core::assistant::pomodoro::{PomodoroEvent, PomodoroTimer};
 use crate::core::diagnostics::set_crash_context;
 use crate::core::persona::ParticleKind;
 use crate::core::settings::app_profiles::{effective_dnd, resolve_app_profile, AppProfileOverride};
-use crate::core::social_director::apply_social_directive;
-use crate::core::social_director::props::{PropReactionState, PropTarget};
-use crate::core::telemetry::dev_reactions::{DevReactionKind, DevReactionState};
+use crate::core::telemetry::dev_reactions::{DevReactionEvent, DevReactionKind, DevReactionState};
+use crate::engine::physics::WindowBarrier;
+use crate::engine::social_director::apply_social_directive;
+use crate::engine::social_director::props::{PropReaction, PropReactionState, PropTarget};
+use crate::engine::social_director::SocialActorSnapshot;
 use crate::platform::desktop_ctl::CaptureRect;
 use crate::platform::sys::audio_voice::{list_voice_wavs, VoicePlayer};
 use crate::platform::sys::audio_wasapi::WasapiLoopbackMonitor;
 use crate::platform::sys::media_gsmtc::{effective_beat_energy, GsmtcMonitor, MediaPlaybackState};
 use crate::platform::sys::{is_fullscreen_app_active, play_subtle_chime, query_window_identity};
-use crate::ui::overlay::{PropKind, PropManager};
+use crate::ui::overlay::{AnnotationOverlayHandle, PropKind, PropManager};
 
 const APP_PROFILE_POLL_SECS: f32 = 2.0;
 const MUSIC_NOTE_MIN_SECS: f32 = 4.0;
@@ -35,9 +39,8 @@ pub(crate) struct WaveRuntime {
     prop_reactions: PropReactionState,
     dev_reactions: DevReactionState,
     banter: BanterScheduler,
-    pub(crate) profile_auto_dnd: bool,
-    pub(crate) active_profile: AppProfileOverride,
-    pub(crate) last_topology_key: String,
+    profile_auto_dnd: bool,
+    active_profile: AppProfileOverride,
     profile_poll_accum: f32,
     music_note_accum: f32,
     music_playing_now: bool,
@@ -60,7 +63,6 @@ impl Default for WaveRuntime {
             banter: BanterScheduler::default(),
             profile_auto_dnd: false,
             active_profile: AppProfileOverride::default(),
-            last_topology_key: String::new(),
             profile_poll_accum: APP_PROFILE_POLL_SECS,
             music_note_accum: 0.0,
             music_playing_now: false,
@@ -72,7 +74,6 @@ impl Default for WaveRuntime {
     }
 }
 
-#[allow(dead_code)]
 impl WaveRuntime {
     pub(crate) fn new(rt_dir: &Path) -> Self {
         Self {
@@ -86,26 +87,169 @@ impl WaveRuntime {
         !self.props.is_empty() || self.music_playing_now || self.wasapi.is_active()
     }
 
-    fn ensure_pomodoro(&mut self, rt_dir: &Path) -> &mut PomodoroTimer {
-        self.pomodoro.get_or_insert_with(|| PomodoroTimer::new(rt_dir))
+    fn is_pomodoro_focus(&self) -> bool {
+        self.pomodoro.as_ref().is_some_and(PomodoroTimer::is_focus)
     }
 
-    fn is_pomodoro_focus(&self) -> bool {
-        matches!(self.pomodoro.as_ref().map(PomodoroTimer::phase), Some(PomodoroPhase::Focus { .. }))
+    fn effective_dnd(&self, meeting_dnd: bool) -> bool {
+        effective_dnd(meeting_dnd, self.profile_auto_dnd)
+    }
+
+    fn poll_foreground_profile(&mut self, enabled: bool, own_hwnd: HWND, dt: f32) {
+        if !enabled {
+            self.profile_auto_dnd = false;
+            self.active_profile = AppProfileOverride::default();
+            return;
+        }
+        self.profile_poll_accum += dt;
+        if self.profile_poll_accum < APP_PROFILE_POLL_SECS {
+            return;
+        }
+        self.profile_poll_accum = 0.0;
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() || fg == own_hwnd {
+            return;
+        }
+        let (exe, title) = query_window_identity(fg);
+        let is_fs = is_fullscreen_app_active(own_hwnd);
+        let prof = resolve_app_profile(&exe, &title, is_fs);
+        self.profile_auto_dnd = prof.profile_auto_dnd;
+        self.active_profile = prof;
+    }
+
+    /// Advances the Pomodoro timer; returns `(event, ring_ratio, running)`.
+    fn step_pomodoro(
+        &mut self,
+        rt_dir: &Path,
+        toggled: bool,
+        dt: f32,
+    ) -> (Option<PomodoroEvent>, Option<(f32, bool)>, bool) {
+        let pomo = self.pomodoro.get_or_insert_with(|| PomodoroTimer::new(rt_dir));
+        if toggled {
+            pomo.toggle_or_start_default();
+        }
+        let ev = pomo.tick(dt);
+        (ev, pomo.progress_ratio(), pomo.is_running())
+    }
+
+    fn play_voice_once(&mut self, assets_dir: &Path, pet_id: &str, volume: u8, eff_dnd: bool, focus_silent: bool) {
+        let wavs = list_voice_wavs(assets_dir, pet_id);
+        if wavs.is_empty() {
+            return;
+        }
+        let idx = (self.last_voice_seq as usize) % wavs.len();
+        self.last_voice_seq = self.last_voice_seq.wrapping_add(1);
+        let _ = self.voice.play_wav(&wavs[idx], volume, eff_dnd, focus_silent);
+    }
+
+    /// Advances music/WASAPI beat sync; returns `true` when a music-note particle should spawn.
+    fn step_music(&mut self, dt: f32, react_enabled: bool, beat_mode: &str, eff_dnd: bool) -> bool {
+        let music_gate = react_enabled && !eff_dnd;
+        self.gsmtc.set_active(music_gate);
+        self.wasapi.sync_gate(beat_mode, react_enabled, eff_dnd);
+        if !music_gate {
+            self.music_playing_now = false;
+            self.music_note_accum = 0.0;
+            return false;
+        }
+        let snap = self.gsmtc.snapshot();
+        let energy = effective_beat_energy(&snap, self.wasapi.beat_energy(), self.wasapi.is_active());
+        let playing = snap.state == MediaPlaybackState::Playing || energy >= 0.15;
+        self.music_playing_now = playing;
+        if !playing {
+            self.music_note_accum = 0.0;
+            return false;
+        }
+        self.music_note_accum += dt;
+        let interval = MUSIC_NOTE_MAX_SECS - (MUSIC_NOTE_MAX_SECS - MUSIC_NOTE_MIN_SECS) * energy;
+        if self.music_note_accum >= interval {
+            self.music_note_accum = 0.0;
+            return true;
+        }
+        false
+    }
+
+    /// Alternates between ball and originite prop on each throw.
+    fn throw_prop(&mut self, x: f32, y: f32, dir: f32) {
+        let kind = if self.throw_toggle_kind { PropKind::OriginitePrime } else { PropKind::Ball };
+        self.throw_toggle_kind = !self.throw_toggle_kind;
+        self.props.spawn(kind, x, y, dir * 240.0, -320.0);
+    }
+
+    /// Steps live props; returns `false` when none are alive (nothing else to do this frame).
+    fn step_props(&mut self, dt: f32, work_rect: (i32, i32, i32, i32), barriers: &[WindowBarrier]) -> bool {
+        if self.props.is_empty() {
+            return false;
+        }
+        self.props.step_all(dt, work_rect, barriers);
+        true
+    }
+
+    fn react_to_props(&mut self, actors: &[SocialActorSnapshot]) -> HashMap<String, PropReaction> {
+        let target = self.props.active_prop().map(|p| PropTarget {
+            prop_id: p.id,
+            x: p.x,
+            foot_y: p.y + p.radius,
+            standing_hwnd: 0,
+        });
+        self.prop_reactions.evaluate_prop_reaction(actors, target)
+    }
+
+    fn set_voice_hard_mute(&mut self, mute: bool) {
+        self.voice.set_hard_mute(mute);
+    }
+
+    fn bounce_props_near(&mut self, x: f32, y: f32, reach_px: f32) {
+        self.props.bounce_back_near(x, y, reach_px);
+    }
+
+    fn push_props_to_overlay(&self, overlay: &AnnotationOverlayHandle, bounds: CaptureRect) {
+        self.props.push_to_overlay(overlay, bounds);
+    }
+
+    fn step_dev(
+        &mut self,
+        dt: f32,
+        is_running: bool,
+        (action, bubble): (&str, &str),
+        has_err: bool,
+        eff_dnd: bool,
+    ) -> Option<DevReactionEvent> {
+        if is_running {
+            self.ai_run_secs += dt;
+        } else {
+            self.ai_run_secs = 0.0;
+        }
+        let now_secs = crate::core::assistant::now_epoch_f64();
+        self.dev_reactions
+            .evaluate_dev_reaction(action, bubble, has_err, self.ai_run_secs, eff_dnd, now_secs)
+    }
+
+    fn step_banter(&mut self, dt: f32, interval_mins: u16, ctx: &BanterContext) -> BanterDecision {
+        self.banter.set_interval_mins(interval_mins);
+        self.banter.tick(dt, ctx)
+    }
+
+    fn sync_crash_context(&mut self, pet_id: &str, companions: usize, monitors: usize) {
+        let key = (pet_id.to_string(), companions, monitors);
+        if self.last_crash_ctx != key {
+            set_crash_context(&key.0, key.1, key.2);
+            self.last_crash_ctx = key;
+        }
     }
 }
 
 impl AppState {
     pub(crate) fn effective_meeting_dnd(&self) -> bool {
-        effective_dnd(self.is_meeting_dnd(), self.wave_rt.profile_auto_dnd)
+        self.wave_rt.effective_dnd(self.is_meeting_dnd())
     }
 
     pub(super) fn step_wave_runtime(&mut self, now: Instant, dt: f32, foot_off: i32) {
-        self.poll_foreground_app_profile(dt);
+        self.wave_rt.poll_foreground_profile(self.settings.app_profiles_enabled, self.hwnd, dt);
         let eff_dnd = self.effective_meeting_dnd();
         self.step_pomodoro_runtime(now, dt, eff_dnd);
         let focus_active = self.wave_rt.is_pomodoro_focus() || self.focus_until.is_some();
-        self.wave_rt.voice.set_hard_mute(eff_dnd || focus_active);
+        self.wave_rt.set_voice_hard_mute(eff_dnd || focus_active);
         self.step_music_and_wasapi(dt, eff_dnd);
         self.step_props_runtime(dt, foot_off);
         self.step_dev_reactions(dt, eff_dnd);
@@ -113,44 +257,10 @@ impl AppState {
         self.sync_diagnostics_context();
     }
 
-    fn poll_foreground_app_profile(&mut self, dt: f32) {
-        if !self.settings.app_profiles_enabled {
-            self.wave_rt.profile_auto_dnd = false;
-            self.wave_rt.active_profile = AppProfileOverride::default();
-            return;
-        }
-        self.wave_rt.profile_poll_accum += dt;
-        if self.wave_rt.profile_poll_accum < APP_PROFILE_POLL_SECS {
-            return;
-        }
-        self.wave_rt.profile_poll_accum = 0.0;
-        let fg = unsafe { GetForegroundWindow() };
-        if fg.is_null() || fg == self.hwnd {
-            return;
-        }
-        let (exe, title) = query_window_identity(fg);
-        let is_fs = is_fullscreen_app_active(self.hwnd);
-        let prof = resolve_app_profile(&exe, &title, is_fs);
-        self.wave_rt.profile_auto_dnd = prof.profile_auto_dnd;
-        self.wave_rt.active_profile = prof;
-    }
-
     fn step_pomodoro_runtime(&mut self, now: Instant, dt: f32, eff_dnd: bool) {
         let toggled = self.hover_dock.take_pomodoro_toggle_requested();
         let rt_dir = self.rt_dir.clone();
-        let (event, ratio, running) = {
-            let pomo = self.wave_rt.ensure_pomodoro(&rt_dir);
-            if toggled {
-                match pomo.phase() {
-                    PomodoroPhase::Idle => pomo.start(PomodoroPreset::Focus25Break5),
-                    _ => pomo.toggle_pause(),
-                }
-            }
-            let ev = pomo.tick(dt);
-            let ratio = pomo.progress_ratio();
-            let running = matches!(pomo.phase(), PomodoroPhase::Focus { .. } | PomodoroPhase::Break { .. });
-            (ev, ratio, running)
-        };
+        let (event, ratio, running) = self.wave_rt.step_pomodoro(&rt_dir, toggled, dt);
         if ratio.is_some() || self.focus_until.is_none() {
             self.set_pomodoro_ring_snapshot(ratio);
         }
@@ -180,14 +290,9 @@ impl AppState {
             return;
         }
         let assets_dir = self.app_root.join("assets");
-        let wavs = list_voice_wavs(&assets_dir, &self.settings.pet_id);
-        if wavs.is_empty() {
-            return;
-        }
-        let idx = (self.wave_rt.last_voice_seq as usize) % wavs.len();
-        self.wave_rt.last_voice_seq = self.wave_rt.last_voice_seq.wrapping_add(1);
-        let _ = self.wave_rt.voice.play_wav(
-            &wavs[idx],
+        self.wave_rt.play_voice_once(
+            &assets_dir,
+            &self.settings.pet_id,
             self.settings.voice_volume,
             eff_dnd,
             focus_silent,
@@ -195,36 +300,15 @@ impl AppState {
     }
 
     fn step_music_and_wasapi(&mut self, dt: f32, eff_dnd: bool) {
-        let music_gate = self.settings.music_react_enabled && !eff_dnd;
-        self.wave_rt.gsmtc.set_active(music_gate);
-        self.wave_rt.wasapi.sync_gate(
-            &self.settings.audio_beat_mode,
+        let emit = self.wave_rt.step_music(
+            dt,
             self.settings.music_react_enabled,
+            &self.settings.audio_beat_mode,
             eff_dnd,
         );
-        if !music_gate {
-            self.wave_rt.music_playing_now = false;
-            self.wave_rt.music_note_accum = 0.0;
-            return;
-        }
-        let snap = self.wave_rt.gsmtc.snapshot();
-        let energy = effective_beat_energy(
-            &snap,
-            self.wave_rt.wasapi.beat_energy(),
-            self.wave_rt.wasapi.is_active(),
-        );
-        let playing = snap.state == MediaPlaybackState::Playing || energy >= 0.15;
-        self.wave_rt.music_playing_now = playing;
-        if playing {
-            self.wave_rt.music_note_accum += dt;
-            let interval = MUSIC_NOTE_MAX_SECS - (MUSIC_NOTE_MAX_SECS - MUSIC_NOTE_MIN_SECS) * energy;
-            if self.wave_rt.music_note_accum >= interval {
-                self.wave_rt.music_note_accum = 0.0;
-                let px = (self.win_w as f32) * 0.5 + (self.phys.next_rand_f32() - 0.5) * 28.0;
-                self.push_pet_particle(px, 72.0, ParticleKind::MusicNote);
-            }
-        } else {
-            self.wave_rt.music_note_accum = 0.0;
+        if emit {
+            let px = (self.win_w as f32) * 0.5 + (self.phys.next_rand_f32() - 0.5) * 28.0;
+            self.push_pet_particle(px, 72.0, ParticleKind::MusicNote);
         }
     }
 
@@ -236,24 +320,16 @@ impl AppState {
             self.scr.work_bottom,
         );
         if self.hover_dock.take_throw_prop_requested() {
-            let kind = if self.wave_rt.throw_toggle_kind {
-                PropKind::OriginitePrime
-            } else {
-                PropKind::Ball
-            };
-            self.wave_rt.throw_toggle_kind = !self.wave_rt.throw_toggle_kind;
             let start_x = self.phys.x + (self.win_w as f32) * 0.5;
             let start_y = (self.phys.y + (foot_off as f32) - 48.0).max(work_rect.1 as f32 + 24.0);
             let dir = if self.phys.facing_left { -1.0 } else { 1.0 };
-            self.wave_rt.props.spawn(kind, start_x, start_y, dir * 240.0, -320.0);
+            self.wave_rt.throw_prop(start_x, start_y, dir);
             self.play_pet_voice_once(self.effective_meeting_dnd(), self.wave_rt.is_pomodoro_focus());
         }
 
-        let had_props = !self.wave_rt.props.is_empty();
-        if !had_props {
+        if !self.wave_rt.step_props(dt, work_rect, &self.barriers) {
             return;
         }
-        self.wave_rt.props.step_all(dt, work_rect, &self.barriers);
         let bounds = CaptureRect::new(
             work_rect.0,
             work_rect.1,
@@ -261,14 +337,8 @@ impl AppState {
             (work_rect.3 - work_rect.1).max(1) as u32,
         );
 
-        let prop_target = self.wave_rt.props.active_prop().map(|p| PropTarget {
-            prop_id: p.id,
-            x: p.x,
-            foot_y: p.y + p.radius,
-            standing_hwnd: 0,
-        });
         let actors = self.collect_all_social_actors();
-        let mut reactions = self.wave_rt.prop_reactions.evaluate_prop_reaction(&actors, prop_target);
+        let mut reactions = self.wave_rt.react_to_props(&actors);
         if let Some(main_rx) = reactions.remove("main") {
             if !(self.dragging && self.drag_moved) {
                 apply_social_directive(
@@ -284,29 +354,22 @@ impl AppState {
             if main_rx.bounce_prop {
                 let pet_x = self.phys.x + (self.win_w as f32) * 0.5;
                 let pet_y = self.phys.y + foot_off as f32 - 20.0;
-                self.wave_rt.props.bounce_back_near(pet_x, pet_y, 72.0);
+                self.wave_rt.bounce_props_near(pet_x, pet_y, 72.0);
             }
         }
-        self.prts_overlay.set_props(bounds, self.wave_rt.props.props().to_vec());
+        self.wave_rt.push_props_to_overlay(&self.prts_overlay, bounds);
     }
 
     fn step_dev_reactions(&mut self, dt: f32, eff_dnd: bool) {
         let ph = self.metrics.phase.as_str();
         let is_running = self.antigravity_open && matches!(ph, "thinking" | "editing" | "running");
-        if is_running {
-            self.wave_rt.ai_run_secs += dt;
-        } else {
-            self.wave_rt.ai_run_secs = 0.0;
-        }
         let has_err = ph == "error";
-        let now_secs = crate::core::assistant::now_epoch_f64();
-        let ev = self.wave_rt.dev_reactions.evaluate_dev_reaction(
-            &self.metrics.action,
-            &self.metrics.bubble,
+        let ev = self.wave_rt.step_dev(
+            dt,
+            is_running,
+            (&self.metrics.action, &self.metrics.bubble),
             has_err,
-            self.wave_rt.ai_run_secs,
             eff_dnd,
-            now_secs,
         );
         if let Some(ev) = ev {
             match ev.kind {
@@ -327,7 +390,6 @@ impl AppState {
     }
 
     fn step_banter_runtime(&mut self, now: Instant, dt: f32, eff_dnd: bool, focus_active: bool) {
-        self.wave_rt.banter.set_interval_mins(self.settings.banter_interval_mins);
         let ctx = BanterContext {
             pet_id: self.settings.pet_id.clone(),
             context_tag: self.metrics.phase.clone(),
@@ -337,7 +399,9 @@ impl AppState {
             fullscreen: self.hidden_by_fullscreen,
             offline: !self.antigravity_open,
         };
-        if let BanterDecision::UseCached(line) = self.wave_rt.banter.tick(dt, &ctx) {
+        if let BanterDecision::UseCached(line) =
+            self.wave_rt.step_banter(dt, self.settings.banter_interval_mins, &ctx)
+        {
             if self.settings.show_bubble && self.local_bubble.is_none() {
                 self.local_bubble = Some((line, now + Duration::from_secs(5)));
             }
@@ -347,10 +411,6 @@ impl AppState {
     fn sync_diagnostics_context(&mut self) {
         let mon_cnt = self.scr.monitor_count.max(1);
         let comp_cnt = self.settings.companion_pets.len();
-        let key = (self.settings.pet_id.clone(), comp_cnt, mon_cnt);
-        if self.wave_rt.last_crash_ctx != key {
-            set_crash_context(&key.0, key.1, key.2);
-            self.wave_rt.last_crash_ctx = key;
-        }
+        self.wave_rt.sync_crash_context(&self.settings.pet_id, comp_cnt, mon_cnt);
     }
 }

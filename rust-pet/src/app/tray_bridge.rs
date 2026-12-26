@@ -120,22 +120,24 @@ pub(crate) fn add_tray_icon(
     }
 }
 
+pub(crate) fn compute_dnd_remaining_min_from_rem(
+    rem: Option<Option<std::time::Duration>>,
+) -> Option<u32> {
+    match rem {
+        None => None,
+        Some(None) => Some(0),
+        Some(Some(d)) if d.is_zero() => None,
+        Some(Some(d)) => Some(d.as_secs().div_ceil(60).max(1) as u32),
+    }
+}
+
 pub(crate) fn compute_dnd_remaining_min(
     meeting_dnd_until: Option<Option<std::time::Instant>>,
     now: std::time::Instant,
 ) -> Option<u32> {
-    match meeting_dnd_until {
-        None => None,
-        Some(None) => Some(0),
-        Some(Some(deadline)) => {
-            let rem = deadline.saturating_duration_since(now);
-            if rem.is_zero() {
-                None
-            } else {
-                Some(rem.as_secs().div_ceil(60).max(1) as u32)
-            }
-        }
-    }
+    compute_dnd_remaining_min_from_rem(
+        meeting_dnd_until.map(|opt| opt.map(|deadline| deadline.saturating_duration_since(now))),
+    )
 }
 
 impl AppState {
@@ -450,26 +452,25 @@ fn format_tray_action_label(lang: &str, clip_id: &str, raw_name: &str) -> String
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use super::compute_dnd_remaining_min;
+    use super::compute_dnd_remaining_min_from_rem;
     use crate::ui::tray_menu::render_tray_icon_rgba;
 
     #[test]
     fn test_compute_dnd_remaining_min() {
-        let now = Instant::now();
-        assert_eq!(compute_dnd_remaining_min(None, now), None);
-        assert_eq!(compute_dnd_remaining_min(Some(None), now), Some(0));
+        assert_eq!(compute_dnd_remaining_min_from_rem(None), None);
+        assert_eq!(compute_dnd_remaining_min_from_rem(Some(None)), Some(0));
         assert_eq!(
-            compute_dnd_remaining_min(Some(Some(now + Duration::from_secs(1))), now),
+            compute_dnd_remaining_min_from_rem(Some(Some(Duration::from_secs(1)))),
             Some(1)
         );
         assert_eq!(
-            compute_dnd_remaining_min(Some(Some(now + Duration::from_secs(1800))), now),
+            compute_dnd_remaining_min_from_rem(Some(Some(Duration::from_secs(1800)))),
             Some(30)
         );
         assert_eq!(
-            compute_dnd_remaining_min(Some(Some(now - Duration::from_secs(5))), now),
+            compute_dnd_remaining_min_from_rem(Some(Some(Duration::ZERO))),
             None
         );
     }

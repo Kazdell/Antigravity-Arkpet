@@ -532,3 +532,131 @@ mod tests {
         assert_eq!(scaled.catalog.filters_bar.h, DpiScale(1.5).dp(66));
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::ui::studio) enum SettingsFilter {
+    #[default]
+    Basic,
+    Advanced,
+}
+
+use crate::ui::theme::ROW_H_DP;
+use crate::ui::studio::{CatalogViewMode, StudioTab, StudioWindow};
+
+impl StudioWindow {
+    pub(in crate::ui::studio) fn settings_user_title_rects(&mut self) -> (RectI, RectI, RectI, RectI, bool) {
+        let sc = self.dpi_scale;
+        let content = self.layouts().shell.content;
+        let clip = RectI::new(content.x + sc.dp(18), content.y + sc.dp(10), content.w - sc.dp(36), content.h - sc.dp(20));
+        let inner_w = clip.w - sc.dp(18);
+        let left_w = (inner_w - sc.dp(12)) / 2;
+        let h = compute_settings_card_heights(sc, false, false, false);
+        let btn_h = sc.dp(28).max(28);
+        let cy = clip.y - self.set_scroll + h.top_bar_h + h.hdr_h + (h.row_h - btn_h) / 2;
+        let right = clip.x + left_w - sc.dp(12);
+        let reset_r = RectI::new(right - sc.dp(74), cy, sc.dp(74), btn_h);
+        let save_r = RectI::new(reset_r.x - sc.dp(6) - sc.dp(50), cy, sc.dp(50), btn_h);
+        let box_r = RectI::new(save_r.x - sc.dp(6) - sc.dp(110), cy, sc.dp(110), btn_h);
+        let edit_r = RectI::new(box_r.x + sc.dp(8), box_r.y + sc.dp(5), (box_r.w - sc.dp(16)).max(8), (box_r.h - sc.dp(10)).max(8));
+        let in_view = self.settings_filter == super::SettingsFilter::Basic && cy >= clip.y + 2 && cy + btn_h <= clip.y + clip.h - 2;
+        (box_r, edit_r, save_r, reset_r, in_view)
+    }
+    pub(in crate::ui::studio) fn squad_chem_card_rect(&mut self) -> RectI {
+        let sc = self.dpi_scale;
+        let sw_total = self.layouts().companions.swarm_card;
+        let chem_h = (sw_total.h - sc.dp(168)).clamp(sc.dp(220), sc.dp(260));
+        RectI::new(sw_total.x, sw_total.y, sw_total.w, chem_h)
+    }
+    pub(in crate::ui::studio) fn catalog_top_strip_height(&self) -> i32 {
+        if self.picking_companion_slot.is_some() {
+            self.dpi_scale.dp(44)
+        } else if !self.settings.recent_pets.is_empty() {
+            self.dpi_scale.dp(42)
+        } else {
+            0
+        }
+    }
+    pub(in crate::ui::studio) fn catalog_grid_metrics(&self, area: RectI) -> (usize, i32, i32, bool) {
+        let sc = self.dpi_scale;
+        let is_wide = area.w >= sc.dp(720);
+        match self.cat_view_mode {
+            CatalogViewMode::Gallery => {
+                let target_w = sc.dp(if is_wide { 194 } else { 152 });
+                let cols = (area.w / target_w).clamp(2, 6) as usize;
+                let card_h = sc.dp(if is_wide { 210 } else { 176 });
+                let thumb = sc.dp(if is_wide { 116 } else { 88 });
+                (cols, card_h, thumb, true)
+            }
+            CatalogViewMode::Cards | CatalogViewMode::Showcase => {
+                let target_w = sc.dp(if is_wide { 280 } else { 226 });
+                let cols = (area.w / target_w).clamp(1, 4) as usize;
+                let card_h = sc.dp(if is_wide { 102 } else { 86 });
+                let thumb = sc.dp(if is_wide { 68 } else { 54 });
+                (cols, card_h, thumb, false)
+            }
+        }
+    }
+    pub(in crate::ui::studio) fn sidebar_tab_y(&self, target: StudioTab) -> f32 {
+        let s = self.dpi_scale;
+        let ny0 = s.dp(168);
+        let item_step = s.dp(34);
+        let grp_hdr_h = s.dp(17);
+        let grp_gap = s.dp(8);
+        let g1_y = ny0 + grp_hdr_h;
+        let g2_y = g1_y + 2 * item_step + grp_gap + grp_hdr_h;
+        let y = match target {
+            StudioTab::Catalog => g1_y,
+            StudioTab::Companions => g1_y + item_step,
+            StudioTab::Quota => g2_y,
+            StudioTab::Assistant => g2_y + item_step,
+            StudioTab::Mcp => g2_y + 2 * item_step,
+            StudioTab::Workspaces => g2_y + 3 * item_step,
+            StudioTab::Settings => g2_y + 4 * item_step,
+        };
+        y as f32
+    }
+}
+
+pub(in crate::ui::studio) struct SettingsCardHeights {
+    pub top_bar_h: i32,
+    pub hdr_h: i32,
+    pub row_h: i32,
+    pub hud_h: i32,
+    pub ide_h: i32,
+    pub perf_h: i32,
+    pub pc_h: i32,
+    pub adv_phys_h: i32,
+    pub adv_ai_h: i32,
+}
+
+pub(in crate::ui::studio) fn compute_settings_card_heights(
+    sc: DpiScale,
+    hud_off: bool,
+    is_ollama: bool,
+    hk_failed: bool,
+) -> SettingsCardHeights {
+    let top_bar_h = sc.dp(54 + 8 + 30 + 12);
+    let hdr_h = sc.dp(42);
+    let row_h = sc.dp(ROW_H_DP).max(30);
+    let pad_b = sc.dp(12);
+    let kicker_h = sc.dp(22);
+    let hud_rows = if hud_off { 6 } else { 8 };
+    let hud_h = hdr_h + row_h * hud_rows + pad_b;
+    let ide_h = hdr_h + row_h * 5 + sc.dp(46) + pad_b + if hk_failed { sc.dp(30) } else { 0 };
+    let perf_h = hdr_h + row_h * 8 + pad_b;
+    let pc_rows = if is_ollama { 3 } else { 4 };
+    let pc_h = hdr_h + row_h * pc_rows + pad_b;
+    let adv_phys_h = hdr_h + kicker_h + row_h * 5 + pad_b;
+    let adv_ai_h = hdr_h + kicker_h * 2 + row_h * 7 + pad_b;
+    SettingsCardHeights {
+        top_bar_h,
+        hdr_h,
+        row_h,
+        hud_h,
+        ide_h,
+        perf_h,
+        pc_h,
+        adv_phys_h,
+        adv_ai_h,
+    }
+}

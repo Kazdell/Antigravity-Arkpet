@@ -61,7 +61,7 @@
             ],
             ..Default::default()
         };
-        let merged = merge_active_swarm_workers(&m);
+        let merged = crate::ui::studio::preview::merge_active_swarm_workers(&m);
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0], ("w1".into(), "Worker 1".into(), "running".into()));
         assert_eq!(merged[1], ("w2".into(), "Reviewer".into(), "thinking".into()));

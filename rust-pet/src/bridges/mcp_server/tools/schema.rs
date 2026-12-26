@@ -226,6 +226,7 @@ pub(super) fn mcp_tools_schema_ref() -> &'static Value {
     })
 }
 
+#[cfg(test)]
 pub fn mcp_tools_schema(compact: bool) -> Value {
     let full = mcp_tools_schema_ref();
     if !compact {

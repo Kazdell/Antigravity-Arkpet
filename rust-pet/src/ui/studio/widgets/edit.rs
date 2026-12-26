@@ -12,7 +12,9 @@ use crate::platform::sys::{
     call_orig_wnd_proc, install_edit_subclass, restore_and_drop_edit_subclass,
 };
 
-use super::super::{StudioWindow, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_SEARCH_CHG};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW, SetWindowTextW, ShowWindow, SetWindowPos, SW_HIDE, SW_SHOW, SWP_NOZORDER, SWP_NOACTIVATE};
+use crate::ui::studio::{StudioTab, StudioWindow, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_EDIT_FOCUS, WM_APP_SEARCH_CHG};
 
 struct EditHookState {
     orig_proc: WNDPROC,
@@ -70,16 +72,7 @@ unsafe extern "system" fn edit_sub_proc(
             InvalidateRect(st.parent, std::ptr::null(), 0);
         }
     } else if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
-        let studio_ptr = GetWindowLongPtrW(st.parent, GWLP_USERDATA) as *mut StudioWindow;
-        if !studio_ptr.is_null() {
-            let studio = &mut *studio_ptr;
-            if msg == WM_SETFOCUS {
-                studio.focused_edit = Some(st.kind);
-            } else if studio.focused_edit == Some(st.kind) {
-                studio.focused_edit = None;
-            }
-        }
-        PostMessageW(st.parent, WM_APP_SEARCH_CHG, 1, 0);
+        PostMessageW(st.parent, WM_APP_EDIT_FOCUS, if msg == WM_SETFOCUS { 1 } else { 0 }, st.kind as LPARAM);
     }
     res
 }
@@ -112,5 +105,76 @@ impl StudioWindow {
             kind,
         });
         eh
+    }
+}
+
+impl StudioWindow {
+    pub(in crate::ui::studio) fn sync_child_edits(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let layouts = self.layouts();
+        let cat_l = layouts.catalog;
+        let ast_l = layouts.assistant;
+        let ws_l = layouts.workspaces;
+        let (_, ut_edit_r, _, _, ut_in_view) = self.settings_user_title_rects();
+        unsafe {
+            let focused = GetFocus();
+            for (eh, r, on_tab) in [
+                (self.edit_user_title, ut_edit_r, self.tab == StudioTab::Settings && ut_in_view),
+                (self.edit_search, cat_l.search_edit, self.tab == StudioTab::Catalog),
+                (self.edit_gemini, ast_l.gemini_edit, self.tab == StudioTab::Assistant),
+                (self.edit_note, ast_l.note_edit, self.tab == StudioTab::Assistant),
+                (self.edit_ws_name, ws_l.name_edit, self.tab == StudioTab::Workspaces),
+            ] {
+                if !eh.is_null() {
+                    SetWindowPos(eh, std::ptr::null_mut(), r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_NOZORDER);
+                    let show = on_tab && (focused == eh || GetWindowTextLengthW(eh) > 0);
+                    ShowWindow(eh, if show { SW_SHOW } else { SW_HIDE });
+                }
+            }
+        }
+    }
+    pub(in crate::ui::studio) fn edit_has_text(&self, kind: u8) -> bool {
+        let eh = match kind {
+            1 => self.edit_gemini,
+            2 => self.edit_note,
+            3 => self.edit_ws_name,
+            4 => self.edit_user_title,
+            _ => self.edit_search,
+        };
+        !eh.is_null() && unsafe { GetFocus() == eh || GetWindowTextLengthW(eh) > 0 }
+    }
+    pub(in crate::ui::studio) fn sync_user_title_edit(&mut self) {
+        let eh = self.edit_user_title;
+        if eh.is_null() || unsafe { GetFocus() == eh } {
+            return;
+        }
+        if self.read_edit(eh) != self.settings.user_title {
+            unsafe { SetWindowTextW(eh, wide_null(&self.settings.user_title).as_ptr()) };
+        }
+    }
+    pub(in crate::ui::studio) fn read_edit(&self, eh: HWND) -> String {
+        if eh.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let n = GetWindowTextLengthW(eh);
+            if n <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (n as usize) + 2];
+            let got = GetWindowTextW(eh, buf.as_mut_ptr(), buf.len() as i32);
+            if got <= 0 {
+                String::new()
+            } else {
+                String::from_utf16_lossy(&buf[..got as usize]).trim().to_string()
+            }
+        }
+    }
+    pub(in crate::ui::studio) fn clear_edit(&self, eh: HWND) {
+        if !eh.is_null() {
+            unsafe { SetWindowTextW(eh, wide_null("").as_ptr()) };
+        }
     }
 }

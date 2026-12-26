@@ -2,16 +2,14 @@ use std::time::Instant;
 
 use crate::core::i18n::I18nStore;
 use crate::platform::gfx::{
-    draw_divider_1px, draw_prts_panel, fill_circle, fill_rr, fill_rr_border, stroke_rr,
-    stroke_top_rim, RectI,
+    draw_divider_1px, draw_prts_panel, fill_circle, fill_rr, fill_rr_border, stroke_rr, RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     bg_canvas, bg_rail, bg_surface, ACCENT_PRTS, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN_HOV,
     BG_ELEVATED, BG_INSET, BORDER_CONTROL, BORDER_INSET, BORDER_SUBTLE, DANGER_BORDER, ERR_BG,
-    ERR_FG, HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, PRTS_CYAN,
-    PRTS_CYAN_SOFT, RAD_CARD, RAD_CTRL, STATUS_OK_BORDER, SUCCESS_BANNER_BG, TOGGLE_ON_BG,
-    TOP_RIM,
+    ERR_FG, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, PRTS_CYAN,
+    PRTS_CYAN_SOFT, RAD_CARD, RAD_CTRL, STATUS_OK_BORDER, SUCCESS_BANNER_BG,
 };
 
 use super::layout::ShellLayout;
@@ -378,25 +376,6 @@ impl StudioWindow {
         self.zone(r, HitCmd::Tab(tab));
     }
 
-    pub(in crate::ui::studio) fn sidebar_tab_y(&self, target: StudioTab) -> f32 {
-        let s = self.dpi_scale;
-        let ny0 = s.dp(168);
-        let item_step = s.dp(34);
-        let grp_hdr_h = s.dp(17);
-        let grp_gap = s.dp(8);
-        let g1_y = ny0 + grp_hdr_h;
-        let g2_y = g1_y + 2 * item_step + grp_gap + grp_hdr_h;
-        let y = match target {
-            StudioTab::Catalog => g1_y,
-            StudioTab::Companions => g1_y + item_step,
-            StudioTab::Quota => g2_y,
-            StudioTab::Assistant => g2_y + item_step,
-            StudioTab::Mcp => g2_y + 2 * item_step,
-            StudioTab::Workspaces => g2_y + 3 * item_step,
-            StudioTab::Settings => g2_y + 4 * item_step,
-        };
-        y as f32
-    }
 
     fn draw_sidebar_nav(&mut self, sw: i32) {
         let s = self.dpi_scale;
@@ -489,85 +468,7 @@ impl StudioWindow {
         }
     }
 
-    pub(super) fn draw_settings_seg_compact(&mut self, row: RectI, clip: RectI, label: &str, seg_w: i32, items: &[(&str, bool, HitCmd)]) {
-        let sc = self.dpi_scale;
-        let (x0, y, cw) = (row.x, row.y, row.w);
-        if y < clip.y + sc.dp(2) || y + row.h > clip.y + clip.h - sc.dp(2) { return; }
-        let seg_h = row.h.min(sc.dp(26)).max(sc.dp(22));
-        let seg_y = y + (row.h - seg_h) / 2;
-        let sw = seg_w.min((cw - sc.dp(140)).max(sc.dp(150)));
-        let (_, lh) = self.measure(self.font_small, label);
-        let lbl_tr = self.truncate(self.font_small, label, (cw - sw - sc.dp(28)).max(sc.dp(90)));
-        self.draw_text_clipped(self.font_small, &lbl_tr, x0 + sc.dp(14), y + (row.h - lh) / 2, INK_PRIMARY, clip);
-        let sx = x0 + cw - sw - sc.dp(12);
-        self.with_pm(|pm| fill_rr(pm, (sx as f32, seg_y as f32, sw as f32, seg_h as f32), sc.dpf(RAD_CTRL), BG_INSET));
-        let iw = (sw - sc.dp(6)) / items.len().max(1) as i32;
-        for (i, (lbl, active, cmd)) in items.iter().enumerate() {
-            let r = RectI::new(sx + sc.dp(2) + i as i32 * (iw + sc.dp(1)), seg_y + sc.dp(2), iw, seg_h - sc.dp(4));
-            let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
-            if *active || hov {
-                self.with_pm(|pm| {
-                    let rf = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
-                    let rr = sc.dpf(RAD_CTRL);
-                    fill_rr(pm, rf, rr, BG_BTN_HOV);
-                    if *active {
-                        stroke_top_rim(pm, rf, rr, TOP_RIM);
-                    }
-                });
-            }
-            let (tw, th) = self.measure(self.font_badge, lbl);
-            self.draw_text_clipped(self.font_badge, lbl, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2, if *active { INK_PRIMARY } else { INK_SECONDARY }, clip);
-            self.zone(r, cmd.clone());
-        }
-    }
 
-    fn draw_toggle_row_styled(&mut self, r: RectI, clip: RectI, label: &str, val: bool, cmd: HitCmd, clean: bool) {
-        let sc = self.dpi_scale;
-        let pad = if clean { sc.dp(2) } else { sc.dp(4) };
-        if r.y < clip.y + pad || r.y + r.h > clip.y + clip.h - pad {
-            return;
-        }
-        let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
-        let sw_w = sc.dp(34);
-        let sw_h = sc.dp(18);
-        let sw_x = (r.x + r.w - sw_w - sc.dp(12)) as f32;
-        let sw_y = (r.y + (r.h - sw_h) / 2) as f32;
-        let rad = sw_h as f32 * 0.5;
-        let knob_r = sc.dpf(6.0);
-        let slide_t = self.anim.toggle_progress(label, val);
-        self.ensure_anim_timer();
-        let hf = self.anim.hover_factor(&r);
-        self.with_pm(|pm| {
-            if !clean {
-                draw_divider_1px(pm, (r.x as f32 + sc.dpf(8.0), r.y as f32), ((r.x + r.w - sc.dp(8)) as f32, r.y as f32), HAIRLINE);
-            }
-            if hov {
-                let mut hc = HOVER_ROW_BG;
-                hc[3] = (hc[3] as f32 * hf).round().clamp(0.0, 255.0) as u8;
-                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), sc.dpf(RAD_CTRL), hc);
-            }
-            let rect = (sw_x, sw_y, sw_w as f32, sw_h as f32);
-            let track_col = super::anim::lerp_rgba(BG_ELEVATED, TOGGLE_ON_BG, slide_t);
-            fill_rr(pm, rect, rad, track_col);
-            stroke_top_rim(pm, rect, rad, TOP_RIM);
-            let knob_cx = sw_x + rad + (sw_w as f32 - 2.0 * rad) * slide_t;
-            let knob_col = super::anim::lerp_rgba(INK_SECONDARY, INK_PRIMARY, slide_t);
-            fill_circle(pm, knob_cx, sw_y + rad + 1.0, knob_r, [0, 0, 0, 72]);
-            fill_circle(pm, knob_cx, sw_y + rad, knob_r, knob_col);
-        });
-        let font = if clean { self.font_small } else { self.font_body };
-        let (_, th) = self.measure(font, label);
-        let lx = r.x + if clean { sc.dp(10) } else { sc.dp(12) };
-        let lbl = self.truncate(font, label, (r.w - sw_w - sc.dp(40)).max(sc.dp(80)));
-        self.draw_text_clipped(font, &lbl, lx, r.y + (r.h - th) / 2, INK_PRIMARY, clip);
-        self.zone(r, cmd);
-    }
 
-    pub(super) fn draw_clean_toggle_row(&mut self, r: RectI, clip: RectI, label: &str, val: bool, cmd: HitCmd) {
-        self.draw_toggle_row_styled(r, clip, label, val, cmd, true);
-    }
 
-    pub(super) fn draw_toggle_row(&mut self, r: RectI, clip: RectI, label: &str, val: bool, cmd: HitCmd) {
-        self.draw_toggle_row_styled(r, clip, label, val, cmd, false);
-    }
 }

@@ -81,6 +81,8 @@ impl StudioWindow {
             self.draw_text_clipped(self.font_small, ph, l.gemini_box.x + sc.dp(12), l.gemini_box.y + sc.dp(8), INK_MUTED, l.gemini_box);
         }
         self.zone(l.gemini_box, HitCmd::FocusEdit(1));
+        let note_txt = self.read_edit(self.edit_note);
+        let is_rem_prefix = has_reminder_time_prefix(&note_txt);
         let has_prompt = self.edit_has_text(1);
         let (gem_lbl, gem_cmd, gem_tone) = if has_prompt {
             let lbl = if self.settings.gemini_auto_paste {
@@ -88,7 +90,8 @@ impl StudioWindow {
             } else {
                 self.tr("Copy & Mở Gemini", "Copy & Open Gemini", "复制并打开 Gemini")
             };
-            (lbl, HitCmd::GeminiHandoff, BtnTone::PrimaryCta)
+            let tone = if is_rem_prefix { BtnTone::AccentOutline } else { BtnTone::PrimaryCta };
+            (lbl, HitCmd::GeminiHandoff, tone)
         } else {
             (
                 self.tr("Mở Gemini App", "Open Gemini App", "打开 Gemini App"),
@@ -100,8 +103,6 @@ impl StudioWindow {
         self.draw_desktop_session_badge(l.gemini_card);
         self.zone(l.gemini_send, gem_cmd);
 
-        let note_txt = self.read_edit(self.edit_note);
-        let is_rem_prefix = has_reminder_time_prefix(&note_txt);
         if note_txt.is_empty() {
             let ph = self.tr("vd: 15m Nghỉ mắt · 18:30 Review code...", "e.g. 15m Break · 18:30 Code review...", "例：15m 休息 · 18:30 代码审查...");
             self.draw_text_clipped(self.font_small, ph, l.note_box.x + sc.dp(10), l.note_box.y + sc.dp(7), INK_MUTED, l.note_box);

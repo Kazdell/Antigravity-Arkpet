@@ -2,18 +2,21 @@ use crate::bridges::pet_chat::{
     load_pet_chat_config, masked_gemini_key_label, resolve_gemini_api_key, PetChatProvider,
 };
 use crate::platform::gfx::{
-    draw_prts_panel, fill_rr, fill_rr_border, fill_rr_shadow, stroke_focus_ring, stroke_top_rim,
-    RectI,
+    draw_prts_panel, fill_rr, fill_rr_border, fill_rr_shadow, stroke_focus_ring, RectI,
 };
 use crate::platform::sys::is_windows_startup_pointing_here;
 use crate::ui::theme::{
     ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN, BG_BTN_HOV, BG_CARD_HOV, BG_INSET,
     BG_SURFACE, BORDER_CONTROL, BORDER_INSET, BORDER_SUBTLE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY,
-    INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, TOP_RIM,
+    INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL,
 };
 
-use super::tab_settings_presets::compute_settings_card_heights;
+mod presets;
+pub(in crate::ui::studio) use self::presets::{
+    apply_settings_preset, SettingsPreset,
+};
 use super::widgets::BtnTone;
+use super::layout::compute_settings_card_heights;
 use super::{HitCmd, ScrollTarget, SettingsFilter, StudioWindow};
 
 impl StudioWindow {
@@ -151,11 +154,9 @@ impl StudioWindow {
                     self.with_pm(|pm| {
                         let rf = (cr.x as f32, cr.y as f32, cr.w as f32, cr.h as f32);
                         let rr = sc.dpf(RAD_CTRL);
-                        let bg = if *on { BG_BTN_HOV } else if hov { BG_BTN } else { BG_INSET };
-                        fill_rr(pm, rf, rr, bg);
-                        if *on {
-                            stroke_top_rim(pm, rf, rr, TOP_RIM);
-                        }
+                        let bg = if *on { ACCENT_SOFT_BG } else if hov { BG_BTN } else { BG_INSET };
+                        let brd = if *on { ACCENT_RING } else { BORDER_SUBTLE };
+                        fill_rr_border(pm, rf, rr, bg, brd);
                     });
                     let (tw, th) = self.measure(self.font_badge, &txt);
                     self.draw_text_clipped(
@@ -163,7 +164,7 @@ impl StudioWindow {
                         &txt,
                         cr.x + (cr.w - tw) / 2,
                         cr.y + (cr.h - th) / 2,
-                        if *on { INK_PRIMARY } else { INK_MUTED },
+                        if *on { ACCENT_SOFT_FG } else { INK_MUTED },
                         vc,
                     );
                     self.zone(cr, HitCmd::ToggleSetting(key));

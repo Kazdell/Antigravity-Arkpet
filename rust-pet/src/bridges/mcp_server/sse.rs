@@ -4,9 +4,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use tiny_http::Request;
-
-use super::http_router::resolve_allowed_origin;
+use super::http_transport::resolve_allowed_origin;
+use super::http_transport::HttpRequest;
 use super::{lock_mutex, McpState};
 
 pub(super) const MAX_SSE_STREAMS: usize = 128;
@@ -51,21 +50,25 @@ fn format_sse_message(data: &str) -> String {
 }
 
 pub(super) fn spawn_mcp_sse_stream(
-    req: Request,
+    req: HttpRequest,
     state: Arc<McpState>,
     session_id: String,
     guard: SseSlotGuard,
     origin_hdr: String,
     extra_origins: Vec<String>,
 ) {
-    let chunked = req.http_version().0 > 1 || (req.http_version().0 == 1 && req.http_version().1 >= 1);
+    let chunked = req.version_minor() >= 1;
+    let Some(mut w) = req.into_stream() else {
+        return;
+    };
+    let _ = w.set_nodelay(true);
+    let _ = w.set_write_timeout(Some(Duration::from_secs(5)));
     let allowed_origin = resolve_allowed_origin(&origin_hdr, &extra_origins);
     let _ = thread::Builder::new()
         .name("PetMcpSse".into())
         .stack_size(512 * 1024)
         .spawn(move || {
             let _guard = guard;
-            let mut w = req.into_writer();
             let mut hdrs = String::from(
                 "HTTP/1.1 200 OK\r\n\
                  Content-Type: text/event-stream; charset=utf-8\r\n\
@@ -87,7 +90,7 @@ pub(super) fn spawn_mcp_sse_stream(
             }
             hdrs.push_str("\r\n");
             if w.write_all(hdrs.as_bytes()).is_err()
-                || write_sse_chunk(&mut *w, chunked, b": connected\n\n").is_err()
+                || write_sse_chunk(&mut w, chunked, b": connected\n\n").is_err()
             {
                 return;
             }
@@ -96,11 +99,14 @@ pub(super) fn spawn_mcp_sse_stream(
             loop {
                 {
                     let guard = lock_mutex(&state.sse_wake_lock);
+                    if state.stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     if state.sse_event_seq.load(Ordering::Acquire) == last_seq {
                         let _ = state.sse_wake_cv.wait_timeout(guard, Duration::from_secs(15));
                     }
                 }
-                if state.stop_flag.load(Ordering::Relaxed) {
+                if state.stop_flag.load(Ordering::Acquire) {
                     break;
                 }
                 if !session_id.is_empty()
@@ -116,7 +122,7 @@ pub(super) fn spawn_mcp_sse_stream(
                 let mut failed = false;
                 for (s, data) in pending {
                     last_seq = s;
-                    if write_sse_chunk(&mut *w, chunked, format_sse_message(&data).as_bytes()).is_err() {
+                    if write_sse_chunk(&mut w, chunked, format_sse_message(&data).as_bytes()).is_err() {
                         failed = true;
                         break;
                     }
@@ -126,7 +132,7 @@ pub(super) fn spawn_mcp_sse_stream(
                     break;
                 }
                 if last_write.elapsed() >= Duration::from_secs(15) {
-                    if write_sse_chunk(&mut *w, chunked, b": ping\n\n").is_err() {
+                    if write_sse_chunk(&mut w, chunked, b": ping\n\n").is_err() {
                         break;
                     }
                     last_write = std::time::Instant::now();

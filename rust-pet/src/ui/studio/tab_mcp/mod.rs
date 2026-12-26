@@ -38,8 +38,13 @@ impl StudioWindow {
             (clip.y + clip.h - log_y).max(sc.dp(96)),
         );
 
-        let mcp_running = self.mcp.is_running();
-        let has_diag = !crate::core::diagnostic_logs().is_empty();
+        let mcp_st = self.mcp.status_json();
+        let diags = crate::core::diagnostic_logs();
+        let mcp_running = mcp_st
+            .get("running")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| self.mcp.is_running());
+        let has_diag = !diags.is_empty();
         let bars = [
             (col_left, if mcp_running { ACCENT_PRTS } else { BORDER_CONTROL }),
             (ctl_card, if self.desktop_session_active() { ACCENT_PRTS } else { BORDER_CONTROL }),
@@ -60,15 +65,14 @@ impl StudioWindow {
             }
         });
 
-        self.draw_mcp_left_col(col_left);
+        self.draw_mcp_left_col(col_left, &mcp_st);
         self.draw_mcp_desktop_ctl_card(ctl_card);
-        self.draw_mcp_activity_card(log_card);
+        self.draw_mcp_activity_card(log_card, &diags);
     }
 
-    pub(in crate::ui::studio) fn draw_mcp_left_col(&mut self, col: RectI) {
+    pub(in crate::ui::studio) fn draw_mcp_left_col(&mut self, col: RectI, mcp_st: &serde_json::Value) {
         let sc = self.dpi_scale;
-        let mcp_st = self.mcp.status_json();
-        let tool_count = mcp_st.get("toolCount").and_then(|v| v.as_u64()).unwrap_or(9);
+        let tool_count = mcp_st.get("toolCount").and_then(|v| v.as_u64()).unwrap_or(2);
         let call_count = mcp_st.get("callCount").and_then(|v| v.as_u64()).unwrap_or(0);
         let last_tool = mcp_st.get("lastTool").and_then(|v| v.as_str()).unwrap_or("");
         let tun = mcp_st.get("tunnel");
@@ -82,7 +86,7 @@ impl StudioWindow {
         let cw = (col.w - sc.dp(32)).max(160);
         let mut y = col.y + sc.dp(14);
 
-        self.draw_mcp_server_section(col, x0, cw, &mut y, &mcp_st, has_tunnel_url);
+        self.draw_mcp_server_section(col, x0, cw, &mut y, mcp_st, has_tunnel_url);
         self.with_pm(|pm| draw_divider_1px(pm, (x0 as f32, y as f32), ((x0 + cw) as f32, y as f32), BORDER_SUBTLE));
         y += sc.dp(10);
         self.draw_mcp_tunnel_section(col, x0, cw, &mut y, tun);
@@ -126,7 +130,7 @@ impl StudioWindow {
         y += ws_h + sy_gap;
 
         let guide = RectI::new(x0, y, cw, (col.y + col.h - sc.dp(12)) - y);
-        self.draw_mcp_guide_box(guide, &mcp_st, tool_count, call_count, last_tool);
+        self.draw_mcp_guide_box(guide, mcp_st, tool_count, call_count, last_tool);
     }
 
     pub(in crate::ui::studio) fn draw_mcp_server_section(
@@ -141,8 +145,9 @@ impl StudioWindow {
         let sc = self.dpi_scale;
         let running = self.mcp.is_running();
         let port = mcp_st.get("port").and_then(|v| v.as_u64()).unwrap_or(37918);
-        let tool_count = mcp_st.get("toolCount").and_then(|v| v.as_u64()).unwrap_or(9);
+        let tool_count = mcp_st.get("toolCount").and_then(|v| v.as_u64()).unwrap_or(2);
         let call_count = mcp_st.get("callCount").and_then(|v| v.as_u64()).unwrap_or(0);
+        let sse_n = mcp_st.get("activeSseStreams").and_then(|v| v.as_u64()).unwrap_or(0);
         let passcode_set = mcp_st.get("passcodeConfigured").and_then(|v| v.as_bool()).unwrap_or(false);
         let oauth_n = self.assistant.oauth_connected_count();
 
@@ -153,35 +158,43 @@ impl StudioWindow {
             *y,
             INK_PRIMARY,
         );
-        let tel_lbl = format!("{tool_count} tools · {call_count} calls");
-        let (tw, _) = self.measure(self.font_badge, &tel_lbl);
+        let tel_lbl = if sse_n > 0 {
+            format!("Code Mode · {tool_count}t · {call_count} calls · {sse_n} SSE")
+        } else {
+            format!("Code Mode · {tool_count}t · {call_count} calls")
+        };
+        let (tw, _) = self.measure(self.font_mono, &tel_lbl);
         self.draw_text_clipped(
-            self.font_badge,
+            self.font_mono,
             &tel_lbl,
             col.x + col.w - tw - sc.dp(16),
-            *y + sc.dp(2),
+            *y + sc.dp(3),
             if running { OK_FG } else { INK_MUTED },
             col,
         );
         *y += sc.dp(26);
 
-        let st_line = if running {
-            match self.lang_code() {
+        let (st_line, st_font) = if running {
+            let s = match self.lang_code() {
                 "en" => format!("Running · http://127.0.0.1:{port}/mcp"),
                 "zh" => format!("运行中 · http://127.0.0.1:{port}/mcp"),
                 _ => format!("Đang chạy · http://127.0.0.1:{port}/mcp"),
-            }
+            };
+            (s, self.font_mono)
         } else {
-            self.tr(
-                "Đang tắt · nhấn Bật MCP để nhận kết nối",
-                "Stopped · click Start MCP Server to connect",
-                "已停止 · 点击开启 MCP 服务器以连接",
+            (
+                self.tr(
+                    "Đang tắt · nhấn Bật MCP để nhận kết nối",
+                    "Stopped · click Start MCP Server to connect",
+                    "已停止 · 点击开启 MCP 服务器以连接",
+                )
+                .to_string(),
+                self.font_small,
             )
-            .to_string()
         };
-        let st_tr = self.truncate(self.font_small, &st_line, cw - sc.dp(16));
+        let st_tr = self.truncate(st_font, &st_line, cw - sc.dp(16));
         self.with_pm(|pm| fill_circle(pm, x0 as f32 + sc.dpf(5.0), *y as f32 + sc.dpf(8.0), sc.dpf(3.5), if running { OK_FG } else { INK_MUTED }));
-        self.draw_text_clipped(self.font_small, &st_tr, x0 + sc.dp(14), *y, if running { OK_FG } else { INK_SECONDARY }, col);
+        self.draw_text_clipped(st_font, &st_tr, x0 + sc.dp(14), *y, if running { OK_FG } else { INK_SECONDARY }, col);
         *y += sc.dp(22);
 
         let auth_kind = if passcode_set {
@@ -274,8 +287,8 @@ impl StudioWindow {
         let foot_line_h = sc.dp(15);
         let foot = {
             let max_chats = mcp_st.get("maxConcurrentChats").and_then(|v| v.as_u64()).unwrap_or(5);
-            let max_cmds = mcp_st.get("maxCmdsPerChatPerMin").and_then(|v| v.as_u64()).unwrap_or(36);
-            let max_global = mcp_st.get("maxGlobalCmdsPerMin").and_then(|v| v.as_u64()).unwrap_or(150);
+            let max_cmds = mcp_st.get("maxCmdsPerChatPerMin").and_then(|v| v.as_u64()).unwrap_or(360);
+            let max_global = mcp_st.get("maxGlobalCmdsPerMin").and_then(|v| v.as_u64()).unwrap_or(1800);
             if !last_tool.is_empty() {
                 match self.lang_code() {
                     "en" => format!("Latest: {last_tool} · {call_count} calls · {max_chats} chats × {max_cmds}/m (cap {max_global}/m)"),
@@ -290,7 +303,7 @@ impl StudioWindow {
                 }
             }
         };
-        let foot_lines = self.wrap_text_lines(self.font_badge, &foot, gw, 2);
+        let foot_lines = self.wrap_text_lines(self.font_mono, &foot, gw, 2);
         let fl_cnt = foot_lines.len() as i32;
         let mut fy = guide.y + guide.h - sc.dp(4) - fl_cnt * foot_line_h;
         let step_limit = fy - sc.dp(8);
@@ -308,7 +321,7 @@ impl StudioWindow {
             draw_divider_1px(pm, (gx as f32, (fy - sc.dp(5)) as f32), ((gx + gw) as f32, (fy - sc.dp(5)) as f32), BORDER_SUBTLE);
         });
         for fl in foot_lines {
-            self.draw_text_clipped(self.font_badge, &fl, gx, fy, INK_MUTED, guide);
+            self.draw_text_clipped(self.font_mono, &fl, gx, fy, INK_MUTED, guide);
             fy += foot_line_h;
         }
     }

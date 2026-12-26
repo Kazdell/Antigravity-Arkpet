@@ -14,14 +14,14 @@ pub enum PomodoroPreset {
 }
 
 impl PomodoroPreset {
-    pub fn focus_secs(self) -> u32 {
+    fn focus_secs(self) -> u32 {
         match self {
             Self::Focus25Break5 => 25 * 60,
             Self::Focus45Break10 => 45 * 60,
         }
     }
 
-    pub fn break_secs(self) -> u32 {
+    fn break_secs(self) -> u32 {
         match self {
             Self::Focus25Break5 => 5 * 60,
             Self::Focus45Break10 => 10 * 60,
@@ -119,7 +119,7 @@ impl PomodoroTimer {
         self.save();
     }
 
-    pub fn toggle_pause(&mut self) {
+    fn toggle_pause(&mut self) {
         let next = match self.phase {
             PomodoroPhase::Focus {
                 remaining_secs,
@@ -212,6 +212,23 @@ impl PomodoroTimer {
         }
     }
 
+    /// Starts the default 25/5 preset from `Idle`, otherwise toggles pause/resume.
+    pub fn toggle_or_start_default(&mut self) {
+        match self.phase {
+            PomodoroPhase::Idle => self.start(PomodoroPreset::Focus25Break5),
+            _ => self.toggle_pause(),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self.phase, PomodoroPhase::Focus { .. } | PomodoroPhase::Break { .. })
+    }
+
+    pub fn is_focus(&self) -> bool {
+        matches!(self.phase, PomodoroPhase::Focus { .. })
+    }
+
+    #[cfg(test)]
     pub fn phase(&self) -> &PomodoroPhase {
         &self.phase
     }
@@ -243,11 +260,11 @@ impl PomodoroTimer {
         (elapsed / (total as f32)).clamp(0.0, 1.0)
     }
 
-    pub fn is_focus_active(&self) -> bool {
+    fn is_focus_active(&self) -> bool {
         matches!(self.phase, PomodoroPhase::Focus { .. })
     }
 
-    pub fn suggested_pose(&self) -> Option<&'static str> {
+    fn suggested_pose(&self) -> Option<&'static str> {
         self.is_focus_active().then_some("work")
     }
 }

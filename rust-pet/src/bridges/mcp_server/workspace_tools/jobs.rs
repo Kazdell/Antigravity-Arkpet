@@ -1,8 +1,8 @@
 //! Background Async Job Runner (`ws_job_start`, `ws_job_poll`, `ws_job_cancel`, `ws_job_list`).
 //!
 //! - Uses `crate::platform::sys::attach_child_kill_on_close` (Windows Job Object) for zero-orphan teardown.
-//! - Shares the 12-process concurrency budget (`state.ws_cmd_inflight`) with `ws_run_command`.
-//! - Enforces `MAX_CONCURRENT_POLLS = 4` so long-polls never starve the 48-worker MCP thread pool.
+//! - Shares the 16-process concurrency budget (`state.ws_cmd_inflight`) with `ws_run_command`.
+//! - Enforces `MAX_CONCURRENT_POLLS = 10` so long-polls never starve the 48-worker MCP thread pool.
 //! - Uses a 256 KB ring buffer per job with a monotonic `offset_bytes` cursor for delta polling.
 
 use std::collections::{HashMap, VecDeque};
@@ -22,7 +22,7 @@ use super::output_filter::{align_tail_utf8_start, strip_ansi, trim_trailing_inco
 use super::safety::{authorize_command, resolve_command_cwd};
 use super::{active_workspace_and_roots, truncate_chars, try_acquire_owned_ws_slot, try_acquire_ws_slot};
 
-pub(super) const MAX_CONCURRENT_POLLS: usize = 4;
+pub(super) const MAX_CONCURRENT_POLLS: usize = 10;
 pub(super) const JOB_RING_BYTES: usize = 256 * 1024;
 const JOB_HISTORY_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_JOB_HISTORY: usize = 32;
@@ -181,21 +181,28 @@ impl JobOutputRing {
     }
 
     fn read_tail_lines(&self, tail_lines: usize, max_chars: usize) -> (String, String, u64, bool) {
-        let (mut out_bytes, mut err_bytes) = (Vec::new(), Vec::new());
-        for chunk in &self.chunks {
-            if chunk.is_stderr { err_bytes.extend_from_slice(&chunk.data); } else { out_bytes.extend_from_slice(&chunk.data); }
-        }
-        let take_tail = |raw: &[u8]| -> (String, bool) {
-            let aligned = if self.base_offset > 0 { align_tail_utf8_start(raw, true) } else { raw };
+        let want_bytes = max_chars.saturating_mul(6).max(4096);
+        let take_tail = |is_stderr: bool| -> (String, bool) {
+            let mut picked: Vec<&[u8]> = Vec::new();
+            let (mut bytes, mut newlines, mut skipped) = (0usize, 0usize, false);
+            for chunk in self.chunks.iter().rev().filter(|c| c.is_stderr == is_stderr) {
+                if newlines > tail_lines && bytes >= want_bytes { skipped = true; break; }
+                newlines += chunk.data.iter().filter(|&&b| b == b'\n').count();
+                bytes += chunk.data.len();
+                picked.push(&chunk.data);
+            }
+            let mut raw = Vec::with_capacity(bytes);
+            for part in picked.iter().rev() { raw.extend_from_slice(part); }
+            let aligned = if self.base_offset > 0 || skipped { align_tail_utf8_start(&raw, true) } else { &raw[..] };
             let clean = strip_ansi(&String::from_utf8_lossy(aligned));
             let lines: Vec<&str> = clean.lines().collect();
             let line_trunc = lines.len() > tail_lines;
             let sliced = if line_trunc { lines[lines.len() - tail_lines..].join("\n") } else { clean };
             let (capped, char_trunc) = truncate_chars(&sliced, max_chars);
-            (capped, line_trunc || char_trunc)
+            (capped, skipped || line_trunc || char_trunc)
         };
-        let (stdout, out_trunc) = take_tail(&out_bytes);
-        let (stderr, err_trunc) = take_tail(&err_bytes);
+        let (stdout, out_trunc) = take_tail(false);
+        let (stderr, err_trunc) = take_tail(true);
         (stdout, stderr, self.total_bytes, self.base_offset > 0 || out_trunc || err_trunc)
     }
 }
@@ -265,26 +272,35 @@ impl JobManager {
 
     fn prune_expired(&self) {
         let now = Instant::now();
-        let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut expired_ids, mut terminal_jobs) = (Vec::new(), Vec::new());
+        let snapshot: Vec<(String, Arc<JobEntry>)> = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(id, entry)| (id.clone(), Arc::clone(entry)))
+            .collect();
+        let (mut expired, mut terminal_jobs) = (Vec::new(), Vec::new());
 
-        for (id, entry) in map.iter() {
+        for (id, entry) in snapshot {
             let inner = entry.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.status.is_terminal() {
-                if let Some(fin) = inner.finished_at {
-                    if now.saturating_duration_since(fin) >= JOB_HISTORY_TTL {
-                        expired_ids.push(id.clone());
-                    } else {
-                        terminal_jobs.push((id.clone(), fin));
-                    }
-                }
+            if !inner.status.is_terminal() { continue; }
+            let Some(fin) = inner.finished_at else { continue; };
+            drop(inner);
+            if now.saturating_duration_since(fin) >= JOB_HISTORY_TTL {
+                expired.push((id, entry));
+            } else {
+                terminal_jobs.push((id, entry, fin));
             }
         }
-        for id in expired_ids { map.remove(&id); }
         if terminal_jobs.len() > MAX_JOB_HISTORY {
-            terminal_jobs.sort_by_key(|(_, fin)| *fin);
+            terminal_jobs.sort_by_key(|(_, _, fin)| *fin);
             let excess = terminal_jobs.len() - MAX_JOB_HISTORY;
-            for (id, _) in terminal_jobs.into_iter().take(excess) {
+            expired.extend(terminal_jobs.into_iter().take(excess).map(|(id, entry, _)| (id, entry)));
+        }
+        if expired.is_empty() { return; }
+        let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, entry) in expired {
+            if map.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &entry)) {
                 map.remove(&id);
             }
         }
@@ -703,7 +719,10 @@ mod tests {
 
         #[cfg(windows)]
         if let Some(cpid) = child_pid {
-            std::thread::sleep(Duration::from_millis(150));
+            assert!(
+                crate::platform::sys::wait_pid_exit(cpid, 1500),
+                "nested grandchild PID {cpid} did not exit within 1500ms"
+            );
             let exe = crate::platform::sys::get_process_exe_name(cpid);
             assert!(exe.is_empty(), "nested grandchild PID {cpid} must be terminated, still found: {exe}");
         }

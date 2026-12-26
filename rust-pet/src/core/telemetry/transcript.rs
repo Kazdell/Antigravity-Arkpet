@@ -320,6 +320,59 @@ impl TranscriptParseState {
             v => v,
         };
     }
+
+    /// True when the cached parse already covers the whole file at this mtime.
+    fn is_current(&self, mtime_ms: i64, len: u64) -> bool {
+        self.mtime_ms == mtime_ms && self.parsed_offset == len
+    }
+
+    /// True when the file shrank below what was already parsed (rewritten transcript).
+    fn is_truncated_by(&self, len: u64) -> bool {
+        len < self.parsed_offset
+    }
+
+    /// Parses only the bytes appended since the previous call and refreshes derived fields.
+    fn read_delta(&mut self, path: &Path, len: u64, mtime_ms: i64) -> Option<()> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let start_offset = self.parsed_offset;
+        let mut buf = Vec::new();
+        if len > start_offset {
+            let mut f = std::fs::File::open(path).ok()?;
+            f.seek(SeekFrom::Start(start_offset)).ok()?;
+            f.take(len - start_offset).read_to_end(&mut buf).ok()?;
+        }
+
+        let mut consumed = 0u64;
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            if let Some(nl_rel) = buf[pos..].iter().position(|&b| b == b'\n') {
+                let trimmed = buf[pos..pos + nl_rel].trim_ascii();
+                if !trimmed.is_empty() {
+                    if let Ok(row) = serde_json::from_slice::<Value>(trimmed) {
+                        self.feed_row(row, mtime_ms);
+                    }
+                }
+                let step = nl_rel + 1;
+                pos += step;
+                consumed += step as u64;
+            } else {
+                let tail = &buf[pos..];
+                let trimmed = tail.trim_ascii();
+                if trimmed.is_empty() {
+                    consumed += tail.len() as u64;
+                } else if let Ok(row) = serde_json::from_slice::<Value>(trimmed) {
+                    self.feed_row(row, mtime_ms);
+                    consumed += tail.len() as u64;
+                }
+                break;
+            }
+        }
+
+        self.parsed_offset = start_offset + consumed;
+        self.finalize(mtime_ms);
+        Some(())
+    }
 }
 
 #[cfg(test)]
@@ -347,8 +400,6 @@ pub struct TranscriptCache {
 
 impl TranscriptCache {
     pub fn load(&mut self, conv_id: &str, path: &Path) -> Option<ParsedTranscript> {
-        use std::io::{Read, Seek, SeekFrom};
-
         let meta = std::fs::metadata(path).ok()?;
         let len = meta.len();
         let mtime_ms = meta
@@ -358,20 +409,12 @@ impl TranscriptCache {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         if let Some(st) = self.map.get(conv_id) {
-            if st.mtime_ms == mtime_ms && st.parsed_offset == len {
+            if st.is_current(mtime_ms, len) {
                 return Some(st.parsed.clone());
             }
-            if len < st.parsed_offset {
+            if st.is_truncated_by(len) {
                 self.map.remove(conv_id);
             }
-        }
-
-        let start_offset = self.map.get(conv_id).map(|s| s.parsed_offset).unwrap_or(0);
-        let mut buf = Vec::new();
-        if len > start_offset {
-            let mut f = std::fs::File::open(path).ok()?;
-            f.seek(SeekFrom::Start(start_offset)).ok()?;
-            f.take(len - start_offset).read_to_end(&mut buf).ok()?;
         }
 
         if !self.map.contains_key(conv_id) && self.map.len() >= MAX_CACHE_ENTRIES {
@@ -384,38 +427,7 @@ impl TranscriptCache {
             .map
             .entry(conv_id.to_string())
             .or_insert_with(|| TranscriptParseState::new(conv_id, mtime_ms));
-
-        let mut consumed = 0u64;
-        if !buf.is_empty() {
-            let mut pos = 0usize;
-            while pos < buf.len() {
-                if let Some(nl_rel) = buf[pos..].iter().position(|&b| b == b'\n') {
-                    let slice = &buf[pos..pos + nl_rel];
-                    let trimmed = slice.trim_ascii();
-                    if !trimmed.is_empty() {
-                        if let Ok(row) = serde_json::from_slice::<Value>(trimmed) {
-                            st.feed_row(row, mtime_ms);
-                        }
-                    }
-                    let step = nl_rel + 1;
-                    pos += step;
-                    consumed += step as u64;
-                } else {
-                    let tail = &buf[pos..];
-                    let trimmed = tail.trim_ascii();
-                    if trimmed.is_empty() {
-                        consumed += tail.len() as u64;
-                    } else if let Ok(row) = serde_json::from_slice::<Value>(trimmed) {
-                        st.feed_row(row, mtime_ms);
-                        consumed += tail.len() as u64;
-                    }
-                    break;
-                }
-            }
-        }
-
-        st.parsed_offset = start_offset + consumed;
-        st.finalize(mtime_ms);
+        st.read_delta(path, len, mtime_ms)?;
         Some(st.parsed.clone())
     }
 }

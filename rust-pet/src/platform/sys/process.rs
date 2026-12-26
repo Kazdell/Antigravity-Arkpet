@@ -60,7 +60,6 @@ pub fn attach_child_kill_on_close(child: &std::process::Child) -> Option<ChildJo
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job.is_null() {
-            crate::core::record_diagnostic("sys", "CreateJobObjectW failed");
             return None;
         }
         let guard = ChildJobGuard(job);
@@ -73,12 +72,10 @@ pub fn attach_child_kill_on_close(child: &std::process::Child) -> Option<ChildJo
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
         if ok_set == 0 {
-            crate::core::record_diagnostic("sys", "SetInformationJobObject failed");
             return None;
         }
         let proc_handle = child.as_raw_handle() as HANDLE;
         if AssignProcessToJobObject(job, proc_handle) == 0 {
-            crate::core::record_diagnostic("sys", "AssignProcessToJobObject failed");
             return None;
         }
         Some(guard)
@@ -303,6 +300,23 @@ pub fn is_antigravity_running() -> bool {
         }
         CloseHandle(snap);
         found
+    }
+}
+
+/// Waits up to `timeout_ms` for process `pid` to exit.
+/// Returns `true` if the process already exited or signaled before the timeout.
+#[cfg(all(windows, test))]
+pub fn wait_pid_exit(pid: u32, timeout_ms: u32) -> bool {
+    const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return true;
+        }
+        let res = windows_sys::Win32::System::Threading::WaitForSingleObject(handle, timeout_ms);
+        CloseHandle(handle);
+        res == WAIT_OBJECT_0
     }
 }
 

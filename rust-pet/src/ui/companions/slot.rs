@@ -25,7 +25,7 @@ use crate::core::constants::{
 };
 use crate::core::persona::{ParticleKind, PersonaStore, ReactionParticle};
 use crate::core::settings::PetSettings;
-use crate::core::social_director::ActorDirective;
+use crate::engine::social_director::ActorDirective;
 use crate::engine::physics::{PetPhysics, ScreenMetrics};
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::spine::{list_cached_rig_keys, SpinePlayer};

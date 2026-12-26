@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU}
 use crate::core::constants::{HARD_LANDING_IMPACT_MIN_VEL, MAX_COMPANIONS};
 use crate::core::persona::{ParticleKind, PersonaStore, ReactionParticle};
 use crate::core::settings::{PetSettings, SnapshotMetrics};
-use crate::core::social_director::{apply_social_directive, ActorDirective, SocialActorSnapshot};
+use crate::engine::social_director::{apply_social_directive, ActorDirective, SocialActorSnapshot};
 use crate::engine::catalog::PublicCatalog;
 use crate::engine::physics::{query_screen_metrics, RoamMode, ScreenMetrics, StepCtx, WindowBarrier};
 use crate::engine::poses::CustomPoseStore;
@@ -233,7 +233,10 @@ impl CompanionManager {
         );
     }
 
-    pub fn take_main_pair_drop_target(&mut self) -> Option<String> {
+    pub fn finish_main_pair_drop(&mut self) -> Option<String> {
+        for slot in &mut self.slots {
+            slot.pair_highlight = false;
+        }
         self.pair_drop_target.take()
     }
 
