@@ -34,6 +34,30 @@ pub(super) fn tool_ws_write_file(state: &McpState, args: &Map<String, Value>) ->
     if let Err(e) = ensure_path_and_parent_safe(&path) {
         return (json!({ "ok": false, "error": e }), path_str, "denied");
     }
+    if let Some(expected) = args
+        .get("expectedSha256")
+        .or_else(|| args.get("expected_sha256"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(existing_bytes) = fs::read(&path) {
+            let actual = super::fs_extra::sha256_hex(&existing_bytes);
+            if !actual.eq_ignore_ascii_case(expected) {
+                return (
+                    json!({
+                        "ok": false,
+                        "code": "CONFLICT",
+                        "error": format!("File modified concurrently (expectedSha256 mismatch for {})", path_str),
+                        "expectedSha256": expected,
+                        "actualSha256": actual,
+                    }),
+                    path_str,
+                    "error",
+                );
+            }
+        }
+    }
     let (ws, _) = active_workspace_and_roots(state);
     let ws_id = ws.as_ref().map(|w| w.id.as_str()).unwrap_or("");
     let undo_id = super::undo_store::capture_before_write(ws_id, &path, "write_file");
@@ -120,6 +144,28 @@ pub(super) fn tool_ws_edit_file(state: &McpState, args: &Map<String, Value>) -> 
         Ok(t) => t,
         Err(e) => return (json!({ "ok": false, "error": format!("Failed to read file: {}", e) }), path_str, "error"),
     };
+    if let Some(expected) = args
+        .get("expectedSha256")
+        .or_else(|| args.get("expected_sha256"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let actual = super::fs_extra::sha256_hex(updated.as_bytes());
+        if !actual.eq_ignore_ascii_case(expected) {
+            return (
+                json!({
+                    "ok": false,
+                    "code": "CONFLICT",
+                    "error": format!("File modified concurrently (expectedSha256 mismatch for {})", path_str),
+                    "expectedSha256": expected,
+                    "actualSha256": actual,
+                }),
+                path_str,
+                "error",
+            );
+        }
+    }
 
     let mut total_replacements = 0usize;
     for (idx, (target, replacement, replace_all)) in specs.iter().enumerate() {

@@ -202,7 +202,17 @@ impl StudioWindow {
         } else {
             "Bearer Token"
         };
-        let oauth_line = format!("OAuth: {oauth_n} client · Auth: {auth_kind}");
+        let rtt_ms = mcp_st.get("lastPublicProbeMs").and_then(|v| v.as_u64()).unwrap_or(0);
+        let busy_w = mcp_st.get("busyWorkers").and_then(|v| v.as_u64()).unwrap_or(0);
+        let pool_w = mcp_st.get("workerPoolSize").and_then(|v| v.as_u64()).unwrap_or(48);
+        let sess_n = mcp_st.get("activeSessions").and_then(|v| v.as_u64()).unwrap_or(0);
+        let fails_n = mcp_st.get("consecutivePublicFails").and_then(|v| v.as_u64()).unwrap_or(0);
+        let self_test = mcp_st.get("lastSelfTest").and_then(|v| v.as_str()).unwrap_or("");
+        let oauth_line = if !self_test.is_empty() {
+            format!("RTT {rtt_ms}ms · W {busy_w}/{pool_w} · S {sess_n} · {self_test}")
+        } else {
+            format!("OAuth: {oauth_n} · {auth_kind} · RTT {rtt_ms}ms · W {busy_w}/{pool_w} · S {sess_n} · Fails {fails_n}")
+        };
         let rev_lbl = self.tr("Thu hồi", "Revoke", "撤销");
         let rev_w = (self.measure(self.font_badge, rev_lbl).0 + sc.dp(22)).max(sc.dp(80));
         let oauth_max_w = if oauth_n > 0 { cw - rev_w - sc.dp(10) } else { cw };

@@ -36,25 +36,24 @@ typedef struct {
 } UiaQueueNode;
 
 static bool is_interactive_control(CONTROLTYPEID ct) {
-    switch (ct) {
-        case UIA_ButtonControlTypeId:
-        case UIA_CheckBoxControlTypeId:
-        case UIA_ComboBoxControlTypeId:
-        case UIA_EditControlTypeId:
-        case UIA_HyperlinkControlTypeId:
-        case UIA_ListItemControlTypeId:
-        case UIA_MenuItemControlTypeId:
-        case UIA_RadioButtonControlTypeId:
-        case UIA_SliderControlTypeId:
-        case UIA_TabItemControlTypeId:
-        case UIA_TreeItemControlTypeId:
-            return true;
-        default:
-            return false;
-    }
+    return ct == UIA_ButtonControlTypeId
+        || ct == UIA_CheckBoxControlTypeId
+        || ct == UIA_ComboBoxControlTypeId
+        || ct == UIA_EditControlTypeId
+        || ct == UIA_HyperlinkControlTypeId
+        || ct == UIA_ListItemControlTypeId
+        || ct == UIA_MenuItemControlTypeId
+        || ct == UIA_RadioButtonControlTypeId
+        || ct == UIA_SliderControlTypeId
+        || ct == UIA_TabItemControlTypeId
+        || ct == UIA_TreeItemControlTypeId;
 }
 
+#ifdef _MSC_VER
+static __declspec(thread) IUIAutomation* tls_uia = NULL;
+#else
 static __thread IUIAutomation* tls_uia = NULL;
+#endif
 
 static IUIAutomation* get_thread_uia(void) {
     if (tls_uia != NULL) {
@@ -118,19 +117,18 @@ static IUIAutomationCondition* build_filtered_condition(IUIAutomation* uia, int3
             return NULL;
         }
     } else {
-        static const CONTROLTYPEID kTypes[] = {
-            UIA_ButtonControlTypeId,
-            UIA_CheckBoxControlTypeId,
-            UIA_ComboBoxControlTypeId,
-            UIA_EditControlTypeId,
-            UIA_HyperlinkControlTypeId,
-            UIA_ListItemControlTypeId,
-            UIA_MenuItemControlTypeId,
-            UIA_RadioButtonControlTypeId,
-            UIA_SliderControlTypeId,
-            UIA_TabItemControlTypeId,
-            UIA_TreeItemControlTypeId,
-        };
+        CONTROLTYPEID kTypes[11];
+        kTypes[0] = UIA_ButtonControlTypeId;
+        kTypes[1] = UIA_CheckBoxControlTypeId;
+        kTypes[2] = UIA_ComboBoxControlTypeId;
+        kTypes[3] = UIA_EditControlTypeId;
+        kTypes[4] = UIA_HyperlinkControlTypeId;
+        kTypes[5] = UIA_ListItemControlTypeId;
+        kTypes[6] = UIA_MenuItemControlTypeId;
+        kTypes[7] = UIA_RadioButtonControlTypeId;
+        kTypes[8] = UIA_SliderControlTypeId;
+        kTypes[9] = UIA_TabItemControlTypeId;
+        kTypes[10] = UIA_TreeItemControlTypeId;
         int32_t num_types = (int32_t)(sizeof(kTypes) / sizeof(kTypes[0]));
         for (int32_t i = 0; i < num_types; i++) {
             VARIANT v;

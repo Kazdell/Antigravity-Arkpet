@@ -322,6 +322,9 @@ impl StudioWindow {
             HitCmd::RevokeMcpOauth => self.handle_revoke_mcp_oauth(),
             HitCmd::SelectTunnelProvider(prov) => self.handle_select_tunnel_provider(prov),
             HitCmd::ToggleTunnel => self.handle_toggle_tunnel(),
+            HitCmd::ForceReconnectMcp => self.handle_force_reconnect_mcp(),
+            HitCmd::CopyMcpDiagnostics => self.handle_copy_mcp_diagnostics(),
+            HitCmd::TestMcp => self.handle_test_mcp(),
             HitCmd::OpenExternalUrl(url) => { std::thread::spawn(move || { let _ = open_external_url(&url); }); }
             c @ (HitCmd::CreateWorkspace
             | HitCmd::SelectWorkspace(_)

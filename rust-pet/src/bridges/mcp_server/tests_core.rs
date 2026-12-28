@@ -202,6 +202,7 @@ use super::*;
         let dir = std::env::temp_dir().join(format!("rust_pet_sess_test_{}", crate::core::assistant::new_id("s")));
         let _ = std::fs::create_dir_all(&dir);
         let store = Arc::new(AssistantStore::load(&dir));
+        store.update_mcp_config(&json!({ "mcpStatelessFallback": false }));
         let (tx, _rx) = mpsc::channel();
         let state = McpState::new_for_test(store, tx);
 
@@ -296,11 +297,56 @@ use super::*;
         let state = McpState::new_for_test(store, tx);
 
         state.record_access_log("POST", "/mcp?foo=bar&key=super_secret_123&baz=1", 200);
+        state.record_access_log_with_ms(
+            "GET",
+            "/oauth/authorize?CODE=abc&Token=tok1&CLIENT_SECRET=cs9&access_token=at2&Refresh_Token=rt3&ok=1 [Host:evil.test]",
+            403,
+            Some(17),
+        );
         let logs = lock_mutex(&state.access_logs);
-        assert_eq!(logs.len(), 1);
+        assert_eq!(logs.len(), 2);
         assert!(logs[0].contains("key=***"));
         assert!(!logs[0].contains("super_secret_123"));
+        assert!(logs[1].contains("CODE=***"));
+        assert!(logs[1].contains("Token=***"));
+        assert!(logs[1].contains("CLIENT_SECRET=***"));
+        assert!(logs[1].contains("access_token=***"));
+        assert!(logs[1].contains("Refresh_Token=***"));
+        assert!(logs[1].contains("ok=1 [Host:evil.test] -> 403 (17ms)"));
+        for leaked in ["abc", "tok1", "cs9", "at2", "rt3"] {
+            assert!(!logs[1].contains(leaked), "leaked secret '{leaked}' in {}", logs[1]);
+        }
         drop(logs);
+
+        let scopes = vec!["pet:read".to_string()];
+        let (st_bad_init, _, sid_bad) = handle_post_mcp_body(
+            &state,
+            "bad\r\nsession",
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            &scopes,
+        );
+        assert_eq!(st_bad_init, 400);
+        assert!(sid_bad.is_none());
+
+        let long_sid = "a".repeat(129);
+        let (st_long_batch, _, _) = handle_post_mcp_body(
+            &state,
+            &long_sid,
+            &json!([{ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }]),
+            &scopes,
+        );
+        assert_eq!(st_long_batch, 400);
+
+        state.store.update_mcp_config(&json!({ "mcpStatelessFallback": true }));
+        let (st_notif, resp_notif, sid_notif) = handle_post_mcp_body(
+            &state,
+            "pet_notif_202",
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            &scopes,
+        );
+        assert_eq!(st_notif, 202);
+        assert!(resp_notif.is_none());
+        assert_eq!(sid_notif.as_deref(), Some("pet_notif_202"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

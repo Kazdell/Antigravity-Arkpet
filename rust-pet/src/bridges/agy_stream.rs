@@ -1,9 +1,10 @@
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -12,6 +13,8 @@ use crate::platform::sys::find_agy_executable;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_BLOCKING_REPLY_BYTES: usize = 16_384;
+const MAX_STREAM_LINE_BYTES: usize = 2 * 1024 * 1024;
+const CANCEL_WATCH_POLL_MS: u64 = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyBlockingResult {
@@ -219,31 +222,73 @@ fn handle_stream_line(
     send_and_notify(tx, notify_ptr, notify_msg, AgyStreamEvent::Chunk(delta));
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader.take(limit).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes && !buf.ends_with(b"\n") {
+        buf.truncate(max_bytes);
+        loop {
+            let avail = reader.fill_buf()?;
+            if avail.is_empty() {
+                break;
+            }
+            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = avail.len();
+            reader.consume(len);
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 fn pump_child_stdout(
-    child: &mut Child,
+    stdout: ChildStdout,
+    child_slot: &Arc<Mutex<Option<Child>>>,
     cancel: &AtomicBool,
     tx: &mpsc::Sender<AgyStreamEvent>,
     notify_ptr: usize,
     notify_msg: u32,
 ) -> bool {
-    let Some(stdout) = child.stdout.take() else {
-        return false;
-    };
+    let mut reader = BufReader::new(stdout);
     let mut last_chunk = String::new();
-    for line_res in BufReader::new(stdout).lines() {
+    loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(mut g) = child_slot.lock() {
+                if let Some(ref mut c) = *g {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
             send_and_notify(tx, notify_ptr, notify_msg, AgyStreamEvent::Done(false, "Cancelled".to_string()));
             return true;
         }
-        let Ok(line) = line_res else {
+        let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_STREAM_LINE_BYTES) else {
             break;
         };
+        if cancel.load(Ordering::Relaxed) {
+            if let Ok(mut g) = child_slot.lock() {
+                if let Some(ref mut c) = *g {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            send_and_notify(tx, notify_ptr, notify_msg, AgyStreamEvent::Done(false, "Cancelled".to_string()));
+            return true;
+        }
         let trimmed = line.trim();
         if !trimmed.is_empty() {
             handle_stream_line(trimmed, &mut last_chunk, tx, notify_ptr, notify_msg);
         }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        send_and_notify(tx, notify_ptr, notify_msg, AgyStreamEvent::Done(false, "Cancelled".to_string()));
+        return true;
     }
     false
 }
@@ -278,12 +323,56 @@ pub fn spawn_agy_stream(
             }
         };
         let _job = crate::platform::sys::attach_child_kill_on_close(&child);
+        let stdout = child.stdout.take();
+        let child_slot = Arc::new(Mutex::new(Some(child)));
+        let finished = Arc::new((Mutex::new(false), Condvar::new()));
 
-        if pump_child_stdout(&mut child, &cancel_cl, &tx, notify_ptr, notify_msg) {
+        let watcher = {
+            let child_w = Arc::clone(&child_slot);
+            let cancel_w = Arc::clone(&cancel_cl);
+            let fin_w = Arc::clone(&finished);
+            std::thread::spawn(move || {
+                let (lock, cvar) = &*fin_w;
+                let Ok(mut done) = lock.lock() else { return };
+                while !*done {
+                    if cancel_w.load(Ordering::Relaxed) {
+                        if let Ok(mut g) = child_w.lock() {
+                            if let Some(ref mut c) = *g {
+                                let _ = c.kill();
+                            }
+                        }
+                        break;
+                    }
+                    let Ok((g, _)) = cvar.wait_timeout(done, Duration::from_millis(CANCEL_WATCH_POLL_MS)) else {
+                        break;
+                    };
+                    done = g;
+                }
+            })
+        };
+
+        let cancelled = if let Some(stdout) = stdout {
+            pump_child_stdout(stdout, &child_slot, &cancel_cl, &tx, notify_ptr, notify_msg)
+        } else {
+            false
+        };
+
+        if let Ok(mut done) = finished.0.lock() {
+            *done = true;
+            finished.1.notify_all();
+        }
+        let _ = watcher.join();
+
+        if cancelled {
             return;
         }
 
-        let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        let ok = child_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.as_mut().and_then(|c| c.wait().ok()))
+            .map(|s| s.success())
+            .unwrap_or(false);
         let msg = if ok { "Done" } else { "agy exited with error" }.to_string();
         send_and_notify(&tx, notify_ptr, notify_msg, AgyStreamEvent::Done(ok, msg));
     });

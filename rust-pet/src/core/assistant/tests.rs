@@ -187,7 +187,9 @@ fn test_store_concurrent_reads_and_mutate_and_save_no_deadlock_or_corrupt_json()
     let raw = fs::read_to_string(dir.join("assistant.json")).unwrap();
     let parsed: Value = serde_json::from_str(&raw).expect("assistant.json must be valid JSON");
     assert!(parsed["notes"].as_array().unwrap().len() >= 5);
-    assert!(parsed["mcp"]["mcpSessions"].as_object().unwrap().len() >= 5);
+    let sess_raw = fs::read_to_string(dir.join("mcp_sessions.json")).unwrap();
+    let sess_parsed: Value = serde_json::from_str(&sess_raw).expect("mcp_sessions.json must be valid JSON");
+    assert!(sess_parsed.as_object().unwrap().len() >= 5);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -253,14 +255,14 @@ fn test_w9_2_secret_file_denylist_and_template_whitelist() {
 fn test_w9_6_mcp_stateless_fallback_default_and_persist() {
     let dir = temp_dir("stateless_fallback");
     let store = AssistantStore::load(&dir);
-    assert!(!store.mcp_stateless_fallback());
-    assert_eq!(store.get_mcp_config()["mcpStatelessFallback"], false);
-
-    let updated = store.update_mcp_config(&json!({ "mcpStatelessFallback": true }));
-    assert_eq!(updated["mcpStatelessFallback"], true);
     assert!(store.mcp_stateless_fallback());
+    assert_eq!(store.get_mcp_config()["mcpStatelessFallback"], true);
+
+    let updated = store.update_mcp_config(&json!({ "mcpStatelessFallback": false }));
+    assert_eq!(updated["mcpStatelessFallback"], false);
+    assert!(!store.mcp_stateless_fallback());
 
     let reloaded = AssistantStore::load(&dir);
-    assert!(reloaded.mcp_stateless_fallback());
+    assert!(!reloaded.mcp_stateless_fallback());
     let _ = fs::remove_dir_all(&dir);
 }

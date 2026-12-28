@@ -1,12 +1,16 @@
 // Hardened HTTP/1.1 transport over `std::net::TcpListener` + `httparse` (zero `tokio`).
 //
-// - True multi-threaded reading: each of the 48 MCP workers reads/parses its own `TcpStream`.
+// - True multi-threaded reading: each of the 24 MCP workers reads/parses its own `TcpStream`.
 // - Enforces RFC 9112 §6.3 request smuggling guards (rejects CL+TE, conflicting CLs, non-chunked TE).
 // - 2-phase body limit by route (`256 KB` public/OAuth, `2 MB` `/mcp`) + `Expect: 100-continue`.
-// - Always sends `Connection: close` on non-SSE responses so reverse proxies never pin idle readers.
+// - Bounded HTTP/1.1 Keep-Alive support (non-SSE currently uses `Connection: close` for Go ReverseProxy).
 
 mod helpers;
+mod telemetry;
+#[cfg(test)]
+mod tests;
 pub use self::helpers::*;
+pub use self::telemetry::*;
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -25,6 +29,9 @@ pub(super) struct HttpRequest {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     stream: Option<TcpStream>,
+    keep_alive_eligible: bool,
+    server_allows_keep_alive: bool,
+    req_id: String,
 }
 
 impl HttpRequest {
@@ -60,12 +67,46 @@ impl HttpRequest {
         self.stream.take()
     }
 
-    pub(super) fn respond(mut self, status: u16, headers: &[(&str, &str)], body: &[u8]) {
-        let Some(mut stream) = self.stream.take() else {
-            return;
-        };
+    #[cfg(test)]
+    pub(super) fn keep_alive_eligible(&self) -> bool {
+        self.keep_alive_eligible
+    }
+
+    pub(super) fn set_server_allows_keep_alive(&mut self, allow: bool) {
+        self.server_allows_keep_alive = allow;
+    }
+
+    pub(super) fn set_req_id(&mut self, req_id: String) {
+        self.req_id = req_id;
+    }
+
+    pub(super) fn respond(
+        mut self,
+        status: u16,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Option<TcpStream> {
+        let mut stream = self.stream.take()?;
         let is_head = self.method.eq_ignore_ascii_case("HEAD");
-        write_http_response(&mut stream, status, headers, body, is_head);
+        let keep_alive = should_keep_alive_response(
+            self.keep_alive_eligible,
+            self.server_allows_keep_alive,
+            status,
+        );
+        let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(headers.len() + 1);
+        hdrs.extend_from_slice(headers);
+        if !self.req_id.is_empty()
+            && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-request-id"))
+        {
+            hdrs.push(("X-Request-Id", self.req_id.as_str()));
+        }
+        let ok = write_http_response(&mut stream, status, &hdrs, body, is_head, keep_alive);
+        if keep_alive && ok {
+            Some(stream)
+        } else {
+            let _ = stream.shutdown(Shutdown::Write);
+            None
+        }
     }
 }
 
@@ -104,16 +145,24 @@ fn write_http_response(
     headers: &[(&str, &str)],
     body: &[u8],
     is_head: bool,
-) {
+    keep_alive: bool,
+) -> bool {
     let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
     let mut head = String::with_capacity(256 + headers.len() * 48);
     head.push_str(&format!("HTTP/1.1 {} {}\r\n", status, reason_phrase(status)));
     if !no_body_status {
         head.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
-    head.push_str("Connection: close\r\n");
+    if keep_alive {
+        head.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=5, max=32\r\n");
+    } else {
+        head.push_str("Connection: close\r\n");
+    }
     for (k, v) in headers {
-        if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("connection") {
+        if k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("keep-alive")
+        {
             continue;
         }
         // Strip CR/LF defensively against header injection
@@ -126,26 +175,36 @@ fn write_http_response(
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    if stream.write_all(head.as_bytes()).is_ok() && !is_head && !no_body_status && !body.is_empty() {
-        let _ = stream.write_all(body);
+    let _ = stream.set_nodelay(true);
+    let mut ok = stream.write_all(head.as_bytes()).is_ok();
+    if ok && !is_head && !no_body_status && !body.is_empty() {
+        ok = stream.write_all(body).is_ok();
     }
-    let _ = stream.flush();
-    let _ = stream.shutdown(Shutdown::Write);
+    if ok {
+        ok = stream.flush().is_ok();
+    }
+    ok
 }
 
 pub(super) fn send_plain_error(stream: &mut TcpStream, status: u16, msg: &str) {
     let body = serde_json::json!({ "error": msg }).to_string();
-    write_http_response(
+    let mut hdrs: Vec<(&str, &str)> = vec![
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+    ];
+    if status == 503 || status == 429 {
+        hdrs.push(("Retry-After", "2"));
+    }
+    let _ = write_http_response(
         stream,
         status,
-        &[
-            ("Content-Type", "application/json; charset=utf-8"),
-            ("Cache-Control", "no-store"),
-            ("X-Content-Type-Options", "nosniff"),
-        ],
+        &hdrs,
         body.as_bytes(),
         false,
+        false,
     );
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -176,6 +235,10 @@ impl<'a> BodyReader<'a> {
             pos: 0,
             deadline,
         }
+    }
+
+    fn has_leftover(&self) -> bool {
+        self.pos < self.buf.len()
     }
 
     fn fill(&mut self) -> Result<usize, ReadRequestError> {
@@ -344,12 +407,22 @@ pub(super) fn read_request(
     stream: TcpStream,
     route_max_body_fn: impl FnOnce(&str, &str) -> usize,
 ) -> Result<HttpRequest, ReadRequestError> {
-    read_request_with_timeout(stream, DEFAULT_READ_TIMEOUT, route_max_body_fn)
+    read_request_keep_alive(stream, DEFAULT_READ_TIMEOUT, false, route_max_body_fn)
 }
 
+#[cfg(test)]
 pub(super) fn read_request_with_timeout(
+    stream: TcpStream,
+    read_timeout: Duration,
+    route_max_body_fn: impl FnOnce(&str, &str) -> usize,
+) -> Result<HttpRequest, ReadRequestError> {
+    read_request_keep_alive(stream, read_timeout, false, route_max_body_fn)
+}
+
+pub(super) fn read_request_keep_alive(
     mut stream: TcpStream,
     read_timeout: Duration,
+    is_keep_alive_reuse: bool,
     route_max_body_fn: impl FnOnce(&str, &str) -> usize,
 ) -> Result<HttpRequest, ReadRequestError> {
     let _ = stream.set_nodelay(true);
@@ -369,6 +442,9 @@ pub(super) fn read_request_with_timeout(
             return Err(ReadRequestError::Responded(431));
         }
         if let Err(err) = set_remaining_read_timeout(&stream, deadline) {
+            if is_keep_alive_reuse && buf.is_empty() {
+                return Err(ReadRequestError::Closed);
+            }
             send_plain_error(&mut stream, 408, "Request timeout");
             return Err(err);
         }
@@ -380,6 +456,9 @@ pub(super) fn read_request_with_timeout(
                 buf.extend_from_slice(&tmp[..n]);
             }
             Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if is_keep_alive_reuse && buf.is_empty() {
+                    return Err(ReadRequestError::Closed);
+                }
                 send_plain_error(&mut stream, 408, "Request timeout");
                 return Err(ReadRequestError::Timeout);
             }
@@ -443,10 +522,10 @@ pub(super) fn read_request_with_timeout(
         return Err(ReadRequestError::Closed);
     }
 
-    let body = if framing.is_chunked {
+    let (body, has_leftover) = if framing.is_chunked {
         let mut reader = BodyReader::new(&mut stream, leftover, deadline);
         match read_chunked_body(&mut reader, max_body) {
-            Ok(b) => b,
+            Ok(b) => (b, reader.has_leftover()),
             Err(ReadRequestError::Responded(code)) => {
                 let msg = if code == 413 { "Payload too large" } else { "Malformed chunked body" };
                 send_plain_error(&mut stream, code, msg);
@@ -462,7 +541,7 @@ pub(super) fn read_request_with_timeout(
         let mut reader = BodyReader::new(&mut stream, leftover, deadline);
         let mut out = Vec::with_capacity(cl.min(64 * 1024));
         match reader.read_exact_into(&mut out, cl) {
-            Ok(()) => out,
+            Ok(()) => (out, reader.has_leftover()),
             Err(ReadRequestError::Timeout) => {
                 send_plain_error(&mut stream, 408, "Request timeout");
                 return Err(ReadRequestError::Timeout);
@@ -470,8 +549,11 @@ pub(super) fn read_request_with_timeout(
             Err(e) => return Err(e),
         }
     } else {
-        Vec::new()
+        let has_extra = !leftover.is_empty();
+        (Vec::new(), has_extra)
     };
+
+    let keep_alive_eligible = compute_keep_alive_eligible(version_minor, &headers, has_leftover);
 
     Ok(HttpRequest {
         method,
@@ -480,230 +562,8 @@ pub(super) fn read_request_with_timeout(
         headers,
         body,
         stream: Some(stream),
+        keep_alive_eligible,
+        server_allows_keep_alive: false,
+        req_id: String::new(),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::TcpListener;
-    use std::thread;
-
-    fn send_raw_and_read(raw: &[u8], max_body: usize) -> (Result<HttpRequest, ReadRequestError>, String) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let raw_owned = raw.to_vec();
-        let client_jh = thread::spawn(move || {
-            let mut c = TcpStream::connect(addr).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let _ = c.write_all(&raw_owned);
-            let _ = c.flush();
-            let mut resp = String::new();
-            let _ = c.read_to_string(&mut resp);
-            resp
-        });
-        let (srv_stream, _) = listener.accept().unwrap();
-        let res = read_request(srv_stream, |_, _| max_body);
-        if let Ok(req) = res {
-            let body_copy = req.body().to_vec();
-            let hdrs = req.headers().to_vec();
-            let method = req.method().to_string();
-            let url = req.url().to_string();
-            let vm = req.version_minor();
-            req.respond(200, &[("Content-Type", "text/plain")], b"ok");
-            let resp = client_jh.join().unwrap();
-            return (
-                Ok(HttpRequest {
-                    method,
-                    url,
-                    version_minor: vm,
-                    headers: hdrs,
-                    body: body_copy,
-                    stream: None,
-                }),
-                resp,
-            );
-        }
-        let resp = client_jh.join().unwrap();
-        (res, resp)
-    }
-
-    #[test]
-    fn test_get_post_content_length_and_connection_close() {
-        let (res, resp) = send_raw_and_read(
-            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:37918\r\nContent-Length: 13\r\n\r\n{\"ping\":true}",
-            1024,
-        );
-        let req = res.unwrap();
-        assert_eq!(req.method(), "POST");
-        assert_eq!(req.url(), "/mcp");
-        assert_eq!(req.body(), b"{\"ping\":true}");
-        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(resp.to_ascii_lowercase().contains("connection: close\r\n"));
-    }
-
-    #[test]
-    fn test_chunked_encoding_and_413_limit() {
-        let (res, resp) = send_raw_and_read(
-            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
-            64,
-        );
-        assert_eq!(res.unwrap().body(), b"hello world");
-        assert!(resp.starts_with("HTTP/1.1 200 OK"));
-
-        let (err, resp413) = send_raw_and_read(
-            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n12345678\r\n8\r\n12345678\r\n0\r\n\r\n",
-            10,
-        );
-        assert_eq!(err.err(), Some(ReadRequestError::Responded(413)));
-        assert!(resp413.starts_with("HTTP/1.1 413 Payload Too Large"));
-    }
-
-    #[test]
-    fn test_smuggling_cl_te_and_conflicting_cl_rejected_400() {
-        let (err1, r1) = send_raw_and_read(
-            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-            1024,
-        );
-        assert_eq!(err1.err(), Some(ReadRequestError::Responded(400)));
-        assert!(r1.starts_with("HTTP/1.1 400 Bad Request"));
-
-        let (err2, r2) = send_raw_and_read(
-            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
-            1024,
-        );
-        assert_eq!(err2.err(), Some(ReadRequestError::Responded(400)));
-        assert!(r2.starts_with("HTTP/1.1 400 Bad Request"));
-
-        let (err3, r3) = send_raw_and_read(
-            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
-            1024,
-        );
-        assert_eq!(err3.err(), Some(ReadRequestError::Responded(400)));
-        assert!(r3.starts_with("HTTP/1.1 400 Bad Request"));
-    }
-
-    #[test]
-    fn test_expect_100_continue_handshake() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = thread::spawn(move || {
-            let mut c = TcpStream::connect(addr).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            c.write_all(
-                b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",
-            )
-            .unwrap();
-            c.flush().unwrap();
-            let mut interim = [0u8; 64];
-            let n = c.read(&mut interim).unwrap();
-            let interim_str = String::from_utf8_lossy(&interim[..n]).to_string();
-            assert!(interim_str.starts_with("HTTP/1.1 100 Continue\r\n\r\n"), "got: {interim_str}");
-            c.write_all(b"ping").unwrap();
-            c.flush().unwrap();
-            let mut final_resp = String::new();
-            let _ = c.read_to_string(&mut final_resp);
-            final_resp
-        });
-
-        let (srv_stream, _) = listener.accept().unwrap();
-        let req = read_request(srv_stream, |_, _| 1024).unwrap();
-        assert_eq!(req.body(), b"ping");
-        req.respond(200, &[("Content-Type", "text/plain")], b"pong");
-        let final_resp = client.join().unwrap();
-        assert!(final_resp.starts_with("HTTP/1.1 200 OK"));
-    }
-
-    #[test]
-    fn test_slowloris_read_timeout() {
-        assert_eq!(DEFAULT_READ_TIMEOUT, Duration::from_secs(15));
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = thread::spawn(move || {
-            let mut c = TcpStream::connect(addr).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let _ = c.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n");
-            let _ = c.flush();
-            let mut resp = String::new();
-            let _ = c.read_to_string(&mut resp);
-            resp
-        });
-        let (srv_stream, _) = listener.accept().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let _ = tx.send(read_request_with_timeout(srv_stream, Duration::from_millis(200), |_, _| 1024).err());
-        });
-        let err = rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("read_request_with_timeout hung beyond 2s");
-        assert_eq!(err, Some(ReadRequestError::Timeout));
-        let resp = client.join().unwrap();
-        assert!(resp.starts_with("HTTP/1.1 408 Request Timeout"));
-    }
-
-    #[test]
-    fn test_large_headers_with_coalesced_body_preserves_full_payload() {
-        // ~15 KB of valid headers + 3 KB body sent in one burst (exceeds MAX_HEADER_BYTES combined)
-        let mut raw = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:37918\r\n".to_vec();
-        for i in 0..75 {
-            let line = format!("X-Proxy-Pad-{i:02}: {}\r\n", "a".repeat(180));
-            raw.extend_from_slice(line.as_bytes());
-        }
-        let body = vec![b'Z'; 3072];
-        raw.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
-        assert!(raw.len() < MAX_HEADER_BYTES, "header block itself must stay <= 16 KB");
-        raw.extend_from_slice(&body);
-        assert!(raw.len() > MAX_HEADER_BYTES + 1024, "combined header+body must exceed 16 KB");
-
-        let (res, resp) = send_raw_and_read(&raw, 16 * 1024);
-        let req = res.expect("large valid headers with >64 headers and coalesced body must succeed");
-        assert_eq!(req.body().len(), 3072);
-        assert_eq!(req.body(), body.as_slice());
-        assert!(resp.starts_with("HTTP/1.1 200 OK"));
-    }
-
-    #[test]
-    fn test_duplicate_host_rejected_and_http10_no_100_continue() {
-        let (err, r400) = send_raw_and_read(
-            b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\n\r\n",
-            1024,
-        );
-        assert_eq!(err.err(), Some(ReadRequestError::Responded(400)));
-        assert!(r400.starts_with("HTTP/1.1 400 Bad Request"));
-
-        let (res, resp) = send_raw_and_read(
-            b"POST /mcp HTTP/1.0\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\nping",
-            1024,
-        );
-        assert_eq!(res.unwrap().body(), b"ping");
-        assert!(
-            resp.starts_with("HTTP/1.1 200 OK"),
-            "HTTP/1.0 must not receive 100 Continue, got: {resp}"
-        );
-    }
-
-    #[test]
-    fn test_204_no_content_omits_content_length() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = thread::spawn(move || {
-            let mut c = TcpStream::connect(addr).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            c.write_all(b"OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
-            c.flush().unwrap();
-            let mut resp = String::new();
-            let _ = c.read_to_string(&mut resp);
-            resp
-        });
-        let (srv_stream, _) = listener.accept().unwrap();
-        let req = read_request(srv_stream, |_, _| 1024).unwrap();
-        req.respond(204, &[("Content-Type", "text/plain")], b"");
-        let resp = client.join().unwrap();
-        assert!(resp.starts_with("HTTP/1.1 204 No Content\r\n"), "got: {resp}");
-        assert!(
-            !resp.to_ascii_lowercase().contains("content-length"),
-            "RFC 9110 §8.6 forbids Content-Length on 204 responses, got: {resp}"
-        );
-        assert!(resp.to_ascii_lowercase().contains("connection: close\r\n"));
-    }
 }

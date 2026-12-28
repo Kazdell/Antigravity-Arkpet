@@ -1,13 +1,22 @@
 use super::*;
 use crate::platform::gfx::compute_visible_vbounds;
 
+fn repo_rig_data_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("rig-data")
+}
+
 #[test]
 fn test_visible_probe_normalizes_rosmontis_skin_height() {
-    let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
+    let rig_data = repo_rig_data_dir();
+    let cache_buf = rig_data.join("ark-models").join("cache");
+    let cache = cache_buf.as_path();
     if !cache.join("391_rosmon_sale_16").exists() || !cache.join("002_amiya").exists() {
         return;
     }
-    let poses = CustomPoseStore::load(Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json"));
+    let poses_buf = rig_data.join("spine").join("custom_poses.json");
+    let poses = CustomPoseStore::load(poses_buf.as_path());
     let mut amiya = SpinePlayer::load(cache, "002_amiya", &poses).unwrap();
     let mut rosmon = SpinePlayer::load(cache, "391_rosmon_sale#16", &poses).unwrap();
 
@@ -41,8 +50,11 @@ fn test_visible_probe_normalizes_rosmontis_skin_height() {
 
 #[test]
 fn test_grab_fall_preserves_idle_scale() {
-    let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
-    let poses_path = Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json");
+    let rig_data = repo_rig_data_dir();
+    let cache_buf = rig_data.join("ark-models").join("cache");
+    let cache = cache_buf.as_path();
+    let poses_buf = rig_data.join("spine").join("custom_poses.json");
+    let poses_path = poses_buf.as_path();
     if !cache.exists() || !poses_path.exists() {
         return;
     }
@@ -76,8 +88,11 @@ fn test_grab_fall_preserves_idle_scale() {
 
 #[test]
 fn test_all_poses_preserve_scale_and_no_bottom_clip() {
-    let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
-    let poses_path = Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json");
+    let rig_data = repo_rig_data_dir();
+    let cache_buf = rig_data.join("ark-models").join("cache");
+    let cache = cache_buf.as_path();
+    let poses_buf = rig_data.join("spine").join("custom_poses.json");
+    let poses_path = poses_buf.as_path();
     if !cache.exists() || !poses_path.exists() {
         return;
     }
@@ -118,8 +133,11 @@ fn test_all_poses_preserve_scale_and_no_bottom_clip() {
 
 #[test]
 fn test_boss_poses_preserve_scale() {
-    let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
-    let poses_path = Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json");
+    let rig_data = repo_rig_data_dir();
+    let cache_buf = rig_data.join("ark-models").join("cache");
+    let cache = cache_buf.as_path();
+    let poses_buf = rig_data.join("spine").join("custom_poses.json");
+    let poses_path = poses_buf.as_path();
     if !cache.exists() || !poses_path.exists() {
         return;
     }
@@ -166,8 +184,11 @@ fn test_special_touch_anims_and_raw_clip_duration() {
     let picked = collect_special_touch_anims(&names);
     assert_eq!(picked, vec!["Interact", "Special", "Skill_01", "Attack"]);
 
-    let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
-    let poses_path = Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json");
+    let rig_data = repo_rig_data_dir();
+    let cache_buf = rig_data.join("ark-models").join("cache");
+    let cache = cache_buf.as_path();
+    let poses_buf = rig_data.join("spine").join("custom_poses.json");
+    let poses_path = poses_buf.as_path();
     if !cache.exists() || !poses_path.exists() {
         return;
     }
@@ -202,8 +223,11 @@ fn test_transition_chain_and_wake_detection() {
     assert!(!is_loop_stage_clip("raw:Skill_Begin"));
     assert!(!is_loop_stage_clip("raw:Skill_End"));
 
-    let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
-    let poses_path = Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json");
+    let rig_data = repo_rig_data_dir();
+    let cache_buf = rig_data.join("ark-models").join("cache");
+    let cache = cache_buf.as_path();
+    let poses_buf = rig_data.join("spine").join("custom_poses.json");
+    let poses_path = poses_buf.as_path();
     if !cache.exists() || !poses_path.exists() {
         return;
     }
@@ -260,8 +284,11 @@ fn test_transition_chain_and_wake_detection() {
 
 #[test]
 fn test_ac1_shared_asset_pool_reuse_scale_isolation_and_drop_cleanup() {
-    let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
-    let poses_path = Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json");
+    let rig_data = repo_rig_data_dir();
+    let cache_buf = rig_data.join("ark-models").join("cache");
+    let cache = cache_buf.as_path();
+    let poses_buf = rig_data.join("spine").join("custom_poses.json");
+    let poses_path = poses_buf.as_path();
     let Some((atlas_p, skel_p)) = find_rig_files(cache, "002_amiya") else {
         return;
     };
@@ -304,8 +331,11 @@ fn test_ac1_shared_asset_pool_reuse_scale_isolation_and_drop_cleanup() {
 
 #[test]
 fn test_desktop_headroom_prevents_all_edge_clipping() {
-    let cache = Path::new(r"D:\DesktopPet\rig-data\ark-models\cache");
-    let poses_path = Path::new(r"D:\DesktopPet\rig-data\spine\custom_poses.json");
+    let rig_data = repo_rig_data_dir();
+    let cache_buf = rig_data.join("ark-models").join("cache");
+    let cache = cache_buf.as_path();
+    let poses_buf = rig_data.join("spine").join("custom_poses.json");
+    let poses_path = poses_buf.as_path();
     if !cache.exists() || !poses_path.exists() {
         return;
     }

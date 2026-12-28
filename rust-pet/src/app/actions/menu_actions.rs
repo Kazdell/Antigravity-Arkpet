@@ -47,6 +47,9 @@ impl AppState {
                     let _ = open_or_focus_gemini_app();
                 });
             }
+            TrayAction::ForceReconnectMcp => {
+                let _ = self.mcp.force_reconnect_async();
+            }
             TrayAction::ToggleCurrentFavorite => self.toggle_current_favorite(),
             TrayAction::RandomModel => self.switch_random_model(),
             TrayAction::SelectPet(pid, lbl) => self.switch_pet_by_id(&pid, &lbl, true),
@@ -191,6 +194,10 @@ impl AppState {
                     set_windows_startup(en);
                     self.settings.windows_startup = en;
                     self.patch_setting("windowsStartup", Value::from(en));
+                }
+                StudioAction::ForceReconnectMcp => {
+                    // Already triggered non-blocking from StudioWindow::handle_force_reconnect_mcp;
+                    // refresh shared status snapshot on next tick.
                 }
                 StudioAction::CatalogReloaded => {
                     self.all_models = list_all_cached_models(&self.cache_root);

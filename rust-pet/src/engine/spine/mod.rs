@@ -225,6 +225,7 @@ pub struct SpinePlayer {
     in_custom_pose: bool,
     custom_clip_key: String,
     custom_elapsed: f32,
+    grab_tilt_deg: f32,
 }
 
 impl Drop for SpinePlayer {
@@ -335,6 +336,7 @@ impl SpinePlayer {
             in_custom_pose: false,
             custom_clip_key: String::new(),
             custom_elapsed: 0.0,
+            grab_tilt_deg: 0.0,
         };
 
         let mut ib_opt = player.try_measure_anim_bounds(&idle_anim);

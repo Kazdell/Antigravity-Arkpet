@@ -6,6 +6,30 @@ use std::time::Duration;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+const RENAME_RETRY_BACKOFFS_MS: &[u64] = &[20, 50, 100];
+
+/// Returns true when a Windows/OS `fs::rename` failure is transient (AV/IDE lock: PermissionDenied, OS 5, OS 32) (P16).
+pub(super) fn is_retryable_rename_err(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(5) | Some(32))
+}
+
+pub(super) fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < RENAME_RETRY_BACKOFFS_MS.len() && is_retryable_rename_err(&e) => {
+                std::thread::sleep(Duration::from_millis(RENAME_RETRY_BACKOFFS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Writes `bytes` to a sibling temp file then renames it over `path`, so an interrupted write never truncates the target.
 pub(super) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path
@@ -19,7 +43,7 @@ pub(super) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<(
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp_path, path)
+        rename_with_retry(&tmp_path, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
@@ -30,14 +54,14 @@ pub(super) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<(
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::core::assistant::{
-    default_workspace_cwd, new_id, now_epoch_f64, path_git_write_guard, resolve_safe_path,
-    tool_supports_folder_rule, PathAccessVerdict, WorkspaceProject,
+    default_workspace_cwd, path_git_write_guard, resolve_safe_path,
+    PathAccessVerdict, WorkspaceProject,
 };
 
-use super::super::{McpPetCommand, McpState};
+use super::super::McpState;
 use super::{active_workspace_and_roots, auth_err_verdict, truncate_chars};
 
 fn is_meta_reparse_or_symlink(meta: &fs::Metadata) -> bool {
@@ -92,62 +116,33 @@ fn request_approval(
     summary: &str,
     persist_rules: bool,
 ) -> Result<(), String> {
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<String>();
-    let now = now_epoch_f64();
-    let payload = json!({
-        "id": new_id("mcp_appr"),
-        "tool": tool,
-        "target": target,
-        "detail": detail,
-        "summary": summary,
-        "kind": "risky",
-        "source": "mcp",
-        "forcePrompt": true,
-        "createdAt": now * 1000.0,
-        "expiresAt": (now + 115.0) * 1000.0,
-    });
-    if state
-        .cmd_tx
-        .send(McpPetCommand::RequestApproval { payload, reply_tx })
-        .is_err()
-    {
-        return Err("Approval channel unavailable".to_string());
+    // P15: Non-blocking ApprovalBroker — returns APPROVAL_PENDING / USER_AWAY_APPROVAL_DEFERRED in <5ms
+    // instead of pinning an MCP worker thread for 120s.
+    let persist_ctx = if persist_rules && !ws_id.is_empty() {
+        Some((std::sync::Arc::clone(&state.store), ws_id.to_string(), cwd.to_string()))
+    } else {
+        None
+    };
+    let res = state.approval_broker.submit_non_blocking(
+        &state.cmd_tx,
+        ws_id,
+        tool,
+        target,
+        cwd,
+        detail,
+        summary,
+        persist_ctx,
+        None,
+    );
+    if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(());
     }
-    match reply_rx.recv_timeout(Duration::from_secs(120)) {
-        Ok(dec) if dec == "allow" => Ok(()),
-        Ok(dec) if dec == "allow_always" => {
-            if persist_rules && !ws_id.is_empty() {
-                let _ = state.store.add_saved_allow_rule(ws_id, tool, target, cwd);
-            }
-            Ok(())
-        }
-        Ok(dec) if dec == "allow_folder" => {
-            if persist_rules && !ws_id.is_empty() {
-                let rule_target = if tool_supports_folder_rule(tool) {
-                    let p = Path::new(target);
-                    let folder_str = if p.is_dir() {
-                        target.to_string()
-                    } else {
-                        p.parent()
-                            .map(|parent| parent.to_string_lossy().to_string())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| target.to_string())
-                    };
-                    let trimmed = folder_str.trim_end_matches(['\\', '/']);
-                    if trimmed.len() <= 2 && trimmed.ends_with(':') {
-                        target.to_string()
-                    } else {
-                        format!("{trimmed}\\*")
-                    }
-                } else {
-                    target.to_string()
-                };
-                let _ = state.store.add_saved_allow_rule(ws_id, tool, &rule_target, cwd);
-            }
-            Ok(())
-        }
-        Ok(_) => Err("ACCESS_DENIED: user denied the request".to_string()),
-        Err(_) => Err("ACCESS_DENIED: approval timed out".to_string()),
+    let code = res.get("code").and_then(|v| v.as_str()).unwrap_or("APPROVAL_PENDING");
+    if let Some(id) = res.get("approvalId").and_then(|v| v.as_str()) {
+        Err(format!("{code}: poll api.ws.approvalStatus({{ approvalId: \"{id}\" }}) then retry"))
+    } else {
+        let err = res.get("error").and_then(|v| v.as_str()).unwrap_or("approval required");
+        Err(format!("{code}: {err}"))
     }
 }
 

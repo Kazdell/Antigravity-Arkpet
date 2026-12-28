@@ -1,38 +1,24 @@
 use super::*;
 
 const ROOT_BONE_CSTR: &[u8] = b"root\0";
-static GRAB_TILT_BY_HANDLE: OnceLock<Mutex<HashMap<usize, f32>>> = OnceLock::new();
 type AnimBoundsCache = OnceLock<Mutex<HashMap<(String, String), (f32, f32, f32, f32)>>>;
 static ANIM_BOUNDS_CACHE: AnimBoundsCache = OnceLock::new();
 
-fn grab_tilt_map() -> &'static Mutex<HashMap<usize, f32>> {
-    GRAB_TILT_BY_HANDLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 impl SpinePlayer {
     pub fn set_grab_tilt_deg(&mut self, tilt_screen_deg: f32) {
-        if self.handle.is_null() {
-            return;
-        }
-        let key = self.handle as usize;
-        if let Ok(mut map) = grab_tilt_map().lock() {
-            if !tilt_screen_deg.is_finite() || tilt_screen_deg.abs() < 0.05 {
-                map.remove(&key);
-            } else {
-                map.insert(key, tilt_screen_deg);
-            }
+        if self.handle.is_null() || !tilt_screen_deg.is_finite() || tilt_screen_deg.abs() < 0.05 {
+            self.grab_tilt_deg = 0.0;
+        } else {
+            self.grab_tilt_deg = tilt_screen_deg;
         }
     }
 
     fn grab_tilt_deg(&self) -> f32 {
         if self.handle.is_null() {
-            return 0.0;
+            0.0
+        } else {
+            self.grab_tilt_deg
         }
-        grab_tilt_map()
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&(self.handle as usize)).copied())
-            .unwrap_or(0.0)
     }
 
     pub fn ideal_aspect(&self) -> f32 {
@@ -273,6 +259,11 @@ impl SpinePlayer {
     }
 
     pub(super) fn get_clip_world_bounds(&mut self, clip: &str, anim: &str, is_custom: bool) -> (f32, f32, f32, f32) {
+        if !is_custom {
+            if let Some(&b) = self.clip_world_bounds.get(anim) {
+                return b;
+            }
+        }
         let key = if is_custom { format!("custom:{clip}") } else { anim.to_string() };
         if let Some(&b) = self.clip_world_bounds.get(&key) {
             return b;

@@ -134,10 +134,12 @@ fn test_5_concurrent_high_intensity_chats_with_sse_and_fast_shutdown() {
 
     // 2. Fire 3 parallel request workers per chat = 15 simultaneous POST workers (+ 5 SSE = 20 conns).
     let barrier = Arc::new(Barrier::new(15));
+    let ok_execs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut workers = Vec::with_capacity(15);
     for (c_idx, sid) in sessions.iter().enumerate() {
         for w_idx in 0..3 {
             let b = Arc::clone(&barrier);
+            let ok_ctr = Arc::clone(&ok_execs);
             let t = tok.clone();
             let s = sid.clone();
             workers.push(thread::spawn(move || {
@@ -164,7 +166,13 @@ fn test_5_concurrent_high_intensity_chats_with_sse_and_fast_shutdown() {
                     assert_eq!(status, 200, "unexpected HTTP {status} body={body}");
                     if let Some(text) = body["result"]["content"][0]["text"].as_str() {
                         let inner: Value = serde_json::from_str(text).unwrap_or(Value::Null);
-                        assert_eq!(inner["ok"], true, "tool returned error/BUSY: {inner}");
+                        if inner["ok"] == true {
+                            ok_ctr.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            // M1 lowers MAX_CONCURRENT_CODE_EXEC to 10 (< 15 concurrent workers),
+                            // so overflow calls must fail fast with structured BUSY rather than hanging.
+                            assert_eq!(inner["code"], "BUSY", "unexpected tool error: {inner}");
+                        }
                     }
                 }
             }));
@@ -174,6 +182,10 @@ fn test_5_concurrent_high_intensity_chats_with_sse_and_fast_shutdown() {
     for w in workers {
         w.join().unwrap();
     }
+    assert!(
+        ok_execs.load(Ordering::Relaxed) >= 20,
+        "expected majority of mcp_execute calls to succeed under 15-worker burst"
+    );
 
     stop_sse.store(true, Ordering::Release);
     let (done_tx, done_rx) = mpsc::channel();
@@ -345,5 +357,137 @@ fn test_anonymous_mcp_execute_charges_anon_bucket_for_all_api_calls() {
         "anonymous 5-call script bypassed __anon__ bucket for calls 2..5"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_m22_8_parallel_clients_burst_sse_last_event_id_and_delete_race() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::Duration;
+
+    let free_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let dir = std::env::temp_dir().join(format!("rust_pet_m22_{}", new_id("m22")));
+    let _ = std::fs::create_dir_all(&dir);
+    let store = Arc::new(AssistantStore::load(&dir));
+    store.update_mcp_config(&json!({
+        "enabled": true,
+        "port": free_port,
+        "mcpStatelessFallback": true
+    }));
+    let tok = store.get_mcp_config()["token"].as_str().unwrap().to_string();
+    let (tx, _rx) = mpsc::channel();
+    let srv = McpServerHandle::start(store, dir.clone(), tx, json!({ "petId": "amiya" }));
+    let port = srv.bound_port();
+
+    // 1. 8 distinct client sessions + parallel barrier burst POST /mcp.
+    let mut sessions = Vec::with_capacity(8);
+    for idx in 0..8 {
+        let init = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": format!("c{idx}"), "version": "1.0" } }
+        });
+        let (st, sid_opt, _) = http_post_json(port, &tok, None, &init).unwrap();
+        assert_eq!(st, 200);
+        sessions.push(sid_opt.expect("initialize must issue Mcp-Session-Id"));
+    }
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::with_capacity(8);
+    for sid in &sessions {
+        let sid = sid.clone();
+        let b = Arc::clone(&barrier);
+        let t = tok.clone();
+        handles.push(thread::spawn(move || {
+            b.wait();
+            for r in 0..3 {
+                let ping = json!({ "jsonrpc": "2.0", "id": 10 + r, "method": "ping" });
+                let (pst, _, _) = http_post_json(port, &t, Some(&sid), &ping).unwrap();
+                assert_eq!(pst, 200);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(sessions.len(), 8);
+
+    // 2. SSE Last-Event-ID resumability & targeted session isolation (M8) + protocol echo (M9).
+    let target_sid = &sessions[0];
+    let other_sid = &sessions[1];
+    srv.state.push_sse_event_targeted("notifications/for_other", json!({ "k": 1 }), Some(other_sid));
+    srv.state.push_sse_event_targeted("notifications/for_target", json!({ "k": 2 }), Some(target_sid));
+    srv.state.push_sse_event("notifications/broadcast", json!({ "k": 3 }));
+
+    let mut sse = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sse.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write!(
+        sse,
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nAccept: text/event-stream\r\nMcp-Session-Id: {target_sid}\r\nMCP-Protocol-Version: 2025-11-25\r\nLast-Event-ID: 0\r\n\r\n"
+    ).unwrap();
+    let mut br = BufReader::new(sse);
+    let mut saw_proto = false;
+    let mut saw_target = false;
+    let mut saw_broadcast = false;
+    let mut saw_other = false;
+    for _ in 0..40 {
+        let mut line = String::new();
+        if br.read_line(&mut line).unwrap_or(0) == 0 { break; }
+        if line.contains("MCP-Protocol-Version: 2025-11-25") { saw_proto = true; }
+        if line.contains("notifications/for_target") { saw_target = true; }
+        if line.contains("notifications/broadcast") { saw_broadcast = true; }
+        if line.contains("notifications/for_other") { saw_other = true; }
+        if saw_target && saw_broadcast { break; }
+    }
+    assert!(saw_proto, "SSE must echo MCP-Protocol-Version");
+    assert!(saw_target && saw_broadcast, "Last-Event-ID must replay missed targeted & broadcast events");
+    assert!(!saw_other, "targeted event for other_sid must NOT leak to target_sid");
+    drop(br);
+
+    // 3. DELETE /mcp race with mcpStatelessFallback=true -> revoked_sessions blocks immediate rehydration (M18).
+    let del_sid = &sessions[2];
+    let mut s_del = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s_del.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write!(
+        s_del,
+        "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nMcp-Session-Id: {del_sid}\r\nConnection: close\r\n\r\n"
+    ).unwrap();
+    let mut del_resp = String::new();
+    let _ = s_del.read_to_string(&mut del_resp);
+    assert!(del_resp.starts_with("HTTP/1.1 204"), "DELETE /mcp failed: {del_resp}");
+
+    let (post_after_del, _, _) = http_post_json(
+        port,
+        &tok,
+        Some(del_sid),
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "ping" }),
+    ).unwrap();
+    assert_eq!(post_after_del, 404, "revoked session must NOT resurrect immediately after DELETE /mcp");
+
+    // 4. Per-session concurrency cap (M4) returns 429 + Retry-After: 2.
+    let cap_sid = &sessions[3];
+    let mut held = Vec::new();
+    for _ in 0..super::rate_limit::MAX_INFLIGHT_PER_SESSION {
+        held.push(super::rate_limit::SessionInflightGuard::try_acquire(&srv.state, cap_sid).unwrap());
+    }
+    let mut s429 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s429.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let body429 = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+    write!(
+        s429,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nMcp-Session-Id: {cap_sid}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body429}",
+        body429.len()
+    ).unwrap();
+    let mut resp429 = String::new();
+    let _ = s429.read_to_string(&mut resp429);
+    assert!(resp429.starts_with("HTTP/1.1 429"), "expected 429, got: {resp429}");
+    assert!(resp429.contains("Retry-After: 2"), "missing Retry-After: {resp429}");
+    drop(held);
+
+    srv.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }

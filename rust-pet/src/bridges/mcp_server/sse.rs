@@ -45,8 +45,72 @@ fn write_sse_chunk(w: &mut dyn Write, chunked: bool, data: &[u8]) -> std::io::Re
     w.flush()
 }
 
-fn format_sse_message(data: &str) -> String {
-    format!("event: message\ndata: {data}\n\n")
+#[cfg(windows)]
+fn enable_tcp_keepalive(stream: &std::net::TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct TcpKeepalive {
+        onoff: u32,
+        keepalivetime: u32,
+        keepaliveinterval: u32,
+    }
+    const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const std::ffi::c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut std::ffi::c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+            lp_completion_routine: *const std::ffi::c_void,
+        ) -> i32;
+    }
+    let ka = TcpKeepalive {
+        onoff: 1,
+        keepalivetime: 15_000,
+        keepaliveinterval: 5_000,
+    };
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: `ka` is valid for `size_of::<TcpKeepalive>()` bytes and outlives the synchronous ioctl.
+    unsafe {
+        let _ = WSAIoctl(
+            stream.as_raw_socket() as usize,
+            SIO_KEEPALIVE_VALS,
+            (&ka as *const TcpKeepalive).cast(),
+            std::mem::size_of::<TcpKeepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_tcp_keepalive(_stream: &std::net::TcpStream) {}
+
+pub(super) fn format_sse_message(seq: u64, data: &str) -> String {
+    format!("id: {seq}\nevent: message\ndata: {data}\n\n")
+}
+
+pub(super) fn parse_last_event_id(hdr: &str) -> Option<u64> {
+    let trimmed = hdr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+pub(super) fn sse_event_matches_session(target_session: Option<&str>, stream_session: &str) -> bool {
+    match target_session {
+        None => true,
+        Some(target) => !stream_session.is_empty() && target == stream_session,
+    }
 }
 
 pub(super) fn spawn_mcp_sse_stream(
@@ -56,13 +120,16 @@ pub(super) fn spawn_mcp_sse_stream(
     guard: SseSlotGuard,
     origin_hdr: String,
     extra_origins: Vec<String>,
+    protocol_version: Option<&'static str>,
 ) {
     let chunked = req.version_minor() >= 1;
+    let resume_from = parse_last_event_id(&super::http_transport::get_header(&req, "Last-Event-ID"));
     let Some(mut w) = req.into_stream() else {
         return;
     };
     let _ = w.set_nodelay(true);
-    let _ = w.set_write_timeout(Some(Duration::from_secs(5)));
+    enable_tcp_keepalive(&w);
+    let _ = w.set_write_timeout(Some(Duration::from_secs(10)));
     let allowed_origin = resolve_allowed_origin(&origin_hdr, &extra_origins);
     let _ = thread::Builder::new()
         .name("PetMcpSse".into())
@@ -75,7 +142,7 @@ pub(super) fn spawn_mcp_sse_stream(
                  Cache-Control: no-cache, no-store\r\n\
                  X-Accel-Buffering: no\r\n\
                  X-Content-Type-Options: nosniff\r\n\
-                 Access-Control-Expose-Headers: WWW-Authenticate, Mcp-Session-Id\r\n",
+                 Access-Control-Expose-Headers: WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version\r\n",
             );
             if chunked {
                 hdrs.push_str("Transfer-Encoding: chunked\r\n");
@@ -88,13 +155,17 @@ pub(super) fn spawn_mcp_sse_stream(
             if !session_id.is_empty() {
                 hdrs.push_str(&format!("Mcp-Session-Id: {session_id}\r\n"));
             }
+            if let Some(ver) = protocol_version {
+                hdrs.push_str(&format!("MCP-Protocol-Version: {ver}\r\n"));
+            }
             hdrs.push_str("\r\n");
             if w.write_all(hdrs.as_bytes()).is_err()
                 || write_sse_chunk(&mut w, chunked, b": connected\n\n").is_err()
             {
                 return;
             }
-            let mut last_seq = state.sse_event_seq.load(Ordering::Acquire);
+            state.note_mcp_activity();
+            let mut last_seq = resume_from.unwrap_or_else(|| state.sse_event_seq.load(Ordering::Acquire));
             let mut last_write = std::time::Instant::now();
             loop {
                 {
@@ -102,7 +173,7 @@ pub(super) fn spawn_mcp_sse_stream(
                     if state.stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    if state.sse_event_seq.load(Ordering::Acquire) == last_seq {
+                    if state.sse_event_seq.load(Ordering::Acquire) <= last_seq {
                         let _ = state.sse_wake_cv.wait_timeout(guard, Duration::from_secs(15));
                     }
                 }
@@ -110,23 +181,30 @@ pub(super) fn spawn_mcp_sse_stream(
                     break;
                 }
                 if !session_id.is_empty()
-                    && !lock_mutex(&state.active_sessions).contains_key(&session_id)
+                    && !super::touch_session_if_active(&state, &session_id)
                 {
                     break;
                 }
-                let pending: Vec<(u64, String)> = lock_mutex(&state.sse_events)
+                let pending: Vec<super::SseEventEntry> = lock_mutex(&state.sse_events)
                     .iter()
-                    .filter(|(s, _)| *s > last_seq)
+                    .filter(|e| {
+                        e.seq > last_seq
+                            && sse_event_matches_session(e.target_session.as_deref(), &session_id)
+                    })
                     .cloned()
                     .collect();
+                let cur_head = state.sse_event_seq.load(Ordering::Acquire);
                 let mut failed = false;
-                for (s, data) in pending {
-                    last_seq = s;
-                    if write_sse_chunk(&mut w, chunked, format_sse_message(&data).as_bytes()).is_err() {
+                for entry in pending {
+                    last_seq = entry.seq;
+                    if write_sse_chunk(&mut w, chunked, format_sse_message(entry.seq, &entry.data).as_bytes()).is_err() {
                         failed = true;
                         break;
                     }
                     last_write = std::time::Instant::now();
+                }
+                if cur_head > last_seq {
+                    last_seq = cur_head;
                 }
                 if failed {
                     break;
@@ -147,13 +225,60 @@ pub(super) fn spawn_mcp_sse_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::format_sse_message;
+    use std::sync::{mpsc, Arc};
+
+    use super::{format_sse_message, parse_last_event_id, sse_event_matches_session};
+    use super::super::{lock_mutex, touch_session_if_active_at, McpState};
+    use crate::core::assistant::{new_id, AssistantStore, MCP_SESSION_TTL_SEC};
 
     #[test]
     fn sse_frame_format() {
         let data = r#"{"jsonrpc":"2.0","method":"notifications/bridge_updated","params":{}}"#;
-        let f = format_sse_message(data);
-        assert!(f.starts_with("event: message\ndata: {"));
+        let f = format_sse_message(42, data);
+        assert!(f.starts_with("id: 42\nevent: message\ndata: {"));
         assert!(f.ends_with("\n\n"));
+        assert_eq!(parse_last_event_id(""), None);
+        assert_eq!(parse_last_event_id("abc"), None);
+        assert_eq!(parse_last_event_id(" 17 "), Some(17));
+        assert!(sse_event_matches_session(None, ""));
+        assert!(sse_event_matches_session(None, "s1"));
+        assert!(sse_event_matches_session(Some("s1"), "s1"));
+        assert!(!sse_event_matches_session(Some("s1"), "s2"));
+        assert!(!sse_event_matches_session(Some("s1"), ""));
+    }
+
+    #[test]
+    fn sse_session_guard_closes_on_expiry_or_delete_and_does_not_starve_disk_refresh() {
+        const T0: f64 = 1_700_000_000.0;
+        let dir = std::env::temp_dir().join(format!("rust_pet_sse_ttl_{}", new_id("s")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = McpState::new_for_test(store, tx);
+        let sid = "sse_sess_1";
+        let init_exp = T0 + MCP_SESSION_TTL_SEC;
+        lock_mutex(&state.active_sessions).insert(sid.to_string(), init_exp);
+
+        // Simulate 20 SSE 15s pings (total 300s): exp must NOT bump early (prevents disk-refresh starvation).
+        for step in 1..=20 {
+            assert!(touch_session_if_active_at(&state, sid, T0 + (step as f64) * 15.0));
+            assert_eq!(lock_mutex(&state.active_sessions).get(sid).copied(), Some(init_exp));
+        }
+        // Next 15s ping at T0 + 315s (> 300s): exp bumps and triggers disk persist.
+        assert!(touch_session_if_active_at(&state, sid, T0 + 315.0));
+        assert_eq!(
+            lock_mutex(&state.active_sessions).get(sid).copied(),
+            Some(T0 + 315.0 + MCP_SESSION_TTL_SEC)
+        );
+
+        // Expired session must return false and be evicted so SSE stream closes.
+        assert!(!touch_session_if_active_at(&state, sid, T0 + 315.0 + MCP_SESSION_TTL_SEC + 1.0));
+        assert!(!lock_mutex(&state.active_sessions).contains_key(sid));
+
+        // Deleted session (DELETE /mcp) must NEVER be resurrected.
+        assert!(!touch_session_if_active_at(&state, sid, T0 + 320.0));
+        assert!(!lock_mutex(&state.active_sessions).contains_key(sid));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

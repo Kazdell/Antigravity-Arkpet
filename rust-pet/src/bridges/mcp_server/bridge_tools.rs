@@ -368,6 +368,46 @@ fn tool_bridge_reply_task(state: &McpState, args: &Map<String, Value>) -> (Value
     }
 }
 
+fn tool_bridge_swarm_state(state: &McpState, args: &Map<String, Value>) -> (Value, String) {
+    let op = args
+        .get("op")
+        .or_else(|| args.get("action"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("read");
+    match op {
+        "read" | "list" => (state.store.swarm_snapshot_json(), "read".to_string()),
+        "claim" | "update" => {
+            let agent = args.get("agent").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if agent.is_empty() {
+                return (json!({ "ok": false, "error": "agent is required for claim/update" }), String::new());
+            }
+            let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let status = args.get("status").and_then(|v| v.as_str()).unwrap_or("working").trim();
+            let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let files: Vec<String> = args
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            (state.store.swarm_upsert(agent, task, files, status, note), agent.to_string())
+        }
+        "release" => {
+            let agent = args.get("agent").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if agent.is_empty() {
+                return (json!({ "ok": false, "error": "agent is required for release" }), String::new());
+            }
+            (state.store.swarm_release(agent), agent.to_string())
+        }
+        "clear" => (state.store.swarm_clear(), "clear".to_string()),
+        other => (
+            json!({ "ok": false, "error": format!("Unsupported swarmState op '{other}'; use read, claim, update, release, or clear") }),
+            other.to_string(),
+        ),
+    }
+}
+
 pub(super) fn execute_bridge_tool(state: &McpState, name: &str, args: &Map<String, Value>) -> Value {
     let (res, target) = match name {
         "agy_list_conversations" => (tool_agy_list_conversations(state), String::new()),
@@ -375,6 +415,7 @@ pub(super) fn execute_bridge_tool(state: &McpState, name: &str, args: &Map<Strin
         "bridge_post_task" => tool_bridge_post_task(state, args),
         "bridge_list_tasks" => tool_bridge_list_tasks(state, args),
         "bridge_reply_task" => tool_bridge_reply_task(state, args),
+        "bridge_swarm_state" => tool_bridge_swarm_state(state, args),
         _ => (
             json!({ "ok": false, "error": format!("Unknown bridge tool: {name}") }),
             String::new(),

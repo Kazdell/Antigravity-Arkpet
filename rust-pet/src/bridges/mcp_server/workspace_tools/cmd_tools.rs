@@ -1,10 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 use serde_json::{json, Map, Value};
 
@@ -14,54 +9,7 @@ use super::output_filter::{
     OutputFilterOptions, OutputMode, DEFAULT_GREP_CONTEXT_LINES,
 };
 use super::safety::{authorize_command, resolve_command_cwd};
-use super::{active_workspace_and_roots, try_acquire_ws_slot};
-
-#[cfg(windows)]
-pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// Shared concurrency budget for synchronous (`ws_run_command`) + background (`ws_job_start`) processes.
-pub(super) const MAX_HEAVY_CMD_INFLIGHT: usize = 16;
-
-const PS5_UTF8_PREFIX: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ";
-
-pub(super) fn has_pwsh_in_path() -> bool {
-    static HAS_PWSH: OnceLock<bool> = OnceLock::new();
-    *HAS_PWSH.get_or_init(|| {
-        let Some(path_var) = std::env::var_os("PATH") else {
-            return false;
-        };
-        #[cfg(windows)]
-        let exe_name = "pwsh.exe";
-        #[cfg(not(windows))]
-        let exe_name = "pwsh";
-
-        std::env::split_paths(&path_var).any(|dir| dir.join(exe_name).is_file())
-    })
-}
-
-/// Builds a PowerShell `Command` with UTF-8 / no-color hygiene.
-/// IMPORTANT: Call this ONLY AFTER `authorize_command` has approved the raw `cmd_str`,
-/// because the PowerShell 5.1 fallback prepends a `;`-delimited encoding preamble.
-pub(super) fn build_shell_command(cmd_str: &str, exec_cwd: &Path) -> Command {
-    let use_pwsh = has_pwsh_in_path();
-    let (shell_bin, effective_cmd) = if use_pwsh {
-        ("pwsh", cmd_str.to_string())
-    } else {
-        ("powershell", format!("{PS5_UTF8_PREFIX}{cmd_str}"))
-    };
-
-    let mut command = Command::new(shell_bin);
-    command
-        .args(["-NoProfile", "-NonInteractive", "-Command", &effective_cmd])
-        .current_dir(exec_cwd)
-        .env("NO_COLOR", "1")
-        .env("CARGO_TERM_COLOR", "never")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
-    command
-}
+use super::{active_workspace_and_roots, build_shell_command, MAX_HEAVY_CMD_INFLIGHT};
 
 fn finish_pipe(pipe: Option<BoundedPipe>, opts: &OutputFilterOptions) -> (String, bool) {
     let Some((jh, buf)) = pipe else {
@@ -75,6 +23,7 @@ fn finish_pipe(pipe: Option<BoundedPipe>, opts: &OutputFilterOptions) -> (String
     filter_pipe_buffer(owned, opts)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_powershell_bounded(
     cmd_str: &str,
     exec_cwd: &Path,
@@ -82,8 +31,10 @@ pub(super) fn run_powershell_bounded(
     timeout_secs: u64,
     auth_verdict: &'static str,
     filter_opts: &OutputFilterOptions,
+    auto_bg: Option<(&super::JobManager, super::OwnedWsInflightGuard)>,
 ) -> (Value, &'static str) {
     let mut command = build_shell_command(cmd_str, exec_cwd);
+    let started_at = Instant::now();
 
     let mut child = match command.spawn() {
         Ok(c) => c,
@@ -105,13 +56,28 @@ pub(super) fn run_powershell_bounded(
     let out_pipe = child.stdout.take().map(spawn_bounded_pipe_reader);
     let err_pipe = child.stderr.take().map(spawn_bounded_pipe_reader);
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let deadline = started_at + Duration::from_secs(timeout_secs);
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    if let Some((job_mgr, slot_guard)) = auto_bg {
+                        let adopted = job_mgr.adopt_running_job(
+                            cmd_str,
+                            cwd_str,
+                            started_at,
+                            child,
+                            #[cfg(windows)]
+                            job_guard,
+                            out_pipe,
+                            err_pipe,
+                            slot_guard,
+                            filter_opts,
+                        );
+                        return (adopted, auth_verdict);
+                    }
                     timed_out = true;
                     #[cfg(windows)]
                     if let Some(ref job) = job_guard {
@@ -209,11 +175,8 @@ pub(super) fn tool_ws_run_command(
         Ok(o) => o,
         Err(msg) => return (json!({ "ok": false, "error": msg }), log_target, "error"),
     };
-    let timeout_secs = args
-        .get("timeout_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(25)
-        .clamp(1, 90);
+    let timeout_secs = clamp_cmd_timeout_secs(args.get("timeout_secs").and_then(|v| v.as_u64()));
+    let auto_background = args.get("auto_background").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let (ws, roots) = active_workspace_and_roots(state);
     let (resolved_cwd, verdict) = match resolve_command_cwd(args, &roots) {
@@ -227,7 +190,7 @@ pub(super) fn tool_ws_run_command(
         Err((msg, v)) => return (json!({ "ok": false, "error": msg }), log_target, v),
     };
 
-    let Some(_slot) = try_acquire_ws_slot(&state.ws_cmd_inflight, MAX_HEAVY_CMD_INFLIGHT) else {
+    let Some(slot_guard) = super::try_acquire_owned_ws_slot(&state.ws_cmd_inflight, MAX_HEAVY_CMD_INFLIGHT) else {
         return (
             json!({
                 "ok": false,
@@ -247,6 +210,11 @@ pub(super) fn tool_ws_run_command(
     };
     // `authorize_command` above saw the canonical path; the JSON reports the clean (non-`\\?\`) one.
     let display_cwd = exec_cwd.to_string_lossy().to_string();
+    let (auto_bg_arg, _sync_slot) = if auto_background {
+        (Some((state.job_manager.as_ref(), slot_guard)), None)
+    } else {
+        (None, Some(slot_guard))
+    };
     let (res, final_verdict) = run_powershell_bounded(
         cmd_str,
         &exec_cwd,
@@ -254,6 +222,31 @@ pub(super) fn tool_ws_run_command(
         timeout_secs,
         auth_verdict,
         &filter_opts,
+        auto_bg_arg,
     );
     (res, log_target, final_verdict)
+}
+
+pub(super) const DEFAULT_CMD_TIMEOUT_SECS: u64 = 15;
+pub(super) const MIN_CMD_TIMEOUT_SECS: u64 = 1;
+pub(super) const MAX_CMD_TIMEOUT_SECS: u64 = 20;
+
+pub(super) fn clamp_cmd_timeout_secs(raw: Option<u64>) -> u64 {
+    raw.unwrap_or(DEFAULT_CMD_TIMEOUT_SECS)
+        .clamp(MIN_CMD_TIMEOUT_SECS, MAX_CMD_TIMEOUT_SECS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_cmd_timeout_secs_enforces_w9_7_bounds() {
+        assert_eq!(clamp_cmd_timeout_secs(None), 15);
+        assert_eq!(clamp_cmd_timeout_secs(Some(0)), 1);
+        assert_eq!(clamp_cmd_timeout_secs(Some(1)), 1);
+        assert_eq!(clamp_cmd_timeout_secs(Some(12)), 12);
+        assert_eq!(clamp_cmd_timeout_secs(Some(20)), 20);
+        assert_eq!(clamp_cmd_timeout_secs(Some(90)), 20);
+    }
 }

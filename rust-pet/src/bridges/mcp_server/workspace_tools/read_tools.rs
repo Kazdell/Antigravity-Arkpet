@@ -156,13 +156,29 @@ pub(super) fn tool_ws_read_file(state: &McpState, args: &Map<String, Value>) -> 
 
     let all_lines: Vec<&str> = content.lines().collect();
     let total_lines = all_lines.len();
-    let start_line = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
-    let req_end = args
-        .get("end_line")
+    let tail_lines = args
+        .get("tail_lines")
+        .or_else(|| args.get("tailLines"))
         .and_then(|v| v.as_u64())
-        .map(|e| e as usize)
-        .unwrap_or(start_line.saturating_add(MAX_READ_LINES - 1));
-    let end_line = req_end.min(start_line.saturating_add(MAX_READ_LINES - 1)).min(total_lines);
+        .map(|n| (n as usize).clamp(1, MAX_READ_LINES));
+    let (start_line, end_line) = if let Some(tail) = tail_lines {
+        let start = total_lines.saturating_sub(tail).saturating_add(1);
+        (start, total_lines)
+    } else {
+        let s = args
+            .get("start_line")
+            .or_else(|| args.get("startLine"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .max(1) as usize;
+        let req_end = args
+            .get("end_line")
+            .or_else(|| args.get("endLine"))
+            .and_then(|v| v.as_u64())
+            .map(|e| e as usize)
+            .unwrap_or(s.saturating_add(MAX_READ_LINES - 1));
+        (s, req_end.min(s.saturating_add(MAX_READ_LINES - 1)).min(total_lines))
+    };
 
     let slice = if start_line <= total_lines && start_line <= end_line {
         all_lines[start_line - 1..end_line].join("\n")
@@ -170,11 +186,14 @@ pub(super) fn tool_ws_read_file(state: &McpState, args: &Map<String, Value>) -> 
         String::new()
     };
     let (bounded, chars_truncated) = truncate_chars(&slice, MAX_READ_CHARS);
+    // P10: Always hash full file bytes on disk (never the sliced window).
+    let sha256 = super::fs_extra::sha256_hex(content.as_bytes());
 
     (
         json!({
             "ok": true,
             "path": path_str,
+            "sha256": sha256,
             "startLine": start_line,
             "endLine": end_line,
             "totalLines": total_lines,
@@ -186,46 +205,81 @@ pub(super) fn tool_ws_read_file(state: &McpState, args: &Map<String, Value>) -> 
     )
 }
 
-fn search_in_file(
-    file_path: &Path,
-    base_root: &Path,
-    query: &str,
-    query_lower: &str,
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first = needle_lower[0];
+    let last_start = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= last_start {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+struct SearchQuery<'a> {
+    base_root: &'a Path,
+    query: &'a str,
+    query_lower: &'a str,
     case_sensitive: bool,
     limit: usize,
+}
+
+fn search_in_file(
+    file_path: &Path,
+    sq: &SearchQuery<'_>,
     matches: &mut Vec<Value>,
+    buf: &mut Vec<u8>,
 ) {
-    let Ok(meta) = fs::metadata(file_path) else { return };
+    let Ok(mut f) = fs::File::open(file_path) else { return };
+    let Ok(meta) = f.metadata() else { return };
     if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
         return;
     }
-    let Ok(mut f) = fs::File::open(file_path) else { return };
-    let mut probe = [0u8; 512];
-    let Ok(n) = f.read(&mut probe) else { return };
-    if probe[..n].contains(&0) {
+    buf.clear();
+    if f.read_to_end(buf).is_err() {
         return;
     }
-    let Ok(text) = fs::read_to_string(file_path) else { return };
-    let rel = file_path
-        .strip_prefix(base_root)
-        .unwrap_or(file_path)
-        .to_string_lossy()
-        .replace('\\', "/");
+    let probe_len = buf.len().min(512);
+    if buf[..probe_len].contains(&0) {
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(buf) else { return };
+    let mut rel_cached: Option<String> = None;
+    let q_bytes = sq.query_lower.as_bytes();
 
     for (idx, line) in text.lines().enumerate() {
-        let hit = if case_sensitive {
-            line.contains(query)
+        let hit = if sq.case_sensitive {
+            line.contains(sq.query)
         } else {
-            line.to_ascii_lowercase().contains(query_lower)
+            contains_ascii_ci(line.as_bytes(), q_bytes)
         };
         if hit {
+            let rel = rel_cached.get_or_insert_with(|| {
+                file_path
+                    .strip_prefix(sq.base_root)
+                    .unwrap_or(file_path)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            });
             let (snippet, _) = truncate_chars(line.trim_end(), 240);
             matches.push(json!({
-                "file": rel,
+                "file": rel.as_str(),
                 "line": idx + 1,
                 "text": snippet,
             }));
-            if matches.len() >= limit {
+            if matches.len() >= sq.limit {
                 return;
             }
         }
@@ -249,6 +303,7 @@ fn scan_dir_entries(
     files_scanned: &mut usize,
     matches: &mut Vec<Value>,
     queue: &mut VecDeque<PathBuf>,
+    buf: &mut Vec<u8>,
 ) -> bool {
     let Ok(rd) = fs::read_dir(dir) else { return false };
     let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
@@ -271,7 +326,7 @@ fn scan_dir_entries(
             }
         } else {
             *files_scanned += 1;
-            search_in_file(&fpath, ctx.root, ctx.query, ctx.query_lower, ctx.case_sensitive, ctx.limit, matches);
+            search_in_file(&fpath, &SearchQuery { base_root: ctx.root, query: ctx.query, query_lower: ctx.query_lower, case_sensitive: ctx.case_sensitive, limit: ctx.limit }, matches, buf);
             if matches.len() >= ctx.limit {
                 return false;
             }
@@ -303,6 +358,7 @@ pub(super) fn search_dir_bounded(
         started: Instant::now(),
     };
     let mut queue = VecDeque::new();
+    let mut buf = Vec::with_capacity(64 * 1024);
     queue.push_back(root.to_path_buf());
 
     while let Some(dir) = queue.pop_front() {
@@ -310,7 +366,7 @@ pub(super) fn search_dir_bounded(
             budget_exhausted = true;
             break;
         }
-        if scan_dir_entries(&dir, &ctx, &mut files_scanned, &mut matches, &mut queue) {
+        if scan_dir_entries(&dir, &ctx, &mut files_scanned, &mut matches, &mut queue, &mut buf) {
             budget_exhausted = true;
             break;
         }
@@ -341,19 +397,50 @@ pub(super) fn tool_ws_search_text(state: &McpState, args: &Map<String, Value>) -
         Err(e) => return (json!({ "ok": false, "error": e }), log_target, auth_err_verdict(&e)),
     };
     let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool()).unwrap_or(false);
+    let regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+    let context_lines = args
+        .get("contextLines")
+        .or_else(|| args.get("context_lines"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(5) as usize;
+    let mut raw_globs: Vec<String> = Vec::new();
+    if let Some(g) = args.get("glob").and_then(|v| v.as_str()) {
+        if !g.trim().is_empty() {
+            raw_globs.push(g.to_string());
+        }
+    }
+    if let Some(arr) = args.get("globs").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                raw_globs.push(s.to_string());
+            }
+        }
+    }
+    let globs = match super::search_rg::validate_rg_globs(&raw_globs) {
+        Ok(v) => v,
+        Err(e) => return (json!({ "ok": false, "error": e }), log_target, "error"),
+    };
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200) as usize;
     let query_lower = query.to_ascii_lowercase();
 
     let (matches, files_scanned, budget_exhausted, engine) = if root.is_file() {
         let mut m = Vec::new();
+        let mut buf = Vec::with_capacity(64 * 1024);
         let base = root.parent().unwrap_or(&root);
-        search_in_file(&root, base, query, &query_lower, case_sensitive, limit, &mut m);
+        search_in_file(&root, &SearchQuery { base_root: base, query, query_lower: &query_lower, case_sensitive, limit }, &mut m, &mut buf);
         (m, 1usize, false, "walker")
     } else if root.is_dir() {
+        let rg_opts = super::search_rg::RgSearchOpts {
+            case_sensitive,
+            regex,
+            globs: &globs,
+            context_lines,
+        };
         match super::search_rg::try_search_with_rg(
             &root,
             query,
-            case_sensitive,
+            &rg_opts,
             limit,
             MAX_SEARCH_DURATION,
         ) {

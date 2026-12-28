@@ -24,25 +24,137 @@ pub(super) enum RgSearchOutcome {
     Fallback,
 }
 
+fn is_safe_regular_binary(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn is_scoop_shim_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .to_ascii_lowercase()
+        .contains(r"\scoop\shims\")
+}
+
+#[cfg(not(windows))]
+fn is_scoop_shim_path(_path: &Path) -> bool {
+    false
+}
+
 fn find_rg_binary() -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]
     let exe_name = "rg.exe";
     #[cfg(not(windows))]
     let exe_name = "rg";
-    std::env::split_paths(&path_var)
-        .map(|d| d.join(exe_name))
-        .find(|p| p.is_file())
+
+    // 1. Trusted PATH entries (reject symlinks/reparse points and prefer non-shim real binaries).
+    let mut shim_fallback: Option<PathBuf> = None;
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(exe_name);
+            if !is_safe_regular_binary(&cand) {
+                continue;
+            }
+            if is_scoop_shim_path(&cand) {
+                if shim_fallback.is_none() {
+                    shim_fallback = Some(cand);
+                }
+                continue;
+            }
+            return Some(cand);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        // 2. Program Files (system-wide)
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            let pf = PathBuf::from(pf);
+            candidates.push(pf.join("ripgrep").join(exe_name));
+            candidates.push(
+                pf.join("Microsoft VS Code")
+                    .join("resources").join("app").join("node_modules").join("@vscode").join("ripgrep").join("bin")
+                    .join(exe_name),
+            );
+        }
+        // 3. IDE bundled ripgrep
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(local).join("Programs");
+            for ide in ["Microsoft VS Code", "cursor", "Antigravity", "Windsurf"] {
+                candidates.push(
+                    local
+                        .join(ide)
+                        .join("resources").join("app").join("node_modules").join("@vscode").join("ripgrep").join("bin")
+                        .join(exe_name),
+                );
+            }
+        }
+        // 4. User-level real binaries (.cargoin, Scoop real app binary instead of shim)
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let home = PathBuf::from(home);
+            candidates.push(home.join(".cargo").join("bin").join(exe_name));
+            candidates.push(home.join("scoop").join("apps").join("ripgrep").join("current").join(exe_name));
+        }
+        for cand in candidates {
+            if is_safe_regular_binary(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+
+    shim_fallback
 }
 
 fn cached_rg_binary() -> Option<&'static Path> {
     RG_BIN.get_or_init(find_rg_binary).as_deref()
 }
 
-fn build_rg_args(query: &str, case_sensitive: bool) -> Vec<String> {
+const MAX_RG_GLOBS: usize = 16;
+const MAX_RG_CONTEXT_LINES: usize = 5;
+
+pub(super) struct RgSearchOpts<'a> {
+    pub(super) case_sensitive: bool,
+    pub(super) regex: bool,
+    pub(super) globs: &'a [String],
+    pub(super) context_lines: usize,
+}
+
+pub(super) fn validate_rg_globs(raw: &[String]) -> Result<Vec<String>, String> {
+    if raw.len() > MAX_RG_GLOBS {
+        return Err(format!("Too many globs (max {MAX_RG_GLOBS})"));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for g in raw {
+        let t = g.trim();
+        if t.is_empty() || t.contains('\0') || t.len() > 256 {
+            return Err("Invalid glob pattern (empty, NUL byte, or >256 chars)".to_string());
+        }
+        if t.starts_with('-') {
+            return Err("Invalid glob pattern (cannot start with '-')".to_string());
+        }
+        out.push(t.to_string());
+    }
+    Ok(out)
+}
+
+/// Builds `rg` arguments. NEVER passes `-P`/`--pcre2` (linear-time Rust regex engine only, P09).
+fn build_rg_args(query: &str, opts: &RgSearchOpts<'_>) -> Vec<String> {
     let mut args = vec![
         "--json".to_string(),
-        "--fixed-strings".to_string(),
         "--no-heading".to_string(),
         "--no-follow".to_string(),
         "--hidden".to_string(),
@@ -51,8 +163,20 @@ fn build_rg_args(query: &str, case_sensitive: bool) -> Vec<String> {
         "--max-filesize".to_string(),
         "1M".to_string(),
     ];
-    if !case_sensitive {
+    if !opts.regex {
+        args.push("--fixed-strings".to_string());
+    }
+    if !opts.case_sensitive {
         args.push("-i".to_string());
+    }
+    let ctx = opts.context_lines.min(MAX_RG_CONTEXT_LINES);
+    if ctx > 0 {
+        args.push("-C".to_string());
+        args.push(ctx.to_string());
+    }
+    for g in opts.globs.iter().take(MAX_RG_GLOBS) {
+        args.push("--glob".to_string());
+        args.push(g.clone());
     }
     args.push("--".to_string());
     args.push(query.to_string());
@@ -98,7 +222,7 @@ fn parse_rg_match_line(line: &str, root: &Path) -> Option<Value> {
 pub(super) fn try_search_with_rg(
     root: &Path,
     query: &str,
-    case_sensitive: bool,
+    opts: &RgSearchOpts<'_>,
     limit: usize,
     max_duration: Duration,
 ) -> RgSearchOutcome {
@@ -106,7 +230,7 @@ pub(super) fn try_search_with_rg(
         return RgSearchOutcome::Fallback;
     };
     let mut cmd = Command::new(rg_bin);
-    cmd.args(build_rg_args(query, case_sensitive))
+    cmd.args(build_rg_args(query, opts))
         .current_dir(root)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -176,7 +300,8 @@ mod tests {
 
     #[test]
     fn test_w9_5_rg_args_exit_and_json_secret_filter() {
-        let args = build_rg_args("-D warnings", true);
+        let fixed = RgSearchOpts { case_sensitive: true, regex: false, globs: &[], context_lines: 0 };
+        let args = build_rg_args("-D warnings", &fixed);
         assert!(args.iter().any(|a| a == "--fixed-strings"));
         assert!(args.iter().any(|a| a == "--hidden"));
         assert!(args.iter().any(|a| a == "!.git"));
@@ -213,14 +338,15 @@ mod tests {
         fs::write(dir.join("code.rs"), "let x = (foo[0]); // -D warnings\n").unwrap();
         fs::write(dir.join(".env"), "TOKEN=(foo[0])\n").unwrap();
 
-        match try_search_with_rg(&dir, "(foo[0])", true, 10, Duration::from_secs(5)) {
+        let fixed = RgSearchOpts { case_sensitive: true, regex: false, globs: &[], context_lines: 0 };
+        match try_search_with_rg(&dir, "(foo[0])", &fixed, 10, Duration::from_secs(5)) {
             RgSearchOutcome::Done { matches, .. } => {
                 assert_eq!(matches.len(), 1);
                 assert_eq!(matches[0]["file"], "code.rs");
             }
             RgSearchOutcome::Fallback => panic!("expected ripgrep Done outcome"),
         }
-        match try_search_with_rg(&dir, "NO_SUCH_TOKEN_XYZ_999", true, 10, Duration::from_secs(5)) {
+        match try_search_with_rg(&dir, "NO_SUCH_TOKEN_XYZ_999", &fixed, 10, Duration::from_secs(5)) {
             RgSearchOutcome::Done { matches, .. } => assert!(matches.is_empty()),
             RgSearchOutcome::Fallback => panic!("exit 1 must not trigger fallback"),
         }

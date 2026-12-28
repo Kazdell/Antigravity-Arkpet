@@ -18,9 +18,16 @@ const CF_RECONNECT_BACKOFFS: [Duration; 5] = [
     Duration::from_secs(3),
     Duration::from_secs(10),
     Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
 ];
+
+pub(super) fn cf_reconnect_backoff_for_attempt(attempt: usize) -> Duration {
+    CF_RECONNECT_BACKOFFS
+        .get(attempt)
+        .copied()
+        .unwrap_or(Duration::from_secs(120))
+}
 
 fn with_ok_true(mut st: Value) -> Value {
     if let Some(obj) = st.as_object_mut() {
@@ -269,7 +276,7 @@ impl CloudflaredTunnelManager {
                     status_seq.fetch_add(1, Ordering::Relaxed);
                 }
 
-                // Auto-restart while desired and generation unchanged (max 5 consecutive retries).
+                // M13: Capped infinite backoff (3s -> 10s -> 30s -> 60s -> 120s cap) while user_desired_cf == true.
                 let next_attempt = if got_url && started_at.elapsed() >= Duration::from_secs(60) {
                     0
                 } else {
@@ -277,27 +284,25 @@ impl CloudflaredTunnelManager {
                 };
                 if !user_desired_cf.load(Ordering::Acquire)
                     || generation.load(Ordering::Acquire) != my_gen
-                    || next_attempt >= CF_RECONNECT_BACKOFFS.len()
                 {
                     return;
                 }
-                let delay = CF_RECONNECT_BACKOFFS[next_attempt];
+                let delay = cf_reconnect_backoff_for_attempt(next_attempt);
                 {
                     let mut g = lock_mutex(&inner);
                     if generation.load(Ordering::Acquire) != my_gen {
                         return;
                     }
                     g.state = "reconnecting".to_string();
-                    g.reconnect_attempt = next_attempt + 1;
+                    g.reconnect_attempt = next_attempt.saturating_add(1);
                     status_seq.fetch_add(1, Ordering::Relaxed);
                 }
                 crate::core::record_diagnostic(
                     "tunnel",
                     &format!(
-                        "cloudflared exited unexpectedly; auto-restarting in {}s (attempt {}/{})",
+                        "cloudflared exited unexpectedly; auto-restarting in {}s (attempt {})",
                         delay.as_secs(),
-                        next_attempt + 1,
-                        CF_RECONNECT_BACKOFFS.len()
+                        next_attempt.saturating_add(1)
                     ),
                 );
                 if !wait_reconnect_backoff(
@@ -544,5 +549,16 @@ mod tests {
         assert_eq!(st2["state"], "stopped");
         assert_eq!(st2["reconnecting"], false);
         assert_eq!(st2["reconnectAttempt"], 0);
+    }
+
+    #[test]
+    fn test_m13_cf_reconnect_backoff_ramps_and_caps_at_120s_indefinitely() {
+        assert_eq!(cf_reconnect_backoff_for_attempt(0), Duration::from_secs(3));
+        assert_eq!(cf_reconnect_backoff_for_attempt(1), Duration::from_secs(10));
+        assert_eq!(cf_reconnect_backoff_for_attempt(2), Duration::from_secs(30));
+        assert_eq!(cf_reconnect_backoff_for_attempt(3), Duration::from_secs(60));
+        assert_eq!(cf_reconnect_backoff_for_attempt(4), Duration::from_secs(120));
+        assert_eq!(cf_reconnect_backoff_for_attempt(5), Duration::from_secs(120));
+        assert_eq!(cf_reconnect_backoff_for_attempt(100), Duration::from_secs(120));
     }
 }

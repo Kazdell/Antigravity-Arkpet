@@ -94,7 +94,7 @@
 
     #[test]
     fn test_watchdog_condvar_shutdown_under_100ms_and_skips_when_not_desired() {
-        let wd = FunnelWatchdog::new();
+        let wd = FunnelWatchdog::new(Arc::new(AtomicBool::new(false)));
         let desired = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_c = Arc::clone(&calls);
@@ -165,4 +165,61 @@
             let (act, _) = wd2.decide(ts2.raw_logged_in, ts2.raw_needs_login, ts2.last_probe_result, true);
             assert_eq!(act, WatchdogAction::SkipNotLoggedIn);
         }
+    }
+
+    #[test]
+    fn test_watchdog_wake_now_wakes_immediately_and_prevents_lost_wakeup() {
+        use std::sync::mpsc;
+
+        let wd = FunnelWatchdog::new(Arc::new(AtomicBool::new(false)));
+        let desired = Arc::new(AtomicBool::new(true));
+        let (started_tx, started_rx) = mpsc::channel::<usize>();
+        let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+        let unblock_rx = Arc::new(Mutex::new(unblock_rx));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+
+        wd.ensure_running(
+            37918,
+            Arc::clone(&desired),
+            Arc::new(move |_| {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = started_tx.send(n);
+                if n == 1 {
+                    let _ = lock_mutex(&unblock_rx).recv_timeout(Duration::from_secs(2));
+                }
+                WatchdogTickOutcome { ok: true, login_recovered: false }
+            }),
+        );
+
+        // Wake sleeping watchdog -> tick 1 must start promptly.
+        wd.wake_now();
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)), Ok(1));
+
+        // Trigger a second wake_now() WHILE tick 1 is still running -> must NOT be lost.
+        wd.wake_now();
+        let _ = unblock_tx.send(());
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(2),
+            "wake_now() called during an active tick must not be lost"
+        );
+
+        wd.shutdown();
+    }
+
+    #[test]
+    fn test_m14_effective_watchdog_interval_relaxes_to_120s_when_public_probe_green() {
+        assert_eq!(
+            effective_watchdog_interval_secs(WATCHDOG_BASE_INTERVAL_SECS, true, true),
+            WATCHDOG_HEALTHY_RELAXED_SECS
+        );
+        assert_eq!(
+            effective_watchdog_interval_secs(WATCHDOG_BASE_INTERVAL_SECS, true, false),
+            WATCHDOG_BASE_INTERVAL_SECS
+        );
+        assert_eq!(
+            effective_watchdog_interval_secs(60, false, true),
+            60
+        );
     }

@@ -28,24 +28,31 @@ fn execute_single_leaf_tool(state: &McpState, name: &str, args: &Map<String, Val
     match name {
         "ws_project_info"
         | "ws_list_dir"
+        | "ws_stat"
+        | "ws_glob"
         | "ws_read_file"
         | "ws_search_text"
         | "ws_read_batch"
         | "ws_write_file"
         | "ws_edit_file"
         | "ws_write_batch"
+        | "ws_patch"
+        | "ws_move"
+        | "ws_delete"
         | "ws_run_command"
         | "ws_job_start"
         | "ws_job_poll"
         | "ws_job_cancel"
         | "ws_job_list"
         | "ws_git_inspect"
-        | "ws_undo_edit" => super::workspace_tools::execute_workspace_tool(state, name, args),
+        | "ws_undo_edit"
+        | "ws_approval_status" => super::workspace_tools::execute_workspace_tool(state, name, args),
         "agy_list_conversations"
         | "agy_ask"
         | "bridge_post_task"
         | "bridge_list_tasks"
-        | "bridge_reply_task" => super::bridge_tools::execute_bridge_tool(state, name, args),
+        | "bridge_reply_task"
+        | "bridge_swarm_state" => super::bridge_tools::execute_bridge_tool(state, name, args),
         "desktop_session"
             if args.get("op").and_then(|v| v.as_str()) != Some("status")
                 && !scopes.iter().any(|s| s == "pet:write") =>
@@ -126,12 +133,16 @@ pub(super) fn is_read_only_tool(name: &str) -> bool {
             | "list_reminders"
             | "ws_project_info"
             | "ws_list_dir"
+            | "ws_stat"
+            | "ws_glob"
+            | "ws_read_spill"
             | "ws_read_file"
             | "ws_search_text"
             | "ws_read_batch"
             | "ws_job_poll"
             | "ws_job_list"
             | "ws_git_inspect"
+            | "ws_approval_status"
             | "agy_list_conversations"
             | "bridge_list_tasks"
             | "mcp_search"
@@ -167,15 +178,22 @@ pub(super) fn has_tool_scope(name: &str, scopes: &[String]) -> bool {
         }),
         "ws_project_info"
         | "ws_list_dir"
+        | "ws_stat"
+        | "ws_glob"
+        | "ws_read_spill"
         | "ws_read_file"
         | "ws_search_text"
         | "ws_read_batch"
         | "ws_job_poll"
         | "ws_job_list"
-        | "ws_git_inspect" => has("ws:read"),
+        | "ws_git_inspect"
+        | "ws_approval_status" => has("ws:read"),
         "ws_write_file"
         | "ws_edit_file"
         | "ws_write_batch"
+        | "ws_patch"
+        | "ws_move"
+        | "ws_delete"
         | "ws_undo_edit"
         | "ws_run_command"
         | "ws_job_start"
@@ -190,6 +208,7 @@ pub(super) fn has_tool_scope(name: &str, scopes: &[String]) -> bool {
         | "overlay_annotate" => has("desktop:write"),
         "bridge_list_tasks" => has("bridge:read"),
         "bridge_post_task" | "bridge_reply_task" => has("bridge:write"),
+        "bridge_swarm_state" => has("bridge:write") || has("bridge:read"),
         "agy_list_conversations" => has("agy:read"),
         "agy_ask" => has("agy:write"),
         _ => false,

@@ -1,9 +1,12 @@
 //! Workspace & Shell MCP Tools with Project-Scoped Policy & Approval Gate.
 
+pub(super) mod approval_broker;
 mod cmd_tools;
+mod fs_extra;
 mod git_tools;
 mod jobs;
 mod output_filter;
+mod patch_tool;
 mod read_tools;
 pub(super) mod safety;
 mod search_rg;
@@ -13,9 +16,12 @@ mod write_tools;
 pub(super) use jobs::JobManager;
 pub(crate) use undo_store::lookup_undo_target_path;
 
-use std::path::PathBuf;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Map, Value};
 
@@ -25,6 +31,53 @@ use super::McpState;
 
 pub(super) const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", "build"];
 pub(super) const MAX_READ_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+#[cfg(windows)]
+pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Shared concurrency budget for synchronous (`ws_run_command`) + background (`ws_job_start`) processes.
+pub(super) const MAX_HEAVY_CMD_INFLIGHT: usize = 12;
+
+const PS5_UTF8_PREFIX: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ";
+
+pub(super) fn has_pwsh_in_path() -> bool {
+    static HAS_PWSH: OnceLock<bool> = OnceLock::new();
+    *HAS_PWSH.get_or_init(|| {
+        let Some(path_var) = std::env::var_os("PATH") else {
+            return false;
+        };
+        #[cfg(windows)]
+        let exe_name = "pwsh.exe";
+        #[cfg(not(windows))]
+        let exe_name = "pwsh";
+
+        std::env::split_paths(&path_var).any(|dir| dir.join(exe_name).is_file())
+    })
+}
+
+/// Builds a PowerShell `Command` with UTF-8 / no-color hygiene.
+/// IMPORTANT: Call this ONLY AFTER `authorize_command` has approved the raw `cmd_str`,
+/// because the PowerShell 5.1 fallback prepends a `;`-delimited encoding preamble.
+pub(super) fn build_shell_command(cmd_str: &str, exec_cwd: &Path) -> Command {
+    let use_pwsh = has_pwsh_in_path();
+    let (shell_bin, effective_cmd) = if use_pwsh {
+        ("pwsh", cmd_str.to_string())
+    } else {
+        ("powershell", format!("{PS5_UTF8_PREFIX}{cmd_str}"))
+    };
+
+    let mut command = Command::new(shell_bin);
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", &effective_cmd])
+        .current_dir(exec_cwd)
+        .env("NO_COLOR", "1")
+        .env("CARGO_TERM_COLOR", "never")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
 
 pub(super) struct WsInflightGuard<'a>(&'a AtomicUsize);
 
@@ -265,13 +318,13 @@ pub(super) fn workspace_tools_schema() -> Value {
         },
         {
             "name": "ws_run_command",
-            "description": "Execute a PowerShell command (prefers pwsh 7+ if in PATH, falls back to PowerShell 5.1 with UTF-8 output) in a working directory (timeout <= 90s, smart head+tail/tail/grep output <= 16 KB, ANSI stripped by default). cwd defaults to the active workspace's first root unless overridden.",
+            "description": "Execute a PowerShell command (prefers pwsh 7+ if in PATH, falls back to PowerShell 5.1 with UTF-8 output) in a working directory (timeout <= 20s, smart head+tail/tail/grep output <= 16 KB, ANSI stripped by default). cwd defaults to the active workspace's first root unless overridden.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "PowerShell command to execute." },
                     "cwd": { "type": "string", "description": "Working directory (defaults to active workspace first root)." },
-                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds 1..=90 (default 25)." },
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds 1..=20 (default 15)." },
                     "output_mode": {
                         "type": "string",
                         "enum": ["head_tail", "tail", "grep"],
@@ -287,7 +340,7 @@ pub(super) fn workspace_tools_schema() -> Value {
         },
         {
             "name": "ws_job_start",
-            "description": "Start a long-running workspace command in the background (for builds/tests > 60s) with Job Object tree teardown. Returns jobId immediately (< 100ms). Poll progress via ws_job_poll and cancel via ws_job_cancel.",
+            "description": "Start a long-running workspace command in the background (for builds/tests > 10s) with Job Object tree teardown. Returns jobId immediately (< 100ms). Poll progress via ws_job_poll and cancel via ws_job_cancel.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -310,12 +363,12 @@ pub(super) fn workspace_tools_schema() -> Value {
         },
         {
             "name": "ws_job_poll",
-            "description": "Long-poll a background workspace job until status changes or wait_secs elapses (1..=25s, default 15s). Pass cursor (nextCursor from previous poll) for delta output, or omit cursor to fetch tail_lines.",
+            "description": "Long-poll a background workspace job until status changes or wait_secs elapses (1..=20s, default 12s). Pass cursor (nextCursor from previous poll) for delta output, or omit cursor to fetch tail_lines.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "job_id": { "type": "string", "description": "Background job ID returned by ws_job_start." },
-                    "wait_secs": { "type": "integer", "description": "Max seconds to wait for status change 1..=25 (default 15)." },
+                    "wait_secs": { "type": "integer", "description": "Max seconds to wait for status change 1..=20 (default 12)." },
                     "cursor": { "type": "integer", "description": "Monotonic byte offset cursor (nextCursor from prior poll) for delta stdout/stderr." },
                     "tail_lines": { "type": "integer", "description": "Number of tail lines when cursor is omitted 1..=2000 (default 100)." },
                     "max_chars": { "type": "integer", "description": "Max chars per stream 256..=32000 (default 16000)." }
@@ -387,12 +440,17 @@ pub(super) fn execute_workspace_tool(state: &McpState, name: &str, args: &Map<St
             (r, String::new(), v)
         }
         "ws_list_dir" => read_tools::tool_ws_list_dir(state, args),
+        "ws_stat" => fs_extra::tool_ws_stat(state, args),
+        "ws_glob" => fs_extra::tool_ws_glob(state, args),
         "ws_read_file" => read_tools::tool_ws_read_file(state, args),
         "ws_search_text" => read_tools::tool_ws_search_text(state, args),
         "ws_read_batch" => read_tools::tool_ws_read_batch(state, args),
         "ws_write_file" => write_tools::tool_ws_write_file(state, args),
         "ws_edit_file" => write_tools::tool_ws_edit_file(state, args),
         "ws_write_batch" => write_tools::tool_ws_write_batch(state, args),
+        "ws_patch" => patch_tool::tool_ws_patch(state, args),
+        "ws_move" => fs_extra::tool_ws_move(state, args),
+        "ws_delete" => fs_extra::tool_ws_delete(state, args),
         "ws_git_inspect" => git_tools::tool_ws_git_inspect(state, args),
         "ws_undo_edit" => undo_store::tool_ws_undo_edit(state, args),
         "ws_run_command" => cmd_tools::tool_ws_run_command(state, args),
@@ -400,6 +458,12 @@ pub(super) fn execute_workspace_tool(state: &McpState, name: &str, args: &Map<St
         "ws_job_poll" => jobs::tool_ws_job_poll(state, args),
         "ws_job_cancel" => jobs::tool_ws_job_cancel(state, args),
         "ws_job_list" => jobs::tool_ws_job_list(state),
+        "ws_approval_status" => {
+            let id = args.get("id").or_else(|| args.get("approvalId")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let v = state.approval_broker.get_status(id);
+            let st = if v.get("ok") == Some(&Value::Bool(true)) { "auto" } else { "error" };
+            (v, id.to_string(), st)
+        }
         _ => (
             json!({ "ok": false, "error": format!("Unknown workspace tool: {}", name) }),
             String::new(),
@@ -548,10 +612,45 @@ mod tests {
             1,
             "auto",
             &OutputFilterOptions::default(),
+            None,
         );
         assert_eq!(res["ok"], false);
         assert_eq!(verdict, "error");
         assert!(res["error"].as_str().unwrap_or("").contains("timed out"));
+    }
+
+    #[test]
+    fn test_m20_auto_background_adopts_running_command_without_killing() {
+        let cwd = std::env::temp_dir();
+        let mgr = JobManager::new();
+        let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot = try_acquire_owned_ws_slot(&inflight, 4).expect("slot");
+        let (res, verdict) = run_powershell_bounded(
+            "Write-Output 'm20-before'; Start-Sleep -Milliseconds 1400; Write-Output 'm20-after'",
+            &cwd,
+            &cwd.to_string_lossy(),
+            1,
+            "auto",
+            &OutputFilterOptions::default(),
+            Some((&mgr, slot)),
+        );
+        assert_eq!(verdict, "auto");
+        assert_eq!(res["ok"], true, "got: {res}");
+        assert_eq!(res["backgrounded"], true, "got: {res}");
+        let job_id = res["jobId"].as_str().expect("jobId").to_string();
+        assert_eq!(res["status"], "running");
+        assert_eq!(inflight.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        // Wait via Condvar-backed poll_job (deterministic, no sleep) so adopted job finishes naturally.
+        let polled = mgr
+            .poll_job(&job_id, 5, None, 100, 4096)
+            .expect("poll adopted job");
+        assert_eq!(polled["status"], "exited", "got: {polled}");
+        assert!(
+            polled["stdoutDelta"].as_str().unwrap_or("").contains("m20-after"),
+            "adopted job should complete output without being killed: {polled}"
+        );
+        assert_eq!(inflight.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
     #[test]

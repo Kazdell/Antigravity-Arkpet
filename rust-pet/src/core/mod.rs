@@ -36,7 +36,113 @@ static DIAG_LOGS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static DIAG_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static DIAG_FILE_LOCK: Mutex<()> = Mutex::new(());
 const MAX_DIAG_LOGS: usize = 40;
-const MAX_DIAG_LOG_BYTES: u64 = 64 * 1024;
+const MAX_DIAG_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_DIAG_LOG_ROTATIONS: usize = 3;
+
+const REDACT_KEYS: &[&str] = &[
+    "client_secret",
+    "refresh_token",
+    "access_token",
+    "token",
+    "key",
+    "code",
+];
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
+}
+
+/// Redacts Bearer tokens and sensitive key/value secrets before storing in RAM or disk (P20).
+pub fn redact_diagnostic_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // 1. "Bearer <token>" (case-insensitive)
+        if i + 7 <= bytes.len()
+            && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            out.push_str(&input[i..i + 7]);
+            i += 7;
+            while i < bytes.len() && bytes[i] == b' ' {
+                out.push(' ');
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && is_token_char(bytes[i]) {
+                i += 1;
+            }
+            if i > start {
+                out.push_str("[REDACTED]");
+            }
+            continue;
+        }
+        // 2. key=value, key: value, or "key":"value"
+        let mut matched_key = false;
+        for &kw in REDACT_KEYS {
+            let klen = kw.len();
+            if i + klen < bytes.len()
+                && bytes[i..i + klen].eq_ignore_ascii_case(kw.as_bytes())
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            {
+                let mut j = i + klen;
+                let mut had_quote = false;
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    had_quote = true;
+                    j += 1;
+                }
+                while j < bytes.len() && bytes[j] == b' ' {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') {
+                    j += 1;
+                    while j < bytes.len() && bytes[j] == b' ' {
+                        j += 1;
+                    }
+                    let val_quote = if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let q = bytes[j];
+                        j += 1;
+                        Some(q)
+                    } else {
+                        None
+                    };
+                    let val_start = j;
+                    if let Some(q) = val_quote {
+                        while j < bytes.len() && bytes[j] != q {
+                            j += 1;
+                        }
+                    } else {
+                        while j < bytes.len() && is_token_char(bytes[j]) {
+                            j += 1;
+                        }
+                    }
+                    if j > val_start || had_quote {
+                        out.push_str(&input[i..val_start]);
+                        out.push_str("[REDACTED]");
+                        if val_quote.is_some() && j < bytes.len() {
+                            out.push(bytes[j] as char);
+                            j += 1;
+                        }
+                        i = j;
+                        matched_key = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched_key {
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
 
 pub fn init_diagnostic_log(path: &Path) {
     let _ = DIAG_LOG_PATH.set(path.to_path_buf());
@@ -46,6 +152,12 @@ pub fn diagnostic_seq() -> u64 {
     DIAG_SEQ.load(Ordering::Relaxed)
 }
 
+fn rotated_log_path(path: &Path, idx: usize) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".{idx}"));
+    PathBuf::from(os)
+}
+
 pub(crate) fn append_rotating_log(path: &Path, entry: &str, max_bytes: u64) {
     let _guard = DIAG_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
@@ -53,9 +165,18 @@ pub(crate) fn append_rotating_log(path: &Path, entry: &str, max_bytes: u64) {
     }
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len().saturating_add(entry.len() as u64 + 1) > max_bytes {
-            let backup = path.with_extension("log.1");
-            let _ = std::fs::remove_file(&backup);
-            let _ = std::fs::rename(path, &backup);
+            let oldest = rotated_log_path(path, MAX_DIAG_LOG_ROTATIONS);
+            let _ = std::fs::remove_file(&oldest);
+            for idx in (1..MAX_DIAG_LOG_ROTATIONS).rev() {
+                let src = rotated_log_path(path, idx);
+                let dst = rotated_log_path(path, idx + 1);
+                if src.exists() {
+                    let _ = std::fs::rename(&src, &dst);
+                }
+            }
+            let backup1 = rotated_log_path(path, 1);
+            let _ = std::fs::remove_file(&backup1);
+            let _ = std::fs::rename(path, &backup1);
         }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -66,7 +187,8 @@ pub(crate) fn append_rotating_log(path: &Path, entry: &str, max_bytes: u64) {
 pub fn record_diagnostic(area: &str, msg: &str) {
     let logs = DIAG_LOGS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_DIAG_LOGS)));
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let clean: String = msg.trim().chars().take(200).collect();
+    let redacted = redact_diagnostic_secrets(msg.trim());
+    let clean: String = redacted.chars().take(240).collect();
     let entry = format!("[{secs}] [{area}] {clean}");
     {
         let mut g = logs.lock().unwrap_or_else(|e| e.into_inner());

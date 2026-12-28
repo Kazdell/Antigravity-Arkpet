@@ -2,16 +2,21 @@
 .SYNOPSIS
     Automated Release Gate for DesktopPet (rust-pet).
 .DESCRIPTION
-    1. Scans rust-pet/src/**/*.rs, prints Top 5 longest files, and fails if any file > 800 LOC.
-    2. Runs cargo clippy --all-targets -- -D warnings (with RUSTC_WRAPPER cleared).
-    3. Runs cargo test -- --quiet.
-    4. In full mode (without -NoDeploy), calls scripts/deploy-release.ps1 -NoRestart,
+    1. Checks frozen-zone paths (rust-pet/native/third_party/, native/third_party/, rig-data/, scripts/deploy-release.ps1)
+       via `git diff --name-only "$BaseRef...HEAD"` when -BaseRef is provided, or `git status --porcelain` otherwise.
+    2. Scans rust-pet/src/**/*.rs, prints Top 5 longest files, and fails if any file > 800 LOC.
+    3. Runs cargo clippy --all-targets -- -D warnings (with RUSTC_WRAPPER cleared).
+    4. Runs cargo test -- --quiet.
+    5. Runs deslop-please --lang rust (fails if missing unless -AllowMissingDeslop is set).
+    6. In full mode (without -NoDeploy), calls scripts/deploy-release.ps1 -NoRestart,
        stages rust-pet.exe + assets without traversing junctions/ReparsePoints,
        excludes caches/runtime/logs, builds portable ZIP, and generates SHA256SUMS.txt.
 #>
 [CmdletBinding()]
 param(
-    [switch]$NoDeploy
+    [switch]$NoDeploy,
+    [switch]$AllowMissingDeslop,
+    [string]$BaseRef = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,7 +24,81 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $RustDir = Join-Path $RepoRoot 'rust-pet'
 $SrcDir = Join-Path $RustDir 'src'
 
-Write-Host '=== [1/4] Checking Rust source LOC (hard cap: 800 LOC) ===' -ForegroundColor Cyan
+Write-Host '=== [1/6] Checking frozen-zone guard ===' -ForegroundColor Cyan
+$FrozenPrefixes = @(
+    'rust-pet/native/third_party/',
+    'native/third_party/',
+    'rig-data/'
+)
+$FrozenExact = @(
+    'scripts/deploy-release.ps1'
+)
+
+$ChangedPaths = @()
+Push-Location $RepoRoot
+try {
+    if (-not [string]::IsNullOrWhiteSpace($BaseRef)) {
+        $diffOut = & git diff --name-only "$BaseRef...HEAD" 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error ("Frozen-zone guard FAILED: git diff against '$BaseRef...HEAD' failed:" + [Environment]::NewLine + ($diffOut -join [Environment]::NewLine))
+            exit 1
+        }
+        $ChangedPaths = @($diffOut | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    else {
+        $statusOut = & git status --porcelain 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error ("Frozen-zone guard FAILED: git status --porcelain failed:" + [Environment]::NewLine + ($statusOut -join [Environment]::NewLine))
+            exit 1
+        }
+        foreach ($line in $statusOut) {
+            if ([string]::IsNullOrWhiteSpace($line) -or $line.Length -lt 4) { continue }
+            $rawPath = $line.Substring(3).Trim()
+            if ($rawPath -match '^.+ -> (.+)$') {
+                $rawPath = $Matches[1].Trim()
+            }
+            $rawPath = $rawPath.Trim('"')
+            if (-not [string]::IsNullOrWhiteSpace($rawPath)) {
+                $ChangedPaths += $rawPath
+            }
+        }
+    }
+}
+finally {
+    Pop-Location
+}
+
+$FrozenViolations = @()
+foreach ($p in $ChangedPaths) {
+    $norm = ($p -replace '\\', '/').TrimStart('./')
+    $hit = $false
+    foreach ($exact in $FrozenExact) {
+        if ($norm.Equals($exact, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $hit = $true
+            break
+        }
+    }
+    if (-not $hit) {
+        foreach ($pref in $FrozenPrefixes) {
+            if ($norm.StartsWith($pref, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $hit = $true
+                break
+            }
+        }
+    }
+    if ($hit) {
+        $FrozenViolations += $norm
+    }
+}
+
+if ($FrozenViolations.Count -gt 0) {
+    $badFrozen = ($FrozenViolations | Sort-Object -Unique | ForEach-Object { "  $_" }) -join [Environment]::NewLine
+    Write-Error ("Frozen-zone guard FAILED: changes detected in frozen paths:" + [Environment]::NewLine + $badFrozen)
+    exit 1
+}
+Write-Host 'Frozen-zone guard PASSED (0 frozen paths modified).' -ForegroundColor Green
+
+Write-Host '=== [2/6] Checking Rust source LOC (hard cap: 800 LOC) ===' -ForegroundColor Cyan
 $RsFiles = Get-ChildItem -Path $SrcDir -Filter '*.rs' -Recurse -File | ForEach-Object {
     $lineCount = (Get-Content -Path $_.FullName).Count
     [PSCustomObject]@{
@@ -41,7 +120,7 @@ if ($OverLimit) {
     exit 1
 }
 
-Write-Host '=== [2/4] Running cargo clippy --all-targets -- -D warnings ===' -ForegroundColor Cyan
+Write-Host '=== [3/6] Running cargo clippy --all-targets -- -D warnings ===' -ForegroundColor Cyan
 $env:RUSTC_WRAPPER = ''
 Push-Location $RustDir
 try {
@@ -51,11 +130,28 @@ try {
         exit $LASTEXITCODE
     }
 
-    Write-Host '=== [3/4] Running cargo test -- --quiet ===' -ForegroundColor Cyan
+    Write-Host '=== [4/6] Running cargo test -- --quiet ===' -ForegroundColor Cyan
     cargo test -- --quiet
     if ($LASTEXITCODE -ne 0) {
         Write-Error "cargo test failed with exit code $LASTEXITCODE"
         exit $LASTEXITCODE
+    }
+
+    Write-Host '=== [5/6] Running deslop-please --lang rust ===' -ForegroundColor Cyan
+    $DeslopCmd = Get-Command deslop-please -ErrorAction SilentlyContinue
+    if ($DeslopCmd) {
+        deslop-please --lang rust
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "deslop-please --lang rust failed with exit code $LASTEXITCODE"
+            exit $LASTEXITCODE
+        }
+    }
+    elseif ($AllowMissingDeslop) {
+        Write-Warning 'deslop-please not found in PATH; skipping because -AllowMissingDeslop was specified.'
+    }
+    else {
+        Write-Error 'deslop-please not found in PATH (pass -AllowMissingDeslop to skip in CI).'
+        exit 1
     }
 }
 finally {
@@ -63,11 +159,11 @@ finally {
 }
 
 if ($NoDeploy) {
-    Write-Host '=== [4/4] -NoDeploy set: dry-run release gate PASSED 100% ===' -ForegroundColor Green
+    Write-Host '=== [6/6] -NoDeploy set: dry-run release gate PASSED 100% ===' -ForegroundColor Green
     exit 0
 }
 
-Write-Host '=== [4/4] Building portable release ZIP & SHA256SUMS.txt ===' -ForegroundColor Cyan
+Write-Host '=== [6/6] Building portable release ZIP & SHA256SUMS.txt ===' -ForegroundColor Cyan
 $DeployScript = Join-Path $PSScriptRoot 'deploy-release.ps1'
 if (-not (Test-Path $DeployScript)) {
     Write-Error "Missing deploy script: $DeployScript"

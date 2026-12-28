@@ -1,4 +1,5 @@
 pub mod catalog;
+mod catalog_scan;
 pub mod physics;
 pub mod poses;
 pub mod social_director;
@@ -229,4 +230,3 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 0));
     }
 }
-

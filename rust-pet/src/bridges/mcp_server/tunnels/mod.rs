@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 use crate::core::assistant::AssistantStore;
 
 mod cf;
+pub(crate) mod keep_warm;
+pub(crate) mod net_watch;
+pub(crate) mod reconnect;
 mod watchdog;
 
 use super::lock_mutex;
@@ -40,7 +43,7 @@ struct TailscaleFunnelManager {
 }
 
 impl TailscaleFunnelManager {
-    fn new(store: Arc<AssistantStore>, status_seq: Arc<AtomicU64>) -> Self {
+    fn new(store: Arc<AssistantStore>, status_seq: Arc<AtomicU64>, public_probe_ok: Arc<AtomicBool>) -> Self {
         let persisted_desired = store.get_tunnel_desired();
         let persisted_dns = store.get_last_tailscale_dns();
         Self {
@@ -54,7 +57,7 @@ impl TailscaleFunnelManager {
             user_desired_funnel: Arc::new(AtomicBool::new(persisted_desired)),
             refreshing: Arc::new(AtomicBool::new(false)),
             status_seq,
-            watchdog: FunnelWatchdog::new(),
+            watchdog: FunnelWatchdog::new(public_probe_ok),
         }
     }
 
@@ -81,6 +84,10 @@ impl TailscaleFunnelManager {
 
     fn shutdown_watchdog(&self) {
         self.watchdog.shutdown();
+    }
+
+    fn wake_watchdog(&self) {
+        self.watchdog.wake_now();
     }
 
     fn make_watchdog_tick(&self) -> WatchdogTickFn {
@@ -447,9 +454,9 @@ pub(super) struct PublicTunnelManager {
 }
 
 impl PublicTunnelManager {
-    pub(super) fn new(store: Arc<AssistantStore>, status_seq: Arc<AtomicU64>) -> Self {
+    pub(super) fn new(store: Arc<AssistantStore>, status_seq: Arc<AtomicU64>, public_probe_ok: Arc<AtomicBool>) -> Self {
         Self {
-            tailscale: TailscaleFunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq)),
+            tailscale: TailscaleFunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq), public_probe_ok),
             cloudflared: CloudflaredTunnelManager::new(status_seq),
             store,
             tunnel_op_inflight: AtomicBool::new(false),
@@ -478,6 +485,23 @@ impl PublicTunnelManager {
 
     pub(super) fn shutdown_watchdog(&self) {
         self.tailscale.shutdown_watchdog();
+    }
+
+    pub(crate) fn wake_watchdog(&self) {
+        self.tailscale.wake_watchdog();
+    }
+
+
+    pub(crate) fn force_reconnect(&self, local_port: u16) -> Value {
+        if self.active_provider() == "cloudflared" {
+            let _ = self.cloudflared.stop();
+            self.cloudflared.start(local_port)
+        } else {
+            self.tailscale.invalidate_cache();
+            let res = self.tailscale.start(local_port);
+            self.tailscale.wake_watchdog();
+            res
+        }
     }
 
     pub(super) fn warmup(&self, local_port: u16, port_fell_back: bool) {
@@ -573,7 +597,7 @@ mod tests {
     #[test]
     fn test_tailscale_stale_cache_preserves_active_state_during_refresh() {
         let (dir, store) = mk_store("stale");
-        let mgr = TailscaleFunnelManager::new(store, Arc::new(AtomicU64::new(1)));
+        let mgr = TailscaleFunnelManager::new(store, Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
         {
             let mut g = lock_mutex(&mgr.inner);
             g.cache_port = 37918;
@@ -598,7 +622,7 @@ mod tests {
     fn test_tailscale_stop_clears_intent_and_active_immediately() {
         let (dir, store) = mk_store("stop");
         store.set_tunnel_desired(true);
-        let mgr = TailscaleFunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)));
+        let mgr = TailscaleFunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
         assert!(mgr.user_desired_funnel.load(Ordering::Acquire));
         {
             let mut g = lock_mutex(&mgr.inner);
@@ -619,7 +643,7 @@ mod tests {
         let (dir, store) = mk_store("persist_exit");
         store.set_tunnel_desired(true);
         store.set_last_tailscale_dns("mybox.tailnet.ts.net");
-        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)));
+        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
         assert!(tunnel.tailscale.user_desired_funnel.load(Ordering::Acquire));
 
         // App exit clears RAM intent only; assistant.json keeps tunnelDesired = true
@@ -630,7 +654,7 @@ mod tests {
         assert!(reloaded.get_tunnel_desired(), "on_app_exit must preserve tunnelDesired=true on disk");
 
         // Explicit user stop clears persisted intent
-        let tunnel2 = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)));
+        let tunnel2 = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
         tunnel2.tailscale.reset_state_on_stop();
         assert!(!store.get_tunnel_desired());
         let reloaded2 = AssistantStore::load(&dir);
@@ -643,7 +667,7 @@ mod tests {
         let (dir, store) = mk_store("cold_403");
         store.set_tunnel_desired(true);
         store.set_last_tailscale_dns("mybox.tailnet.ts.net");
-        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)));
+        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
         // cached is None on cold-start
         assert!(lock_mutex(&tunnel.tailscale.inner).cached.is_none());
 
@@ -662,7 +686,7 @@ mod tests {
     fn test_warmup_restores_tunnel_desired_after_stop_restart_in_same_session() {
         let (dir, store) = mk_store("warmup_restore");
         store.set_tunnel_desired(true);
-        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)));
+        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
         assert!(tunnel.tailscale.user_desired_funnel.load(Ordering::Acquire));
 
         // Toggling MCP server OFF clears RAM intent via on_app_exit=true

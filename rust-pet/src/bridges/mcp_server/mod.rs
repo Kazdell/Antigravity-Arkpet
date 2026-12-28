@@ -28,7 +28,7 @@ use tools::mcp_code_mode_tools_schema;
 use tunnels::PublicTunnelManager;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -41,6 +41,8 @@ use crate::core::assistant::{format_epoch_hm_dm, now_epoch_f64, random_urlsafe_t
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const OAUTH_CSRF_TTL_SEC: f64 = 600.0;
 const WORKER_POOL_SIZE: usize = 48;
+const MAX_CONCURRENT_READ_EXEC: usize = 24;
+const MAX_CONCURRENT_WRITE_EXEC: usize = 12;
 
 #[derive(Debug, Clone)]
 pub enum McpPetCommand {
@@ -82,6 +84,13 @@ pub struct ToolActivityEntry {
     pub status: String,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct SseEventEntry {
+    pub(super) seq: u64,
+    pub(super) data: String,
+    pub(super) target_session: Option<String>,
+}
+
 pub(super) struct McpState {
     pub(super) store: Arc<AssistantStore>,
     pub(super) cmd_tx: mpsc::Sender<McpPetCommand>,
@@ -91,15 +100,17 @@ pub(super) struct McpState {
     tunnel: PublicTunnelManager,
     csrf_nonces: Mutex<HashMap<String, f64>>,
     active_sessions: Mutex<HashMap<String, f64>>,
+    revoked_sessions: Mutex<VecDeque<(String, f64)>>,
     auth_fail_state: Mutex<(u32, f64)>,
     register_timestamps: Mutex<VecDeque<f64>>,
     authorize_timestamps: Mutex<VecDeque<f64>>,
     token_timestamps: Mutex<VecDeque<f64>>,
     tool_rate_limiter: Mutex<ToolRateLimiter>,
+    pub(super) session_inflight: Mutex<HashMap<String, usize>>,
     sse_streams: AtomicUsize,
     sse_wake_lock: Mutex<()>,
     sse_wake_cv: Condvar,
-    sse_events: Mutex<VecDeque<(u64, String)>>,
+    sse_events: Mutex<VecDeque<SseEventEntry>>,
     sse_event_seq: AtomicU64,
     desktop_ctl: Mutex<Option<Arc<crate::core::desktop_control::DesktopController>>>,
     access_logs: Mutex<VecDeque<String>>,
@@ -111,10 +122,23 @@ pub(super) struct McpState {
     pub(super) agy_ask_inflight: AtomicUsize,
     pub(super) ws_cmd_inflight: Arc<AtomicUsize>,
     pub(super) code_exec_inflight: Arc<AtomicUsize>,
+    pub(super) code_exec_write_inflight: Arc<AtomicUsize>,
+    pub(super) spill_store: code_mode::spill::SpillStore,
     pub(super) job_manager: Arc<workspace_tools::JobManager>,
+    pub(super) approval_broker: Arc<workspace_tools::approval_broker::ApprovalBroker>,
+    pub(super) cancelled_requests: Mutex<VecDeque<String>>,
     pub(super) ws_search_inflight: AtomicUsize,
     pub(super) last_tool_name: Mutex<String>,
     pub(super) last_call_at: Mutex<f64>,
+    pub(super) last_activity_secs: AtomicU64,
+    pub(super) last_public_probe_ok: Arc<AtomicBool>,
+    pub(super) last_public_probe_ms: AtomicU64,
+    pub(super) consecutive_public_fails: AtomicU32,
+    pub(super) fast_probe_gen: AtomicU64,
+    pub(super) req_id_seq: AtomicU64,
+    pub(super) structured_logs: Mutex<VecDeque<http_transport::StructuredRequestLog>>,
+    pub(super) last_self_test: Mutex<String>,
+    pub(super) self_test_inflight: AtomicBool,
     bound_addr: Mutex<Option<std::net::SocketAddr>>,
     acceptor_thread: Mutex<Option<JoinHandle<()>>>,
     stop_flag: AtomicBool,
@@ -155,8 +179,47 @@ impl McpState {
             .filter(|k| !k.trim().is_empty())
     }
 
+    pub(super) fn mark_request_cancelled(&self, req_id: &str) {
+        let id = req_id.trim();
+        if id.is_empty() { return; }
+        let mut g = lock_mutex(&self.cancelled_requests);
+        if g.len() >= 128 { g.pop_front(); }
+        g.push_back(id.to_string());
+    }
+
+    pub(super) fn is_request_cancelled(&self, req_id: &str) -> bool {
+        let id = req_id.trim();
+        !id.is_empty() && lock_mutex(&self.cancelled_requests).iter().any(|x| x == id)
+    }
+
     pub(super) fn bump_status_seq(&self) {
         self.status_seq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_structured_log(&self, entry: http_transport::StructuredRequestLog) {
+        let mut g = lock_mutex(&self.structured_logs);
+        http_transport::push_structured_log(&mut g, entry);
+    }
+
+    pub(super) fn structured_logs_snapshot(&self) -> Vec<http_transport::StructuredRequestLog> {
+        lock_mutex(&self.structured_logs).iter().cloned().collect()
+    }
+
+    pub(super) fn recent_structured_logs(&self, max_n: usize) -> Vec<http_transport::StructuredRequestLog> {
+        let g = lock_mutex(&self.structured_logs);
+        let skip = g.len().saturating_sub(max_n);
+        g.iter().skip(skip).cloned().collect()
+    }
+
+    pub(super) fn note_mcp_activity(&self) {
+        let now = now_epoch_f64().max(0.0) as u64;
+        self.last_activity_secs.store(now, Ordering::Release);
+    }
+
+    pub(super) fn warm_remaining_secs(&self) -> u64 {
+        let now = now_epoch_f64().max(0.0) as u64;
+        let last = self.last_activity_secs.load(Ordering::Acquire);
+        tunnels::keep_warm::warm_remaining_secs(last, now, tunnels::keep_warm::MCP_WARM_WINDOW_SECS)
     }
 
     fn verify_request_token(&self, req: &HttpRequest, query_str: &str) -> Option<Vec<String>> {
@@ -185,25 +248,53 @@ impl McpState {
         None
     }
 
+    #[cfg(test)]
     pub(super) fn record_access_log(&self, method: &str, raw_url: &str, status: u16) {
-        let masked = match raw_url.split_once('?') {
+        self.record_access_log_with_ms(method, raw_url, status, None);
+    }
+
+    pub(super) fn record_access_log_with_ms(
+        &self,
+        method: &str,
+        raw_url: &str,
+        status: u16,
+        duration_ms: Option<u64>,
+    ) {
+        const SENSITIVE_KEYS: &[&str] = &[
+            "key",
+            "code",
+            "token",
+            "client_secret",
+            "access_token",
+            "refresh_token",
+        ];
+        let (url_part, host_suffix) = match raw_url.find(" [Host:") {
+            Some(idx) => (&raw_url[..idx], &raw_url[idx..]),
+            None => (raw_url, ""),
+        };
+        let masked_url = match url_part.split_once('?') {
             Some((path, qs)) => {
                 let masked_qs: Vec<String> = qs
                     .split('&')
-                    .map(|part| {
-                        if part.starts_with("key=") {
-                            "key=***".to_string()
-                        } else {
-                            part.to_string()
+                    .map(|part| match part.split_once('=') {
+                        Some((k, _))
+                            if SENSITIVE_KEYS.iter().any(|s| k.eq_ignore_ascii_case(s)) =>
+                        {
+                            format!("{k}=***")
                         }
+                        _ => part.to_string(),
                     })
                     .collect();
                 format!("{}?{}", path, masked_qs.join("&"))
             }
-            None => raw_url.to_string(),
+            None => url_part.to_string(),
         };
+        let masked = format!("{masked_url}{host_suffix}");
         let ts = format_epoch_hm_dm(now_epoch_f64());
-        let line = format!("[{}] {} {} -> {}", ts, method, masked, status);
+        let line = match duration_ms {
+            Some(ms) => format!("[{}] {} {} -> {} ({}ms)", ts, method, masked, status, ms),
+            None => format!("[{}] {} {} -> {}", ts, method, masked, status),
+        };
         let mut g = lock_mutex(&self.access_logs);
         if g.len() >= 40 {
             g.pop_front();
@@ -257,14 +348,32 @@ impl McpState {
 
     /// Queue a JSON-RPC notification for all connected SSE streams (cap 64) and wake them.
     pub(super) fn push_sse_event(&self, event_name: &str, payload: Value) {
+        self.push_sse_event_targeted(event_name, payload, None);
+    }
+
+    /// Queue a JSON-RPC notification optionally scoped to a single `Mcp-Session-Id`.
+    pub(super) fn push_sse_event_targeted(
+        &self,
+        event_name: &str,
+        payload: Value,
+        target_session: Option<&str>,
+    ) {
         let frame = json!({ "jsonrpc": "2.0", "method": event_name, "params": payload });
         let seq = self.sse_event_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let target = target_session
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         {
             let mut q = lock_mutex(&self.sse_events);
             while q.len() >= 64 {
                 q.pop_front();
             }
-            q.push_back((seq, frame.to_string()));
+            q.push_back(SseEventEntry {
+                seq,
+                data: frame.to_string(),
+                target_session: target,
+            });
         }
         let _g = lock_mutex(&self.sse_wake_lock);
         self.sse_wake_cv.notify_all();
@@ -281,19 +390,22 @@ impl McpState {
     #[cfg(test)]
     pub(super) fn new_for_test(store: Arc<AssistantStore>, cmd_tx: mpsc::Sender<McpPetCommand>) -> Self {
         let status_seq = Arc::new(AtomicU64::new(1));
+        let last_public_probe_ok = Arc::new(AtomicBool::new(false));
         Self {
-            tunnel: PublicTunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq)),
+            tunnel: PublicTunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq), Arc::clone(&last_public_probe_ok)),
             store,
             cmd_tx,
             pet_status: Mutex::new(json!({ "petId": "amiya" })),
             pet_catalog: Mutex::new(json!([])),
             csrf_nonces: Mutex::new(HashMap::new()),
             active_sessions: Mutex::new(HashMap::new()),
+            revoked_sessions: Mutex::new(VecDeque::with_capacity(64)),
             auth_fail_state: Mutex::new((0, 0.0)),
             register_timestamps: Mutex::new(VecDeque::new()),
             authorize_timestamps: Mutex::new(VecDeque::new()),
             token_timestamps: Mutex::new(VecDeque::new()),
             tool_rate_limiter: Mutex::new(ToolRateLimiter::default()),
+            session_inflight: Mutex::new(HashMap::new()),
             sse_streams: AtomicUsize::new(0),
             sse_wake_lock: Mutex::new(()),
             sse_wake_cv: Condvar::new(),
@@ -309,16 +421,64 @@ impl McpState {
             agy_ask_inflight: AtomicUsize::new(0),
             ws_cmd_inflight: Arc::new(AtomicUsize::new(0)),
             code_exec_inflight: Arc::new(AtomicUsize::new(0)),
+            code_exec_write_inflight: Arc::new(AtomicUsize::new(0)),
+            spill_store: code_mode::spill::SpillStore::new(),
             ws_search_inflight: AtomicUsize::new(0),
             job_manager: Arc::new(workspace_tools::JobManager::new()),
+            approval_broker: Arc::new(workspace_tools::approval_broker::ApprovalBroker::new()),
+            cancelled_requests: Mutex::new(VecDeque::new()),
             last_tool_name: Mutex::new(String::new()),
             last_call_at: Mutex::new(0.0),
+            last_activity_secs: AtomicU64::new(0),
+            last_public_probe_ok,
+            last_public_probe_ms: AtomicU64::new(0),
+            consecutive_public_fails: AtomicU32::new(0),
+            fast_probe_gen: AtomicU64::new(1),
+            req_id_seq: AtomicU64::new(0),
+            structured_logs: Mutex::new(VecDeque::with_capacity(http_transport::MAX_STRUCTURED_LOGS)),
+            last_self_test: Mutex::new(String::new()),
+            self_test_inflight: AtomicBool::new(false),
             bound_addr: Mutex::new(None),
             acceptor_thread: Mutex::new(None),
             stop_flag: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         }
     }
+}
+
+pub(super) const SESSION_DISK_REFRESH_THROTTLE_SECS: f64 = 300.0;
+
+/// Atomically verifies `sid` is still active (`*exp > now`), evicts it if expired,
+/// and bumps `*exp` + persists to disk ONLY when `new_exp - *exp > 300s`.
+/// Never resurrects a session that was deleted via `DELETE /mcp`.
+pub(super) fn touch_session_if_active_at(state: &McpState, sid: &str, now: f64) -> bool {
+    let new_exp = now + crate::core::assistant::MCP_SESSION_TTL_SEC;
+    let (alive, should_persist) = {
+        let mut active_sessions = lock_mutex(&state.active_sessions);
+        match active_sessions.get_mut(sid) {
+            None => (false, false),
+            Some(exp) if *exp <= now => {
+                active_sessions.remove(sid);
+                (false, false)
+            }
+            Some(exp) => {
+                if new_exp - *exp > SESSION_DISK_REFRESH_THROTTLE_SECS {
+                    *exp = new_exp;
+                    (true, true)
+                } else {
+                    (true, false)
+                }
+            }
+        }
+    };
+    if should_persist {
+        state.store.record_mcp_session(sid);
+    }
+    alive
+}
+
+pub(super) fn touch_session_if_active(state: &McpState, sid: &str) -> bool {
+    touch_session_if_active_at(state, sid, now_epoch_f64())
 }
 
 // ---------- Public Handle ----------

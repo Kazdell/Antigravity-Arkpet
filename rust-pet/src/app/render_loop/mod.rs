@@ -41,9 +41,9 @@ pub mod wave_runtime;
 #[allow(unused_imports)]
 pub(crate) use cadence::{can_skip_dirty_frame, FrameDirtyKey};
 use cadence::{
-    cached_antigravity_running, compute_effective_alpha, desired_frame_timer_ms_ex,
+    cached_antigravity_running, compute_effective_alpha, desired_frame_timer_ms_power,
     get_last_dirty_key, is_on_battery, next_anim_track_q, present_layered_surface_alpha,
-    set_last_dirty_key, HOVER_TRANSLUCENT_ALPHA,
+    set_bg_poll_low_power, set_last_dirty_key, AFK_SOFT_SECS, HOVER_TRANSLUCENT_ALPHA,
 };
 
 impl AppState {
@@ -94,6 +94,9 @@ impl AppState {
     pub(crate) fn sync_timer_cadence(&mut self) {
         let visible = self.user_visible && !self.hidden_by_fullscreen;
         let meeting_dnd = self.is_meeting_dnd();
+        let power_paused = self.is_power_paused();
+        let idle_secs = crate::platform::sys::os_idle_secs();
+        set_bg_poll_low_power(!visible || meeting_dnd || power_paused || idle_secs >= AFK_SOFT_SECS);
         // Keep 60 FPS for responsive grab/throw/airborne/oneshot/particles; ambient walk stays at smooth 30 FPS.
         let is_active = self.dragging
             || self.phys.airborne
@@ -111,16 +114,18 @@ impl AppState {
             } else {
                 0
             };
-        let want_frame = desired_frame_timer_ms_ex(
+        let want_frame = desired_frame_timer_ms_power(
             visible,
             meeting_dnd,
+            power_paused,
             is_active,
             self.settings.static_idle,
             &self.settings.fps_mode,
             is_on_battery(),
             companion_count,
+            idle_secs,
         );
-        let want_sync = if meeting_dnd {
+        let want_sync = if meeting_dnd || power_paused {
             TIMER_DND_MS
         } else if visible {
             SYNC_TIMER_ONLINE_MS
@@ -532,7 +537,7 @@ impl AppState {
 
     pub(crate) fn render_and_present(&mut self) {
         self.sync_meeting_dnd();
-        if self.is_meeting_dnd() || !self.user_visible || self.hidden_by_fullscreen {
+        if self.is_meeting_dnd() || self.is_power_paused() || !self.user_visible || self.hidden_by_fullscreen {
             return;
         }
         let now = Instant::now();

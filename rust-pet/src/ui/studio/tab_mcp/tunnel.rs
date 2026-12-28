@@ -127,9 +127,13 @@ impl StudioWindow {
             let b_busy = RectI::new(x0, *y, cw, tun_h);
             self.draw_pill_btn(&b_busy, self.tr("Đang xử lý Tunnel...", "Updating Tunnel...", "正在处理隧道..."), BtnTone::Secondary, None);
         } else if t_state == "reconnecting" {
-            let b_stop = RectI::new(x0, *y, cw, tun_h);
+            let half = (cw - sc.dp(8)) / 2;
+            let b_stop = RectI::new(x0, *y, half, tun_h);
+            let b_reconn = RectI::new(x0 + half + sc.dp(8), *y, cw - half - sc.dp(8), tun_h);
             self.draw_pill_btn(&b_stop, self.tr("Dừng tự kết nối lại", "Stop Reconnecting", "停止自动重连"), BtnTone::StopAction, None);
+            self.draw_pill_btn(&b_reconn, self.tr("Kết nối lại ngay", "Force Reconnect", "强制重连"), BtnTone::PrimaryCta, None);
             self.zone(b_stop, HitCmd::ToggleTunnel);
+            self.zone(b_reconn, HitCmd::ForceReconnectMcp);
         } else if !enable_url.is_empty() {
             let half = (cw - sc.dp(8)) / 2;
             let b_retry = RectI::new(x0, *y, half, tun_h);
@@ -140,14 +144,26 @@ impl StudioWindow {
             self.zone(b_retry, HitCmd::ToggleTunnel);
             self.zone(b_link, HitCmd::OpenExternalUrl(enable_url.to_string()));
         } else if t_active {
-            let half = (cw - sc.dp(8)) / 2;
-            let b_stop = RectI::new(x0, *y, half, tun_h);
-            let b_copy = RectI::new(x0 + half + sc.dp(8), *y, cw - half - sc.dp(8), tun_h);
+            let gap = sc.dp(6);
+            let third = (cw - gap * 2) / 3;
+            let b_stop = RectI::new(x0, *y, third, tun_h);
+            let b_reconn = RectI::new(x0 + third + gap, *y, third, tun_h);
+            let b_copy = RectI::new(x0 + (third + gap) * 2, *y, cw - (third + gap) * 2, tun_h);
             let copy_tone = if self.mcp.is_running() { BtnTone::PrimaryCta } else { BtnTone::AccentOutline };
             self.draw_pill_btn(&b_stop, self.tr("Dừng Tunnel", "Stop Tunnel", "停止隧道"), BtnTone::StopAction, None);
+            self.draw_pill_btn(&b_reconn, self.tr("Kết nối lại ngay", "Force Reconnect", "强制重连"), BtnTone::AccentOutline, None);
             self.draw_pill_btn(&b_copy, self.tr("Copy HTTPS URL", "Copy HTTPS URL", "复制 HTTPS 地址"), copy_tone, Some(IconKind::Copy));
             self.zone(b_stop, HitCmd::ToggleTunnel);
+            self.zone(b_reconn, HitCmd::ForceReconnectMcp);
             self.zone(b_copy, HitCmd::CopyMcpUrl);
+        } else if !t_err.is_empty() || t_state == "error" {
+            let half = (cw - sc.dp(8)) / 2;
+            let b_tun = RectI::new(x0, *y, half, tun_h);
+            let b_reconn = RectI::new(x0 + half + sc.dp(8), *y, cw - half - sc.dp(8), tun_h);
+            self.draw_pill_btn(&b_tun, self.tr("Bật Tunnel", "Start Tunnel", "开启隧道"), BtnTone::Secondary, None);
+            self.draw_pill_btn(&b_reconn, self.tr("Kết nối lại ngay", "Force Reconnect", "强制重连"), BtnTone::PrimaryCta, None);
+            self.zone(b_tun, HitCmd::ToggleTunnel);
+            self.zone(b_reconn, HitCmd::ForceReconnectMcp);
         } else {
             let b_tun = RectI::new(x0, *y, cw, tun_h);
             self.draw_pill_btn(&b_tun, self.tr("Bật Public HTTPS Tunnel (Auto-bật MCP)", "Start Public HTTPS Tunnel (Auto-start MCP)", "开启公网 HTTPS 隧道（自动启动 MCP）"), BtnTone::Secondary, None);

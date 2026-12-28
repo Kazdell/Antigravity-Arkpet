@@ -116,6 +116,9 @@ pub(crate) struct AppState {
     pub(crate) antigravity_open: bool,
     pub(crate) user_visible: bool,
     pub(crate) hidden_by_fullscreen: bool,
+    pub(crate) display_off: bool,
+    pub(crate) session_locked: bool,
+    pub(crate) system_suspended: bool,
     pub(crate) ghost_clickthrough: bool,
     pub(crate) player: PetPlayer,
     pub(crate) phys: PetPhysics,
@@ -225,6 +228,10 @@ impl AppState {
             Some(None) => true,
             Some(Some(deadline)) => Instant::now() < deadline,
         }
+    }
+
+    pub(crate) fn is_power_paused(&self) -> bool {
+        self.display_off || self.session_locked || self.system_suspended
     }
 
     pub(crate) fn current_monitor_work_rects(&self) -> Vec<layout_memory::WorkRect> {

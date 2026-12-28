@@ -157,7 +157,19 @@ impl StudioWindow {
             _ => format!("{} lượt", logs.len()),
         };
         let (tw, _) = self.measure(self.font_mono, &count_lbl);
-        self.draw_text_clipped(self.font_mono, &count_lbl, card.x + card.w - tw - sc.dp(14), card.y + sc.dp(15), INK_MUTED, card);
+        let mut rx = card.x + card.w - sc.dp(14);
+        let bh = sc.dp(20);
+        let diag_w = sc.dp(68);
+        let diag_r = RectI::new(rx - diag_w, card.y + sc.dp(11), diag_w, bh);
+        self.draw_pill_btn(&diag_r, self.tr("Copy Diag", "Copy Diag", "复制诊断"), BtnTone::Secondary, None);
+        self.zone(diag_r, HitCmd::CopyMcpDiagnostics);
+        rx = diag_r.x - sc.dp(6);
+        let test_w = sc.dp(66);
+        let test_r = RectI::new(rx - test_w, card.y + sc.dp(11), test_w, bh);
+        self.draw_pill_btn(&test_r, self.tr("Test MCP", "Test MCP", "测试 MCP"), BtnTone::AccentOutline, None);
+        self.zone(test_r, HitCmd::TestMcp);
+        rx = test_r.x - sc.dp(8);
+        self.draw_text_clipped(self.font_mono, &count_lbl, rx - tw, card.y + sc.dp(15), INK_MUTED, card);
 
         let diag_h = if diags.is_empty() {
             0

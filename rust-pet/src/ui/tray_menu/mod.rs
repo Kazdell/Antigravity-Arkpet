@@ -35,6 +35,7 @@ pub enum TrayAction {
     SetMeetingDnd(i32),
     OpenIde,
     OpenGemini,
+    ForceReconnectMcp,
     ToggleCurrentFavorite,
     RandomModel,
     SelectPet(String, String),
@@ -259,7 +260,7 @@ impl MenuInner {
         };
         let raw_h = match self.page {
             MenuPage::Main => {
-                let base = if snap.dnd_remaining_min.is_some() { 566 } else { 562 };
+                let base = if snap.dnd_remaining_min.is_some() { 598 } else { 594 };
                 sc.dp(base + if snap.desktop_ctl_state.is_some() { 66 } else { 0 })
             }
             MenuPage::MeetingDnd => {

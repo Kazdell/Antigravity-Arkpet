@@ -6,7 +6,7 @@
 //! 3. OAuth scope check (`has_tool_scope`).
 //! 4. Rate limiter (`state.check_tool_cmd_rate`).
 //! 5. Fail-fast approval preflight (`APPROVAL_REQUIRED` instead of blocking 120s).
-//! 6. FFI deadline clamping (`ws_run_command <= min(15s, remaining)`, `ws_job_poll <= remaining`).
+//! 6. FFI deadline clamping (`ws_run_command <= min(15s, remaining)`, `ws_job_poll <= min(20s, remaining)`, `agy_ask <= min(20s, remaining)`).
 //! 7. Audit logging (`state.record_tool_log`).
 
 use std::path::PathBuf;
@@ -44,7 +44,8 @@ pub(super) struct SandboxBridge<'a> {
     pub(super) console_logs: Vec<String>,
     pub(super) console_bytes: usize,
     pub(super) console_truncated: bool,
-    pub(super) abort: Option<SandboxAbort>,
+    abort: Option<SandboxAbort>,
+    pub(super) write_lane_guard: Option<super::CodeExecSlotGuard<'a>>,
 }
 
 impl<'a> SandboxBridge<'a> {
@@ -64,8 +65,11 @@ impl<'a> SandboxBridge<'a> {
             console_bytes: 0,
             console_truncated: false,
             abort: None,
+            write_lane_guard: None,
         }
     }
+
+    pub(super) fn take_abort(&mut self) -> Option<SandboxAbort> { self.abort.take() }
 
     pub(super) fn push_console(&mut self, level: &str, msg: &str) {
         if self.console_truncated {
@@ -155,6 +159,24 @@ impl<'a> SandboxBridge<'a> {
             }
         }
 
+        // 2b. P21 (QA-hardened): Lazily acquire Write/Shell lane slot (cap 12) on first mutating/shell FFI call.
+        if !super::super::tools::is_read_only_tool(mapped_tool) && self.write_lane_guard.is_none() {
+            match super::CodeExecSlotGuard::try_acquire(
+                &self.state.code_exec_write_inflight,
+                super::super::MAX_CONCURRENT_WRITE_EXEC,
+            ) {
+                Some(guard) => self.write_lane_guard = Some(guard),
+                None => {
+                    let msg = format!(
+                        "BUSY: max {} concurrent write/shell mcp_execute calls active; retry shortly",
+                        super::super::MAX_CONCURRENT_WRITE_EXEC
+                    );
+                    self.set_abort("BUSY", msg.clone(), Some(mapped_tool), None, None);
+                    return Err(msg);
+                }
+            }
+        }
+
         // 3. Fail-fast approval preflight (never block 120s inside sandbox)
         if let Some((target, hint)) = preflight_requires_approval(self.state, mapped_tool, &args) {
             self.state.record_tool_activity(mapped_tool, &target, "approval_required", call_start.elapsed().as_millis() as u64, call_num, 0);
@@ -176,7 +198,28 @@ impl<'a> SandboxBridge<'a> {
         clamp_blocking_tool_timeout(mapped_tool, &mut args, rem_secs);
 
         // 5. Execute underlying tool and capture rich activity telemetry
-        let res = execute_leaf_tool(self.state, mapped_tool, &args, self.scopes);
+        if mapped_tool == "ws_job_start" && !self.session_id.is_empty() {
+            args.insert("_sessionId".into(), json!(self.session_id));
+        }
+        let mut res = if mapped_tool == "ws_read_spill" {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+            self.state.spill_store.read(id, self.session_id, self.scopes, offset, limit)
+        } else {
+            execute_leaf_tool(self.state, mapped_tool, &args, self.scopes)
+        };
+        // P05: Attach concise signature hint on missing/invalid argument errors.
+        if res.get("ok") == Some(&Value::Bool(false)) {
+            let err_txt = res.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            if err_txt.contains("is required") || err_txt.contains("must be") {
+                if let Some(hint) = super::registry::tool_signature_hint(mapped_tool) {
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.insert("signatureHint".into(), json!(hint));
+                    }
+                }
+            }
+        }
         let dur_ms = call_start.elapsed().as_millis() as u64;
         let ok_flag = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
         let trunc_bytes = res.get("truncatedBytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -221,9 +264,17 @@ fn clamp_blocking_tool_timeout(tool: &str, args: &mut Map<String, Value>, rem_se
             args.insert("timeout_secs".into(), json!(req.min(cap).max(1)));
         }
         "ws_job_poll" => {
-            let cap = rem_secs.clamp(1, 25);
+            let cap = rem_secs.clamp(1, 20);
             let req = args.get("wait_secs").and_then(|v| v.as_u64()).unwrap_or(cap);
             args.insert("wait_secs".into(), json!(req.min(cap).max(1)));
+        }
+        "agy_ask" => {
+            let cap = rem_secs.clamp(1, 20);
+            let req = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(cap);
+            args.insert("timeout_secs".into(), json!(req.min(cap).max(1)));
         }
         _ => {}
     }
@@ -239,15 +290,25 @@ fn preflight_requires_approval(
 ) -> Option<(String, String)> {
     match tool {
         "ws_list_dir"
+        | "ws_stat"
+        | "ws_glob"
         | "ws_read_file"
         | "ws_search_text"
         | "ws_git_inspect"
         | "ws_write_file"
-        | "ws_edit_file" => {
-            let is_write = matches!(tool, "ws_write_file" | "ws_edit_file");
+        | "ws_edit_file"
+        | "ws_patch"
+        | "ws_delete" => {
+            let is_write = matches!(tool, "ws_write_file" | "ws_edit_file" | "ws_patch" | "ws_delete");
             let allow_default = matches!(tool, "ws_list_dir" | "ws_search_text" | "ws_git_inspect");
             let raw_path = args.get("path").and_then(|v| v.as_str());
             preflight_path_approval(state, tool, raw_path, allow_default, is_write)
+        }
+        "ws_move" => {
+            let from = args.get("from").or_else(|| args.get("src")).and_then(|v| v.as_str());
+            let to = args.get("to").or_else(|| args.get("dst")).and_then(|v| v.as_str());
+            preflight_path_approval(state, "ws_move", from, false, true)
+                .or_else(|| preflight_path_approval(state, "ws_move", to, false, true))
         }
         "ws_undo_edit" => {
             let op = args.get("op").or_else(|| args.get("action")).and_then(|v| v.as_str());
@@ -490,6 +551,9 @@ pub(super) const JS_SANDBOX_BOOTSTRAP: &str = r#"
       projectInfo: __invoke("ws_project_info"),
       list: __invoke("ws_list_dir"),
       listDir: __invoke("ws_list_dir"),
+      stat: __invoke("ws_stat"),
+      glob: __invoke("ws_glob"),
+      readSpill: __invoke("ws_read_spill"),
       read: __invoke("ws_read_file"),
       readFile: __invoke("ws_read_file"),
       search: __invoke("ws_search_text"),
@@ -500,9 +564,13 @@ pub(super) const JS_SANDBOX_BOOTSTRAP: &str = r#"
       write: __invoke("ws_write_file"),
       writeFile: __invoke("ws_write_file"),
       writeBatch: __invoke("ws_write_batch"),
+      patch: __invoke("ws_patch"),
+      move: __invoke("ws_move"),
+      delete: __invoke("ws_delete"),
       runCommand: __invoke("ws_run_command"),
       gitInspect: __invoke("ws_git_inspect"),
       undo: __invoke("ws_undo_edit"),
+      approvalStatus: __invoke("ws_approval_status"),
     }),
     jobs: Object.freeze({
       start: __invoke("ws_job_start"),
@@ -537,6 +605,7 @@ pub(super) const JS_SANDBOX_BOOTSTRAP: &str = r#"
       listTasks: __invoke("bridge_list_tasks"),
       postTask: __invoke("bridge_post_task"),
       replyTask: __invoke("bridge_reply_task"),
+      swarmState: __invoke("bridge_swarm_state"),
     }),
     agy: Object.freeze({
       listConversations: __invoke("agy_list_conversations"),
@@ -545,3 +614,102 @@ pub(super) const JS_SANDBOX_BOOTSTRAP: &str = r#"
   });
 })();
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_blocking_tool_timeout;
+    use serde_json::{json, Map};
+
+    #[test]
+    fn test_clamp_blocking_tool_timeout_caps_job_poll_and_agy_ask_to_20s() {
+        let mut poll_args = Map::new();
+        poll_args.insert("wait_secs".into(), json!(60));
+        clamp_blocking_tool_timeout("ws_job_poll", &mut poll_args, 25);
+        assert_eq!(poll_args["wait_secs"], json!(20));
+
+        let mut poll_default = Map::new();
+        clamp_blocking_tool_timeout("ws_job_poll", &mut poll_default, 25);
+        assert_eq!(poll_default["wait_secs"], json!(20));
+
+        let mut poll_rem = Map::new();
+        poll_rem.insert("wait_secs".into(), json!(18));
+        clamp_blocking_tool_timeout("ws_job_poll", &mut poll_rem, 8);
+        assert_eq!(poll_rem["wait_secs"], json!(8));
+
+        let mut agy_args = Map::new();
+        agy_args.insert("timeout_secs".into(), json!(90));
+        clamp_blocking_tool_timeout("agy_ask", &mut agy_args, 25);
+        assert_eq!(agy_args["timeout_secs"], json!(20));
+
+        let mut agy_default = Map::new();
+        clamp_blocking_tool_timeout("agy_ask", &mut agy_default, 25);
+        assert_eq!(agy_default["timeout_secs"], json!(20));
+
+        let mut agy_rem = Map::new();
+        agy_rem.insert("timeout_secs".into(), json!(15));
+        clamp_blocking_tool_timeout("agy_ask", &mut agy_rem, 7);
+        assert_eq!(agy_rem["timeout_secs"], json!(7));
+
+        let mut agy_zero = Map::new();
+        agy_zero.insert("timeout_secs".into(), json!(0));
+        clamp_blocking_tool_timeout("agy_ask", &mut agy_zero, 10);
+        assert_eq!(agy_zero["timeout_secs"], json!(1));
+    }
+
+    #[test]
+    fn test_w10_4_preflight_approval_required_for_git_outside_and_undo_restore() {
+        use super::{execute_leaf_tool, preflight_requires_approval};
+        use crate::bridges::mcp_server::McpState;
+        use crate::core::assistant::{new_id, AssistantStore};
+        use std::fs;
+        use std::sync::{mpsc, Arc};
+
+        let base = std::env::temp_dir().join(format!("rust_pet_preflight_{}", new_id("p")));
+        let data_dir = base.join("data");
+        let ws_dir = base.join("ws");
+        let outside_dir = base.join("outside");
+        let _ = fs::create_dir_all(&data_dir);
+        let _ = fs::create_dir_all(&ws_dir);
+        let _ = fs::create_dir_all(&outside_dir);
+        let target_file = ws_dir.join("note.txt");
+        fs::write(&target_file, "before-edit").unwrap();
+
+        let store = Arc::new(AssistantStore::load(&data_dir));
+        let ws = store.create_workspace("PreflightTest", Some(&ws_dir.to_string_lossy())).unwrap();
+        let _ = store.update_workspace_flags(&ws.id, Some(true), Some(false));
+        let (tx, _rx) = mpsc::channel();
+        let state = McpState::new_for_test(store, tx);
+
+        // Create a real undo snapshot via ws_write_file while write is allowed, then revoke write.
+        let mut write_args = Map::new();
+        write_args.insert("path".into(), json!(target_file.to_string_lossy()));
+        write_args.insert("content".into(), json!("after-edit"));
+        let _ = execute_leaf_tool(&state, "ws_write_file", &write_args, &["ws:write".to_string()]);
+        let _ = state.store.update_workspace_flags(&ws.id, Some(false), Some(false));
+
+        // 1. ws_git_inspect outside active workspace must fail-fast APPROVAL_REQUIRED.
+        let mut git_out = Map::new();
+        git_out.insert("op".into(), json!("status"));
+        git_out.insert("path".into(), json!(outside_dir.to_string_lossy()));
+        assert!(preflight_requires_approval(&state, "ws_git_inspect", &git_out).is_some());
+
+        // Inside workspace ws_git_inspect is read-only and auto-allowed.
+        let mut git_in = Map::new();
+        git_in.insert("op".into(), json!("status"));
+        git_in.insert("path".into(), json!(ws_dir.to_string_lossy()));
+        assert!(preflight_requires_approval(&state, "ws_git_inspect", &git_in).is_none());
+
+        // 2. ws_undo_edit restore when allow_workspace_write = false must fail-fast APPROVAL_REQUIRED.
+        let mut undo_restore = Map::new();
+        undo_restore.insert("op".into(), json!("restore"));
+        undo_restore.insert("path".into(), json!(target_file.to_string_lossy()));
+        assert!(preflight_requires_approval(&state, "ws_undo_edit", &undo_restore).is_some());
+
+        // ws_undo_edit list is read-only and never requires approval.
+        let mut undo_list = Map::new();
+        undo_list.insert("op".into(), json!("list"));
+        assert!(preflight_requires_approval(&state, "ws_undo_edit", &undo_list).is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

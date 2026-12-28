@@ -57,6 +57,16 @@ pub(in crate::bridges::mcp_server) fn handle_jsonrpc_with_session(
         .cloned()
         .unwrap_or_default();
 
+    if method == "notifications/cancelled" {
+        if let Some(cid) = params.get("requestId") {
+            let id_str = cid
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| cid.to_string());
+            state.mark_request_cancelled(&id_str);
+        }
+        return None;
+    }
     if method == "notifications/initialized"
         || (payload.get("id").is_none() && method.starts_with("notifications/"))
     {
@@ -79,12 +89,28 @@ pub(in crate::bridges::mcp_server) fn handle_jsonrpc_with_session(
                 "id": req_id,
                 "result": {
                     "protocolVersion": neg_ver,
-                    "capabilities": { "tools": { "listChanged": false } },
+                    "capabilities": { "tools": { "listChanged": false }, "resources": { "subscribe": false, "listChanged": false } },
                     "serverInfo": { "name": "antigravity-pet-assistant", "version": "2.1.0" }
                 }
             }))
         }
         "ping" => Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })),
+        "resources/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": super::resources::list_resources_json()
+        })),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("").trim();
+            match super::resources::read_resource(state, uri, scopes) {
+                Ok(res) => Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": res })),
+                Err((code, message)) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": code, "message": message }
+                })),
+            }
+        }
         "tools/list" => Some(json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -106,7 +132,18 @@ pub(in crate::bridges::mcp_server) fn handle_jsonrpc_with_session(
             } else {
                 execute_tool_with_session(state, tname, &targs, scopes, session_id)
             };
+            let req_id_str = req_id.as_str().map(str::to_string).unwrap_or_else(|| req_id.to_string());
+            if state.is_request_cancelled(&req_id_str) {
+                res = json!({ "ok": false, "code": "CANCELLED", "error": "Request was cancelled by client" });
+            }
+            if let Some(pt) = params.get("_meta").and_then(|m| m.get("progressToken")).cloned() {
+                state.push_sse_event(
+                    "notifications/progress",
+                    json!({ "progressToken": pt, "progress": 1, "total": 1 }),
+                );
+            }
             let is_err = !res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+            let had_rich = res.get("_mcpContent").is_some();
             let content = match res.as_object_mut().and_then(|o| o.remove("_mcpContent")) {
                 Some(Value::Array(rich)) if !rich.is_empty() => Value::Array(rich),
                 _ => {
@@ -114,13 +151,17 @@ pub(in crate::bridges::mcp_server) fn handle_jsonrpc_with_session(
                     json!([{ "type": "text", "text": text }])
                 }
             };
+            let mut result_obj = json!({
+                "content": content,
+                "isError": is_err
+            });
+            if !had_rich && res.is_object() {
+                result_obj["structuredContent"] = res;
+            }
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "content": content,
-                    "isError": is_err
-                }
+                "result": result_obj
             }))
         }
         _ => Some(json!({

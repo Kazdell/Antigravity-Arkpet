@@ -28,7 +28,7 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
@@ -240,14 +240,15 @@ pub fn read_clipboard_text() -> Option<String> {
         let mut result = None;
         let handle = GetClipboardData(CF_UNICODETEXT);
         if !handle.is_null() {
+            let byte_len = GlobalSize(handle as _);
+            let max_u16 = (byte_len / std::mem::size_of::<u16>()).min(4 * 1024 * 1024);
             let ptr = GlobalLock(handle as _) as *const u16;
             if !ptr.is_null() {
-                let mut len = 0usize;
-                while *ptr.add(len) != 0 && len < 4 * 1024 * 1024 {
-                    len += 1;
+                if max_u16 > 0 {
+                    let raw = std::slice::from_raw_parts(ptr, max_u16);
+                    let len = raw.iter().position(|&c| c == 0).unwrap_or(max_u16);
+                    result = Some(String::from_utf16_lossy(&raw[..len]));
                 }
-                let slice = std::slice::from_raw_parts(ptr, len);
-                result = Some(String::from_utf16_lossy(slice));
                 GlobalUnlock(handle as _);
             }
         }

@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,6 +16,16 @@ use crate::core::constants::{IPC_FILE_NAME, PID_FILE_NAME};
 
 const MAX_NDJSON_LINE_BYTES: usize = 1024 * 1024; // 1 MB
 const APPROVAL_TIMEOUT_SECS: u64 = 65;
+const APPROVAL_POLL_MS: u64 = 200;
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
+
+struct ActiveClientGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub enum IpcEvent {
     SnapshotPush(Value),
@@ -181,6 +191,7 @@ fn handle_approval_request(
     event_tx: &mpsc::Sender<IpcEvent>,
     hwnd_raw: isize,
     wake_msg: u32,
+    stop_flag: &AtomicBool,
 ) {
     let payload = msg.get("req").cloned().unwrap_or_else(|| msg.clone());
     let req_id = payload
@@ -218,29 +229,45 @@ fn handle_approval_request(
     }
     wake_window(hwnd_raw, wake_msg);
 
-    match reply_rx.recv_timeout(Duration::from_secs(APPROVAL_TIMEOUT_SECS)) {
-        Ok(decision) => {
-            send_ndjson_line(
-                stream,
-                &json!({
-                    "ok": true,
-                    "id": req_id,
-                    "decision": decision
-                }),
-            );
-        }
-        Err(_) => {
+    let max_polls = (APPROVAL_TIMEOUT_SECS * 1000) / APPROVAL_POLL_MS;
+    for _ in 0..max_polls {
+        if stop_flag.load(Ordering::Relaxed) {
             send_ndjson_line(
                 stream,
                 &json!({
                     "ok": false,
                     "id": req_id,
                     "decision": "ask",
-                    "reason": "Approval timed out."
+                    "reason": "IPC server shutting down."
                 }),
             );
+            return;
+        }
+        match reply_rx.recv_timeout(Duration::from_millis(APPROVAL_POLL_MS)) {
+            Ok(decision) => {
+                send_ndjson_line(
+                    stream,
+                    &json!({
+                        "ok": true,
+                        "id": req_id,
+                        "decision": decision
+                    }),
+                );
+                return;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    send_ndjson_line(
+        stream,
+        &json!({
+            "ok": false,
+            "id": req_id,
+            "decision": "ask",
+            "reason": "Approval timed out."
+        }),
+    );
 }
 
 fn dispatch_ipc_message(
@@ -250,6 +277,7 @@ fn dispatch_ipc_message(
     event_tx: &mpsc::Sender<IpcEvent>,
     hwnd_raw: isize,
     wake_msg: u32,
+    stop_flag: &AtomicBool,
 ) {
     let mtype = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match mtype {
@@ -287,7 +315,7 @@ fn dispatch_ipc_message(
             send_ndjson_line(stream, &json!({ "ok": true, "cmd": cmd }));
         }
         "approval_request" => {
-            handle_approval_request(stream, msg, event_tx, hwnd_raw, wake_msg);
+            handle_approval_request(stream, msg, event_tx, hwnd_raw, wake_msg, stop_flag);
         }
         "bridge_list" | "bridge_send" | "bridge_query" => {
             handle_bridge_query(stream, mtype, msg, event_tx, hwnd_raw, wake_msg);
@@ -351,6 +379,7 @@ fn handle_client(
     event_tx: mpsc::Sender<IpcEvent>,
     hwnd_raw: isize,
     wake_msg: u32,
+    stop_flag: &AtomicBool,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -369,7 +398,7 @@ fn handle_client(
             Ok(v) => v,
             Err(_) => break,
         };
-        dispatch_ipc_message(&mut stream, &msg, pid, &event_tx, hwnd_raw, wake_msg);
+        dispatch_ipc_message(&mut stream, &msg, pid, &event_tx, hwnd_raw, wake_msg, stop_flag);
         break;
     }
 }
@@ -410,6 +439,7 @@ pub fn start_ipc_server(
     let token_clone = token.clone();
     let hwnd_raw = notify_hwnd as isize;
 
+    let active_clients = Arc::new(AtomicUsize::new(0));
     let accept_thread = std::thread::spawn(move || {
         for incoming in listener.incoming() {
             if stop_clone.load(Ordering::SeqCst) {
@@ -417,10 +447,21 @@ pub fn start_ipc_server(
             }
             match incoming {
                 Ok(stream) => {
+                    let acquired = active_clients
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            (n < MAX_CONCURRENT_IPC_CLIENTS).then_some(n + 1)
+                        })
+                        .is_ok();
+                    if !acquired {
+                        continue;
+                    }
+                    let guard = ActiveClientGuard(Arc::clone(&active_clients));
                     let tok = token_clone.clone();
                     let tx = event_tx.clone();
+                    let stop_ref = Arc::clone(&stop_clone);
                     std::thread::spawn(move || {
-                        handle_client(stream, tok, pid, tx, hwnd_raw, wake_msg);
+                        let _guard = guard;
+                        handle_client(stream, tok, pid, tx, hwnd_raw, wake_msg, &stop_ref);
                     });
                 }
                 Err(_) if stop_clone.load(Ordering::SeqCst) => break,
@@ -577,7 +618,8 @@ mod tests {
                 }
             });
 
-            dispatch_ipc_message(&mut server_stream, &payload, 1, &tx, 0, 0);
+            let stop_flag = AtomicBool::new(false);
+            dispatch_ipc_message(&mut server_stream, &payload, 1, &tx, 0, 0, &stop_flag);
             drop(server_stream);
             worker.join().unwrap();
 

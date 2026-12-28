@@ -27,7 +27,11 @@
 #include "stb_image.h"
 
 /* Thread-local error string */
+#ifdef _MSC_VER
+static __declspec(thread) char g_last_error[512] = {0};
+#else
 static _Thread_local char g_last_error[512] = {0};
+#endif
 
 static void set_error(const char* msg) {
     if (!msg) {

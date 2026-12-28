@@ -7,6 +7,7 @@ mod bridge;
 pub use bridge::*;
 mod notes_reminders;
 pub use notes_reminders::*;
+pub mod swarm_state;
 pub mod workspaces;
 pub use workspaces::*;
 
@@ -24,12 +25,13 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 pub const DEFAULT_MCP_PORT: u16 = 37918;
+pub const DEFAULT_WARM_WINDOW_MINS: u64 = 30;
 pub(super) const MAX_NOTES: usize = 200;
 pub(super) const MAX_REMINDERS: usize = 200;
 const MAX_OAUTH_CLIENTS: usize = 50;
-const MAX_OAUTH_TOKENS: usize = 64;
-const MAX_MCP_SESSIONS: usize = 128;
-const MCP_SESSION_TTL_SEC: f64 = 7.0 * 86400.0;
+const MAX_OAUTH_TOKENS: usize = 256;
+pub const MAX_MCP_SESSIONS: usize = 512;
+pub const MCP_SESSION_TTL_SEC: f64 = 7.0 * 86400.0;
 const OAUTH_ACCESS_TTL_SEC: f64 = 30.0 * 86400.0;
 const OAUTH_CODE_TTL_SEC: f64 = 180.0;
 pub(super) const OAUTH_REFRESH_GRACE_SECS: f64 = 60.0;
@@ -176,7 +178,7 @@ fn default_state() -> Value {
             "enabled": false, "port": DEFAULT_MCP_PORT,
             "token": random_urlsafe_token(24), "urlToken": random_urlsafe_token(24),
             "urlKeyEnabled": false, "tunnelProvider": "tailscale",
-            "tunnelDesired": false, "lastTailscaleDns": "", "mcpStatelessFallback": false,
+            "tunnelDesired": false, "lastTailscaleDns": "", "mcpStatelessFallback": true,
             "passcodeHash": "", "allowedOrigins": default_allowed_origins(),
             "oauthClientId": "antigravity-pet-mcp", "oauthClients": {}, "oauthTokens": [],
             "mcpSessions": {}
@@ -188,6 +190,7 @@ pub(super) struct StoreInner {
     path: PathBuf,
     pub(super) data: Value,
     auth_codes: HashMap<String, Value>,
+    pub(super) token_last_used: HashMap<String, f64>,
     rev: u64,
 }
 
@@ -211,9 +214,18 @@ impl StoreInner {
 pub struct AssistantStore {
     inner: Arc<Mutex<StoreInner>>,
     save_lock: Arc<Mutex<u64>>,
+    sessions: Arc<sessions::SessionStore>,
+    swarm_board: Arc<swarm_state::SwarmStateBoard>,
 }
 
 impl AssistantStore {
+    pub fn swarm_snapshot_json(&self) -> Value { self.swarm_board.snapshot_json() }
+    pub fn swarm_upsert(&self, agent: &str, task: &str, files: Vec<String>, status: &str, note: &str) -> Value {
+        self.swarm_board.upsert(agent, task, files, status, note)
+    }
+    pub fn swarm_release(&self, agent: &str) -> Value { self.swarm_board.release(agent) }
+    pub fn swarm_clear(&self) -> Value { self.swarm_board.clear() }
+
     pub(super) fn lock_inner(&self) -> MutexGuard<'_, StoreInner> { lock_mutex(&self.inner) }
 
     /// Runs `f` under `self.inner`, releases `self.inner`, and only then writes to disk under
@@ -298,11 +310,16 @@ impl AssistantStore {
             if Self::normalize_mcp_defaults(mcp) { changed = true; }
         }
 
-        let inner = StoreInner { path, data: state, auth_codes: HashMap::new(), rev: 0 };
+        let legacy_sessions = state.get("mcp").and_then(|m| m.get("mcpSessions")).cloned();
+        let sessions = Arc::new(sessions::SessionStore::load(rt_dir, legacy_sessions.as_ref()));
+        let swarm_board = Arc::new(swarm_state::SwarmStateBoard::load(rt_dir));
+        let inner = StoreInner { path, data: state, auth_codes: HashMap::new(), token_last_used: HashMap::new(), rev: 0 };
         if changed { inner.save_initial(); }
         Self {
             inner: Arc::new(Mutex::new(inner)),
             save_lock: Arc::new(Mutex::new(0)),
+            sessions,
+            swarm_board,
         }
     }
 
@@ -350,6 +367,10 @@ impl AssistantStore {
             mcp.insert("port".into(), json!(DEFAULT_MCP_PORT));
             changed = true;
         }
+        if !mcp.get("warmWindowMins").is_some_and(|v| v.as_u64().is_some()) {
+            mcp.insert("warmWindowMins".into(), json!(DEFAULT_WARM_WINDOW_MINS));
+            changed = true;
+        }
         changed
     }
 
@@ -388,7 +409,7 @@ impl AssistantStore {
             "tunnelProvider": mcp.get("tunnelProvider").and_then(|v| v.as_str()).unwrap_or("tailscale"),
             "tunnelDesired": mcp.get("tunnelDesired").and_then(|v| v.as_bool()).unwrap_or(false),
             "lastTailscaleDns": mcp.get("lastTailscaleDns").and_then(|v| v.as_str()).unwrap_or(""),
-            "mcpStatelessFallback": mcp.get("mcpStatelessFallback").and_then(|v| v.as_bool()).unwrap_or(false),
+            "mcpStatelessFallback": mcp.get("mcpStatelessFallback").and_then(|v| v.as_bool()).unwrap_or(true),
             "passcodeConfigured": passcode_configured, "allowedOrigins": allowed_origins,
             "oauthClientId": mcp.get("oauthClientId").and_then(|v| v.as_str()).unwrap_or("antigravity-pet-mcp"),
             "oauthConnectedCount": active_oauth,
@@ -442,6 +463,10 @@ impl AssistantStore {
                 .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(Value::String).collect();
             mcp.insert("allowedOrigins".into(), Value::Array(cleaned));
         }
+        if let Some(mins) = patch.get("warmWindowMins").and_then(|v| v.as_u64()) {
+            let norm = if matches!(mins, 0 | 30 | 60 | 180) { mins } else { mins.min(1440) };
+            mcp.insert("warmWindowMins".into(), json!(norm));
+        }
     }
 
     pub fn update_mcp_config(&self, patch: &Value) -> Value {
@@ -465,7 +490,16 @@ impl AssistantStore {
             .mcp_obj()
             .get("mcpStatelessFallback")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false)
+            .unwrap_or(true)
+    }
+
+    /// Configured keep-warm window in minutes (`0` = always-on, default `30`).
+    pub fn warm_window_mins(&self) -> u64 {
+        self.lock_inner()
+            .mcp_obj()
+            .get("warmWindowMins")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(DEFAULT_WARM_WINDOW_MINS)
     }
 
     pub fn set_tunnel_desired(&self, desired: bool) {
@@ -599,68 +633,21 @@ impl AssistantStore {
     }
 
     pub fn load_mcp_sessions(&self) -> HashMap<String, f64> {
-        let now = now_epoch_f64();
-        let guard = self.lock_inner();
-        let Some(obj) = guard.mcp_obj().get("mcpSessions").and_then(|v| v.as_object()) else {
-            return HashMap::new();
-        };
-        obj.iter()
-            .filter_map(|(k, v)| {
-                let exp = v.as_f64()?;
-                (exp > now).then(|| (k.clone(), exp))
-            })
-            .collect()
+        self.sessions.load_active()
     }
 
     pub fn record_mcp_session(&self, sid: &str) {
-        let sid_t = sid.trim();
-        if sid_t.is_empty() {
-            return;
-        }
-        let now = now_epoch_f64();
-        self.mutate_and_save(|guard| {
-            guard.with_mcp_mut(|mcp| {
-                if let Some(sessions) = ensure_map_object_mut(mcp, "mcpSessions") {
-                    sessions.retain(|_, v| v.as_f64().unwrap_or(0.0) > now);
-                    if !sessions.contains_key(sid_t) && sessions.len() >= MAX_MCP_SESSIONS {
-                        let mut by_exp: Vec<(f64, String)> = sessions
-                            .iter()
-                            .map(|(k, v)| (v.as_f64().unwrap_or(0.0), k.clone()))
-                            .collect();
-                        by_exp.sort_by(|a, b| a.0.total_cmp(&b.0));
-                        let need = sessions.len() - MAX_MCP_SESSIONS + 1;
-                        for (_, old_k) in by_exp.into_iter().take(need) {
-                            sessions.remove(&old_k);
-                        }
-                    }
-                    sessions.insert(sid_t.to_string(), json!(now + MCP_SESSION_TTL_SEC));
-                }
-            });
-            ((), true)
-        });
+        self.sessions.record(sid);
     }
 
     pub fn remove_mcp_session(&self, sid: &str) {
-        let sid_t = sid.trim();
-        if sid_t.is_empty() {
-            return;
-        }
-        self.mutate_and_save(|guard| {
-            let removed = guard
-                .with_mcp_mut(|mcp| {
-                    mcp.get_mut("mcpSessions")
-                        .and_then(|v| v.as_object_mut())
-                        .and_then(|m| m.remove(sid_t))
-                        .is_some()
-                })
-                .unwrap_or(false);
-            ((), removed)
-        });
+        self.sessions.remove(sid);
     }
 
 }
 
 mod oauth;
+mod sessions;
 pub mod pomodoro;
 #[cfg(test)]
 mod tests;

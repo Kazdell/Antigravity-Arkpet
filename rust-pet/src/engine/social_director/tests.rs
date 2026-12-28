@@ -27,6 +27,12 @@ fn mk_actor(id: &str, pet_id: &str, arch: PersonaArchetype, x: f32) -> SocialAct
     }
 }
 
+fn repo_rig_data_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("rig-data")
+}
+
 #[test]
 fn test_four_beat_choreography_and_clean_gap_and_single_speaker() {
     let mut dir = SocialDirector::with_seed(0x517C_C1B7_2722_0A95);
@@ -156,7 +162,7 @@ fn test_operator_x_boss_flinch_retreat() {
 
 #[test]
 fn test_lore_pair_priority_and_squad_trigger() {
-    let aff = AffinityStore::load(std::path::Path::new("D:/DesktopPet/rig-data"));
+    let aff = AffinityStore::load(&repo_rig_data_dir());
     let mut dir = SocialDirector::with_seed(42);
     let amiya = mk_actor("main", "002_amiya", PersonaArchetype::GentleWarm, 300.0);
     let angel = mk_actor("comp1", "103_angel", PersonaArchetype::CheerfulEnergetic, 360.0);
@@ -169,7 +175,7 @@ fn test_lore_pair_priority_and_squad_trigger() {
 
 #[test]
 fn test_trigger_squad_encounter_rotates_and_includes_chen_talulah() {
-    let aff = AffinityStore::load(std::path::Path::new("D:/DesktopPet/rig-data"));
+    let aff = AffinityStore::load(&repo_rig_data_dir());
     let mut dir = SocialDirector::with_seed(7);
     let chen = mk_actor("main", "ark:010_chen_sale#10", PersonaArchetype::CoolStoic, 300.0);
     let hsg = mk_actor("comp1", "136_hsguma", PersonaArchetype::VeteranMature, 360.0);
@@ -315,7 +321,7 @@ fn test_middle_pet_sandwich_no_oscillation_three_pets() {
 
 #[test]
 fn test_same_screen_circle_chen_swire_hoshiguma_and_cadence() {
-    let aff = AffinityStore::load(std::path::Path::new("D:/DesktopPet/rig-data"));
+    let aff = AffinityStore::load(&repo_rig_data_dir());
     let mut dir = SocialDirector::with_seed(99);
     // Placed far apart on the same screen (> 300px apart!) -> triggers circle encounter spontaneously
     let chen = mk_actor("c1", "1013_chen2", PersonaArchetype::CoolStoic, 180.0);
@@ -354,7 +360,7 @@ fn test_same_screen_circle_chen_swire_hoshiguma_and_cadence() {
 
 #[test]
 fn test_explicit_pair_and_circle_triggers() {
-    let aff = AffinityStore::load(std::path::Path::new("D:/DesktopPet/rig-data"));
+    let aff = AffinityStore::load(&repo_rig_data_dir());
     let mut dir = SocialDirector::with_seed(42);
     let chen = mk_actor("main", "1013_chen2", PersonaArchetype::CoolStoic, 300.0);
     let hsg = mk_actor("c1", "1044_hsgma2", PersonaArchetype::VeteranMature, 420.0);
@@ -381,7 +387,7 @@ fn test_explicit_pair_and_circle_triggers() {
 
 #[test]
 fn test_ac1_real_clips_and_abort_on_disturb() {
-    let aff = AffinityStore::load(std::path::Path::new("D:/DesktopPet/rig-data"));
+    let aff = AffinityStore::load(&repo_rig_data_dir());
     let mut dir = SocialDirector::with_seed(101);
     let a = mk_actor("main", "002_amiya", PersonaArchetype::GentleWarm, 400.0);
     let b = mk_actor("comp1", "003_kalts", PersonaArchetype::ScholarTactician, 495.0);

@@ -1,0 +1,60 @@
+name: DesktopPet CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-pet-gate:
+    name: Release Gate (Windows MSVC)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain (stable MSVC + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-pet -> target
+
+      - name: Run release gate (dry-run)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          $baseRef = ''
+          if ($env:EVENT_NAME -eq 'pull_request' -and -not [string]::IsNullOrWhiteSpace($env:PR_BASE_REF)) {
+            $baseRef = "origin/$env:PR_BASE_REF"
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:PUSH_BEFORE) -and $env:PUSH_BEFORE -ne '0000000000000000000000000000000000000000') {
+            git rev-parse --verify "$($env:PUSH_BEFORE)^{commit}" 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $baseRef = $env:PUSH_BEFORE }
+          }
+          if ([string]::IsNullOrWhiteSpace($baseRef)) {
+            git rev-parse --verify "HEAD~1^{commit}" 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $baseRef = 'HEAD~1' }
+          }
+
+          $gateParams = @{
+            NoDeploy           = $true
+            AllowMissingDeslop = $true
+          }
+          if (-not [string]::IsNullOrWhiteSpace($baseRef)) {
+            $gateParams['BaseRef'] = $baseRef
+          }
+          Write-Host "Running release-gate.ps1 with NoDeploy=True AllowMissingDeslop=True BaseRef='$baseRef'"
+          .\scripts\release-gate.ps1 @gateParams

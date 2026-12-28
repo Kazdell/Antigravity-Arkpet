@@ -21,8 +21,22 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub(super) const TS_CMD_TIMEOUT_SECS: u64 = 8;
 pub(super) const ANTI_FLAP_FAILURE_THRESHOLD: u32 = 3;
 pub(super) const WATCHDOG_BASE_INTERVAL_SECS: u64 = 30;
+pub(super) const WATCHDOG_HEALTHY_RELAXED_SECS: u64 = 120;
 pub(super) const WATCHDOG_RECOVERY_RESET_SECS: u64 = 15;
 pub(super) const WATCHDOG_MAX_BACKOFF_SECS: u64 = 120;
+
+/// M14: When both watchdog tick and keep_warm public probe are green, relax CLI poll to 120s.
+pub(super) fn effective_watchdog_interval_secs(
+    base_interval: u64,
+    outcome_ok: bool,
+    public_probe_ok: bool,
+) -> u64 {
+    if outcome_ok && public_probe_ok {
+        WATCHDOG_HEALTHY_RELAXED_SECS
+    } else {
+        base_interval
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum BackendProbe {
@@ -265,6 +279,8 @@ pub(super) type WatchdogTickFn = Arc<dyn Fn(u16) -> WatchdogTickOutcome + Send +
 
 pub(super) struct FunnelWatchdog {
     stop_flag: Arc<AtomicBool>,
+    wake_requested: Arc<AtomicBool>,
+    public_probe_ok: Arc<AtomicBool>,
     wake_lock: Arc<Mutex<()>>,
     wake_cv: Arc<Condvar>,
     active_port: Arc<AtomicU16>,
@@ -272,14 +288,23 @@ pub(super) struct FunnelWatchdog {
 }
 
 impl FunnelWatchdog {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(public_probe_ok: Arc<AtomicBool>) -> Self {
         Self {
             stop_flag: Arc::new(AtomicBool::new(false)),
+            wake_requested: Arc::new(AtomicBool::new(false)),
+            public_probe_ok,
             wake_lock: Arc::new(Mutex::new(())),
             wake_cv: Arc::new(Condvar::new()),
             active_port: Arc::new(AtomicU16::new(0)),
             handle: Mutex::new(None),
         }
+    }
+
+    /// Wakes the watchdog promptly without losing a wakeup if a tick is currently running.
+    pub(super) fn wake_now(&self) {
+        let _g = lock_mutex(&self.wake_lock);
+        self.wake_requested.store(true, Ordering::Release);
+        self.wake_cv.notify_all();
     }
 
     pub(super) fn ensure_running(
@@ -291,31 +316,37 @@ impl FunnelWatchdog {
         self.active_port.store(port, Ordering::SeqCst);
         let mut h_guard = lock_mutex(&self.handle);
         if h_guard.is_some() {
-            let _g = lock_mutex(&self.wake_lock);
-            self.wake_cv.notify_all();
+            self.wake_now();
             return;
         }
         self.stop_flag.store(false, Ordering::SeqCst);
         let stop = Arc::clone(&self.stop_flag);
+        let wreq = Arc::clone(&self.wake_requested);
         let wlock = Arc::clone(&self.wake_lock);
         let wcv = Arc::clone(&self.wake_cv);
         let aport = Arc::clone(&self.active_port);
+        let pub_ok = Arc::clone(&self.public_probe_ok);
 
         let jh = thread::Builder::new()
             .name("TailscaleWatchdog".into())
             .stack_size(512 * 1024)
             .spawn(move || {
                 let mut interval = WATCHDOG_BASE_INTERVAL_SECS;
+                let mut sleep_secs = WATCHDOG_BASE_INTERVAL_SECS;
                 while !stop.load(Ordering::SeqCst) {
-                    {
+                    if !wreq.swap(false, Ordering::AcqRel) {
                         let guard = lock_mutex(&wlock);
-                        let _ = wcv.wait_timeout(guard, Duration::from_secs(interval));
+                        if !stop.load(Ordering::SeqCst) && !wreq.swap(false, Ordering::AcqRel) {
+                            let _ = wcv.wait_timeout(guard, Duration::from_secs(sleep_secs));
+                            wreq.store(false, Ordering::Release);
+                        }
                     }
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
                     if !user_desired.load(Ordering::Acquire) {
                         interval = WATCHDOG_BASE_INTERVAL_SECS;
+                        sleep_secs = WATCHDOG_BASE_INTERVAL_SECS;
                         continue;
                     }
                     let cur_port = aport.load(Ordering::Relaxed);
@@ -324,6 +355,11 @@ impl FunnelWatchdog {
                     }
                     let outcome = tick_fn(cur_port);
                     interval = next_backoff_secs(interval, outcome);
+                    sleep_secs = effective_watchdog_interval_secs(
+                        interval,
+                        outcome.ok,
+                        pub_ok.load(Ordering::Acquire),
+                    );
                 }
             })
             .ok();

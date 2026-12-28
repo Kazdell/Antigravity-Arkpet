@@ -184,7 +184,7 @@ pub(super) fn mcp_tools_schema_ref() -> &'static Value {
         },
         {
             "name": "mcp_execute",
-            "description": "Execute a sandboxed pure JavaScript (ES2023) script with access ONLY to frozen `api` (`api.ws.*`, `api.jobs.*`, `api.desktop.*`, `api.pet.*`, `api.bridge.*`, `api.agy.*`) and `console.log`/`console.warn`. IMPORTANT: Pure JavaScript (ES2023) ONLY — TypeScript syntax (type annotations, interfaces, `as`) is NOT supported. Use top-level `return <json>;` to return a compact JSON result (<= 32 KB). Hard limits: 64 MB RAM, max 32 api.* calls, timeout 1..=45s (default 30s). If a tool requires manual user approval, fails fast with `APPROVAL_REQUIRED`.",
+            "description": "Execute a sandboxed pure JavaScript (ES2023) script with access ONLY to frozen `api` (`api.ws.*`, `api.jobs.*`, `api.desktop.*`, `api.pet.*`, `api.bridge.*`, `api.agy.*`) and `console.log`/`console.warn`. IMPORTANT: Pure JavaScript (ES2023) ONLY — TypeScript syntax (type annotations, interfaces, `as`) is NOT supported. Use top-level `return <json>;` to return a compact JSON result (<= 32 KB). Hard limits: 64 MB RAM, max 32 api.* calls, timeout 1..=25s (default 20s). If a tool requires manual user approval, fails fast with `APPROVAL_REQUIRED`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -195,8 +195,8 @@ pub(super) fn mcp_tools_schema_ref() -> &'static Value {
                     "timeout_secs": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 45,
-                        "description": "Execution timeout in seconds (1..=45, default 30). Also clamps nested `api.ws.runCommand` and `api.jobs.poll`."
+                        "maximum": 25,
+                        "description": "Execution timeout in seconds (1..=25, default 20). Also clamps nested `api.ws.runCommand`, `api.jobs.poll`, and `api.agy.ask`."
                     }
                 },
                 "required": ["code"],
@@ -285,6 +285,9 @@ fn tool_title(name: &str) -> &'static str {
         "desktop_open_url" => "Open URL in Browser",
         "ws_project_info" => "Workspace Project Info",
         "ws_list_dir" => "List Workspace Directory",
+        "ws_stat" => "Stat Workspace Path",
+        "ws_glob" => "Glob Workspace Files",
+        "ws_read_spill" => "Read Spillover Payload",
         "ws_read_file" => "Read Workspace File",
         "ws_search_text" => "Search Workspace Text",
         "ws_read_batch" => "Batch Read Workspace",

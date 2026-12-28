@@ -2,6 +2,7 @@ mod input;
 mod render;
 mod stream;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -42,6 +43,18 @@ pub(super) const DRAWER_W: i32 = 414;
 pub(super) const DRAWER_H: i32 = 520;
 const WM_DPICHANGED: u32 = 0x02E0;
 const EM_SETRECT: u32 = 0x00B3;
+
+thread_local! {
+    static QUICK_CHAT_BORROWED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct QuickChatBorrowGuard;
+
+impl Drop for QuickChatBorrowGuard {
+    fn drop(&mut self) {
+        QUICK_CHAT_BORROWED.with(|b| b.set(false));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatTargetMode {
@@ -473,20 +486,31 @@ impl QuickChatWindow {
         }
     }
 
-    fn end_drag(&mut self, release_capture: bool) {
-        let Some(d) = self.drag.take() else {
+    unsafe fn end_drag_from_ptr(ptr: *mut Self, release_capture: bool) {
+        if QUICK_CHAT_BORROWED.with(Cell::get) {
+            return;
+        }
+        let (drag_state, edit_hwnd, visible) = {
+            let _guard = QuickChatBorrowGuard;
+            QUICK_CHAT_BORROWED.with(|b| b.set(true));
+            let this = &mut *ptr;
+            (this.drag.take(), this.edit_hwnd, this.visible)
+        };
+        let Some(d) = drag_state else {
             return;
         };
         if release_capture {
-            unsafe { ReleaseCapture() };
+            ReleaseCapture();
         }
-        if !self.edit_hwnd.is_null() && self.visible {
-            unsafe { SetFocus(self.edit_hwnd) };
+        if !edit_hwnd.is_null() && visible {
+            SetFocus(edit_hwnd);
         }
-        if d.moved {
-            self.saved_pos = Some(d.cur_win);
-            self.win_pos = d.cur_win;
-            self.actions.push_back(QuickChatAction::Moved {
+        if d.moved && !QUICK_CHAT_BORROWED.with(|b| b.replace(true)) {
+            let _guard = QuickChatBorrowGuard;
+            let this = &mut *ptr;
+            this.saved_pos = Some(d.cur_win);
+            this.win_pos = d.cur_win;
+            this.actions.push_back(QuickChatAction::Moved {
                 x: d.cur_win.0,
                 y: d.cur_win.1,
             });
@@ -517,6 +541,18 @@ impl QuickChatWindow {
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
+        if msg == WM_LBUTTONUP {
+            Self::end_drag_from_ptr(ptr, true);
+            return 0;
+        }
+        if msg == WM_CAPTURECHANGED {
+            Self::end_drag_from_ptr(ptr, false);
+            return 0;
+        }
+        if QUICK_CHAT_BORROWED.with(|b| b.replace(true)) {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let _borrow_guard = QuickChatBorrowGuard;
         let this = &mut *ptr;
         match msg {
             WM_PAINT => {
@@ -538,8 +574,7 @@ impl QuickChatWindow {
                 this.handle_click((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
                 0
             }
-            WM_LBUTTONUP => { this.end_drag(true); 0 }
-            WM_CAPTURECHANGED => { this.end_drag(false); 0 }
+            WM_LBUTTONUP | WM_CAPTURECHANGED => 0,
             WM_LBUTTONDBLCLK => { this.handle_dblclk(lparam); 0 }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam >> 16) as i16) as i32;

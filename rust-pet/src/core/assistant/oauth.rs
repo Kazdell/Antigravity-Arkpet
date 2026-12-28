@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde_json::{json, Value};
 
 use super::{
@@ -88,6 +90,38 @@ fn build_token_record(client_id: &str, access_tok: &str, refresh_tok: &str, scop
     })
 }
 
+fn token_effective_last_used(entry: &Value, last_used: &HashMap<String, f64>) -> f64 {
+    let key = token_str_field(entry, "accessToken");
+    if let Some(&ts) = last_used.get(key) {
+        return ts;
+    }
+    entry.get("createdAt").and_then(|v| v.as_f64()).unwrap_or(0.0)
+}
+
+/// Evicts least-recently-used OAuth tokens (using RAM `last_used` with `createdAt` fallback)
+/// until `tokens.len() <= max_tokens`. Index 0 (the freshly inserted token) is protected.
+fn evict_lru_oauth_tokens(tokens: &mut Vec<Value>, last_used: &HashMap<String, f64>, max_tokens: usize) {
+    if max_tokens == 0 {
+        tokens.clear();
+        return;
+    }
+    while tokens.len() > max_tokens {
+        if let Some((victim_idx, _)) = tokens
+            .iter()
+            .enumerate()
+            .skip(1)
+            .min_by(|(_, a), (_, b)| {
+                token_effective_last_used(a, last_used)
+                    .total_cmp(&token_effective_last_used(b, last_used))
+            })
+        {
+            tokens.remove(victim_idx);
+        } else {
+            tokens.pop();
+        }
+    }
+}
+
 fn rotate_token_entry(entry: &mut Value, old_refresh: String, new_access: &str, new_refresh: &str, now: f64) -> Value {
     let old_access = token_str_field(entry, "accessToken").to_string();
     let scope = normalize_oauth_scope(token_str_field(entry, "scope")).to_string();
@@ -145,13 +179,28 @@ impl AssistantStore {
         let final_scope = normalize_oauth_scope(scope);
         let record = build_token_record(client_id, &access_tok, &refresh_tok, final_scope, now);
         self.mutate_and_save(|guard| {
+            guard.token_last_used.insert(access_tok.clone(), now);
+            let last_used_snapshot = guard.token_last_used.clone();
+            let mut kept_keys: Vec<String> = Vec::new();
             guard.with_mcp_mut(|mcp| {
-                let mut tokens: Vec<Value> = mcp.get("oauthTokens").and_then(|v| v.as_array()).cloned().unwrap_or_default()
-                    .into_iter().filter(|t| token_is_active(t, now)).collect();
+                let mut tokens: Vec<Value> = mcp
+                    .get("oauthTokens")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| token_is_active(t, now))
+                    .collect();
                 tokens.insert(0, record);
-                tokens.truncate(MAX_OAUTH_TOKENS);
+                evict_lru_oauth_tokens(&mut tokens, &last_used_snapshot, MAX_OAUTH_TOKENS);
+                kept_keys = tokens
+                    .iter()
+                    .map(|t| token_str_field(t, "accessToken").to_string())
+                    .filter(|k| !k.is_empty())
+                    .collect();
                 mcp.insert("oauthTokens".into(), Value::Array(tokens));
             });
+            guard.token_last_used.retain(|k, _| kept_keys.iter().any(|kept| kept == k));
             ((), true)
         });
         format_oauth_token_response(&access_tok, &refresh_tok, OAUTH_ACCESS_TTL_SEC as i64, final_scope)
@@ -161,19 +210,33 @@ impl AssistantStore {
         let cand = candidate.trim();
         if cand.is_empty() { return None; }
         let now = now_epoch_f64();
-        let guard = self.lock_inner();
-        let mcp = guard.mcp_obj();
-
-        let master = mcp.get("token").and_then(|v| v.as_str()).unwrap_or("");
-        if constant_time_eq_str(cand, master) {
-            return Some(vec!["pet:read".into(), "pet:write".into()]);
-        }
-        for t in mcp.get("oauthTokens").and_then(|v| v.as_array())? {
-            let current_ok = token_is_active(t, now) && constant_time_eq_str(cand, token_str_field(t, "accessToken"));
-            let grace_ok = token_in_grace(t, now) && constant_time_eq_str(cand, token_str_field(t, "prevAccessToken"));
-            if current_ok || grace_ok {
-                return Some(parse_scope_vec(t));
+        let mut guard = self.lock_inner();
+        let mut matched: Option<(String, Vec<String>)> = None;
+        {
+            let mcp = guard.mcp_obj();
+            let master = mcp.get("token").and_then(|v| v.as_str()).unwrap_or("");
+            if constant_time_eq_str(cand, master) {
+                return Some(vec!["pet:read".into(), "pet:write".into()]);
             }
+            if let Some(tokens) = mcp.get("oauthTokens").and_then(|v| v.as_array()) {
+                for t in tokens {
+                    let current_ok = token_is_active(t, now)
+                        && constant_time_eq_str(cand, token_str_field(t, "accessToken"));
+                    let grace_ok = token_in_grace(t, now)
+                        && constant_time_eq_str(cand, token_str_field(t, "prevAccessToken"));
+                    if current_ok || grace_ok {
+                        matched = Some((token_str_field(t, "accessToken").to_string(), parse_scope_vec(t)));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((access_key, scopes)) = matched {
+            // RAM-only last_used_at tracking: NEVER acquires save_lock or writes assistant.json.
+            if !access_key.is_empty() {
+                guard.token_last_used.insert(access_key, now);
+            }
+            return Some(scopes);
         }
         None
     }
@@ -202,6 +265,7 @@ impl AssistantStore {
         let new_refresh = new_oauth_refresh_token();
 
         self.mutate_and_save(|guard| {
+            let mut rotated_old_access: Option<String> = None;
             let outcome = guard.with_mcp_mut(|mcp| {
                 let tokens = mcp.get_mut("oauthTokens").and_then(|v| v.as_array_mut())?;
                 for t in tokens.iter_mut() {
@@ -210,6 +274,8 @@ impl AssistantStore {
                         if !token_client_matches(t, client_id) {
                             return Some((None, false));
                         }
+                        let old_acc = token_str_field(t, "accessToken").to_string();
+                        rotated_old_access = Some(old_acc);
                         return Some((Some(rotate_token_entry(t, stored_ref, &new_access, &new_refresh, now)), true));
                     }
                     if token_in_grace(t, now) && constant_time_eq_str(ref_tok, token_str_field(t, "prevRefreshToken")) {
@@ -221,12 +287,55 @@ impl AssistantStore {
                 }
                 None
             }).flatten();
+            if let Some(old_acc) = rotated_old_access {
+                if !old_acc.is_empty() {
+                    guard.token_last_used.remove(&old_acc);
+                }
+                guard.token_last_used.insert(new_access.clone(), now);
+            }
             outcome.unwrap_or((None, false))
+        })
+    }
+
+    /// P04 (RFC 7009): Revokes a single OAuth access or refresh token. Returns true if found and removed.
+    pub fn revoke_oauth_token(&self, candidate: &str) -> bool {
+        let cand = candidate.trim();
+        if cand.is_empty() {
+            return false;
+        }
+        self.mutate_and_save(|guard| {
+            let mut removed_access = Vec::new();
+            let removed = guard
+                .with_mcp_mut(|mcp| {
+                    let Some(tokens) = mcp.get_mut("oauthTokens").and_then(|v| v.as_array_mut()) else {
+                        return false;
+                    };
+                    let before = tokens.len();
+                    tokens.retain(|t| {
+                        let m = constant_time_eq_str(cand, token_str_field(t, "accessToken"))
+                            || constant_time_eq_str(cand, token_str_field(t, "refreshToken"))
+                            || constant_time_eq_str(cand, token_str_field(t, "prevAccessToken"));
+                        if m {
+                            let acc = token_str_field(t, "accessToken").to_string();
+                            if !acc.is_empty() {
+                                removed_access.push(acc);
+                            }
+                        }
+                        !m
+                    });
+                    tokens.len() < before
+                })
+                .unwrap_or(false);
+            for acc in removed_access {
+                guard.token_last_used.remove(&acc);
+            }
+            (removed, removed)
         })
     }
 
     pub fn revoke_all_oauth(&self) -> usize {
         self.mutate_and_save(|guard| {
+            guard.token_last_used.clear();
             let cnt = guard.with_mcp_mut(|mcp| {
                 let c = mcp.get("oauthTokens").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
                 mcp.insert("oauthTokens".into(), json!([]));
@@ -241,5 +350,73 @@ impl AssistantStore {
         self.lock_inner().mcp_obj().get("oauthTokens").and_then(|v| v.as_array()).map(|arr| {
             arr.iter().filter(|t| token_is_active(t, now)).count()
         }).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{new_id, MAX_MCP_SESSIONS};
+
+    #[test]
+    fn test_m17_caps_and_lru_eviction_uses_ram_last_used() {
+        assert_eq!(MAX_OAUTH_TOKENS, 256);
+        assert_eq!(MAX_MCP_SESSIONS, 512);
+
+        let mut tokens = vec![
+            build_token_record("c_new", "at_new", "rt_new", "pet:read", 100.0),
+            build_token_record("c_old_active", "at_old_active", "rt_1", "pet:read", 10.0),
+            build_token_record("c_mid_idle", "at_mid_idle", "rt_2", "pet:read", 50.0),
+        ];
+        let mut last_used = HashMap::new();
+        // `at_old_active` was created earliest (10.0) but used most recently (95.0) -> must survive.
+        last_used.insert("at_old_active".to_string(), 95.0);
+
+        evict_lru_oauth_tokens(&mut tokens, &last_used, 2);
+        let ids: Vec<&str> = tokens.iter().map(|t| token_str_field(t, "accessToken")).collect();
+        assert_eq!(ids, vec!["at_new", "at_old_active"]);
+    }
+
+    #[test]
+    fn test_m17_verify_bearer_token_updates_ram_last_used_without_disk_write() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_m17_{}", new_id("m17")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = AssistantStore::load(&dir);
+        let pair = store.create_token_pair("cli_1", "pet:read");
+        let access = pair["access_token"].as_str().unwrap().to_string();
+        let rev_before = store.lock_inner().rev;
+        store.lock_inner().token_last_used.clear();
+
+        let scopes = store.verify_bearer_token(&access).expect("token should verify");
+        assert_eq!(scopes, vec!["pet:read"]);
+        assert!(store.lock_inner().token_last_used.contains_key(&access));
+        assert_eq!(
+            store.lock_inner().rev,
+            rev_before,
+            "verify_bearer_token must be RAM-only and never bump store rev / write disk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_qa_p2_refresh_access_token_updates_ram_last_used_and_removes_old_key() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_qap2_{}", new_id("rf")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = AssistantStore::load(&dir);
+        let pair = store.create_token_pair("cli_rf", "pet:read");
+        let old_access = pair["access_token"].as_str().unwrap().to_string();
+        let refresh = pair["refresh_token"].as_str().unwrap().to_string();
+        assert!(store.lock_inner().token_last_used.contains_key(&old_access));
+
+        let rotated = store
+            .refresh_access_token(&refresh, "cli_rf")
+            .expect("refresh should succeed");
+        let new_access = rotated["access_token"].as_str().unwrap().to_string();
+        assert_ne!(old_access, new_access);
+        let guard = store.lock_inner();
+        assert!(!guard.token_last_used.contains_key(&old_access));
+        assert!(guard.token_last_used.contains_key(&new_access));
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

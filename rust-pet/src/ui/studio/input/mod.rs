@@ -15,6 +15,7 @@ use super::{
 
 mod dispatch;
 mod keyboard;
+mod window_proc;
 
 impl StudioWindow {
     pub(in crate::ui::studio) fn handle_double_click(&mut self, x: i32, y: i32) {

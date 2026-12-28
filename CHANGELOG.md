@@ -6,6 +6,13 @@ Mọi thay đổi đáng chú ý của dự án được ghi nhận theo phiên 
 
 ## [Unreleased]
 
+## [0.8.10] — 2026-12-28
+
+### Cải tiến
+- **MCP đa phiên, tự phục hồi mạng & Swarm:** Mở rộng chịu tải đa phiên song song tách riêng làn đọc/ghi, tự nối lại khi đổi Wi-Fi, thêm bảng trạng thái Swarm dùng chung cùng các nút **Force Reconnect**, **Test MCP** và **Copy Diag** trên Studio/khay hệ thống.
+- **Công cụ Workspace & chuẩn MCP:** Bổ sung sửa file theo diff có rollback, di chuyển/xóa an toàn kèm Undo, lọc glob/stat/đọc cuối file, thu hồi phiên OAuth, duyệt lệnh không chặn luồng và tự thử lại khi gặp khóa file Windows.
+- **Tối ưu hiệu năng:** Tăng tốc đáng kể thời gian nạp danh mục nhân vật và tìm kiếm mã nguồn (tự dò Ripgrep an toàn, tối ưu bộ quét dự phòng).
+
 ## [0.8.9] — 2026-12-26
 
 ### Cải tiến

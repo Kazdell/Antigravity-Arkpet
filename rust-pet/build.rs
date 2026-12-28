@@ -26,7 +26,7 @@ fn main() {
         .opt_level(3)
         .warnings(false);
 
-    if !cfg!(target_env = "msvc") {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         build.flag("-std=c11").flag("-ffast-math");
     }
 
@@ -54,7 +54,7 @@ fn build_uia_bridge(native_dir: &Path) {
     }
     let mut b = cc::Build::new();
     b.file(&uia_c).opt_level(2).warnings(false);
-    if !cfg!(target_env = "msvc") {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         b.flag("-std=c11");
     }
     b.compile("uia_bridge");

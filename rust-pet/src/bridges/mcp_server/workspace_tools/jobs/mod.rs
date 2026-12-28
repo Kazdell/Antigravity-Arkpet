@@ -1,11 +1,15 @@
 //! Background Async Job Runner (`ws_job_start`, `ws_job_poll`, `ws_job_cancel`, `ws_job_list`).
 //!
 //! - Uses `crate::platform::sys::attach_child_kill_on_close` (Windows Job Object) for zero-orphan teardown.
-//! - Shares the 16-process concurrency budget (`state.ws_cmd_inflight`) with `ws_run_command`.
-//! - Enforces `MAX_CONCURRENT_POLLS = 10` so long-polls never starve the 48-worker MCP thread pool.
+//! - Shares the 12-process concurrency budget (`state.ws_cmd_inflight`) with `ws_run_command`.
+//! - Enforces `MAX_CONCURRENT_POLLS = 12` so long-polls never starve the 48-worker MCP thread pool.
 //! - Uses a 256 KB ring buffer per job with a monotonic `offset_bytes` cursor for delta polling.
 
-use std::collections::{HashMap, VecDeque};
+mod ring;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,18 +21,25 @@ use serde_json::{json, Map, Value};
 use crate::core::assistant::{new_id, now_epoch_f64};
 
 use super::super::McpState;
-use super::cmd_tools::{build_shell_command, MAX_HEAVY_CMD_INFLIGHT};
-use super::output_filter::{align_tail_utf8_start, strip_ansi, trim_trailing_incomplete_utf8};
+use super::output_filter::{filter_pipe_buffer, BoundedPipe, OutputFilterOptions};
 use super::safety::{authorize_command, resolve_command_cwd};
-use super::{active_workspace_and_roots, truncate_chars, try_acquire_owned_ws_slot, try_acquire_ws_slot};
+use super::{
+    active_workspace_and_roots, build_shell_command, truncate_chars, try_acquire_owned_ws_slot,
+    try_acquire_ws_slot, MAX_HEAVY_CMD_INFLIGHT,
+};
+use ring::JobOutputRing;
 
-pub(super) const MAX_CONCURRENT_POLLS: usize = 10;
+pub(super) const MAX_CONCURRENT_POLLS: usize = 12;
+pub(super) const MAX_JOBS_PER_SESSION: usize = 4;
+pub(super) const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 180;
+const ADAPTIVE_POLL_THRESHOLD: usize = 6;
+const ADAPTIVE_POLL_CAP_SECS: u64 = 3;
 pub(super) const JOB_RING_BYTES: usize = 256 * 1024;
 const JOB_HISTORY_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_JOB_HISTORY: usize = 32;
-const DEFAULT_POLL_WAIT_SECS: u64 = 15;
+const DEFAULT_POLL_WAIT_SECS: u64 = 12;
 const MIN_POLL_WAIT_SECS: u64 = 1;
-const MAX_POLL_WAIT_SECS: u64 = 25;
+const MAX_POLL_WAIT_SECS: u64 = 20;
 const DEFAULT_POLL_MAX_CHARS: usize = 16_000;
 const DEFAULT_TAIL_LINES: usize = 100;
 
@@ -39,7 +50,31 @@ const ALLOWED_JOB_ENV_VARS: &[&str] = &[
     "CI",
     "FORCE_COLOR",
     "CARGO_TERM_COLOR",
+    "CARGO_TARGET_DIR",
+    "NODE_ENV",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
 ];
+
+/// Pure helper for P21 adaptive poll shrinking: when >6 polls are active, clamp wait_secs to 3s.
+pub(super) fn adaptive_poll_wait_secs(requested: u64, active_polls: usize) -> u64 {
+    if active_polls > ADAPTIVE_POLL_THRESHOLD {
+        requested.clamp(MIN_POLL_WAIT_SECS, ADAPTIVE_POLL_CAP_SECS)
+    } else {
+        requested
+    }
+}
+
+/// Pure helper for P14 Activity-based Idle Watchdog.
+pub(super) fn should_auto_kill_idle(
+    idle_timeout_secs: u64,
+    since_last_output_secs: u64,
+    since_last_poll_secs: u64,
+) -> bool {
+    idle_timeout_secs > 0
+        && since_last_output_secs >= idle_timeout_secs
+        && since_last_poll_secs >= idle_timeout_secs
+}
 
 const BLOCKED_JOB_ENV_VARS: &[&str] = &[
     "PATH",
@@ -65,6 +100,7 @@ pub(super) enum JobStatus {
     Exited,
     Failed,
     Cancelled,
+    AutoKilledIdle,
 }
 
 impl JobStatus {
@@ -74,6 +110,7 @@ impl JobStatus {
             Self::Exited => "exited",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::AutoKilledIdle => "auto_killed_idle",
         }
     }
 
@@ -82,144 +119,23 @@ impl JobStatus {
     }
 }
 
-struct OutputChunk {
-    is_stderr: bool,
-    start_offset: u64,
-    data: Vec<u8>,
-}
-
-struct JobOutputRing {
-    chunks: VecDeque<OutputChunk>,
-    stored_bytes: usize,
-    base_offset: u64,
-    total_bytes: u64,
-    cap_bytes: usize,
-}
-
-impl JobOutputRing {
-    fn new(cap_bytes: usize) -> Self {
-        Self {
-            chunks: VecDeque::new(),
-            stored_bytes: 0,
-            base_offset: 0,
-            total_bytes: 0,
-            cap_bytes,
-        }
-    }
-
-    fn push(&mut self, is_stderr: bool, bytes: &[u8]) {
-        if bytes.is_empty() || self.cap_bytes == 0 {
-            return;
-        }
-        if bytes.len() >= self.cap_bytes {
-            let keep = &bytes[bytes.len() - self.cap_bytes..];
-            let new_total = self.total_bytes.saturating_add(bytes.len() as u64);
-            let new_base = new_total.saturating_sub(keep.len() as u64);
-            self.chunks.clear();
-            self.chunks.push_back(OutputChunk { is_stderr, start_offset: new_base, data: keep.to_vec() });
-            self.stored_bytes = keep.len();
-            self.base_offset = new_base;
-            self.total_bytes = new_total;
-            return;
-        }
-
-        let start_offset = self.total_bytes;
-        self.chunks.push_back(OutputChunk { is_stderr, start_offset, data: bytes.to_vec() });
-        self.stored_bytes += bytes.len();
-        self.total_bytes = self.total_bytes.saturating_add(bytes.len() as u64);
-
-        while self.stored_bytes > self.cap_bytes {
-            let excess = self.stored_bytes - self.cap_bytes;
-            let drop_whole = self.chunks.front().is_some_and(|c| c.data.len() <= excess);
-            if drop_whole {
-                if let Some(dropped) = self.chunks.pop_front() {
-                    self.stored_bytes -= dropped.data.len();
-                    self.base_offset = self.base_offset.saturating_add(dropped.data.len() as u64);
-                }
-            } else if let Some(front) = self.chunks.front_mut() {
-                front.data.drain(..excess);
-                front.start_offset = front.start_offset.saturating_add(excess as u64);
-                self.stored_bytes -= excess;
-                self.base_offset = self.base_offset.saturating_add(excess as u64);
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn read_delta(&self, cursor: u64, max_chars: usize) -> (String, String, u64, bool) {
-        let evicted = cursor < self.base_offset;
-        let eff_cursor = cursor.max(self.base_offset);
-        let (mut out_bytes, mut err_bytes) = (Vec::new(), Vec::new());
-
-        for chunk in &self.chunks {
-            let chunk_end = chunk.start_offset.saturating_add(chunk.data.len() as u64);
-            if chunk_end <= eff_cursor {
-                continue;
-            }
-            let slice_start = eff_cursor.saturating_sub(chunk.start_offset) as usize;
-            let slice = &chunk.data[slice_start..];
-            if chunk.is_stderr { err_bytes.extend_from_slice(slice); } else { out_bytes.extend_from_slice(slice); }
-        }
-
-        let decode = |raw: &[u8]| -> (String, bool, usize) {
-            let aligned = if eff_cursor > 0 { align_tail_utf8_start(raw, false) } else { raw };
-            let trimmed = trim_trailing_incomplete_utf8(aligned);
-            let trailing = aligned.len().saturating_sub(trimmed.len());
-            let (s, trunc) = truncate_chars(&strip_ansi(&String::from_utf8_lossy(trimmed)), max_chars);
-            (s, trunc, trailing)
-        };
-        let (stdout, out_trunc, out_rem) = decode(&out_bytes);
-        let (stderr, err_trunc, err_rem) = decode(&err_bytes);
-        let tail_rem = match self.chunks.back() {
-            Some(last) if last.is_stderr => err_rem,
-            Some(_) => out_rem,
-            None => 0,
-        };
-        let next_cursor = self.total_bytes.saturating_sub(tail_rem as u64).max(eff_cursor);
-        (stdout, stderr, next_cursor, evicted || out_trunc || err_trunc)
-    }
-
-    fn read_tail_lines(&self, tail_lines: usize, max_chars: usize) -> (String, String, u64, bool) {
-        let want_bytes = max_chars.saturating_mul(6).max(4096);
-        let take_tail = |is_stderr: bool| -> (String, bool) {
-            let mut picked: Vec<&[u8]> = Vec::new();
-            let (mut bytes, mut newlines, mut skipped) = (0usize, 0usize, false);
-            for chunk in self.chunks.iter().rev().filter(|c| c.is_stderr == is_stderr) {
-                if newlines > tail_lines && bytes >= want_bytes { skipped = true; break; }
-                newlines += chunk.data.iter().filter(|&&b| b == b'\n').count();
-                bytes += chunk.data.len();
-                picked.push(&chunk.data);
-            }
-            let mut raw = Vec::with_capacity(bytes);
-            for part in picked.iter().rev() { raw.extend_from_slice(part); }
-            let aligned = if self.base_offset > 0 || skipped { align_tail_utf8_start(&raw, true) } else { &raw[..] };
-            let clean = strip_ansi(&String::from_utf8_lossy(aligned));
-            let lines: Vec<&str> = clean.lines().collect();
-            let line_trunc = lines.len() > tail_lines;
-            let sliced = if line_trunc { lines[lines.len() - tail_lines..].join("\n") } else { clean };
-            let (capped, char_trunc) = truncate_chars(&sliced, max_chars);
-            (capped, skipped || line_trunc || char_trunc)
-        };
-        let (stdout, out_trunc) = take_tail(false);
-        let (stderr, err_trunc) = take_tail(true);
-        (stdout, stderr, self.total_bytes, self.base_offset > 0 || out_trunc || err_trunc)
-    }
-}
-
 struct JobInner {
     status: JobStatus,
     exit_code: Option<i32>,
     finished_at: Option<Instant>,
+    last_output_at: Instant,
+    last_polled_at: Instant,
     reaped: bool,
     output: JobOutputRing,
 }
 
 struct JobEntry {
     id: String,
+    session_id: String,
     command: String,
     cwd: String,
     pid: u32,
+    idle_timeout_secs: u64,
     started_at: Instant,
     started_epoch: f64,
     cancel_requested: AtomicBool,
@@ -323,15 +239,49 @@ impl JobManager {
         }
     }
 
+    pub(crate) fn reap_session_jobs(&self, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() { return; }
+        let entries: Vec<Arc<JobEntry>> = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        for entry in entries {
+            if entry.session_id == sid
+                && entry.inner.lock().unwrap_or_else(|e| e.into_inner()).status == JobStatus::Running
+            {
+                entry.terminate_process_tree();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn start_job(
         &self,
         cmd_str: &str,
         exec_cwd: &Path,
         display_cwd: &str,
         extra_env: &[(String, String)],
+        session_id: Option<String>,
+        idle_timeout_secs: u64,
         slot_guard: super::OwnedWsInflightGuard,
     ) -> Result<Value, String> {
         self.prune_expired();
+        if let Some(ref sid) = session_id {
+            let active_for_session = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .filter(|e| {
+                    e.session_id == sid.as_str()
+                        && e.inner.lock().unwrap_or_else(|err| err.into_inner()).status == JobStatus::Running
+                })
+                .count();
+            if active_for_session >= MAX_JOBS_PER_SESSION {
+                return Err(format!(
+                    "BUSY: max {} active background jobs per session reached; cancel or wait for an existing job",
+                    MAX_JOBS_PER_SESSION
+                ));
+            }
+        }
 
         let mut command = build_shell_command(cmd_str, exec_cwd);
         for (k, v) in extra_env { command.env(k, v); }
@@ -348,13 +298,16 @@ impl JobManager {
 
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let job_id = new_id("job");
+        let now = Instant::now();
         let entry = Arc::new(JobEntry {
             id: job_id.clone(),
             command: cmd_str.to_string(),
             cwd: display_cwd.to_string(),
             pid,
-            started_at: Instant::now(),
+            started_at: now,
             started_epoch: now_epoch_f64(),
+            session_id: session_id.unwrap_or_default(),
+            idle_timeout_secs,
             cancel_requested: AtomicBool::new(false),
             #[cfg(windows)]
             job_guard: Mutex::new(job_guard),
@@ -363,6 +316,8 @@ impl JobManager {
                 exit_code: None,
                 finished_at: None,
                 reaped: false,
+                last_output_at: now,
+                last_polled_at: now,
                 output: JobOutputRing::new(JOB_RING_BYTES),
             }),
             cv: Condvar::new(),
@@ -375,7 +330,9 @@ impl JobManager {
                     let mut tmp = [0u8; 4096];
                     while let Ok(n) = r.read(&mut tmp) {
                         if n == 0 { break; }
-                        e.inner.lock().unwrap_or_else(|err| err.into_inner()).output.push(is_stderr, &tmp[..n]);
+                        let mut inner = e.inner.lock().unwrap_or_else(|err| err.into_inner());
+                        inner.last_output_at = Instant::now();
+                        inner.output.push(is_stderr, &tmp[..n]);
                     }
                 })
             })
@@ -392,6 +349,25 @@ impl JobManager {
                     Ok(Some(st)) => break Some(st),
                     Ok(None) => {
                         if watcher_entry.cancel_requested.load(Ordering::Acquire) {
+                            let _ = child.kill();
+                            break child.wait().ok();
+                        }
+                        let (idle_out, idle_poll) = {
+                            let inner = watcher_entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            let now_t = Instant::now();
+                            (
+                                now_t.saturating_duration_since(inner.last_output_at).as_secs(),
+                                now_t.saturating_duration_since(inner.last_polled_at).as_secs(),
+                            )
+                        };
+                        if should_auto_kill_idle(watcher_entry.idle_timeout_secs, idle_out, idle_poll) {
+                            {
+                                let mut inner = watcher_entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                if inner.status == JobStatus::Running {
+                                    inner.status = JobStatus::AutoKilledIdle;
+                                    inner.finished_at = Some(Instant::now());
+                                }
+                            }
                             let _ = child.kill();
                             break child.wait().ok();
                         }
@@ -419,7 +395,120 @@ impl JobManager {
         Ok(json!({ "ok": true, "jobId": job_id, "pid": pid, "cwd": display_cwd, "status": JobStatus::Running.as_str() }))
     }
 
-    fn poll_job(&self, job_id: &str, wait_secs: u64, cursor: Option<u64>, tail_lines: usize, max_chars: usize) -> Result<Value, String> {
+    /// M20: Adopt an already-running command from `ws_run_command(auto_background: true)`.
+    /// Takes ownership of `slot_guard`, `child`, `job_guard`, and both pipe readers without
+    /// dropping `job_guard` prior to handoff (so Windows Job Object never kills the child).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn adopt_running_job(
+        &self,
+        cmd_str: &str,
+        display_cwd: &str,
+        started_at: Instant,
+        mut child: std::process::Child,
+        #[cfg(windows)] job_guard: Option<crate::platform::sys::ChildJobGuard>,
+        out_pipe: Option<BoundedPipe>,
+        err_pipe: Option<BoundedPipe>,
+        slot_guard: super::OwnedWsInflightGuard,
+        filter_opts: &OutputFilterOptions,
+    ) -> Value {
+        self.prune_expired();
+        let pid = child.id();
+        let job_id = new_id("job");
+
+        let snap_pipe = |p: &Option<BoundedPipe>| -> String {
+            let Some((_, buf)) = p else { return String::new(); };
+            let cloned = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            filter_pipe_buffer(cloned, filter_opts).0
+        };
+        let initial_stdout = snap_pipe(&out_pipe);
+        let initial_stderr = snap_pipe(&err_pipe);
+
+        let entry = Arc::new(JobEntry {
+            id: job_id.clone(),
+            command: cmd_str.to_string(),
+            cwd: display_cwd.to_string(),
+            pid,
+            started_at,
+            started_epoch: now_epoch_f64(),
+            session_id: String::new(),
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            cancel_requested: AtomicBool::new(false),
+            #[cfg(windows)]
+            job_guard: Mutex::new(job_guard),
+            inner: Mutex::new(JobInner {
+                status: JobStatus::Running,
+                exit_code: None,
+                finished_at: None,
+                reaped: false,
+                last_output_at: started_at,
+                last_polled_at: started_at,
+                output: JobOutputRing::new(JOB_RING_BYTES),
+            }),
+            cv: Condvar::new(),
+        });
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(job_id.clone(), Arc::clone(&entry));
+
+        let watcher_entry = Arc::clone(&entry);
+        let opts_clone = filter_opts.clone();
+        let _ = std::thread::Builder::new().name(format!("WsJobWatch-{}", job_id)).spawn(move || {
+            let _slot = slot_guard;
+            let exit_status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Some(st),
+                    Ok(None) => {
+                        if watcher_entry.cancel_requested.load(Ordering::Acquire) {
+                            let _ = child.kill();
+                            break child.wait().ok();
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => break None,
+                }
+            };
+            let drain_pipe = |pipe: Option<BoundedPipe>, is_stderr: bool| {
+                if let Some((jh, buf)) = pipe {
+                    let _ = jh.join();
+                    let cloned = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let (text, _) = filter_pipe_buffer(cloned, &opts_clone);
+                    if !text.is_empty() {
+                        watcher_entry
+                            .inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .output
+                            .push(is_stderr, text.as_bytes());
+                    }
+                }
+            };
+            drain_pipe(out_pipe, false);
+            drain_pipe(err_pipe, true);
+            #[cfg(windows)]
+            { watcher_entry.job_guard.lock().unwrap_or_else(|e| e.into_inner()).take(); }
+
+            let code = exit_status.and_then(|s| s.code());
+            let mut inner = watcher_entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.status == JobStatus::Running {
+                inner.status = if code == Some(0) { JobStatus::Exited } else { JobStatus::Failed };
+                inner.finished_at = Some(Instant::now());
+            }
+            inner.exit_code = code;
+            inner.reaped = true;
+            watcher_entry.cv.notify_all();
+        });
+
+        json!({
+            "ok": true,
+            "backgrounded": true,
+            "jobId": job_id,
+            "pid": pid,
+            "cwd": display_cwd,
+            "status": JobStatus::Running.as_str(),
+            "stdout": initial_stdout,
+            "stderr": initial_stderr,
+        })
+    }
+
+    pub(super) fn poll_job(&self, job_id: &str, wait_secs: u64, cursor: Option<u64>, tail_lines: usize, max_chars: usize) -> Result<Value, String> {
         let Some(_poll_slot) = try_acquire_ws_slot(&self.active_polls, MAX_CONCURRENT_POLLS) else {
             return Err(format!("BUSY: max {} concurrent ws_job_poll calls active; retry shortly", MAX_CONCURRENT_POLLS));
         };
@@ -427,9 +516,12 @@ impl JobManager {
         let entry = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(job_id).cloned()
             .ok_or_else(|| format!("Job not found: {}", job_id))?;
 
-        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        let active_now = self.active_polls.load(Ordering::Acquire);
+        let eff_wait = adaptive_poll_wait_secs(wait_secs, active_now);
+        let deadline = Instant::now() + Duration::from_secs(eff_wait);
         let mut inner = entry.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.status == JobStatus::Running && wait_secs > 0 {
+        inner.last_polled_at = Instant::now();
+        while inner.status == JobStatus::Running && eff_wait > 0 {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break; };
             let (guard, timeout_res) = entry.cv.wait_timeout(inner, rem).unwrap_or_else(|e| e.into_inner());
             inner = guard;
@@ -581,7 +673,14 @@ pub(super) fn tool_ws_job_start(state: &McpState, args: &Map<String, Value>) -> 
         None => resolved_cwd,
     };
     let display_cwd = exec_cwd.to_string_lossy().to_string();
-    match state.job_manager.start_job(cmd_str, &exec_cwd, &display_cwd, &extra_env, slot_guard) {
+    let session_id = args.get("_sessionId").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let idle_timeout_secs = args
+        .get("idleTimeoutSecs")
+        .or_else(|| args.get("idle_timeout_secs"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)
+        .clamp(30, 3600);
+    match state.job_manager.start_job(cmd_str, &exec_cwd, &display_cwd, &extra_env, session_id, idle_timeout_secs, slot_guard) {
         Ok(val) => (val, log_target, auth_verdict),
         Err(msg) => (json!({ "ok": false, "error": msg }), log_target, "error"),
     }
@@ -592,7 +691,7 @@ pub(super) fn tool_ws_job_poll(state: &McpState, args: &Map<String, Value>) -> (
     if job_id.is_empty() {
         return (json!({ "ok": false, "error": "job_id is required" }), String::new(), "error");
     }
-    let wait_secs = args.get("wait_secs").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_POLL_WAIT_SECS).clamp(MIN_POLL_WAIT_SECS, MAX_POLL_WAIT_SECS);
+    let wait_secs = clamp_poll_wait_secs(args.get("wait_secs").and_then(|v| v.as_u64()));
     let cursor = args.get("cursor").and_then(|v| v.as_u64());
     let tail_lines = args.get("tail_lines").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_TAIL_LINES as u64).clamp(1, 2000) as usize;
     let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_POLL_MAX_CHARS as u64).clamp(256, 32_000) as usize;
@@ -618,148 +717,7 @@ pub(super) fn tool_ws_job_list(state: &McpState) -> (Value, String, &'static str
     (state.job_manager.list_jobs(), String::new(), "auto")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bridges::mcp_server::workspace_tools::execute_workspace_tool;
-    use crate::core::assistant::AssistantStore;
-    use std::fs;
-    use std::sync::mpsc;
-
-    fn setup_job_test() -> (PathBuf, PathBuf, McpState) {
-        let base = std::env::temp_dir().join(format!("rust_pet_job_test_{}", new_id("j")));
-        let (data_dir, ws_dir) = (base.join("data"), base.join("project"));
-        let _ = fs::create_dir_all(&data_dir);
-        let _ = fs::create_dir_all(&ws_dir);
-        let store = Arc::new(AssistantStore::load(&data_dir));
-        let ws = store.create_workspace("JobTest", Some(&ws_dir.to_string_lossy())).unwrap();
-        let _ = store.update_workspace_flags(&ws.id, Some(true), Some(true));
-        let (tx, _rx) = mpsc::channel();
-        (base, ws_dir, McpState::new_for_test(store, tx))
-    }
-
-    #[test]
-    fn test_jobs_env_whitelist_blocks_dangerous_vars() {
-        let mut ok_args = Map::new();
-        ok_args.insert("env".into(), json!({ "RUST_LOG": "debug", "NO_COLOR": "1", "CARGO_TERM_COLOR": "never" }));
-        assert_eq!(validate_job_env(&ok_args).unwrap().len(), 3);
-
-        for bad in ["PATH", "RUSTC_WRAPPER", "NODE_OPTIONS", "PSModulePath", "COMSPEC", "COR_PROFILER", "ARBITRARY_VAR"] {
-            let mut bad_args = Map::new();
-            bad_args.insert("env".into(), json!({ bad: "evil" }));
-            let err = validate_job_env(&bad_args).unwrap_err();
-            assert_eq!(err.1, "denied");
-            assert!(err.0.contains("ACCESS_DENIED"), "expected ACCESS_DENIED for {bad}, got: {}", err.0);
-        }
-    }
-
-    #[test]
-    fn test_jobs_start_poll_cursor_delta_and_list() {
-        let (base, _ws_dir, state) = setup_job_test();
-        let mut start_args = Map::new();
-        start_args.insert("command".into(), json!("Write-Output 'alpha'; Start-Sleep -Milliseconds 300; Write-Output 'beta'"));
-        start_args.insert("env".into(), json!({ "NO_COLOR": "1" }));
-        let started = execute_workspace_tool(&state, "ws_job_start", &start_args);
-        assert_eq!(started["ok"], true, "start failed: {started}");
-        let job_id = started["jobId"].as_str().unwrap().to_string();
-        assert_eq!(started["status"], "running");
-
-        let mut poll_args = Map::new();
-        poll_args.insert("job_id".into(), json!(job_id));
-        poll_args.insert("wait_secs".into(), json!(10));
-        poll_args.insert("cursor".into(), json!(0));
-        let polled = execute_workspace_tool(&state, "ws_job_poll", &poll_args);
-        assert_eq!(polled["ok"], true, "poll failed: {polled}");
-        assert_eq!(polled["status"], "exited");
-        assert_eq!(polled["exitCode"], 0);
-        let out = polled["stdoutDelta"].as_str().unwrap();
-        assert!(out.contains("alpha") && out.contains("beta"), "got: {out}");
-        let next_cursor = polled["nextCursor"].as_u64().unwrap();
-        assert!(next_cursor > 0);
-
-        poll_args.insert("cursor".into(), json!(next_cursor));
-        let polled2 = execute_workspace_tool(&state, "ws_job_poll", &poll_args);
-        assert_eq!(polled2["ok"], true);
-        assert_eq!(polled2["stdoutDelta"].as_str().unwrap(), "");
-        assert_eq!(polled2["nextCursor"].as_u64().unwrap(), next_cursor);
-
-        let listed = execute_workspace_tool(&state, "ws_job_list", &Map::new());
-        assert_eq!(listed["ok"], true);
-        assert_eq!(listed["count"], 1);
-        assert_eq!(listed["jobs"][0]["jobId"], job_id);
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn test_jobs_cancel_and_cancel_all_reap_nested_children() {
-        let (base, _ws_dir, state) = setup_job_test();
-        let nested_cmd = "$p = Start-Process -FilePath 'powershell' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 30' -PassThru -WindowStyle Hidden; Write-Output \"CHILD_PID=$($p.Id)\"; Start-Sleep -Seconds 30";
-        let mut start_args = Map::new();
-        start_args.insert("command".into(), json!(nested_cmd));
-        let s1 = execute_workspace_tool(&state, "ws_job_start", &start_args);
-        assert_eq!(s1["ok"], true, "start1 failed: {s1}");
-        let j1 = s1["jobId"].as_str().unwrap().to_string();
-
-        let mut poll_args = Map::new();
-        poll_args.insert("job_id".into(), json!(j1));
-        poll_args.insert("wait_secs".into(), json!(2));
-        poll_args.insert("cursor".into(), json!(0));
-        let p1 = execute_workspace_tool(&state, "ws_job_poll", &poll_args);
-        let child_pid: Option<u32> = p1["stdoutDelta"]
-            .as_str()
-            .unwrap_or("")
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("CHILD_PID=")?.parse().ok());
-
-        let mut cancel_args = Map::new();
-        cancel_args.insert("job_id".into(), json!(j1));
-        let c1 = execute_workspace_tool(&state, "ws_job_cancel", &cancel_args);
-        assert_eq!(c1["ok"], true);
-        assert_eq!(c1["status"], "cancelled");
-
-        #[cfg(windows)]
-        if let Some(cpid) = child_pid {
-            assert!(
-                crate::platform::sys::wait_pid_exit(cpid, 1500),
-                "nested grandchild PID {cpid} did not exit within 1500ms"
-            );
-            let exe = crate::platform::sys::get_process_exe_name(cpid);
-            assert!(exe.is_empty(), "nested grandchild PID {cpid} must be terminated, still found: {exe}");
-        }
-
-        let mut s2_args = Map::new();
-        s2_args.insert("command".into(), json!("Start-Sleep -Seconds 30"));
-        let s2 = execute_workspace_tool(&state, "ws_job_start", &s2_args);
-        assert_eq!(s2["ok"], true);
-        let j2 = s2["jobId"].as_str().unwrap().to_string();
-        state.job_manager.cancel_all();
-
-        let mut poll2 = Map::new();
-        poll2.insert("job_id".into(), json!(j2));
-        poll2.insert("wait_secs".into(), json!(1));
-        let p2 = execute_workspace_tool(&state, "ws_job_poll", &poll2);
-        assert_eq!(p2["ok"], true);
-        assert_eq!(p2["status"], "cancelled");
-        assert_eq!(state.ws_cmd_inflight.load(Ordering::Acquire), 0);
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn test_jobs_ring_buffer_cursor_eviction() {
-        let mut ring = JobOutputRing::new(16);
-        ring.push(false, b"0123456789");
-        ring.push(false, b"abcdefghij");
-        assert_eq!(ring.base_offset, 4);
-        assert_eq!(ring.total_bytes, 20);
-
-        let (out1, _, cur1, trunc1) = ring.read_delta(0, 100);
-        assert!(trunc1);
-        assert_eq!(out1, "456789abcdefghij");
-        assert_eq!(cur1, 20);
-
-        let (out2, _, cur2, trunc2) = ring.read_delta(14, 100);
-        assert!(!trunc2);
-        assert_eq!(out2, "efghij");
-        assert_eq!(cur2, 20);
-    }
+fn clamp_poll_wait_secs(raw: Option<u64>) -> u64 {
+    raw.unwrap_or(DEFAULT_POLL_WAIT_SECS)
+        .clamp(MIN_POLL_WAIT_SECS, MAX_POLL_WAIT_SECS)
 }

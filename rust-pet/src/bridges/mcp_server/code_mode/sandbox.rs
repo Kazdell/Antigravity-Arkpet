@@ -81,13 +81,19 @@ fn host_call_trampoline(_this: &JsValue, args: &[JsValue], ctx: &mut Context) ->
             Ok(Value::Object(map)) => map,
             Ok(Value::Null) => Map::new(),
             Ok(_) => {
+                let hint = super::registry::tool_signature_hint(&tool)
+                    .map(|h| format!(". Expected: {h}"))
+                    .unwrap_or_default();
                 return Err(JsNativeError::typ()
-                    .with_message("Tool arguments must be a JSON object")
+                    .with_message(format!("Tool arguments must be a JSON object{hint}"))
                     .into());
             }
             Err(e) => {
+                let hint = super::registry::tool_signature_hint(&tool)
+                    .map(|h| format!(". Expected: {h}"))
+                    .unwrap_or_default();
                 return Err(JsNativeError::syntax()
-                    .with_message(format!("Invalid tool arguments JSON: {e}"))
+                    .with_message(format!("Invalid tool arguments JSON: {e}{hint}"))
                     .into());
             }
         }
@@ -134,7 +140,7 @@ pub(super) fn run_js_sandbox(
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     // Structured abort from `SandboxBridge` takes precedence over generic JS exception wrapping.
-    if let Some(abort) = bridge.abort.take() {
+    if let Some(abort) = bridge.take_abort() {
         let mut out = json!({
             "ok": false,
             "code": abort.code,
@@ -162,24 +168,34 @@ pub(super) fn run_js_sandbox(
         Ok(val) => {
             let serialized = serde_json::to_string(&val).unwrap_or_else(|_| "null".into());
             if serialized.len() > MAX_RETURN_PAYLOAD_BYTES {
-                return json!({
+                let spill_id = state.spill_store.put(session_id, "ws:read", serialized.clone());
+                let mut out = json!({
                     "ok": false,
                     "code": "PAYLOAD_TOO_LARGE",
                     "error": format!(
-                        "Return payload {} bytes exceeds {} byte limit. Filter or summarize inside JS before returning.",
+                        "Return payload {} bytes exceeds {} byte limit. Filter or summarize inside JS, or read chunks via api.ws.readSpill.",
                         serialized.len(),
                         MAX_RETURN_PAYLOAD_BYTES
                     ),
                     "sizeBytes": serialized.len(),
+                    "totalBytes": serialized.len(),
                     "maxBytes": MAX_RETURN_PAYLOAD_BYTES,
                     "apiCalls": bridge.api_calls,
                     "durationMs": elapsed_ms,
                     "logs": bridge.console_logs,
                 });
+                if let Some(sid) = spill_id {
+                    out["spillId"] = json!(sid);
+                    out["spillTtlSecs"] = json!(super::spill::SPILL_TTL_SECS);
+                    out["hint"] = json!(format!("Call api.ws.readSpill({{ id: '{sid}', offset: 0, limit: 24576 }}) within 60s."));
+                }
+                return out;
             }
             let mut out = json!({
                 "ok": true,
                 "result": val,
+                "payloadBytes": serialized.len(),
+                "budgetRemaining": MAX_RETURN_PAYLOAD_BYTES.saturating_sub(serialized.len()),
                 "apiCalls": bridge.api_calls,
                 "durationMs": elapsed_ms,
                 "logs": bridge.console_logs,

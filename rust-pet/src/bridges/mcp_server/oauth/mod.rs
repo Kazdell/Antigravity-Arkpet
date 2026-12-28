@@ -1,6 +1,7 @@
 //! OAuth 2.1 + PKCE S256 (RFC 9728, RFC 8414, RFC 7591) Endpoints & HTML Consent.
 
 use std::collections::HashMap;
+use std::net::TcpStream;
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -58,12 +59,12 @@ pub fn is_allowed_oauth_redirect_uri(uri: &str) -> bool {
 
 fn oauth_err(
     req: HttpRequest, status: u16, err: &str, desc: Option<&str>, origin_hdr: &str, extra_origins: &[String],
-) {
+) -> Option<TcpStream> {
     let body = match desc {
         Some(d) => json!({ "error": err, "error_description": d }),
         None => json!({ "error": err }),
     };
-    send_json(req, status, &body, origin_hdr, extra_origins, &[]);
+    send_json(req, status, &body, origin_hdr, extra_origins, &[])
 }
 
 pub(super) fn handle_oauth_protected_resource(
@@ -72,16 +73,22 @@ pub(super) fn handle_oauth_protected_resource(
     port: u16,
     origin_hdr: &str,
     extra_origins: &[String],
-) {
+) -> Option<TcpStream> {
     let origin = public_origin(&req, state, port);
     let meta = json!({
         "resource": format!("{}/mcp", origin),
         "authorization_servers": [origin],
         "bearer_methods_supported": ["header"],
-        "scopes_supported": ["pet:read", "pet:write"],
+        "scopes_supported": [
+            "pet:read", "pet:write",
+            "ws:read", "ws:write",
+            "desktop:read", "desktop:write",
+            "bridge:read", "bridge:write",
+            "agy:read", "agy:write"
+        ],
         "resource_name": "Antigravity Desktop Pet",
     });
-    send_json(req, 200, &meta, origin_hdr, extra_origins, &[]);
+    send_json(req, 200, &meta, origin_hdr, extra_origins, &[])
 }
 
 pub(super) fn handle_oauth_auth_server_metadata(
@@ -90,22 +97,29 @@ pub(super) fn handle_oauth_auth_server_metadata(
     port: u16,
     origin_hdr: &str,
     extra_origins: &[String],
-) {
+) -> Option<TcpStream> {
     let origin = public_origin(&req, state, port);
     let meta = json!({
         "issuer": origin,
         "authorization_endpoint": format!("{}/oauth/authorize", origin),
         "token_endpoint": format!("{}/oauth/token", origin),
+        "revocation_endpoint": format!("{}/oauth/revoke", origin),
         "registration_endpoint": format!("{}/oauth/register", origin),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
         "code_challenge_methods_supported": ["S256"],
-        "scopes_supported": ["pet:read", "pet:write"],
+        "scopes_supported": [
+            "pet:read", "pet:write",
+            "ws:read", "ws:write",
+            "desktop:read", "desktop:write",
+            "bridge:read", "bridge:write",
+            "agy:read", "agy:write"
+        ],
         "client_id_metadata_document_supported": true,
     });
-    send_json(req, 200, &meta, origin_hdr, extra_origins, &[]);
+    send_json(req, 200, &meta, origin_hdr, extra_origins, &[])
 }
 
 fn validate_client_redirect_uri(state: &McpState, client_id: &str, redirect_uri: &str) -> bool {
@@ -129,7 +143,7 @@ pub(super) fn handle_oauth_authorize_get(
     query_str: &str,
     origin_hdr: &str,
     extra_origins: &[String],
-) {
+) -> Option<TcpStream> {
     let params = parse_query_params(query_str);
     if params.get("response_type").map(|s| s.as_str()) != Some("code") {
         return oauth_err(req, 400, "unsupported_response_type", None, origin_hdr, extra_origins);
@@ -153,8 +167,7 @@ pub(super) fn handle_oauth_authorize_get(
         if !st_val.is_empty() {
             qp.push(("state", st_val));
         }
-        send_oauth_redirect(req, redirect_uri, &qp, origin_hdr, extra_origins);
-        return;
+        return send_oauth_redirect(req, redirect_uri, &qp, origin_hdr, extra_origins);
     }
     let origin = public_origin(&req, state, port);
     let html = render_oauth_consent_html(state, &params, &origin, "");
@@ -169,7 +182,7 @@ pub(super) fn handle_oauth_authorize_get(
             ("X-Frame-Options", "DENY"),
             ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'"),
         ],
-    );
+    )
 }
 
 pub(super) fn handle_oauth_register_post(
@@ -178,25 +191,21 @@ pub(super) fn handle_oauth_register_post(
     content_encoding: &str,
     origin_hdr: &str,
     extra_origins: &[String],
-) -> u16 {
+) -> (u16, Option<TcpStream>) {
     if !state.check_register_rate() {
-        oauth_err(req, 429, "too_many_requests", Some("Client registration rate limit exceeded"), origin_hdr, extra_origins);
-        return 429;
+        return (429, oauth_err(req, 429, "too_many_requests", Some("Client registration rate limit exceeded"), origin_hdr, extra_origins));
     }
     let raw = match read_bounded_body_from_reader(req.body(), content_encoding) {
         Ok(b) => b,
         Err((st, msg)) => {
-            send_json(req, st, &json!({ "error": msg }), origin_hdr, extra_origins, &[]);
-            return st;
+            return (st, send_json(req, st, &json!({ "error": msg }), origin_hdr, extra_origins, &[]));
         }
     };
     let Ok(Value::Object(data)) = serde_json::from_slice::<Value>(&raw) else {
-        oauth_err(req, 400, "invalid_client_metadata", None, origin_hdr, extra_origins);
-        return 400;
+        return (400, oauth_err(req, 400, "invalid_client_metadata", None, origin_hdr, extra_origins));
     };
     let Some(uris_val) = data.get("redirect_uris").and_then(|v| v.as_array()) else {
-        oauth_err(req, 400, "invalid_redirect_uri", Some("redirect_uris list is required"), origin_hdr, extra_origins);
-        return 400;
+        return (400, oauth_err(req, 400, "invalid_redirect_uri", Some("redirect_uris list is required"), origin_hdr, extra_origins));
     };
     let clean_uris: Vec<String> = uris_val
         .iter()
@@ -205,8 +214,7 @@ pub(super) fn handle_oauth_register_post(
         .filter(|s| !s.is_empty())
         .collect();
     if clean_uris.is_empty() || !clean_uris.iter().all(|u| is_allowed_oauth_redirect_uri(u)) {
-        oauth_err(req, 400, "invalid_redirect_uri", Some("Only Google OAuth or localhost redirect URIs are allowed"), origin_hdr, extra_origins);
-        return 400;
+        return (400, oauth_err(req, 400, "invalid_redirect_uri", Some("Only Google OAuth or localhost redirect URIs are allowed"), origin_hdr, extra_origins));
     }
     let auth_method = match data
         .get("token_endpoint_auth_method")
@@ -246,14 +254,12 @@ pub(super) fn handle_oauth_register_post(
         rec["client_secret_expires_at"] = json!(0);
     }
     if let Err(msg) = state.store.register_oauth_client(rec.clone()) {
-        oauth_err(req, 429, "too_many_requests", Some(&msg), origin_hdr, extra_origins);
-        return 429;
+        return (429, oauth_err(req, 429, "too_many_requests", Some(&msg), origin_hdr, extra_origins));
     }
     if let Some(obj) = rec.as_object_mut() {
         obj.remove("createdAt");
     }
-    send_json(req, 201, &rec, origin_hdr, extra_origins, &[]);
-    201
+    (201, send_json(req, 201, &rec, origin_hdr, extra_origins, &[]))
 }
 
 pub(super) fn handle_oauth_authorize_post(
@@ -263,55 +269,50 @@ pub(super) fn handle_oauth_authorize_post(
     content_encoding: &str,
     origin_hdr: &str,
     extra_origins: &[String],
-) -> u16 {
+) -> (u16, Option<TcpStream>) {
     if !state.check_authorize_rate() {
-        oauth_err(req, 429, "too_many_requests", Some("Authorization rate limit exceeded"), origin_hdr, extra_origins);
-        return 429;
+        return (429, oauth_err(req, 429, "too_many_requests", Some("Authorization rate limit exceeded"), origin_hdr, extra_origins));
     }
     let raw = match read_bounded_body_from_reader(req.body(), content_encoding) {
         Ok(b) => b,
         Err((st, msg)) => {
-            send_json(req, st, &json!({ "error": msg }), origin_hdr, extra_origins, &[]);
-            return st;
+            return (st, send_json(req, st, &json!({ "error": msg }), origin_hdr, extra_origins, &[]));
         }
     };
     let form = parse_query_params(&String::from_utf8_lossy(&raw));
     let redirect_uri = form.get("redirect_uri").map(|s| s.as_str()).unwrap_or("");
     if !is_allowed_oauth_redirect_uri(redirect_uri) {
-        send_json(
+        return (400, send_json(
             req,
             400,
             &json!({ "error": "invalid_request", "error_description": "Disallowed redirect_uri" }),
             origin_hdr,
             extra_origins,
             &[],
-        );
-        return 400;
+        ));
     }
     let client_id = form.get("client_id").map(|s| s.as_str()).unwrap_or("");
     if !validate_client_redirect_uri(state, client_id, redirect_uri) {
-        send_json(
+        return (400, send_json(
             req,
             400,
             &json!({ "error": "invalid_request", "error_description": "redirect_uri does not match registered client" }),
             origin_hdr,
             extra_origins,
             &[],
-        );
-        return 400;
+        ));
     }
     let cc = form.get("code_challenge").map(|s| s.trim()).unwrap_or("");
     let ccm = form.get("code_challenge_method").map(|s| s.as_str()).unwrap_or("");
     if cc.is_empty() || ccm != "S256" {
-        send_json(
+        return (400, send_json(
             req,
             400,
             &json!({ "error": "invalid_request", "error_description": "PKCE S256 code_challenge required" }),
             origin_hdr,
             extra_origins,
             &[],
-        );
-        return 400;
+        ));
     }
     let origin = public_origin(&req, state, port);
     let csrf_valid = form
@@ -321,8 +322,7 @@ pub(super) fn handle_oauth_authorize_post(
         .is_some_and(|tok| state.consume_csrf(tok));
     if !csrf_valid {
         let html = render_oauth_consent_html(state, &form, &origin, "Authorization session expired. Please retry.");
-        send_response(req, 400, html, "text/html; charset=utf-8", origin_hdr, extra_origins, CONSENT_HTML_HEADERS);
-        return 400;
+        return (400, send_response(req, 400, html, "text/html; charset=utf-8", origin_hdr, extra_origins, CONSENT_HTML_HEADERS));
     }
     let state_param = form.get("state").map(|s| s.as_str()).unwrap_or("");
     if form.get("decision").map(|s| s.as_str()) != Some("approve") {
@@ -333,13 +333,11 @@ pub(super) fn handle_oauth_authorize_post(
         if !state_param.is_empty() {
             qp.push(("state", state_param));
         }
-        send_oauth_redirect(req, redirect_uri, &qp, origin_hdr, extra_origins);
-        return 303;
+        return (303, send_oauth_redirect(req, redirect_uri, &qp, origin_hdr, extra_origins));
     }
     if !state.check_passcode_rate_limit() {
         let html = render_oauth_consent_html(state, &form, &origin, "Too many failed attempts. Please wait 60 seconds.");
-        send_response(req, 429, html, "text/html; charset=utf-8", origin_hdr, extra_origins, CONSENT_HTML_HEADERS);
-        return 429;
+        return (429, send_response(req, 429, html, "text/html; charset=utf-8", origin_hdr, extra_origins, CONSENT_HTML_HEADERS));
     }
     let passcode_valid = form
         .get("passcode")
@@ -349,8 +347,7 @@ pub(super) fn handle_oauth_authorize_post(
     state.record_passcode_result(passcode_valid);
     if !passcode_valid {
         let html = render_oauth_consent_html(state, &form, &origin, "Invalid Access Token / Passcode.");
-        send_response(req, 403, html, "text/html; charset=utf-8", origin_hdr, extra_origins, CONSENT_HTML_HEADERS);
-        return 403;
+        return (403, send_response(req, 403, html, "text/html; charset=utf-8", origin_hdr, extra_origins, CONSENT_HTML_HEADERS));
     }
     let code = state.store.create_auth_code(
         form.get("client_id").map(|s| s.as_str()).unwrap_or(""),
@@ -364,8 +361,7 @@ pub(super) fn handle_oauth_authorize_post(
     if !state_param.is_empty() {
         qp.push(("state", state_param));
     }
-    send_oauth_redirect(req, redirect_uri, &qp, origin_hdr, extra_origins);
-    303
+    (303, send_oauth_redirect(req, redirect_uri, &qp, origin_hdr, extra_origins))
 }
 
 fn extract_basic_client_creds(
@@ -399,69 +395,63 @@ fn handle_auth_code_grant(
     client_secret: &str,
     origin_hdr: &str,
     extra_origins: &[String],
-) -> u16 {
+) -> (u16, Option<TcpStream>) {
     let code = params.get("code").map(|s| s.as_str()).unwrap_or("");
     let Some(rec) = state.store.consume_auth_code(code) else {
-        send_json(
+        return (400, send_json(
             req,
             400,
             &json!({ "error": "invalid_grant", "error_description": "Invalid or expired authorization code" }),
             origin_hdr,
             extra_origins,
             &[],
-        );
-        return 400;
+        ));
     };
     let rec_ruri = rec.get("redirect_uri").and_then(|v| v.as_str()).unwrap_or("");
     let param_ruri = params.get("redirect_uri").map(|s| s.as_str()).unwrap_or("");
     if !rec_ruri.is_empty() && !param_ruri.is_empty() && rec_ruri != param_ruri {
-        send_json(
+        return (400, send_json(
             req,
             400,
             &json!({ "error": "invalid_grant", "error_description": "redirect_uri mismatch" }),
             origin_hdr,
             extra_origins,
             &[],
-        );
-        return 400;
+        ));
     }
     let rec_cid = rec.get("client_id").and_then(|v| v.as_str()).unwrap_or("");
     if !rec_cid.is_empty() && !client_id.is_empty() && rec_cid != client_id {
-        send_json(
+        return (400, send_json(
             req,
             400,
             &json!({ "error": "invalid_grant", "error_description": "client_id mismatch" }),
             origin_hdr,
             extra_origins,
             &[],
-        );
-        return 400;
+        ));
     }
     let eff_cid = if client_id.is_empty() { rec_cid } else { client_id };
 
     let challenge = rec.get("code_challenge").and_then(|v| v.as_str()).unwrap_or("");
     let verifier = params.get("code_verifier").map(|s| s.trim()).unwrap_or("");
     if challenge.is_empty() || verifier.is_empty() || !constant_time_eq_str(&pkce_s256(verifier), challenge) {
-        send_json(
+        return (400, send_json(
             req,
             400,
             &json!({ "error": "invalid_grant", "error_description": "PKCE verification failed" }),
             origin_hdr,
             extra_origins,
             &[],
-        );
-        return 400;
+        ));
     }
 
     if !verify_oauth_client(state.store.as_ref(), eff_cid, client_secret) {
-        send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]);
-        return 401;
+        return (401, send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]));
     }
 
     let scope = rec.get("scope").and_then(|v| v.as_str()).unwrap_or("pet:read pet:write");
     let tok_resp = state.store.create_token_pair(eff_cid, scope);
-    send_json(req, 200, &tok_resp, origin_hdr, extra_origins, &[]);
-    200
+    (200, send_json(req, 200, &tok_resp, origin_hdr, extra_origins, &[]))
 }
 
 pub(super) fn handle_oauth_token_post(
@@ -470,24 +460,21 @@ pub(super) fn handle_oauth_token_post(
     content_encoding: &str,
     origin_hdr: &str,
     extra_origins: &[String],
-) -> u16 {
+) -> (u16, Option<TcpStream>) {
     let ctype = get_header(&req, "Content-Type").to_ascii_lowercase();
     let auth_hdr = get_header(&req, "Authorization");
     if !state.check_token_rate() {
-        oauth_err(req, 429, "too_many_requests", Some("Token request rate limit exceeded"), origin_hdr, extra_origins);
-        return 429;
+        return (429, oauth_err(req, 429, "too_many_requests", Some("Token request rate limit exceeded"), origin_hdr, extra_origins));
     }
     let raw = match read_bounded_body_from_reader(req.body(), content_encoding) {
         Ok(b) => b,
         Err((st, msg)) => {
-            send_json(req, st, &json!({ "error": msg }), origin_hdr, extra_origins, &[]);
-            return st;
+            return (st, send_json(req, st, &json!({ "error": msg }), origin_hdr, extra_origins, &[]));
         }
     };
     let params: HashMap<String, String> = if ctype.contains("application/json") {
         let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&raw) else {
-            send_json(req, 400, &json!({ "error": "invalid_request" }), origin_hdr, extra_origins, &[]);
-            return 400;
+            return (400, send_json(req, 400, &json!({ "error": "invalid_request" }), origin_hdr, extra_origins, &[]));
         };
         obj.into_iter()
             .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
@@ -499,8 +486,7 @@ pub(super) fn handle_oauth_token_post(
     let mut client_id = params.get("client_id").map(|s| s.trim().to_string()).unwrap_or_default();
     let mut client_secret = params.get("client_secret").map(|s| s.trim().to_string()).unwrap_or_default();
     if !extract_basic_client_creds(&auth_hdr, &mut client_id, &mut client_secret) {
-        send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]);
-        return 401;
+        return (401, send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]));
     }
 
     let grant_type = params.get("grant_type").map(|s| s.trim()).unwrap_or("");
@@ -511,64 +497,89 @@ pub(super) fn handle_oauth_token_post(
         "refresh_token" => {
             let ref_tok = params.get("refresh_token").map(|s| s.trim()).unwrap_or("");
             if ref_tok.is_empty() {
-                send_json(req, 400, &json!({ "error": "invalid_request" }), origin_hdr, extra_origins, &[]);
-                return 400;
+                return (400, send_json(req, 400, &json!({ "error": "invalid_request" }), origin_hdr, extra_origins, &[]));
             }
             let Some(stored_cid) = state.store.find_refresh_token_client_id(ref_tok) else {
-                send_json(
+                return (400, send_json(
                     req,
                     400,
                     &json!({ "error": "invalid_grant", "error_description": "Invalid refresh token" }),
                     origin_hdr,
                     extra_origins,
                     &[],
-                );
-                return 400;
+                ));
             };
             if !stored_cid.is_empty() {
                 if (!client_id.is_empty() && client_id != stored_cid)
                     || !verify_oauth_client(state.store.as_ref(), &stored_cid, &client_secret)
                 {
-                    send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]);
-                    return 401;
+                    return (401, send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]));
                 }
             } else if !client_id.is_empty()
                 && !verify_oauth_client(state.store.as_ref(), &client_id, &client_secret)
             {
-                send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]);
-                return 401;
+                return (401, send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]));
             }
             let eff_cid = if client_id.is_empty() { stored_cid.as_str() } else { client_id.as_str() };
             match state.store.refresh_access_token(ref_tok, eff_cid) {
-                Some(tok_resp) => {
-                    send_json(req, 200, &tok_resp, origin_hdr, extra_origins, &[]);
-                    200
-                }
-                None => {
-                    send_json(
-                        req,
-                        400,
-                        &json!({ "error": "invalid_grant", "error_description": "Invalid refresh token" }),
-                        origin_hdr,
-                        extra_origins,
-                        &[],
-                    );
-                    400
-                }
+                Some(tok_resp) => (200, send_json(req, 200, &tok_resp, origin_hdr, extra_origins, &[])),
+                None => (400, send_json(
+                    req,
+                    400,
+                    &json!({ "error": "invalid_grant", "error_description": "Invalid refresh token" }),
+                    origin_hdr,
+                    extra_origins,
+                    &[],
+                )),
             }
         }
-        _ => {
-            send_json(
-                req,
-                400,
-                &json!({ "error": "unsupported_grant_type" }),
-                origin_hdr,
-                extra_origins,
-                &[],
-            );
-            400
-        }
+        _ => (400, send_json(
+            req,
+            400,
+            &json!({ "error": "unsupported_grant_type" }),
+            origin_hdr,
+            extra_origins,
+            &[],
+        )),
     }
+}
+
+/// P04 (RFC 7009): OAuth 2.0 Token Revocation endpoint (`POST /oauth/revoke`).
+/// Always returns 200 OK per RFC 7009 even when token is unknown or already revoked.
+pub(super) fn handle_oauth_revoke_post(
+    req: HttpRequest,
+    state: &McpState,
+    content_encoding: &str,
+    origin_hdr: &str,
+    extra_origins: &[String],
+) -> (u16, Option<TcpStream>) {
+    let ctype = get_header(&req, "Content-Type").to_ascii_lowercase();
+    if !state.check_token_rate() {
+        return (
+            429,
+            oauth_err(req, 429, "too_many_requests", Some("Revoke request rate limit exceeded"), origin_hdr, extra_origins),
+        );
+    }
+    let raw = match read_bounded_body_from_reader(req.body(), content_encoding) {
+        Ok(b) => b,
+        Err((st, msg)) => {
+            return (st, send_json(req, st, &json!({ "error": msg }), origin_hdr, extra_origins, &[]));
+        }
+    };
+    let params: HashMap<String, String> = if ctype.contains("application/json") {
+        serde_json::from_slice::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .map(|obj| obj.into_iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string()))).collect())
+            .unwrap_or_default()
+    } else {
+        parse_query_params(&String::from_utf8_lossy(&raw))
+    };
+    let token = params.get("token").map(|s| s.trim()).unwrap_or("");
+    if !token.is_empty() && state.store.revoke_oauth_token(token) {
+        state.bump_status_seq();
+    }
+    (200, send_json(req, 200, &json!({ "ok": true, "revoked": true }), origin_hdr, extra_origins, &[]))
 }
 
 pub(super) fn is_valid_cimd_client_id(client_id: &str) -> bool {

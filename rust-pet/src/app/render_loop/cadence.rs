@@ -41,38 +41,71 @@ fn query_on_battery() -> bool {
     ok != 0 && sps.ac_line_status == 0
 }
 
+const BG_POLL_ACTIVE_MS: u64 = 2_500;
+const BG_POLL_LOW_POWER_STEPS: u32 = 6; // 6 * 2.5s = 15s
+
+pub(crate) const AFK_SOFT_SECS: f32 = 60.0;
+pub(crate) const FRAME_TIMER_AFK_SOFT_MS: u32 = 66;
+
 struct BgPollCache {
     agy_running: Arc<AtomicBool>,
     on_battery: Arc<AtomicBool>,
+    low_power: Arc<AtomicBool>,
 }
 
 static BG_POLL_CACHE: OnceLock<BgPollCache> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn desired_bg_poll_interval_ms(low_power: bool) -> u64 {
+    if low_power {
+        BG_POLL_ACTIVE_MS * (BG_POLL_LOW_POWER_STEPS as u64)
+    } else {
+        BG_POLL_ACTIVE_MS
+    }
+}
 
 fn bg_poll_cache() -> &'static BgPollCache {
     BG_POLL_CACHE.get_or_init(|| {
         let agy_running = Arc::new(AtomicBool::new(is_antigravity_running()));
         let on_battery = Arc::new(AtomicBool::new(query_on_battery()));
+        let low_power = Arc::new(AtomicBool::new(false));
         let agy_bg = Arc::clone(&agy_running);
         let bat_bg = Arc::clone(&on_battery);
+        let lp_bg = Arc::clone(&low_power);
         let _ = std::thread::Builder::new()
             .name("pet-bg-poll".into())
             .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(2500));
+                std::thread::sleep(std::time::Duration::from_millis(BG_POLL_ACTIVE_MS));
+                if lp_bg.load(Ordering::Relaxed) {
+                    for _ in 1..BG_POLL_LOW_POWER_STEPS {
+                        if !lp_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(BG_POLL_ACTIVE_MS));
+                    }
+                }
                 agy_bg.store(is_antigravity_running(), Ordering::Relaxed);
                 bat_bg.store(query_on_battery(), Ordering::Relaxed);
             });
         BgPollCache {
             agy_running,
             on_battery,
+            low_power,
         }
     })
+}
+
+pub(super) fn set_bg_poll_low_power(low_power: bool) {
+    if let Some(cache) = BG_POLL_CACHE.get() {
+        cache.low_power.store(low_power, Ordering::Relaxed);
+    }
 }
 
 pub(super) fn cached_antigravity_running() -> bool {
     bg_poll_cache().agy_running.load(Ordering::Relaxed)
 }
 
-/// Returns whether the host is currently running on battery power (cached every 2.5s off-thread).
+/// Returns whether the host is currently running on battery power (cached off-thread).
 pub(crate) fn is_on_battery() -> bool {
     bg_poll_cache().on_battery.load(Ordering::Relaxed)
 }
@@ -87,6 +120,7 @@ pub(crate) fn desired_frame_timer_ms(
     desired_frame_timer_ms_ex(visible, meeting_dnd, is_active, static_idle, "60", false, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn desired_frame_timer_ms_ex(
     visible: bool,
     meeting_dnd: bool,
@@ -96,7 +130,32 @@ pub(crate) fn desired_frame_timer_ms_ex(
     on_battery: bool,
     companion_count: usize,
 ) -> u32 {
-    if meeting_dnd {
+    desired_frame_timer_ms_power(
+        visible,
+        meeting_dnd,
+        false,
+        is_active,
+        static_idle,
+        fps_mode,
+        on_battery,
+        companion_count,
+        0.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn desired_frame_timer_ms_power(
+    visible: bool,
+    meeting_dnd: bool,
+    power_paused: bool,
+    is_active: bool,
+    static_idle: bool,
+    fps_mode: &str,
+    on_battery: bool,
+    companion_count: usize,
+    idle_secs: f32,
+) -> u32 {
+    if meeting_dnd || power_paused {
         return TIMER_DND_MS;
     }
     if !visible {
@@ -104,7 +163,7 @@ pub(crate) fn desired_frame_timer_ms_ex(
     }
     let eco = fps_mode.eq_ignore_ascii_case("eco") || on_battery || companion_count >= 3;
     let cap_30 = fps_mode.trim() == "30";
-    if is_active {
+    let base = if is_active {
         if eco || cap_30 {
             33
         } else {
@@ -118,6 +177,11 @@ pub(crate) fn desired_frame_timer_ms_ex(
         FRAME_TIMER_IDLE_MS.max(33)
     } else {
         FRAME_TIMER_IDLE_MS
+    };
+    if idle_secs >= AFK_SOFT_SECS {
+        base.max(FRAME_TIMER_AFK_SOFT_MS)
+    } else {
+        base
     }
 }
 
@@ -217,8 +281,9 @@ pub(super) fn set_last_dirty_key(key: Option<FrameDirtyKey>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        can_skip_dirty_frame, compute_effective_alpha, desired_frame_timer_ms,
-        desired_frame_timer_ms_ex, FrameDirtyKey, HOVER_TRANSLUCENT_ALPHA,
+        can_skip_dirty_frame, compute_effective_alpha, desired_bg_poll_interval_ms,
+        desired_frame_timer_ms, desired_frame_timer_ms_ex, desired_frame_timer_ms_power,
+        FrameDirtyKey, AFK_SOFT_SECS, FRAME_TIMER_AFK_SOFT_MS, HOVER_TRANSLUCENT_ALPHA,
     };
     use crate::core::constants::{
         FRAME_TIMER_ACTIVE_MS, FRAME_TIMER_HIDDEN_MS, FRAME_TIMER_IDLE_MS, FRAME_TIMER_STATIC_MS,
@@ -303,5 +368,35 @@ mod tests {
         assert_eq!(compute_effective_alpha(10, false, false), 89); // clamped to 35%
         assert_eq!(compute_effective_alpha(100, false, true), HOVER_TRANSLUCENT_ALPHA);
         assert!(compute_effective_alpha(100, true, false) < 255);
+    }
+
+    #[test]
+    fn test_power_pause_and_afk_auto_throttle() {
+        // Power pause (display off / session locked / suspend) overrides active 60 FPS
+        assert_eq!(
+            desired_frame_timer_ms_power(true, false, true, true, false, "60", false, 0, 0.0),
+            TIMER_DND_MS
+        );
+        // Below soft AFK threshold keeps normal 60/30 FPS
+        assert_eq!(
+            desired_frame_timer_ms_power(true, false, false, true, false, "60", false, 0, AFK_SOFT_SECS - 1.0),
+            FRAME_TIMER_ACTIVE_MS
+        );
+        // AFK (>= 60s, including long AFK) stays smooth at 15 FPS (66ms), preserving slower static_idle (120ms)
+        assert_eq!(
+            desired_frame_timer_ms_power(true, false, false, false, false, "60", false, 0, AFK_SOFT_SECS),
+            FRAME_TIMER_AFK_SOFT_MS
+        );
+        assert_eq!(
+            desired_frame_timer_ms_power(true, false, false, false, false, "60", false, 0, 600.0),
+            FRAME_TIMER_AFK_SOFT_MS
+        );
+        assert_eq!(
+            desired_frame_timer_ms_power(true, false, false, false, true, "60", false, 0, 600.0),
+            FRAME_TIMER_STATIC_MS
+        );
+        // Adaptive bg-poll interval backs off 2.5s -> 15s in low-power mode
+        assert_eq!(desired_bg_poll_interval_ms(false), 2_500);
+        assert_eq!(desired_bg_poll_interval_ms(true), 15_000);
     }
 }

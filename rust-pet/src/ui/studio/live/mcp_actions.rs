@@ -227,6 +227,65 @@ impl StudioWindow {
         }
     }
 
+    pub(in crate::ui::studio) fn handle_force_reconnect_mcp(&mut self) {
+        let r = self.mcp.force_reconnect_async();
+        let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let msg = if ok {
+            let _ = self.action_tx.send(StudioAction::ForceReconnectMcp);
+            self.tr(
+                "Đang ép kết nối lại MCP & Tunnel...",
+                "Force reconnecting MCP & Tunnel...",
+                "正在强制重连 MCP 与隧道...",
+            )
+            .to_string()
+        } else {
+            r.get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or(self.tr(
+                    "Đang có thao tác kết nối lại chạy nền.",
+                    "Reconnect already in progress.",
+                    "重连操作正在后台运行。",
+                ))
+                .to_string()
+        };
+        self.set_banner(msg, ok);
+    }
+
+    pub(in crate::ui::studio) fn handle_copy_mcp_diagnostics(&mut self) {
+        let bundle = self.mcp.diagnostics_bundle_json();
+        let ok = write_clipboard_text(&bundle);
+        let msg = if ok {
+            self.tr(
+                "Đã sao chép gói chẩn đoán MCP (đã ẩn secret).",
+                "Copied redacted MCP diagnostics bundle.",
+                "已复制脱敏 MCP 诊断包。",
+            )
+        } else {
+            self.tr("Không thể sao chép vào clipboard.", "Failed to copy to clipboard.", "无法复制到剪贴板。")
+        };
+        self.set_banner(msg, ok);
+    }
+
+    pub(in crate::ui::studio) fn handle_test_mcp(&mut self) {
+        let r = self.mcp.run_self_test_async();
+        let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let msg = if ok {
+            self.tr(
+                "Đang chạy kiểm tra MCP 3 chặng (Local -> Public -> Ping)...",
+                "Running 3-stage MCP self-test (Local -> Public -> Ping)...",
+                "正在运行三阶段 MCP 自检（本地 -> 公网 -> Ping）...",
+            )
+            .to_string()
+        } else {
+            r.get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Self-test already in progress")
+                .to_string()
+        };
+        self.set_banner(msg, ok);
+        self.invalidate();
+    }
+
     pub(in crate::ui::studio) fn handle_toggle_tunnel(&mut self) {
         let st = self.mcp.status_json();
         let active = matches!(

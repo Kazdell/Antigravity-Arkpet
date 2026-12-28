@@ -54,6 +54,27 @@ const CATALOG: &[MethodDoc] = &[
     },
     MethodDoc {
         ns: "ws",
+        name: "stat",
+        sig: "stat(a:{path:string}): {exists:boolean,kind?:string,size?:number,mtime?:number,sha256?:string};",
+        keywords: "stat metadata size mtime sha256 exists file",
+        scope: ScopeRule::WriteOr("ws:read"),
+    },
+    MethodDoc {
+        ns: "ws",
+        name: "glob",
+        sig: "glob(a:{pattern:string,path?:string,limit?:number}): {matches:any[]};",
+        keywords: "glob pattern wildcard find files",
+        scope: ScopeRule::WriteOr("ws:read"),
+    },
+    MethodDoc {
+        ns: "ws",
+        name: "readSpill",
+        sig: "readSpill(a:{id:string,offset?:number,limit?:number}): {chunk:string,eof:boolean,nextOffset:number};",
+        keywords: "spill payload large chunk offset read",
+        scope: ScopeRule::WriteOr("ws:read"),
+    },
+    MethodDoc {
+        ns: "ws",
         name: "read",
         sig: "read(a:{path:string,start_line?:number,end_line?:number}): {content:string};",
         keywords: "file read lines source code inspect",
@@ -89,6 +110,27 @@ const CATALOG: &[MethodDoc] = &[
     },
     MethodDoc {
         ns: "ws",
+        name: "patch",
+        sig: "patch(a:{path:string,diff:string,expectedSha256?:string}): {ok:boolean,hunksApplied:number,undoId?:string};",
+        keywords: "unified diff hunk patch modify file",
+        scope: ScopeRule::WriteOr("ws:write"),
+    },
+    MethodDoc {
+        ns: "ws",
+        name: "move",
+        sig: "move(a:{from:string,to:string,overwrite?:boolean}): {ok:boolean,from:string,to:string};",
+        keywords: "move rename file path",
+        scope: ScopeRule::WriteOr("ws:write"),
+    },
+    MethodDoc {
+        ns: "ws",
+        name: "delete",
+        sig: "delete(a:{path:string}): {ok:boolean,kind:string,undoId?:string};",
+        keywords: "delete remove single file empty dir undo",
+        scope: ScopeRule::WriteOr("ws:write"),
+    },
+    MethodDoc {
+        ns: "ws",
         name: "writeBatch",
         sig: "writeBatch(a:{ops:any[]}): {results:any[]};",
         keywords: "batch multi write edit",
@@ -106,6 +148,13 @@ const CATALOG: &[MethodDoc] = &[
         name: "gitInspect",
         sig: "gitInspect(a:{action:\"status\"|\"diff\"|\"log\"|\"branch\"|\"show\",path?:string,staged?:boolean,stat_only?:boolean,file?:string,rev?:string,limit?:number}): {stdout:string,exitCode:number};",
         keywords: "git status diff log branch show inspect readonly",
+        scope: ScopeRule::WriteOr("ws:read"),
+    },
+    MethodDoc {
+        ns: "ws",
+        name: "approvalStatus",
+        sig: "approvalStatus(a:{id:string}): {ok:boolean,status:string,expiresInSecs?:number};",
+        keywords: "approval pending broker status poll",
         scope: ScopeRule::WriteOr("ws:read"),
     },
     MethodDoc {
@@ -296,6 +345,13 @@ const CATALOG: &[MethodDoc] = &[
     },
     MethodDoc {
         ns: "bridge",
+        name: "swarmState",
+        sig: "swarmState(a?:{op?:\"read\"|\"claim\"|\"update\"|\"release\"|\"clear\",agent?:string,task?:string,files?:string[],status?:string,note?:string}): {entries?:any[],claimedFiles?:Record<string,string>};",
+        keywords: "swarm state board multi agent claim files coordinate",
+        scope: ScopeRule::WriteOr("bridge:read"),
+    },
+    MethodDoc {
+        ns: "bridge",
         name: "replyTask",
         sig: "replyTask(a:{id:string,reply:string}): {ok:boolean};",
         keywords: "cross agent answer bridge reply task",
@@ -362,7 +418,7 @@ fn score_entry(entry: &MethodDoc, tokens: &[String]) -> u32 {
 fn pick_example(top_ns: Option<&str>) -> &'static str {
     match top_ns {
         Some("ws") | Some("jobs") => {
-            "// Pure JS (ES2023) only — do NOT use TypeScript syntax\nconst r = api.ws.runCommand({ command: \"cargo test --lib\", output_mode: \"tail\" });\nreturn { exitCode: r.exitCode, ok: r.exitCode === 0 };"
+            "// Pure JS (ES2023) only — do NOT use TypeScript syntax\n// For commands > 10s, use api.jobs.start + api.jobs.poll.\nconst r = api.ws.runCommand({ command: \"cargo test --lib\", output_mode: \"tail\" });\nreturn { exitCode: r.exitCode, ok: r.exitCode === 0 };"
         }
         Some("desktop") => {
             "// Pure JS (ES2023) only — do NOT use TypeScript syntax\nconst st = api.desktop.status();\nreturn { state: st.state, remote: st.remoteEnabled };"
@@ -474,6 +530,64 @@ pub fn mcp_search_docs(query: &str, category: Option<&str>, scopes: &[String]) -
         "example": example,
         "truncated": truncated
     })
+}
+
+/// Returns a concise signature + 1-line example for `tool_name` to guide JS callers on bad args (P05).
+pub(super) fn tool_signature_hint(tool_name: &str) -> Option<String> {
+    let (ns, name) = match tool_name {
+        "ws_project_info" => ("ws", "projectInfo"),
+        "ws_list_dir" => ("ws", "list"),
+        "ws_stat" => ("ws", "stat"),
+        "ws_glob" => ("ws", "glob"),
+        "ws_read_spill" => ("ws", "readSpill"),
+        "ws_read_file" => ("ws", "read"),
+        "ws_search_text" => ("ws", "search"),
+        "ws_read_batch" => ("ws", "readBatch"),
+        "ws_edit_file" => ("ws", "edit"),
+        "ws_write_file" => ("ws", "write"),
+        "ws_write_batch" => ("ws", "writeBatch"),
+        "ws_patch" => ("ws", "patch"),
+        "ws_move" => ("ws", "move"),
+        "ws_delete" => ("ws", "delete"),
+        "ws_run_command" => ("ws", "runCommand"),
+        "ws_git_inspect" => ("ws", "gitInspect"),
+        "ws_undo_edit" => ("ws", "undo"),
+        "ws_approval_status" => ("ws", "approvalStatus"),
+        "ws_job_start" => ("jobs", "start"),
+        "ws_job_poll" => ("jobs", "poll"),
+        "ws_job_cancel" => ("jobs", "cancel"),
+        "ws_job_list" => ("jobs", "list"),
+        "desktop_status" => ("desktop", "status"),
+        "desktop_observe" => ("desktop", "observe"),
+        "desktop_inspect_ui" => ("desktop", "inspectUi"),
+        "desktop_windows" => ("desktop", "windows"),
+        "desktop_session" => ("desktop", "session"),
+        "desktop_act" => ("desktop", "act"),
+        "desktop_focus_window" => ("desktop", "focusWindow"),
+        "desktop_open_url" => ("desktop", "openUrl"),
+        "overlay_annotate" => ("desktop", "annotate"),
+        "get_pet_status" => ("pet", "status"),
+        "list_pets" => ("pet", "list"),
+        "list_notes" => ("pet", "notes"),
+        "add_note" => ("pet", "addNote"),
+        "delete_note" => ("pet", "deleteNote"),
+        "list_reminders" => ("pet", "reminders"),
+        "set_reminder" => ("pet", "setReminder"),
+        "complete_reminder" => ("pet", "completeReminder"),
+        "switch_pet" => ("pet", "switch"),
+        "notify_pet" => ("pet", "notify"),
+        "bridge_list_tasks" => ("bridge", "listTasks"),
+        "bridge_post_task" => ("bridge", "postTask"),
+        "bridge_reply_task" => ("bridge", "replyTask"),
+        "bridge_swarm_state" => ("bridge", "swarmState"),
+        "agy_list_conversations" => ("agy", "listConversations"),
+        "agy_ask" => ("agy", "ask"),
+        _ => return None,
+    };
+    CATALOG
+        .iter()
+        .find(|d| d.ns == ns && d.name == name)
+        .map(|d| format!("api.{}.{}", d.ns, d.sig))
 }
 
 #[cfg(test)]

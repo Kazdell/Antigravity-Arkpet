@@ -6,30 +6,31 @@
 
 mod bindings;
 pub(super) mod registry;
+mod resources;
 mod rpc;
 pub(super) use self::rpc::handle_jsonrpc_with_session;
 #[cfg(test)]
 pub(super) use self::rpc::handle_jsonrpc;
 mod sandbox;
+pub(crate) mod spill;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{json, Map, Value};
 
-use super::McpState;
+use super::{McpState, MAX_CONCURRENT_READ_EXEC};
 
-pub(super) const MAX_CONCURRENT_CODE_EXEC: usize = 16;
-const DEFAULT_CODE_EXEC_TIMEOUT_SECS: u64 = 30;
-const MAX_CODE_EXEC_TIMEOUT_SECS: u64 = 45;
+const DEFAULT_CODE_EXEC_TIMEOUT_SECS: u64 = 20;
+const MAX_CODE_EXEC_TIMEOUT_SECS: u64 = 25;
 const MAX_CODE_INPUT_BYTES: usize = 64 * 1024;
 
-struct CodeExecSlotGuard<'a>(&'a AtomicUsize);
+pub(super) struct CodeExecSlotGuard<'a>(&'a AtomicUsize);
 
 impl<'a> CodeExecSlotGuard<'a> {
-    fn try_acquire(counter: &'a AtomicUsize) -> Option<Self> {
+    pub(super) fn try_acquire(counter: &'a AtomicUsize, limit: usize) -> Option<Self> {
         let mut cur = counter.load(Ordering::Acquire);
         loop {
-            if cur >= MAX_CONCURRENT_CODE_EXEC {
+            if cur >= limit {
                 return None;
             }
             match counter.compare_exchange_weak(
@@ -83,12 +84,13 @@ pub(super) fn tool_mcp_execute(
         .unwrap_or(DEFAULT_CODE_EXEC_TIMEOUT_SECS)
         .clamp(1, MAX_CODE_EXEC_TIMEOUT_SECS);
 
-    let Some(_slot) = CodeExecSlotGuard::try_acquire(&state.code_exec_inflight) else {
+    // P21 (QA-hardened): Acquire Read-lane slot (24) first; Write/Shell lane (12) is acquired lazily in bindings.rs.
+    let Some(_slot) = CodeExecSlotGuard::try_acquire(&state.code_exec_inflight, MAX_CONCURRENT_READ_EXEC) else {
         state.record_tool_log("mcp_execute", "busy", "rate_limited");
         return json!({
             "ok": false,
             "code": "BUSY",
-            "error": format!("MAX_CONCURRENT_CODE_EXEC ({}) reached; retry shortly", MAX_CONCURRENT_CODE_EXEC)
+            "error": format!("MAX_CONCURRENT_READ_EXEC ({MAX_CONCURRENT_READ_EXEC}) reached; retry shortly")
         });
     };
 

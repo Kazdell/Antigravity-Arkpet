@@ -182,6 +182,15 @@ impl MenuInner {
             "",
             HitAction::Emit(TrayAction::OpenGemini, true),
         );
+        y += sc.dp(32);
+        c.draw_menu_row(
+            y,
+            IconKind::Shuffle,
+            row_ink,
+            Self::tr(snap, "Kết nối lại MCP", "Force Reconnect MCP", "强制重连 MCP"),
+            "",
+            HitAction::Emit(TrayAction::ForceReconnectMcp, true),
+        );
         y += sc.dp(36);
         c.draw_separator(y);
         y += sc.dp(6);

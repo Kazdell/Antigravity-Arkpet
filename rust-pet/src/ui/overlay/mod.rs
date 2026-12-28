@@ -214,6 +214,12 @@ fn window_thread(shared: Arc<Shared>, ready: mpsc::Sender<()>) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+            hwnd,
+            windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            0,
+        );
+        shared.hwnd.store(0, Ordering::Release);
         drop(Box::from_raw(ctx));
     }
 }
@@ -250,10 +256,16 @@ unsafe fn sync_window(hwnd: HWND, ctx: &mut WinCtx) {
         return;
     }
     let (w, h) = (active_bounds.width as i32, active_bounds.height as i32);
+    if w <= 0 || h <= 0 || w > 16_384 || h > 16_384 {
+        return;
+    }
     if ctx.canvas.as_ref().is_none_or(|c| c.surface.w != w || c.surface.h != h) {
+        let Some(buf_len) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
         ctx.canvas = Some(Canvas {
             surface: DibSurface::new(w, h),
-            rgba: vec![0u8; (w as usize) * (h as usize) * 4],
+            rgba: vec![0u8; buf_len],
         });
     }
     let Some(c) = ctx.canvas.as_mut() else {
@@ -287,6 +299,7 @@ unsafe fn sync_window(hwnd: HWND, ctx: &mut WinCtx) {
 unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, CREATESTRUCTW, GWLP_USERDATA, WM_NCCREATE,
+        WM_NCDESTROY,
     };
     if msg == WM_NCCREATE {
         let cs = &*(lp as *const CREATESTRUCTW);
@@ -319,6 +332,10 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
         }
         WM_DESTROY => {
             PostQuitMessage(0);
+            0
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

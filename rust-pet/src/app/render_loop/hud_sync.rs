@@ -5,7 +5,7 @@ use super::*;
 impl AppState {
     pub(crate) fn poll_antigravity_sync(&mut self) {
         let now = Instant::now();
-        if self.user_visible && !self.hidden_by_fullscreen {
+        if self.user_visible && !self.hidden_by_fullscreen && !self.is_power_paused() {
             let cx = self.phys.x.round() as i32 + self.win_w / 2;
             let cy = self.phys.y.round() as i32 + self.win_h / 2;
             let is_grabbed = self.dragging && self.drag_moved;

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::net::TcpStream;
 
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -284,6 +285,33 @@ fn maybe_gzip_body(body: &[u8]) -> Option<Vec<u8>> {
     (gz.len() < body.len()).then_some(gz)
 }
 
+pub(super) fn compute_keep_alive_eligible(
+    version_minor: u8,
+    headers: &[(String, String)],
+    has_leftover: bool,
+) -> bool {
+    if version_minor < 1 || has_leftover {
+        return false;
+    }
+    let client_wants_close = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+    });
+    !client_wants_close
+}
+
+pub(super) fn should_keep_alive_response(
+    keep_alive_eligible: bool,
+    allow_keep_alive: bool,
+    status: u16,
+) -> bool {
+    keep_alive_eligible
+        && allow_keep_alive
+        && status < 500
+        && !matches!(status, 400 | 408 | 413 | 431)
+}
+
 pub fn send_response(
     req: HttpRequest,
     status: u16,
@@ -292,7 +320,7 @@ pub fn send_response(
     origin_hdr: &str,
     extra_origins: &[String],
     extra_headers: &[(&str, &str)],
-) {
+) -> Option<TcpStream> {
     let allowed_origin = resolve_allowed_origin(origin_hdr, extra_origins);
     let accept_enc = super::get_header(&req, "Accept-Encoding");
     let has_ce = extra_headers
@@ -341,7 +369,7 @@ pub fn send_response(
     for &(k, v) in extra_headers {
         hdrs.push((k, v));
     }
-    req.respond(status, &hdrs, &final_body);
+    req.respond(status, &hdrs, &final_body)
 }
 
 pub fn send_json(
@@ -351,7 +379,7 @@ pub fn send_json(
     origin_hdr: &str,
     extra_origins: &[String],
     extra_headers: &[(&str, &str)],
-) {
+) -> Option<TcpStream> {
     let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
     send_response(
         req,
@@ -361,11 +389,17 @@ pub fn send_json(
         origin_hdr,
         extra_origins,
         extra_headers,
-    );
+    )
 }
 
-pub fn send_err(req: HttpRequest, status: u16, msg: &str, origin_hdr: &str, extra_origins: &[String]) {
-    send_json(req, status, &json!({ "error": msg }), origin_hdr, extra_origins, &[]);
+pub fn send_err(
+    req: HttpRequest,
+    status: u16,
+    msg: &str,
+    origin_hdr: &str,
+    extra_origins: &[String],
+) -> Option<TcpStream> {
+    send_json(req, status, &json!({ "error": msg }), origin_hdr, extra_origins, &[])
 }
 
 pub fn send_unauthorized(
@@ -374,7 +408,7 @@ pub fn send_unauthorized(
     bound_port: u16,
     origin_hdr: &str,
     extra_origins: &[String],
-) {
+) -> Option<TcpStream> {
     let www_auth = format!(
         "Bearer realm=\"antigravity-pet\", resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
         public_origin(&req, state, bound_port)
@@ -387,7 +421,7 @@ pub fn send_unauthorized(
         origin_hdr,
         extra_origins,
         &[("WWW-Authenticate", &www_auth)],
-    );
+    )
 }
 
 pub fn send_oauth_redirect(
@@ -396,7 +430,7 @@ pub fn send_oauth_redirect(
     params: &[(&str, &str)],
     origin_hdr: &str,
     extra_origins: &[String],
-) {
+) -> Option<TcpStream> {
     let sep = if redirect_uri.contains('?') { '&' } else { '?' };
     let loc = format!("{}{}{}", redirect_uri, sep, encode_query_params(params));
     send_response(
@@ -407,7 +441,7 @@ pub fn send_oauth_redirect(
         origin_hdr,
         extra_origins,
         &[("Location", &loc)],
-    );
+    )
 }
 
 #[cfg(test)]

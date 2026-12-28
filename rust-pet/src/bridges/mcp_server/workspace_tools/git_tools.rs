@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 use crate::core::assistant::{path_is_hard_denied, resolve_safe_path, PathAccessVerdict};
 
 use super::super::McpState;
-use super::cmd_tools::MAX_HEAVY_CMD_INFLIGHT;
+use super::MAX_HEAVY_CMD_INFLIGHT;
 use super::output_filter::{
     filter_pipe_buffer, spawn_bounded_pipe_reader, BoundedPipe, HeadTailPipeBuffer,
     OutputFilterOptions,

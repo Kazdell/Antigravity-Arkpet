@@ -5,10 +5,59 @@ use crate::core::assistant::now_epoch_f64;
 
 use super::{lock_mutex, McpState};
 
-pub(super) const MAX_CONCURRENT_CHATS: usize = 20;
+pub(super) const MAX_CONCURRENT_CHATS: usize = 64;
 pub(super) const MAX_CMDS_PER_CHAT_PER_MIN: usize = 360;
 pub(super) const MAX_ANON_CMDS_PER_MIN: usize = 240;
-pub(super) const MAX_GLOBAL_CMDS_PER_MIN: usize = 1800;
+pub(super) const MAX_GLOBAL_CMDS_PER_MIN: usize = 4800;
+pub(super) const MAX_INFLIGHT_PER_SESSION: usize = 8;
+pub(super) const MAX_INFLIGHT_ANON_SESSION: usize = 16;
+
+pub(super) struct SessionInflightGuard<'a> {
+    state: &'a McpState,
+    bucket: String,
+}
+
+impl<'a> SessionInflightGuard<'a> {
+    pub(super) fn try_acquire(state: &'a McpState, session_id: &str) -> Result<Self, (String, u64)> {
+        let trimmed = session_id.trim();
+        let is_anon = trimmed.is_empty();
+        let bucket = if is_anon {
+            "__anon__".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let limit = if is_anon {
+            MAX_INFLIGHT_ANON_SESSION
+        } else {
+            MAX_INFLIGHT_PER_SESSION
+        };
+        let mut map = lock_mutex(&state.session_inflight);
+        let cur = map.get(&bucket).copied().unwrap_or(0);
+        if cur >= limit {
+            let msg = if is_anon {
+                format!("Too many concurrent anonymous MCP requests (max {limit})")
+            } else {
+                format!("Too many concurrent MCP requests for this session (max {limit})")
+            };
+            return Err((msg, 2));
+        }
+        map.insert(bucket.clone(), cur + 1);
+        Ok(Self { state, bucket })
+    }
+}
+
+impl Drop for SessionInflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = lock_mutex(&self.state.session_inflight);
+        if let Some(cur) = map.get_mut(&self.bucket) {
+            if *cur <= 1 {
+                map.remove(&self.bucket);
+            } else {
+                *cur -= 1;
+            }
+        }
+    }
+}
 
 const RATE_WINDOW_SECS: f64 = 60.0;
 
@@ -183,6 +232,49 @@ mod tests {
         assert_eq!(McpState::compute_retry_after_secs(&q, 1055.2), 5);
         assert_eq!(McpState::compute_retry_after_secs(&q, 1000.0), 60);
         assert_eq!(McpState::compute_retry_after_secs(&q, 1059.9), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_m4_per_session_inflight_raii_guard_and_anon_bucket_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust_pet_m4_inflight_{}",
+            crate::core::assistant::new_id("m4")
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = McpState::new_for_test(store, tx);
+
+        assert_eq!(MAX_INFLIGHT_PER_SESSION, 8);
+        assert_eq!(MAX_INFLIGHT_ANON_SESSION, 16);
+
+        let mut guards = Vec::new();
+        for _ in 0..MAX_INFLIGHT_PER_SESSION {
+            guards.push(SessionInflightGuard::try_acquire(&state, "sess_a").unwrap());
+        }
+        let err = SessionInflightGuard::try_acquire(&state, "sess_a").err().unwrap();
+        assert_eq!(err.1, 2);
+
+        // Independent session is unaffected
+        let g_b = SessionInflightGuard::try_acquire(&state, "sess_b").unwrap();
+        drop(g_b);
+
+        // Dropping one guard frees the slot immediately
+        guards.pop();
+        assert!(SessionInflightGuard::try_acquire(&state, "sess_a").is_ok());
+        drop(guards);
+        assert!(lock_mutex(&state.session_inflight).is_empty());
+
+        // Anonymous bucket has its own cap = MAX_CONCURRENT_CODE_EXEC / 2 = 5
+        let mut anon_guards = Vec::new();
+        for _ in 0..MAX_INFLIGHT_ANON_SESSION {
+            anon_guards.push(SessionInflightGuard::try_acquire(&state, "").unwrap());
+        }
+        let anon_err = SessionInflightGuard::try_acquire(&state, "").err().unwrap();
+        assert_eq!(anon_err.1, 2);
+        drop(anon_guards);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

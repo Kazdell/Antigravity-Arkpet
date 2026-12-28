@@ -6,7 +6,9 @@ use serde_json::Value;
 
 use crate::core::i18n::I18nStore;
 use crate::core::{read_json_value, safe_ark_key};
-use crate::engine::spine::find_rig_files;
+use crate::engine::catalog_scan::{scan_cached_rigs, scan_image_dir};
+#[cfg(feature = "perf_probe")]
+use crate::engine::catalog_scan::scan_cached_rigs_seq;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,67 +90,6 @@ fn parse_rarity(tags: &[Value]) -> i32 {
         .map_or(4, |n| n.clamp(1, 6))
 }
 
-fn thumb_ext_rank(path: &Path) -> Option<u8> {
-    let ext = path.extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("png") {
-        Some(3)
-    } else if ext.eq_ignore_ascii_case("webp") {
-        Some(2)
-    } else if ext.eq_ignore_ascii_case("jpg") {
-        Some(1)
-    } else {
-        None
-    }
-}
-
-fn scan_image_dir(dir: &Path) -> HashMap<String, PathBuf> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return HashMap::new();
-    };
-    let mut best: HashMap<String, (u8, PathBuf)> = HashMap::new();
-    for ent in rd.flatten() {
-        if !ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            continue;
-        }
-        let path = ent.path();
-        let Some(rank) = thumb_ext_rank(&path) else {
-            continue;
-        };
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        match best.get_mut(stem) {
-            Some((prev_rank, prev_path)) if rank > *prev_rank => {
-                *prev_rank = rank;
-                *prev_path = path;
-            }
-            None => {
-                best.insert(stem.to_string(), (rank, path));
-            }
-            _ => {}
-        }
-    }
-    best.into_iter().map(|(k, (_, p))| (k, p)).collect()
-}
-
-fn scan_cached_rigs(cache_dir: &Path) -> HashSet<String> {
-    let Ok(rd) = std::fs::read_dir(cache_dir) else {
-        return HashSet::new();
-    };
-    let mut ready = HashSet::new();
-    for ent in rd.flatten() {
-        if !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        if let Some(name) = ent.file_name().to_str() {
-            if find_rig_files(cache_dir, name).is_some() {
-                ready.insert(name.to_string());
-            }
-        }
-    }
-    ready
-}
-
 fn default_skin_label(lc: &str) -> String {
     match lc {
         "en" => "Default".into(),
@@ -157,17 +98,27 @@ fn default_skin_label(lc: &str) -> String {
     }
 }
 
-fn find_brand_skin_label(raw_name: &str, overrides: &Value, lc: &str) -> Option<String> {
-    let brands = overrides.get("skinBrands").and_then(|v| v.as_object())?;
-    let target = if lc == "vi" { "vi" } else { "en" };
+fn build_sorted_brand_keys(overrides: &Value) -> Vec<(&str, &Value)> {
+    let Some(brands) = overrides.get("skinBrands").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
     // Longest key first so specific series like "0011/飙" match before "0011".
-    let mut keys: Vec<&String> = brands.keys().collect();
-    keys.sort_by_key(|a| std::cmp::Reverse(a.len()));
-    for zh_k in keys {
-        if !raw_name.contains(zh_k.as_str()) {
+    let mut pairs: Vec<(&str, &Value)> = brands.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    pairs.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+    pairs
+}
+
+fn find_brand_skin_label_sorted(
+    raw_name: &str,
+    sorted_brands: &[(&str, &Value)],
+    lc: &str,
+) -> Option<String> {
+    let target = if lc == "vi" { "vi" } else { "en" };
+    for &(zh_k, val) in sorted_brands {
+        if !raw_name.contains(zh_k) {
             continue;
         }
-        if let Some(lbl) = brands[zh_k].get(target).or_else(|| brands[zh_k].get("en")).and_then(|v| v.as_str()) {
+        if let Some(lbl) = val.get(target).or_else(|| val.get("en")).and_then(|v| v.as_str()) {
             let suffix = raw_name
                 .split('/')
                 .nth(1)
@@ -182,12 +133,12 @@ fn find_brand_skin_label(raw_name: &str, overrides: &Value, lc: &str) -> Option<
     None
 }
 
-fn resolve_skin_label(
+fn resolve_skin_label_with_brands(
     key: &str,
     entry: &Value,
     is_default: bool,
     ark_i18n: &Value,
-    overrides: &Value,
+    sorted_brands: &[(&str, &Value)],
     lc: &str,
 ) -> String {
     if is_default {
@@ -217,7 +168,20 @@ fn resolve_skin_label(
             return gen.to_string();
         }
     }
-    find_brand_skin_label(raw_name, overrides, lc).unwrap_or_else(|| raw_name.to_string())
+    find_brand_skin_label_sorted(raw_name, sorted_brands, lc).unwrap_or_else(|| raw_name.to_string())
+}
+
+#[cfg(test)]
+fn resolve_skin_label(
+    key: &str,
+    entry: &Value,
+    is_default: bool,
+    ark_i18n: &Value,
+    overrides: &Value,
+    lc: &str,
+) -> String {
+    let sorted = build_sorted_brand_keys(overrides);
+    resolve_skin_label_with_brands(key, entry, is_default, ark_i18n, &sorted, lc)
 }
 
 struct ArkCatalogCtx<'a> {
@@ -227,6 +191,7 @@ struct ArkCatalogCtx<'a> {
     avatars_map: &'a HashMap<String, PathBuf>,
     ark_i18n: &'a Value,
     overrides: &'a Value,
+    sorted_brands: Vec<(&'a str, &'a Value)>,
 }
 
 struct CatalogAccumulator {
@@ -343,7 +308,7 @@ fn process_ark_entry(
         || !key.contains('#');
 
     let skin_label = if is_op {
-        resolve_skin_label(key, entry, is_default, ctx.ark_i18n, ctx.overrides, ctx.lc)
+        resolve_skin_label_with_brands(key, entry, is_default, ctx.ark_i18n, &ctx.sorted_brands, ctx.lc)
     } else {
         default_skin_label(ctx.lc)
     };
@@ -454,6 +419,12 @@ fn format_boss_variant_label(lc: &str, idx: usize, ark_key: &str) -> String {
     format!("{form_word} {}", idx + 1)
 }
 
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
 fn finalize_ark_groups(map: HashMap<String, CatalogGroup>, lc: &str, is_boss: bool, by_id: &mut HashMap<String, CatalogVariant>) -> Vec<CatalogGroup> {
     let mut out: Vec<CatalogGroup> = map.into_values().collect();
     for g in &mut out {
@@ -462,7 +433,7 @@ fn finalize_ark_groups(map: HashMap<String, CatalogGroup>, lc: &str, is_boss: bo
                 .cmp(&(!b.is_default))
                 .then((!a.is_baked).cmp(&(!b.is_baked)))
                 .then(a.ark_key.cmp(&b.ark_key))
-                .then(a.skin_label.to_ascii_lowercase().cmp(&b.skin_label.to_ascii_lowercase()))
+                .then_with(|| cmp_ascii_ci(&a.skin_label, &b.skin_label))
         });
         if is_boss {
             for (idx, v) in g.variants.iter_mut().enumerate() {
@@ -482,11 +453,14 @@ fn finalize_ark_groups(map: HashMap<String, CatalogGroup>, lc: &str, is_boss: bo
             .collect::<Vec<_>>()
             .join(" ");
     }
-    out.sort_by(|a, b| b.rarity.cmp(&a.rarity).then(a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
+    out.sort_by(|a, b| b.rarity.cmp(&a.rarity).then_with(|| cmp_ascii_ci(&a.name, &b.name)));
     out
 }
 
-pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatalog {
+fn load_catalog_with_rigs<F>(rig_data: &Path, app_root: &Path, lang: &str, scan_rigs: F) -> PublicCatalog
+where
+    F: Fn(&Path) -> HashSet<String> + Sync,
+{
     let lc = I18nStore::normalize_lang(lang);
     let ark_dir = rig_data.join("ark-models");
     let cache_dir = ark_dir.join("cache");
@@ -499,7 +473,7 @@ pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatal
             let t_i18n = s.spawn(|| read_json_value(&ark_dir.join("ark_i18n_en.json")));
             let t_custom = s.spawn(|| read_json_value(&ark_dir.join("custom_models.json")));
             let t_over = s.spawn(|| read_json_value(&app_root.join("i18n").join("ark-overrides.json")));
-            let t_rigs = s.spawn(|| scan_cached_rigs(&cache_dir));
+            let t_rigs = s.spawn(|| scan_rigs(&cache_dir));
             let t_thumbs = s.spawn(|| scan_image_dir(&thumbs_dir));
             let t_avatars = s.spawn(|| scan_image_dir(&avatars_dir));
             (
@@ -520,6 +494,7 @@ pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatal
         avatars_map: &avatars_map,
         ark_i18n: &ark_i18n,
         overrides: &overrides,
+        sorted_brands: build_sorted_brand_keys(&overrides),
     };
     let mut acc = CatalogAccumulator {
         by_id: HashMap::new(),
@@ -543,6 +518,15 @@ pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatal
         by_id: acc.by_id,
         by_safe_key,
     }
+}
+
+pub fn load_catalog(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatalog {
+    load_catalog_with_rigs(rig_data, app_root, lang, scan_cached_rigs)
+}
+
+#[cfg(feature = "perf_probe")]
+pub fn load_catalog_baseline(rig_data: &Path, app_root: &Path, lang: &str) -> PublicCatalog {
+    load_catalog_with_rigs(rig_data, app_root, lang, scan_cached_rigs_seq)
 }
 
 #[cfg(test)]
