@@ -3,11 +3,8 @@ use serde_json::{Map, Value};
 use crate::core::i18n::I18nStore;
 use crate::core::settings::PetSettings;
 use crate::platform::gfx::{fill_rr, fill_rr_border, RectI};
-use crate::ui::theme::{
-    ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN, BG_BTN_HOV, BG_INSET,
-    BG_SURFACE, BORDER_CONTROL, BORDER_SUBTLE, INK_MUTED, INK_PRIMARY, INK_SECONDARY, RAD_CARD,
-    RAD_CTRL,
-};
+use crate::ui::icons::IconKind;
+use crate::ui::theme::{RAD_CARD, RAD_CTRL};
 
 use super::super::widgets::BtnTone;
 use super::super::SettingsFilter;
@@ -124,6 +121,7 @@ impl StudioWindow {
             return;
         }
         let sc = self.dpi_scale;
+        let p = self.palette();
         let btn_w = sc.dp(26);
         let btn_h = sc.dp(26).min(row.h - sc.dp(4));
         let by = row.y + (row.h - btn_h) / 2;
@@ -139,7 +137,7 @@ impl StudioWindow {
             &lbl_tr,
             row.x + sc.dp(14),
             row.y + (row.h - lh) / 2,
-            INK_PRIMARY,
+            p.ink_primary,
             clip,
         );
         self.draw_pill_btn(&minus_r, "-", BtnTone::Secondary, None);
@@ -150,16 +148,17 @@ impl StudioWindow {
             value_txt,
             val_x + (val_w - vw) / 2,
             row.y + (row.h - vh) / 2,
-            INK_PRIMARY,
+            p.ink_primary,
             clip,
         );
         self.draw_pill_btn(&plus_r, "+", BtnTone::Secondary, None);
         self.zone(plus_r, plus_cmd);
     }
 
-    /// Full-width 3-card Preset strip + 2-mode Basic/Advanced segmented bar at the top of Settings.
+    /// Full-width 3-card Preset strip + 2-mode Basic/Advanced segmented bar + Phoenix search/filter trigger.
     pub(super) fn draw_settings_top_bar(&mut self, area: RectI, clip: RectI) {
         let sc = self.dpi_scale;
+        let p = self.palette();
         let strip_h = sc.dp(54);
         let active = active_matching_preset(&self.settings);
         if area.y + strip_h > clip.y && area.y < clip.y + clip.h {
@@ -187,13 +186,13 @@ impl StudioWindow {
                 let is_act = active == Some(*preset);
                 let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
                 let bg = if is_act {
-                    ACCENT_SOFT_BG
+                    p.accent_soft_bg
                 } else if hov {
-                    BG_BTN_HOV
+                    p.bg_surface1
                 } else {
-                    BG_SURFACE
+                    p.bg_mantle
                 };
-                let brd = if is_act { ACCENT_RING } else { BORDER_SUBTLE };
+                let brd = if is_act { p.accent_ring } else { p.border_subtle };
                 self.with_pm(|pm| {
                     let rf = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
                     fill_rr_border(pm, rf, sc.dpf(RAD_CARD), bg, brd);
@@ -205,7 +204,7 @@ impl StudioWindow {
                     &t_tr,
                     r.x + sc.dp(12),
                     r.y + sc.dp(10),
-                    if is_act { ACCENT_SOFT_FG } else { INK_PRIMARY },
+                    if is_act { p.accent_soft_fg } else { p.ink_primary },
                     clip,
                 );
                 self.draw_text_clipped(
@@ -213,7 +212,7 @@ impl StudioWindow {
                     &s_tr,
                     r.x + sc.dp(12),
                     r.y + sc.dp(30),
-                    INK_MUTED,
+                    p.ink_muted,
                     clip,
                 );
                 self.zone(r, HitCmd::ApplySettingsPreset(*preset));
@@ -226,7 +225,7 @@ impl StudioWindow {
             let seg_w = sc.dp(224).min(area.w);
             let seg = RectI::new(area.x, fy, seg_w, fh);
             self.with_pm(|pm| {
-                fill_rr(pm, (seg.x as f32, seg.y as f32, seg.w as f32, seg.h as f32), sc.dpf(RAD_CTRL), BG_INSET);
+                fill_rr(pm, (seg.x as f32, seg.y as f32, seg.w as f32, seg.h as f32), sc.dpf(RAD_CTRL), p.bg_base);
             });
             let bw = (seg.w - sc.dp(6)) / 2;
             let modes = [
@@ -244,8 +243,8 @@ impl StudioWindow {
                             pm,
                             rf,
                             sc.dpf(RAD_CTRL),
-                            if on { BG_BTN_HOV } else { BG_BTN },
-                            if on { BORDER_CONTROL } else { BORDER_SUBTLE },
+                            if on { p.bg_surface1 } else { p.bg_surface0 },
+                            if on { p.border_control } else { p.border_subtle },
                         );
                     });
                 }
@@ -255,10 +254,47 @@ impl StudioWindow {
                     lbl,
                     r.x + (r.w - tw) / 2,
                     r.y + (r.h - th) / 2,
-                    if on { INK_PRIMARY } else { INK_SECONDARY },
+                    if on { p.ink_primary } else { p.ink_secondary },
                     clip,
                 );
                 self.zone(r, HitCmd::SetSettingsFilter(*flt));
+            }
+            // Project Phoenix live search/filter bar (reuses CmdPalette — zero extra Win32 WC_EDITW)
+            let search_x = seg.x + seg.w + sc.dp(10);
+            let search_w = (area.x + area.w - search_x).max(0);
+            if search_w >= sc.dp(150) {
+                let sr = RectI::new(search_x, fy, search_w.min(sc.dp(280)), fh);
+                let shov = sr.contains(self.hover_pt.0, self.hover_pt.1);
+                self.with_pm(|pm| {
+                    fill_rr_border(
+                        pm,
+                        (sr.x as f32, sr.y as f32, sr.w as f32, sr.h as f32),
+                        sc.dpf(RAD_CTRL),
+                        if shov { p.bg_surface0 } else { p.bg_base },
+                        if shov { p.accent_ring } else { p.border_subtle },
+                    );
+                    crate::ui::icons::draw_icon(
+                        pm,
+                        IconKind::Search,
+                        (sr.x + sc.dp(14)) as f32,
+                        (sr.y + sr.h / 2) as f32,
+                        sc.dpf(12.5),
+                        p.ink_muted,
+                    );
+                });
+                let ph = self.tr("Lọc & tìm cài đặt...", "Filter & search settings...", "筛选与搜索设置...");
+                let kbd = "Ctrl+K";
+                let kw = self.measure(self.font_mono, kbd).0 + sc.dp(12);
+                let kr = RectI::new(sr.x + sr.w - kw - sc.dp(6), sr.y + sc.dp(5), kw, sr.h - sc.dp(10));
+                let ph_tr = self.truncate(self.font_badge, ph, (kr.x - sr.x - sc.dp(30)).max(40));
+                let (_, ph_h) = self.measure(self.font_badge, &ph_tr);
+                self.draw_text_clipped(self.font_badge, &ph_tr, sr.x + sc.dp(26), sr.y + (sr.h - ph_h) / 2, p.ink_muted, clip);
+                self.with_pm(|pm| {
+                    fill_rr_border(pm, (kr.x as f32, kr.y as f32, kr.w as f32, kr.h as f32), sc.dpf(4.0), p.bg_mantle, p.border_subtle);
+                });
+                let (tw, th) = self.measure(self.font_mono, kbd);
+                self.draw_text_clipped(self.font_mono, kbd, kr.x + (kr.w - tw) / 2, kr.y + (kr.h - th) / 2, p.ink_muted, clip);
+                self.zone(sr, HitCmd::ToggleCmdPalette);
             }
         }
     }
@@ -316,6 +352,7 @@ impl StudioWindow {
             return;
         };
         let sc = self.dpi_scale;
+        let p = self.palette();
         let (rx, rw) = (card.x, card.w);
         let mut cy = card.y + sc.dp(42);
         self.draw_section_kicker(RectI::new(rx, cy, rw, sc.dp(22)), vc, self.tr("ÂM THANH & BANTER", "AUDIO & BANTER", "音频与闲聊"));
@@ -334,7 +371,7 @@ impl StudioWindow {
             let br = RectI::new(rx + rw - bw - sc.dp(12), cy + (row_h - bh) / 2, bw, bh);
             let lbl = self.tr("Nguồn nhịp âm thanh", "Audio Beat Source", "音频节拍来源");
             let (_, lh) = self.measure(self.font_small, lbl);
-            self.draw_text_clipped(self.font_small, lbl, rx + sc.dp(14), cy + (row_h - lh) / 2, INK_PRIMARY, vc);
+            self.draw_text_clipped(self.font_small, lbl, rx + sc.dp(14), cy + (row_h - lh) / 2, p.ink_primary, vc);
             let mode_lbl = if self.settings.audio_beat_mode.eq_ignore_ascii_case("wasapi") { "WASAPI Loopback" } else { "GSMTC (Nhẹ)" };
             self.draw_pill_btn(&br, mode_lbl, BtnTone::Secondary, None);
             self.zone(br, HitCmd::ToggleSetting("audioBeatModeCycle"));
@@ -362,7 +399,7 @@ impl StudioWindow {
             let br = RectI::new(rx + rw - bw - sc.dp(12), cy + (row_h - bh) / 2, bw, bh);
             let lbl = self.tr("Chu kỳ AI Banter", "AI Banter Interval", "AI 闲聊间隔");
             let (_, lh) = self.measure(self.font_small, lbl);
-            self.draw_text_clipped(self.font_small, lbl, rx + sc.dp(14), cy + (row_h - lh) / 2, INK_PRIMARY, vc);
+            self.draw_text_clipped(self.font_small, lbl, rx + sc.dp(14), cy + (row_h - lh) / 2, p.ink_primary, vc);
             let txt = format!("{}m", self.settings.banter_interval_mins.max(5));
             self.draw_pill_btn(&br, &txt, BtnTone::Secondary, None);
             self.zone(br, HitCmd::ToggleSetting("banterIntervalCycle"));
@@ -414,10 +451,14 @@ mod tests {
         let full = crate::ui::studio::layout::compute_settings_card_heights(sc, false, false, false);
         let hud_off = crate::ui::studio::layout::compute_settings_card_heights(sc, true, false, false);
         let ollama = crate::ui::studio::layout::compute_settings_card_heights(sc, false, true, false);
+        let hk_fail = crate::ui::studio::layout::compute_settings_card_heights(sc, false, false, true);
         assert!(hud_off.hud_h < full.hud_h);
         assert_eq!(full.hud_h - hud_off.hud_h, full.row_h * 2);
         assert!(ollama.pc_h < full.pc_h);
         assert_eq!(full.pc_h - ollama.pc_h, full.row_h);
+        assert_eq!(hk_fail.ide_h - full.ide_h, sc.dp(30));
+        // UI & Language card holds Language (VI/EN/ZH), Compact Sidebar, and AI/Dev mode rows.
+        assert_eq!(full.ui_h, full.hdr_h + full.row_h * 3 + sc.dp(12));
     }
 
     #[test]

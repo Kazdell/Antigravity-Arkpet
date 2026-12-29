@@ -16,6 +16,10 @@
 [CmdletBinding()]
 param(
     [switch]$SkipPublic,
+    [switch]$Soak,
+    [int]$SoakMinutes = 10,
+    [int]$SoakIntervalSec = 10,
+    [switch]$BurstGuard,
     [int]$NormalChats = 6,
     [int]$NormalCallsPerChat = 5,
     [int]$SwarmAgents = 20,
@@ -277,6 +281,112 @@ if (-not $pet) {
 
 $cfg = Load-McpConfig
 Write-Host ("=== DesktopPet Performance Benchmark (PID={0}, Local={1}, TokenLoaded={2}) ===" -f $pet.Id, $cfg.LocalBase, (-not [string]::IsNullOrWhiteSpace($cfg.Token))) -ForegroundColor Cyan
+
+
+
+if ($BurstGuard) {
+    Write-Host "`n[BurstGuard] Sending 32 concurrent mcp_execute calls via RunspacePool..." -ForegroundColor Yellow
+    [System.Net.ServicePointManager]::DefaultConnectionLimit = 64
+    $bgPool = [RunspaceFactory]::CreateRunspacePool(1, 32)
+    $bgPool.Open()
+    $bgHandles = New-Object System.Collections.ArrayList
+    $bgScript = {
+        param($url, $token, $idx)
+        $body = '{"jsonrpc":"2.0","id":' + $idx + ',"method":"tools/call","params":{"name":"mcp_execute","arguments":{"code":"let s=0; for(let i=0;i<50000;i++) s+=i; return {ok:true,s};"}}}'
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($url)
+            $req.Method = 'POST'
+            $req.Timeout = 20000
+            $req.ContentType = 'application/json; charset=utf-8'
+            $req.Headers.Add('Authorization', "Bearer $token")
+            $req.ContentLength = $bytes.Length
+            $rs = $req.GetRequestStream()
+            $rs.Write($bytes, 0, $bytes.Length)
+            $rs.Close()
+            $resp = $req.GetResponse()
+            $code = [int]$resp.StatusCode
+            $ra = "$($resp.Headers['Retry-After'])"
+            $reqId = "$($resp.Headers['X-ArkPet-Req-Id'])"
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+            $content = $sr.ReadToEnd()
+            $sr.Close()
+            $resp.Close()
+            [pscustomobject]@{ Id=$idx; Status=$code; RetryAfter=$ra; ReqId=$reqId; Busy=($content -match 'BUSY_RETRY') }
+        } catch [System.Net.WebException] {
+            $resp = $_.Exception.Response
+            $code = if ($resp) { [int]$resp.StatusCode } else { 0 }
+            $ra = if ($resp) { "$($resp.Headers['Retry-After'])" } else { '' }
+            if ($resp) { $resp.Close() }
+            [pscustomobject]@{ Id=$idx; Status=$code; RetryAfter=$ra; ReqId=''; Busy=($code -eq 503 -or $code -eq 429) }
+        } catch {
+            [pscustomobject]@{ Id=$idx; Status=0; RetryAfter=''; ReqId=''; Busy=$false }
+        }
+    }
+    for ($i = 1; $i -le 32; $i++) {
+        $ps = [PowerShell]::Create()
+        $ps.RunspacePool = $bgPool
+        [void]$ps.AddScript($bgScript).AddArgument("$($cfg.LocalBase)/mcp").AddArgument($cfg.Token).AddArgument($i)
+        [void]$bgHandles.Add([pscustomobject]@{ PS = $ps; Async = $ps.BeginInvoke() })
+    }
+    $out = foreach ($h in $bgHandles) {
+        try { $h.PS.EndInvoke($h.Async) } finally { $h.PS.Dispose() }
+    }
+    $bgPool.Close()
+    $bgPool.Dispose()
+    $ok200 = (@($out | Where-Object { $_.Status -eq 200 })).Count
+    $busy = (@($out | Where-Object { $_.Busy })).Count
+    $other = (@($out | Where-Object { $_.Status -ne 200 -and -not $_.Busy })).Count
+    Write-Host ("[BurstGuard] 200={0}, BUSY_RETRY/429/503={1}, Other={2}" -f $ok200, $busy, $other) -ForegroundColor Cyan
+    $endSample = Sample-PetProcess -IntervalSec 2
+    $endSample | Format-Table -AutoSize
+    exit 0
+}
+
+if ($Soak) {
+    $soakEnd = (Get-Date).AddMinutes([math]::Max(1, $SoakMinutes))
+    $soakUrls = @("$($cfg.LocalBase)/health")
+    if (-not $SkipPublic -and -not [string]::IsNullOrWhiteSpace($cfg.PublicBase)) {
+        $soakUrls += "$($cfg.PublicBase)/health"
+    }
+    Write-Host ("`n[Soak] Read-only soak for {0}m (every {1}s) across {2} endpoint(s)..." -f $SoakMinutes, $SoakIntervalSec, $soakUrls.Count) -ForegroundColor Yellow
+    $results = @()
+    while ((Get-Date) -lt $soakEnd) {
+        foreach ($u in $soakUrls) {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+                $r = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 5
+                $sw.Stop()
+                $j = $r.Content | ConvertFrom-Json -ErrorAction SilentlyContinue
+                $reqId = $r.Headers['X-ArkPet-Req-Id']
+                $durUs = $r.Headers['X-ArkPet-Dur-Us']
+                $results += [pscustomobject]@{
+                    Url = $u; Ok = ($r.StatusCode -eq 200); Ms = [double]$sw.ElapsedMilliseconds;
+                    ReqId = "$reqId"; DurUs = "$durUs"; EofDrops = if ($null -ne $j.eofDrops) { $j.eofDrops } else { -1 }
+                }
+            } catch {
+                $sw.Stop()
+                $results += [pscustomobject]@{ Url = $u; Ok = $false; Ms = -1.0; ReqId = ''; DurUs = ''; EofDrops = -1 }
+            }
+        }
+        Start-Sleep -Seconds ([math]::Max(1, $SoakIntervalSec))
+    }
+    $soakSummary = foreach ($u in $soakUrls) {
+        $sub = @($results | Where-Object { $_.Url -eq $u })
+        $okMs = [double[]]@($sub | Where-Object { $_.Ok } | ForEach-Object { $_.Ms } | Sort-Object)
+        $fail = (@($sub | Where-Object { -not $_.Ok })).Count
+        $lastEof = ($sub | Select-Object -Last 1).EofDrops
+        [pscustomobject]@{
+            Url = $u; Ok = "$($okMs.Count)/$($sub.Count)"; Fail = $fail;
+            P50_ms = (Get-Percentile $okMs 0.50); P95_ms = (Get-Percentile $okMs 0.95); Max_ms = (Get-Percentile $okMs 1.00);
+            EofDrops = $lastEof
+        }
+    }
+    $soakSummary | Format-Table -AutoSize
+    $endSample = Sample-PetProcess -IntervalSec 2
+    $endSample | Format-Table -AutoSize
+    exit 0
+}
 
 Write-Host "`n[1/4] Idle Baseline (10s)..." -ForegroundColor Yellow
 $idleSamples = 1..5 | ForEach-Object { Sample-PetProcess -IntervalSec 2 }

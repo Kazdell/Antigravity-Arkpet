@@ -248,7 +248,9 @@ impl AssistantStore {
         let final_tag = Self::sanitize_note_tag(tag);
         let note = Self::build_note_entry(trimmed, final_tag, pinned, now_epoch_f64());
         self.mutate_and_save(|guard| {
-            let notes = super::ensure_array_mut(&mut guard.data, "notes");
+            let Some(notes) = super::ensure_array_mut(&mut guard.data, "notes") else {
+                return ((), false);
+            };
             Self::insert_front_capped(notes, note.clone(), MAX_NOTES);
             ((), true)
         });
@@ -324,7 +326,9 @@ impl AssistantStore {
             "dueAt": due_at, "status": "pending", "triggered": false, "createdAt": now,
         });
         self.mutate_and_save(|guard| {
-            let rems = super::ensure_array_mut(&mut guard.data, "reminders");
+            let Some(rems) = super::ensure_array_mut(&mut guard.data, "reminders") else {
+                return ((), false);
+            };
             rems.push(rem.clone());
             if rems.len() > MAX_REMINDERS {
                 rems.sort_by(|a, b| {

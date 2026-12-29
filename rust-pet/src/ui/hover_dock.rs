@@ -18,10 +18,7 @@ use crate::platform::gfx::{
     window_dpi_scale, DibSurface, FontRole, GdiTextMask, RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
-use crate::ui::theme::{
-    DpiScale, ACCENT_PRTS, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN_HOV, BG_ELEVATED,
-    BG_SURFACE, BORDER_CONTROL, INK_PRIMARY, INK_SECONDARY, RAD_CARD, RAD_CTRL,
-};
+use crate::ui::theme::{CatppuccinFlavor, DpiScale, ThemePalette, UiAccent, RAD_CARD, RAD_CTRL};
 
 const DOCK_PILL_W_DP: i32 = 140;
 const DOCK_PILL_W_COMPANION_DP: i32 = 172;
@@ -42,6 +39,8 @@ pub enum HoverDockCmd {
 
 struct HoverDockInner {
     scale: DpiScale,
+    ui_theme: CatppuccinFlavor,
+    ui_accent: UiAccent,
     hover_idx: Option<usize>,
     tracking_leave: bool,
     language: String,
@@ -139,13 +138,11 @@ impl Drop for HoverDockOverlay {
 impl HoverDockOverlay {
     pub fn new(hinstance: HINSTANCE, capture_excluded: bool) -> Self {
         let scale = DpiScale::DEFAULT;
-        let w = scale.dp(DOCK_PILL_W_DP + SHADOW_PAD_DP * 2);
-        let h = scale.dp(TOOLTIP_H_DP + DOCK_PILL_H_DP + SHADOW_PAD_DP * 2);
         Self {
             hinstance,
             hwnd: std::ptr::null_mut(),
-            surface: DibSurface::new(w, h),
-            rgba: vec![0u8; (w as usize) * (h as usize) * 4],
+            surface: DibSurface::empty(),
+            rgba: Vec::new(),
             tmask: GdiTextMask::new(scale.dp(220), scale.dp(28)),
             tip_font: make_role_font(FontRole::Text, scale.dp(11), true),
             tip_font_scale: scale,
@@ -154,6 +151,8 @@ impl HoverDockOverlay {
             last_pos: (i32::MIN, i32::MIN),
             inner: Box::new(HoverDockInner {
                 scale,
+                ui_theme: CatppuccinFlavor::Mocha,
+                ui_accent: UiAccent::Mauve,
                 hover_idx: None,
                 tracking_leave: false,
                 language: "vi".to_string(),
@@ -195,6 +194,19 @@ impl HoverDockOverlay {
         }
     }
 
+    pub fn set_theme(&mut self, flavor: CatppuccinFlavor, accent: UiAccent) {
+        if self.inner.ui_theme != flavor || self.inner.ui_accent != accent {
+            self.inner.ui_theme = flavor;
+            self.inner.ui_accent = accent;
+            self.inner.dirty = true;
+            if self.visible && !self.hwnd.is_null() {
+                self.render_dock();
+                self.inner.dirty = false;
+                present_layered_surface(self.hwnd, &self.surface, POINT { x: self.last_pos.0, y: self.last_pos.1 });
+            }
+        }
+    }
+
     pub fn set_has_companions(&mut self, has_companions: bool) {
         if self.inner.has_companions != has_companions {
             self.inner.has_companions = has_companions;
@@ -218,6 +230,7 @@ impl HoverDockOverlay {
         std::mem::take(&mut self.inner.pomodoro_toggle_requested)
     }
 
+    #[cfg(test)]
     pub fn request_throw_prop(&mut self) {
         self.inner.throw_prop_requested = true;
     }
@@ -236,6 +249,11 @@ impl HoverDockOverlay {
         if !self.hwnd.is_null() {
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         }
+        self.surface = DibSurface::empty();
+        self.rgba.clear();
+        self.rgba.shrink_to_fit();
+        self.tmask.clear_cache();
+        self.inner.dirty = true;
     }
 
     pub fn show_at(
@@ -364,86 +382,151 @@ impl HoverDockOverlay {
     }
 
     fn render_dock(&mut self) {
-        let w = self.surface.w as u32;
-        let h = self.surface.h as u32;
-        self.rgba.fill(0);
+        let w = self.surface.w;
+        let h = self.surface.h;
+        render_dock_rgba(
+            &mut self.rgba,
+            &mut self.tmask,
+            self.tip_font,
+            &self.inner,
+            w,
+            h,
+        );
+        self.surface.present_rgba(&self.rgba);
+    }
+
+    /// Renders an off-screen sample PNG of the hover dock pill for visual QA.
+    pub fn dump_sample_png(
+        &self,
+        out_path: &std::path::Path,
+        flavor: CatppuccinFlavor,
+        accent: UiAccent,
+        lang: &str,
+    ) -> Result<(), String> {
         let scale = self.inner.scale;
-        let tip_h = scale.dpf(TOOLTIP_H_DP as f32);
-        let pad = scale.dpf(SHADOW_PAD_DP as f32);
-        let pill_w = scale.dpf(self.inner.pill_w_dp() as f32);
-        let pill_h = scale.dpf(DOCK_PILL_H_DP as f32);
-
-        let tip_draw = self.inner.hover_idx.and_then(|idx| {
-            let lbl = self.inner.tooltip_label(idx);
-            if lbl.is_empty() || self.tip_font.is_null() {
-                return None;
-            }
-            let (bx, _, bw, _) = self.inner.btn_rect(idx);
-            let max_tw = (self.surface.w - scale.dp(12)).max(24);
-            let trunc = self.tmask.truncate(self.tip_font, lbl, max_tw);
-            let (tw, th) = self.tmask.measure(self.tip_font, &trunc);
-            let pw = (tw + scale.dp(12)).min(self.surface.w - 4);
-            let ph = (scale.dp(TOOLTIP_H_DP - 4)).max(th + 4);
-            let cx = (bx + bw * 0.5).round() as i32;
-            let px = (cx - pw / 2).clamp(2, (self.surface.w - pw - 2).max(2));
-            let py = ((tip_h.round() as i32 - ph) / 2).max(1);
-            Some((trunc, RectI::new(px, py, pw, ph), tw, th))
-        });
-
-        if let Some(mut pm) = PixmapMut::from_bytes(&mut self.rgba, w, h) {
-            if let Some((_, tr, _, _)) = &tip_draw {
-                fill_rr_border(
-                    &mut pm,
-                    (tr.x as f32, tr.y as f32, tr.w as f32, tr.h as f32),
-                    scale.dpf(RAD_CTRL),
-                    BG_ELEVATED,
-                    BORDER_CONTROL,
-                );
-            }
-
-            let pill_rect = (pad, tip_h + pad, pill_w, pill_h);
-            draw_prts_panel(&mut pm, pill_rect, scale.dpf(RAD_CARD), scale, BG_SURFACE, BORDER_CONTROL, ACCENT_PRTS);
-
-            let mut icons = vec![
-                IconKind::Chat,
-                IconKind::Eye(!self.inner.ghost_mode),
-                IconKind::Clock,
-                IconKind::Sliders,
-            ];
-            if self.inner.has_companions {
-                icons.push(IconKind::Users);
-            }
-            let icon_sz = scale.dpf(15.0);
-            for (i, kind) in icons.iter().enumerate() {
-                let (bx, by, bw, bh) = self.inner.btn_rect(i);
-                let cx = bx + bw * 0.5;
-                let cy = by + bh * 0.5;
-                let hovered = self.inner.hover_idx == Some(i);
-                let active = (i == 1 && self.inner.ghost_mode) || (i == 2 && self.inner.pomodoro_active);
-                let brect = (bx, by, bw, bh);
-                let brad = scale.dpf(RAD_CTRL);
-
-                if hovered {
-                    fill_rr(&mut pm, brect, brad, BG_BTN_HOV);
-                } else if active {
-                    fill_rr_border(&mut pm, brect, brad, ACCENT_SOFT_BG, ACCENT_RING);
-                }
-                let fg = if hovered || active { ACCENT_SOFT_FG } else { INK_SECONDARY };
-                draw_icon(&mut pm, *kind, cx, cy, icon_sz, fg);
+        let sample = HoverDockInner {
+            scale,
+            ui_theme: flavor,
+            ui_accent: accent,
+            hover_idx: Some(0),
+            tracking_leave: false,
+            language: lang.to_string(),
+            ghost_mode: false,
+            has_companions: self.inner.has_companions,
+            pomodoro_active: true,
+            encounter_requested: false,
+            pomodoro_toggle_requested: false,
+            throw_prop_requested: false,
+            cmds: Vec::new(),
+            dirty: false,
+        };
+        let win_w = scale.dp(sample.pill_w_dp() + SHADOW_PAD_DP * 2);
+        let win_h = scale.dp(TOOLTIP_H_DP + DOCK_PILL_H_DP + SHADOW_PAD_DP * 2);
+        let mut rgba = vec![0u8; (win_w as usize) * (win_h as usize) * 4];
+        let mut tmask = GdiTextMask::new(scale.dp(220), scale.dp(28));
+        let font = make_role_font(FontRole::Text, scale.dp(11), true);
+        render_dock_rgba(&mut rgba, &mut tmask, font, &sample, win_w, win_h);
+        if !font.is_null() {
+            unsafe { DeleteObject(font as _) };
+        }
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
             }
         }
+        let png = crate::platform::desktop_ctl::capture::encode_rgba_png(&rgba, win_w as u32, win_h as u32)
+            .map_err(|e| format!("encode_rgba_png failed: {e}"))?;
+        std::fs::write(out_path, png).map_err(|e| format!("write failed: {e}"))
+    }
+}
 
-        if let Some((trunc, tr, tw, th)) = tip_draw {
-            self.tmask.draw_text_clipped(
-                &mut self.rgba,
-                (self.surface.w as usize, self.surface.h as usize),
-                (self.tip_font, INK_PRIMARY),
-                &trunc,
-                (tr.x + (tr.w - tw) / 2, tr.y + (tr.h - th) / 2),
-                tr,
+fn render_dock_rgba(
+    rgba: &mut [u8],
+    tmask: &mut GdiTextMask,
+    tip_font: HFONT,
+    inner: &HoverDockInner,
+    surf_w: i32,
+    surf_h: i32,
+) {
+    let w = surf_w as u32;
+    let h = surf_h as u32;
+    rgba.fill(0);
+    let p = ThemePalette::for_theme(inner.ui_theme, inner.ui_accent);
+    let scale = inner.scale;
+    let tip_h = scale.dpf(TOOLTIP_H_DP as f32);
+    let pad = scale.dpf(SHADOW_PAD_DP as f32);
+    let pill_w = scale.dpf(inner.pill_w_dp() as f32);
+    let pill_h = scale.dpf(DOCK_PILL_H_DP as f32);
+
+    let tip_draw = inner.hover_idx.and_then(|idx| {
+        let lbl = inner.tooltip_label(idx);
+        if lbl.is_empty() || tip_font.is_null() {
+            return None;
+        }
+        let (bx, _, bw, _) = inner.btn_rect(idx);
+        let max_tw = (surf_w - scale.dp(12)).max(24);
+        let trunc = tmask.truncate(tip_font, lbl, max_tw);
+        let (tw, th) = tmask.measure(tip_font, &trunc);
+        let pw = (tw + scale.dp(12)).min(surf_w - 4);
+        let ph = (scale.dp(TOOLTIP_H_DP - 4)).max(th + 4);
+        let cx = (bx + bw * 0.5).round() as i32;
+        let px = (cx - pw / 2).clamp(2, (surf_w - pw - 2).max(2));
+        let py = ((tip_h.round() as i32 - ph) / 2).max(1);
+        Some((trunc, RectI::new(px, py, pw, ph), tw, th))
+    });
+
+    if let Some(mut pm) = PixmapMut::from_bytes(rgba, w, h) {
+        if let Some((_, tr, _, _)) = &tip_draw {
+            fill_rr_border(
+                &mut pm,
+                (tr.x as f32, tr.y as f32, tr.w as f32, tr.h as f32),
+                scale.dpf(RAD_CTRL),
+                p.bg_surface0,
+                p.border_control,
             );
         }
-        self.surface.present_rgba(&self.rgba);
+
+        let pill_rect = (pad, tip_h + pad, pill_w, pill_h);
+        draw_prts_panel(&mut pm, pill_rect, scale.dpf(RAD_CARD), scale, p.bg_mantle, p.border_control, p.accent);
+
+        let mut icons = vec![
+            IconKind::Chat,
+            IconKind::Eye(!inner.ghost_mode),
+            IconKind::Clock,
+            IconKind::Sliders,
+        ];
+        if inner.has_companions {
+            icons.push(IconKind::Users);
+        }
+        let icon_sz = scale.dpf(15.0);
+        for (i, kind) in icons.iter().enumerate() {
+            let (bx, by, bw, bh) = inner.btn_rect(i);
+            let cx = bx + bw * 0.5;
+            let cy = by + bh * 0.5;
+            let hovered = inner.hover_idx == Some(i);
+            let active = (i == 1 && inner.ghost_mode) || (i == 2 && inner.pomodoro_active);
+            let brect = (bx, by, bw, bh);
+            let brad = scale.dpf(RAD_CTRL);
+
+            if hovered {
+                fill_rr(&mut pm, brect, brad, p.bg_surface1);
+            } else if active {
+                fill_rr_border(&mut pm, brect, brad, p.accent_soft_bg, p.accent_ring);
+            }
+            let fg = if hovered || active { p.accent_soft_fg } else { p.ink_secondary };
+            draw_icon(&mut pm, *kind, cx, cy, icon_sz, fg);
+        }
+    }
+
+    if let Some((trunc, tr, tw, th)) = tip_draw {
+        tmask.draw_text_clipped(
+            rgba,
+            (surf_w as usize, surf_h as usize),
+            (tip_font, p.ink_primary),
+            &trunc,
+            (tr.x + (tr.w - tw) / 2, tr.y + (tr.h - th) / 2),
+            tr,
+        );
     }
 }
 
@@ -606,5 +689,29 @@ mod tests {
         assert_eq!(dock.inner.tooltip_label(2), "番茄钟 25分");
         dock.set_language("vi");
         assert_eq!(dock.inner.tooltip_label(0), "Chat nhanh");
+    }
+
+    #[test]
+    fn test_hover_dock_lazy_surface_and_release_on_hide() {
+        let mut dock = super::HoverDockOverlay::new(std::ptr::null_mut(), true);
+        // Lazy init: empty surface and zero-capacity RGBA buffer
+        assert_eq!(dock.surface.w, 0);
+        assert_eq!(dock.surface.h, 0);
+        assert_eq!(dock.rgba.capacity(), 0);
+
+        // Simulate open + populated buffers & glyph cache, then hide()
+        dock.visible = true;
+        dock.surface = crate::platform::gfx::DibSurface::new(64, 32);
+        dock.rgba = vec![255u8; 64 * 32 * 4];
+        dock.tmask.draw_text(&mut dock.rgba, (64, 32), dock.tip_font, "Hi", (0, 0), [255, 255, 255, 255]);
+        dock.hide();
+
+        assert!(!dock.visible);
+        assert_eq!(dock.surface.w, 0);
+        assert_eq!(dock.surface.h, 0);
+        assert_eq!(dock.rgba.len(), 0);
+        assert_eq!(dock.rgba.capacity(), 0);
+        assert_eq!(dock.tmask.cache_len(), 0);
+        assert_eq!(dock.tmask.cache_bytes(), 0);
     }
 }

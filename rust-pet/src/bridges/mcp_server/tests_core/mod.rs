@@ -177,23 +177,14 @@ use super::*;
     }
 
     #[test]
-    fn test_url_key_auth_enabled_vs_disabled() {
+    fn test_legacy_url_key_enabled_in_config_json_ignored_safely() {
         let dir = std::env::temp_dir().join(format!("rust_pet_key_test_{}", crate::core::assistant::new_id("k")));
         let _ = std::fs::create_dir_all(&dir);
         let store = Arc::new(AssistantStore::load(&dir));
-        let tok = store.get_url_token();
-        assert!(!tok.is_empty());
-        assert!(!store.is_url_key_enabled());
-
-        let qs = format!("foo=1&key={}", tok);
-        let extracted = McpState::extract_query_key(&qs).unwrap();
-        assert!(!store.verify_url_key(&extracted));
-
-        store.update_mcp_config(&json!({ "urlKeyEnabled": true }));
-        assert!(store.is_url_key_enabled());
-        assert!(store.verify_url_key(&extracted));
-        assert!(!store.verify_url_key("wrong_token"));
-
+        let updated = store.update_mcp_config(&json!({ "urlKeyEnabled": true }));
+        assert!(updated.is_object());
+        let cfg = store.get_mcp_config();
+        assert!(cfg.is_object());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -202,7 +193,6 @@ use super::*;
         let dir = std::env::temp_dir().join(format!("rust_pet_sess_test_{}", crate::core::assistant::new_id("s")));
         let _ = std::fs::create_dir_all(&dir);
         let store = Arc::new(AssistantStore::load(&dir));
-        store.update_mcp_config(&json!({ "mcpStatelessFallback": false }));
         let (tx, _rx) = mpsc::channel();
         let state = McpState::new_for_test(store, tx);
 
@@ -239,51 +229,36 @@ use super::*;
     }
 
     #[test]
-    fn test_w9_6_stateless_fallback_rehydrates_and_sanitizes_session_id() {
+    fn test_m4_no_stateless_rehydrate_and_rejects_batch() {
         let dir = std::env::temp_dir().join(format!("rust_pet_sf_{}", crate::core::assistant::new_id("sf")));
         let _ = std::fs::create_dir_all(&dir);
         let store = Arc::new(AssistantStore::load(&dir));
-        store.update_mcp_config(&json!({ "mcpStatelessFallback": true }));
         let (tx, _rx) = mpsc::channel();
         let state = McpState::new_for_test(store, tx);
         let scopes = vec!["pet:read".to_string(), "ws:read".to_string()];
 
-        // Invalid session IDs (CRLF, spaces, >128 chars) must be rejected with 400.
-        let (st_crlf, _, _) = handle_post_mcp_body(
-            &state,
-            "bad\r\nid",
-            &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
-            &scopes,
-        );
-        assert_eq!(st_crlf, 400);
-        let long_sid = "a".repeat(129);
-        let (st_long, _, _) = handle_post_mcp_body(
-            &state,
-            &long_sid,
-            &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
-            &scopes,
-        );
-        assert_eq!(st_long, 400);
+        // Any unknown session ID returns 404 (no stateless rehydration).
+        for sid in ["bad\r\nid", "pet_unknown_1"] {
+            let (st, _, out_sid) = handle_post_mcp_body(
+                &state,
+                sid,
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+                &scopes,
+            );
+            assert_eq!(st, 404);
+            assert!(out_sid.is_none());
+        }
 
-        // Single object re-hydrates and returns Some(sid).
-        let (st_single, _, sid_single) = handle_post_mcp_body(
-            &state,
-            "pet_rehydrated_1",
-            &json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }),
-            &scopes,
-        );
-        assert_eq!(st_single, 200);
-        assert_eq!(sid_single.as_deref(), Some("pet_rehydrated_1"));
-
-        // Batch array re-hydrates and returns Some(sid).
-        let (st_batch, _, sid_batch) = handle_post_mcp_body(
+        // Batch array is always rejected with 400 / -32600.
+        let (st_batch, resp_batch, sid_batch) = handle_post_mcp_body(
             &state,
             "pet_rehydrated_2",
             &json!([{ "jsonrpc": "2.0", "id": 4, "method": "ping" }]),
             &scopes,
         );
-        assert_eq!(st_batch, 200);
-        assert_eq!(sid_batch.as_deref(), Some("pet_rehydrated_2"));
+        assert_eq!(st_batch, 400);
+        assert_eq!(resp_batch.unwrap()["error"]["code"], -32600);
+        assert!(sid_batch.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -318,35 +293,45 @@ use super::*;
         }
         drop(logs);
 
+        // Initialize ignores stale incoming Mcp-Session-Id and mints a fresh pet_* session.
         let scopes = vec!["pet:read".to_string()];
-        let (st_bad_init, _, sid_bad) = handle_post_mcp_body(
+        let (st_init, _, sid_new) = handle_post_mcp_body(
             &state,
             "bad\r\nsession",
             &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
             &scopes,
         );
-        assert_eq!(st_bad_init, 400);
-        assert!(sid_bad.is_none());
+        assert_eq!(st_init, 200);
+        let active_sid = sid_new.expect("initialize must mint a fresh session");
+        assert!(active_sid.starts_with("pet_"));
 
-        let long_sid = "a".repeat(129);
-        let (st_long_batch, _, _) = handle_post_mcp_body(
+        // Batch initialize is rejected with 400.
+        let (st_batch_init, _, sid_batch_init) = handle_post_mcp_body(
             &state,
-            &long_sid,
+            "",
             &json!([{ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }]),
             &scopes,
         );
-        assert_eq!(st_long_batch, 400);
+        assert_eq!(st_batch_init, 400);
+        assert!(sid_batch_init.is_none());
 
-        state.store.update_mcp_config(&json!({ "mcpStatelessFallback": true }));
-        let (st_notif, resp_notif, sid_notif) = handle_post_mcp_body(
+        // Notifications require an active session (202 on active, 404 on unknown).
+        let (st_notif, resp_notif, _) = handle_post_mcp_body(
             &state,
-            "pet_notif_202",
+            &active_sid,
             &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
             &scopes,
         );
         assert_eq!(st_notif, 202);
         assert!(resp_notif.is_none());
-        assert_eq!(sid_notif.as_deref(), Some("pet_notif_202"));
+
+        let (st_stale_notif, _, _) = handle_post_mcp_body(
+            &state,
+            "pet_notif_missing",
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            &scopes,
+        );
+        assert_eq!(st_stale_notif, 404);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -402,7 +387,7 @@ use super::*;
         }), &read_scopes).unwrap();
         assert_eq!(ok_resp["result"]["isError"], false);
 
-        for write_tool in ["ws_write_file", "ws_write_batch", "ws_run_command", "add_note", "agy_ask", "mcp_batch"] {
+        for write_tool in ["ws_write_file", "ws_write_batch", "ws_run_command", "add_note", "agy_ask", "desktop_act"] {
             let denied = handle_jsonrpc(&state, &json!({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -417,7 +402,7 @@ use super::*;
     }
 
     #[test]
-    fn test_batch_initialize_issues_session_and_persists() {
+    fn test_batch_initialize_rejected_and_single_initialize_persists() {
         let dir = std::env::temp_dir().join(format!("rust_pet_batch_test_{}", crate::core::assistant::new_id("b")));
         let _ = std::fs::create_dir_all(&dir);
         let store = Arc::new(AssistantStore::load(&dir));
@@ -427,9 +412,19 @@ use super::*;
 
         let batch = json!([{ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }]);
         let (st, resp, sid_opt) = handle_post_mcp_body(&state, "", &batch, &scopes);
-        assert_eq!(st, 200);
-        assert!(resp.unwrap().is_array());
-        let sid = sid_opt.expect("batch initialize must return Mcp-Session-Id");
+        assert_eq!(st, 400);
+        assert_eq!(resp.unwrap()["error"]["code"], -32600);
+        assert!(sid_opt.is_none());
+
+        let (st_ok, resp_ok, sid_ok) = handle_post_mcp_body(
+            &state,
+            "",
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            &scopes,
+        );
+        assert_eq!(st_ok, 200);
+        assert_eq!(resp_ok.unwrap()["result"]["protocolVersion"], "2025-06-18");
+        let sid = sid_ok.expect("initialize must return Mcp-Session-Id");
         assert!(store.load_mcp_sessions().contains_key(&sid));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -443,7 +438,8 @@ use super::*;
         let (tx, _rx) = mpsc::channel();
         let state = McpState::new_for_test(Arc::clone(&store), tx);
 
-        assert!(oauth::verify_oauth_client(store.as_ref(), "https://www.gstatic.com/gemini/mcp.json", ""));
+        // M1 (L3-01/L3-04/L3-05): CIMD disabled -> unregistered URL client_id is fail-closed.
+        assert!(!oauth::verify_oauth_client(store.as_ref(), "https://www.gstatic.com/gemini/mcp.json", ""));
         assert!(!oauth::verify_oauth_client(store.as_ref(), "https://www.gstatic.com/gemini/mcp.json", "secret"));
         assert!(!oauth::verify_oauth_client(store.as_ref(), "random_unregistered", ""));
 
@@ -511,7 +507,7 @@ use super::*;
         let store = Arc::new(AssistantStore::load(&dir));
         let (tx, _rx) = mpsc::channel();
         let state = McpState::new_for_test(Arc::clone(&store), tx);
-        let scopes = vec!["pet:read".into(), "pet:write".into()];
+        let scopes: Vec<String> = crate::core::assistant::AssistantStore::full_mcp_oauth_scope().split_whitespace().map(str::to_string).collect();
 
         let ok_resp = handle_jsonrpc(&state, &json!({
             "jsonrpc": "2.0",
@@ -572,3 +568,9 @@ use super::*;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+mod wave_m0;
+mod wave_m1;
+mod wave_m2;
+mod wave_m3;
+mod wave_m4;

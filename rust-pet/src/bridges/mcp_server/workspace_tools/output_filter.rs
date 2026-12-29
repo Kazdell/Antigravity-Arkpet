@@ -460,6 +460,16 @@ pub(super) fn filter_pipe_buffer(
     }
 }
 
+/// L5-23: Truncates a raw string on a valid UTF-8 character boundary *before* `serde_json::to_string`
+/// so multi-byte Vietnamese text or JSON escape sequences (`\"`, `\\`, `\n`) are never split mid-token.
+#[cfg(test)]
+pub(in crate::bridges::mcp_server) fn truncate_utf8_for_json(s: &str, max_raw_bytes: usize) -> (String, bool) {
+    if s.len() <= max_raw_bytes {
+        return (s.to_string(), false);
+    }
+    (slice_head_utf8(s, max_raw_bytes).to_string(), true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

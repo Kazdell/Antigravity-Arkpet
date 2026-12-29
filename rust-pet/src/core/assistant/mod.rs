@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,15 +41,42 @@ pub fn now_epoch_f64() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+fn fill_random_bytes(out: &mut [u8]) {
+    if let Err(err) = getrandom::getrandom(out) {
+        crate::core::record_diagnostic(
+            "assistant",
+            &format!("getrandom failed, using SHA-256 fallback: {err}"),
+        );
+        static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let mut offset = 0usize;
+        while offset < out.len() {
+            let ctr = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut hasher = Sha256::new();
+            hasher.update(nanos.to_le_bytes());
+            hasher.update(pid.to_le_bytes());
+            hasher.update(ctr.to_le_bytes());
+            let digest = hasher.finalize();
+            let take = (out.len() - offset).min(digest.len());
+            out[offset..offset + take].copy_from_slice(&digest[..take]);
+            offset += take;
+        }
+    }
+}
+
 pub fn random_urlsafe_token(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
-    getrandom::getrandom(&mut buf).expect("OS CSPRNG (getrandom) failed");
+    fill_random_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 
 pub fn new_id(prefix: &str) -> String {
     let mut buf = [0u8; 4];
-    getrandom::getrandom(&mut buf).expect("OS CSPRNG (getrandom) failed");
+    fill_random_bytes(&mut buf);
     format!("{}_{:02x}{:02x}{:02x}{:02x}", prefix, buf[0], buf[1], buf[2], buf[3])
 }
 
@@ -122,7 +150,7 @@ const PASSCODE_PBKDF2_ROUNDS: u32 = 100_000;
 
 fn hash_passcode(passcode: &str) -> String {
     let mut salt = [0u8; 16];
-    getrandom::getrandom(&mut salt).expect("OS CSPRNG (getrandom) failed");
+    fill_random_bytes(&mut salt);
     let dk = pbkdf2_hmac_sha256(passcode.as_bytes(), &salt, PASSCODE_PBKDF2_ROUNDS);
     format!("pbkdf2${PASSCODE_PBKDF2_ROUNDS}${}${}", bytes_to_hex(&salt), bytes_to_hex(&dk))
 }
@@ -151,10 +179,15 @@ fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(super) fn ensure_array_mut<'a>(root: &'a mut Value, key: &str) -> &'a mut Vec<Value> {
-    if !root.is_object() { *root = json!({}); }
-    if !root.get(key).is_some_and(|v| v.is_array()) { root[key] = json!([]); }
-    root.get_mut(key).and_then(|v| v.as_array_mut()).expect("array initialized")
+pub(super) fn ensure_array_mut<'a>(root: &'a mut Value, key: &str) -> Option<&'a mut Vec<Value>> {
+    if !root.is_object() {
+        *root = json!({});
+    }
+    let entry = root.as_object_mut()?.entry(key).or_insert_with(|| json!([]));
+    if !entry.is_array() {
+        *entry = json!([]);
+    }
+    entry.as_array_mut()
 }
 
 fn ensure_map_object_mut<'a>(map: &'a mut Map<String, Value>, key: &str) -> Option<&'a mut Map<String, Value>> {
@@ -176,12 +209,10 @@ fn default_state() -> Value {
         "workspaces": [], "activeWorkspaceId": "",
         "mcp": {
             "enabled": false, "port": DEFAULT_MCP_PORT,
-            "token": random_urlsafe_token(24), "urlToken": random_urlsafe_token(24),
-            "urlKeyEnabled": false, "tunnelProvider": "tailscale",
-            "tunnelDesired": false, "lastTailscaleDns": "", "mcpStatelessFallback": true,
+            "token": random_urlsafe_token(24), "tunnelProvider": "tailscale",
+            "tunnelDesired": false, "lastTailscaleDns": "",
             "passcodeHash": "", "allowedOrigins": default_allowed_origins(),
-            "oauthClientId": "antigravity-pet-mcp", "oauthClients": {}, "oauthTokens": [],
-            "mcpSessions": {}
+            "oauthClientId": "antigravity-pet-mcp", "oauthClients": {}, "oauthTokens": []
         }
     })
 }
@@ -329,14 +360,6 @@ impl AssistantStore {
             mcp.insert("token".into(), Value::String(random_urlsafe_token(24)));
             changed = true;
         }
-        if mcp.get("urlToken").and_then(|v| v.as_str()).is_none_or(|s| s.trim().is_empty()) {
-            mcp.insert("urlToken".into(), Value::String(random_urlsafe_token(24)));
-            changed = true;
-        }
-        if !mcp.get("urlKeyEnabled").is_some_and(|v| v.is_boolean()) {
-            mcp.insert("urlKeyEnabled".into(), Value::Bool(false));
-            changed = true;
-        }
         let prov = mcp.get("tunnelProvider").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
         if prov != "tailscale" && prov != "cloudflared" {
             mcp.insert("tunnelProvider".into(), Value::String("tailscale".into()));
@@ -352,10 +375,6 @@ impl AssistantStore {
         }
         if !mcp.get("oauthTokens").is_some_and(|v| v.is_array()) {
             mcp.insert("oauthTokens".into(), json!([]));
-            changed = true;
-        }
-        if !mcp.get("mcpSessions").is_some_and(|v| v.is_object()) {
-            mcp.insert("mcpSessions".into(), json!({}));
             changed = true;
         }
         if !mcp.get("allowedOrigins").is_some_and(|v| v.is_array()) {
@@ -404,12 +423,9 @@ impl AssistantStore {
             "enabled": mcp.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
             "port": mcp.get("port").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MCP_PORT as u64),
             "token": mcp.get("token").and_then(|v| v.as_str()).unwrap_or(""),
-            "urlToken": mcp.get("urlToken").and_then(|v| v.as_str()).unwrap_or(""),
-            "urlKeyEnabled": mcp.get("urlKeyEnabled").and_then(|v| v.as_bool()).unwrap_or(false),
             "tunnelProvider": mcp.get("tunnelProvider").and_then(|v| v.as_str()).unwrap_or("tailscale"),
             "tunnelDesired": mcp.get("tunnelDesired").and_then(|v| v.as_bool()).unwrap_or(false),
             "lastTailscaleDns": mcp.get("lastTailscaleDns").and_then(|v| v.as_str()).unwrap_or(""),
-            "mcpStatelessFallback": mcp.get("mcpStatelessFallback").and_then(|v| v.as_bool()).unwrap_or(true),
             "passcodeConfigured": passcode_configured, "allowedOrigins": allowed_origins,
             "oauthClientId": mcp.get("oauthClientId").and_then(|v| v.as_str()).unwrap_or("antigravity-pet-mcp"),
             "oauthConnectedCount": active_oauth,
@@ -433,9 +449,6 @@ impl AssistantStore {
         if let Some(dns) = patch.get("lastTailscaleDns").and_then(|v| v.as_str()) {
             mcp.insert("lastTailscaleDns".into(), Value::String(dns.trim().to_string()));
         }
-        if let Some(fb) = patch.get("mcpStatelessFallback").and_then(|v| v.as_bool()) {
-            mcp.insert("mcpStatelessFallback".into(), Value::Bool(fb));
-        }
         Self::apply_mcp_security_patch(mcp, patch);
     }
 
@@ -443,12 +456,6 @@ impl AssistantStore {
         if patch.get("regenerateToken").or_else(|| patch.get("rotateToken")).and_then(|v| v.as_bool()).unwrap_or(false) {
             mcp.insert("token".into(), Value::String(random_urlsafe_token(24)));
             mcp.insert("oauthTokens".into(), json!([]));
-        }
-        if patch.get("rotateUrlToken").and_then(|v| v.as_bool()).unwrap_or(false) {
-            mcp.insert("urlToken".into(), Value::String(random_urlsafe_token(24)));
-        }
-        if let Some(enabled) = patch.get("urlKeyEnabled").and_then(|v| v.as_bool()) {
-            mcp.insert("urlKeyEnabled".into(), Value::Bool(enabled));
         }
         if let Some(pass) = patch.get("passcode").and_then(|v| v.as_str()) {
             let t = pass.trim();
@@ -483,14 +490,6 @@ impl AssistantStore {
             .get("tunnelDesired")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
-    }
-
-    pub fn mcp_stateless_fallback(&self) -> bool {
-        self.lock_inner()
-            .mcp_obj()
-            .get("mcpStatelessFallback")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true)
     }
 
     /// Configured keep-warm window in minutes (`0` = always-on, default `30`).
@@ -568,25 +567,6 @@ impl AssistantStore {
         constant_time_eq_str(cand, token)
     }
 
-    pub fn get_url_token(&self) -> String {
-        self.lock_inner().mcp_obj().get("urlToken").and_then(|v| v.as_str()).unwrap_or("").to_string()
-    }
-
-    pub fn is_url_key_enabled(&self) -> bool {
-        self.lock_inner().mcp_obj().get("urlKeyEnabled").and_then(|v| v.as_bool()).unwrap_or(false)
-    }
-
-    pub fn verify_url_key(&self, candidate: &str) -> bool {
-        let cand = candidate.trim();
-        if cand.is_empty() { return false; }
-        let guard = self.lock_inner();
-        let mcp = guard.mcp_obj();
-        let enabled = mcp.get("urlKeyEnabled").and_then(|v| v.as_bool()).unwrap_or(false);
-        if !enabled { return false; }
-        let tok = mcp.get("urlToken").and_then(|v| v.as_str()).unwrap_or("");
-        constant_time_eq_str(cand, tok)
-    }
-
     // ---------- OAuth 2.1 ----------
 
     pub fn register_oauth_client(&self, record: Value) -> Result<Value, String> {
@@ -647,6 +627,7 @@ impl AssistantStore {
 }
 
 mod oauth;
+pub use oauth::{is_allowed_oauth_redirect_uri, RefreshTokenLookup, CURRENT_AUTH_EPOCH};
 mod sessions;
 pub mod pomodoro;
 #[cfg(test)]

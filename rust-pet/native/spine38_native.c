@@ -475,6 +475,8 @@ EXPORT_API void* sp38_asset_load(const char* atlas_path, const char* skel_path, 
     return asset;
 }
 
+EXPORT_API void sp38_destroy(void* handle);
+
 EXPORT_API void* sp38_create_from_asset(void* asset_handle, int premultiplied) {
     set_error(NULL);
     if (!asset_handle) {
@@ -494,13 +496,33 @@ EXPORT_API void* sp38_create_from_asset(void* asset_handle, int premultiplied) {
 
     inst->atlas = asset->atlas;
     inst->skeletonData = asset->skeletonData;
+    inst->owns_asset = 0;
     inst->skeleton = spSkeleton_create(asset->skeletonData);
+    if (!inst->skeleton) {
+        sp38_destroy(inst);
+        set_error("Failed to create skeleton");
+        return NULL;
+    }
     inst->stateData = spAnimationStateData_create(asset->skeletonData);
+    if (!inst->stateData) {
+        sp38_destroy(inst);
+        set_error("Failed to create animation state data");
+        return NULL;
+    }
     inst->stateData->defaultMix = 0.18f;
     inst->state = spAnimationState_create(inst->stateData);
+    if (!inst->state) {
+        sp38_destroy(inst);
+        set_error("Failed to create animation state");
+        return NULL;
+    }
     inst->clipper = spSkeletonClipping_create();
+    if (!inst->clipper) {
+        sp38_destroy(inst);
+        set_error("Failed to create skeleton clipper");
+        return NULL;
+    }
     inst->premultiplied = premultiplied ? 1 : 0;
-    inst->owns_asset = 0;
 
     spSkeleton_setToSetupPose(inst->skeleton);
     spSkeleton_updateWorldTransform(inst->skeleton);

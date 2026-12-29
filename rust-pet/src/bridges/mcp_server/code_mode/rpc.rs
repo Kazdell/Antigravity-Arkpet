@@ -4,19 +4,70 @@ use serde_json::{json, Map, Value};
 
 use crate::core::assistant::now_epoch_f64;
 
-use super::super::tools::{execute_leaf_tool, has_tool_scope, mcp_code_mode_tools_schema};
+use super::super::tools::{execute_leaf_tool_with_session, has_tool_scope, mcp_code_mode_tools_schema};
 use super::super::{lock_mutex, McpState, MCP_PROTOCOL_VERSION};
-use super::{tool_mcp_execute, tool_mcp_search};
+use super::{tool_mcp_execute_with_rate_mode, tool_mcp_search};
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub(in crate::bridges::mcp_server) fn execute_tool(
-    state: &McpState,
-    name: &str,
-    args: &Map<String, Value>,
-    scopes: &[String],
-) -> Value {
-    execute_tool_with_session(state, name, args, scopes, "")
+pub(in crate::bridges::mcp_server) fn is_known_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "mcp_search"
+            | "mcp_execute"
+            | "mcp_batch"
+            | "ws_project_info"
+            | "ws_list_dir"
+            | "ws_stat"
+            | "ws_glob"
+            | "ws_read_spill"
+            | "ws_read_file"
+            | "ws_search_text"
+            | "ws_read_batch"
+            | "ws_write_file"
+            | "ws_edit_file"
+            | "ws_write_batch"
+            | "ws_patch"
+            | "ws_move"
+            | "ws_delete"
+            | "ws_run_command"
+            | "ws_job_start"
+            | "ws_job_poll"
+            | "ws_job_cancel"
+            | "ws_job_list"
+            | "ws_git_inspect"
+            | "ws_undo_edit"
+            | "ws_approval_status"
+            | "agy_list_conversations"
+            | "agy_ask"
+            | "bridge_post_task"
+            | "bridge_list_tasks"
+            | "bridge_reply_task"
+            | "bridge_swarm_state"
+            | "desktop_status"
+            | "desktop_sys_health"
+            | "desktop_observe"
+            | "desktop_windows"
+            | "desktop_inspect_ui"
+            | "desktop_focus_window"
+            | "desktop_open_url"
+            | "desktop_act"
+            | "desktop_click_and_verify"
+            | "desktop_wait_for_change"
+            | "desktop_start_reflex_session"
+            | "desktop_reflex_status"
+            | "desktop_stop_reflex_session"
+            | "overlay_annotate"
+            | "desktop_session"
+            | "get_pet_status"
+            | "notify_pet"
+            | "add_note"
+            | "list_notes"
+            | "delete_note"
+            | "set_reminder"
+            | "list_reminders"
+            | "complete_reminder"
+            | "switch_pet"
+            | "list_pets"
+    )
 }
 
 pub(super) fn execute_tool_with_session(
@@ -26,6 +77,17 @@ pub(super) fn execute_tool_with_session(
     scopes: &[String],
     session_id: &str,
 ) -> Value {
+    // B2-#71: Validate tool name & OAuth scope before mutating call_count / last_tool_name / last_call_at.
+    if !is_known_tool(name) {
+        return json!({ "ok": false, "error": format!("Unknown tool: {}", name) });
+    }
+    if !has_tool_scope(name, scopes) {
+        state.record_tool_log(name, "", "denied");
+        return json!({
+            "ok": false,
+            "error": format!("ACCESS_DENIED: missing required scope for tool '{}'", name)
+        });
+    }
     state.call_count.fetch_add(1, Ordering::Relaxed);
     *lock_mutex(&state.last_tool_name) = name.to_string();
     *lock_mutex(&state.last_call_at) = now_epoch_f64();
@@ -33,9 +95,26 @@ pub(super) fn execute_tool_with_session(
         return tool_mcp_search(state, args, scopes);
     }
     if name == "mcp_execute" {
-        return tool_mcp_execute(state, args, scopes, session_id);
+        return tool_mcp_execute_with_rate_mode(state, args, scopes, session_id, true);
     }
-    execute_leaf_tool(state, name, args, scopes)
+    if name == "ws_read_spill" {
+        let res = match super::bindings::parse_read_spill_args(args) {
+            Ok((id, offset, limit)) => state.spill_store.read(id, session_id, scopes, offset, limit),
+            Err(invalid) => invalid,
+        };
+        let verdict = if res.get("ok") == Some(&Value::Bool(true)) { "ok" } else { "error" };
+        state.record_tool_log(name, "spill", verdict);
+        return res;
+    }
+    if matches!(name, "ws_job_start" | "ws_job_poll" | "ws_job_cancel") {
+        let mut clean = args.clone();
+        super::bindings::strip_internal_keys(&mut clean);
+        if !session_id.is_empty() {
+            clean.insert("_sessionId".into(), json!(session_id));
+        }
+        return execute_leaf_tool_with_session(state, name, &clean, scopes, session_id);
+    }
+    execute_leaf_tool_with_session(state, name, args, scopes, session_id)
 }
 
 #[cfg(test)]
@@ -81,7 +160,15 @@ pub(in crate::bridges::mcp_server) fn handle_jsonrpc_with_session(
                 .unwrap_or("")
                 .trim();
             let neg_ver = match req_ver {
-                "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => req_ver,
+                "2025-11-25" => "2025-11-25",
+                "2025-06-18" => "2025-06-18",
+                "2025-03-26" => {
+                    crate::core::record_diagnostic(
+                        "mcp",
+                        "WARN: initialize requested legacy 2025-03-26; forcing upgrade to 2025-06-18",
+                    );
+                    MCP_PROTOCOL_VERSION
+                }
                 _ => MCP_PROTOCOL_VERSION,
             };
             Some(json!({
@@ -102,7 +189,7 @@ pub(in crate::bridges::mcp_server) fn handle_jsonrpc_with_session(
         })),
         "resources/read" => {
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("").trim();
-            match super::resources::read_resource(state, uri, scopes) {
+            match super::resources::read_resource(state, uri, scopes, session_id) {
                 Ok(res) => Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": res })),
                 Err((code, message)) => Some(json!({
                     "jsonrpc": "2.0",
@@ -123,26 +210,29 @@ pub(in crate::bridges::mcp_server) fn handle_jsonrpc_with_session(
                 .and_then(|v| v.as_object())
                 .cloned()
                 .unwrap_or_default();
-            let mut res = if !has_tool_scope(tname, scopes) {
-                state.record_tool_log(tname, "", "denied");
-                json!({
-                    "ok": false,
-                    "error": format!("ACCESS_DENIED: missing required scope for tool '{}'", tname)
-                })
-            } else {
-                execute_tool_with_session(state, tname, &targs, scopes, session_id)
-            };
             let req_id_str = req_id.as_str().map(str::to_string).unwrap_or_else(|| req_id.to_string());
-            if state.is_request_cancelled(&req_id_str) {
-                res = json!({ "ok": false, "code": "CANCELLED", "error": "Request was cancelled by client" });
-            }
+            let mut res = if state.is_request_cancelled(&req_id_str) {
+                json!({ "ok": false, "code": "CANCELLED", "error": "Request was cancelled by client" })
+            } else {
+                let r = execute_tool_with_session(state, tname, &targs, scopes, session_id);
+                if state.is_request_cancelled(&req_id_str) {
+                    json!({ "ok": false, "code": "CANCELLED", "error": "Request was cancelled by client" })
+                } else {
+                    r
+                }
+            };
             if let Some(pt) = params.get("_meta").and_then(|m| m.get("progressToken")).cloned() {
-                state.push_sse_event(
+                let target_sess = if session_id.trim().is_empty() { None } else { Some(session_id) };
+                state.push_sse_event_targeted(
                     "notifications/progress",
                     json!({ "progressToken": pt, "progress": 1, "total": 1 }),
+                    target_sess,
                 );
             }
-            let is_err = !res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+            if res.get("error_code").and_then(|v| v.as_str()) == Some(super::guard::BUSY_RETRY_ERROR_CODE) {
+                return Some(super::guard::busy_retry_jsonrpc(req_id));
+            }
+            let is_err = !res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
             let had_rich = res.get("_mcpContent").is_some();
             let content = match res.as_object_mut().and_then(|o| o.remove("_mcpContent")) {
                 Some(Value::Array(rich)) if !rich.is_empty() => Value::Array(rich),
@@ -224,5 +314,60 @@ fn test_code_mode_only_tools_list_and_direct_call_passthrough() {
     )
     .unwrap();
     assert_eq!(resp["result"]["isError"], false);
+}
+
+#[test]
+fn test_b2_71_unknown_or_denied_tool_does_not_mutate_call_metrics() {
+    let state = mk_state();
+    let full = vec!["pet:write".to_string()];
+    let read_only = vec!["pet:read".to_string()];
+
+    // 1. Unknown tool even under pet:write must NOT increment call_count or overwrite last_tool_name
+    let unknown = handle_jsonrpc(
+        &state,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "nonexistent_evil_tool", "arguments": {} }
+        }),
+        &full,
+    )
+    .unwrap();
+    assert_eq!(unknown["result"]["isError"], true);
+    assert_eq!(state.call_count.load(Ordering::Relaxed), 0);
+    assert!(lock_mutex(&state.last_tool_name).is_empty());
+
+    // 2. Scope-denied valid tool must NOT increment call_count or overwrite last_tool_name
+    let denied = handle_jsonrpc(
+        &state,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "ws_write_file", "arguments": {} }
+        }),
+        &read_only,
+    )
+    .unwrap();
+    assert_eq!(denied["result"]["isError"], true);
+    assert_eq!(state.call_count.load(Ordering::Relaxed), 0);
+    assert!(lock_mutex(&state.last_tool_name).is_empty());
+
+    // 3. Valid authorized tool increments call_count and sets last_tool_name
+    let ok = handle_jsonrpc(
+        &state,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "get_pet_status", "arguments": {} }
+        }),
+        &read_only,
+    )
+    .unwrap();
+    assert_eq!(ok["result"]["isError"], false);
+    assert_eq!(state.call_count.load(Ordering::Relaxed), 1);
+    assert_eq!(*lock_mutex(&state.last_tool_name), "get_pet_status");
 }
 }

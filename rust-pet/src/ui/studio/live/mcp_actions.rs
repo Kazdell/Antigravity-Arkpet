@@ -151,47 +151,52 @@ impl StudioWindow {
         }
     }
 
-    pub(in crate::ui::studio) fn handle_copy_gemini_mcp_url(&mut self) {
-        let st = self.mcp.status_json();
-        let (base, is_public) = Self::effective_mcp_url(&st);
-        let url_tok = st
-            .get("urlToken")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.assistant.get_url_token());
-        let full = if url_tok.is_empty() { base } else { format!("{base}?key={url_tok}") };
-        if write_clipboard_text(&full) {
-            let lbl = if is_public {
-                self.tr("Đã copy Gemini Public URL (?key=)!", "Copied Gemini Public URL (?key=)!", "已复制 Gemini 公网 URL (?key=)！")
-            } else {
-                self.tr("Đã copy Gemini Local URL (?key=)!", "Copied Gemini Local URL (?key=)!", "已复制 Gemini 本地 URL (?key=)！")
-            };
-            self.set_banner(lbl, true);
-        }
+    pub(in crate::ui::studio) fn build_workspace_starter_prompt(
+        ws: &crate::core::assistant::WorkspaceProject,
+        endpoint: Option<&str>,
+    ) -> String {
+        let roots_txt = if ws.roots.is_empty() {
+            "(no root folders configured yet)".to_string()
+        } else {
+            ws.roots.join(", ")
+        };
+        let ep_line = endpoint
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("MCP Endpoint: {s}\n"))
+            .unwrap_or_default();
+        format!(
+            "Project: {}\nWorkspace roots: {}\nPermissions: write={}, shell={}\n{ep_line}\nDesktop Pet MCP uses **Code Mode Only** (2 tools: `mcp_search` and `mcp_execute`):\n- Call `mcp_search({{ query, category }})` to discover APIs across `ws | jobs | desktop | pet | bridge | agy`.\n- Call `mcp_execute({{ code, timeout_secs }})` with **pure ES2023 JavaScript** (no TypeScript syntax) and a top-level `return <json>;`.\n- Primary APIs: `api.ws` (`projectInfo`, `glob`, `list`, `stat`, `read`, `readBatch`, `search`, `readSpill`, `edit`, `patch`, `write`, `writeBatch`, `gitInspect`, `undo`, `runCommand`), `api.jobs` (`start`, `poll`, `cancel`, `list`; prefer `auto_background: true` for commands > 10s), `api.desktop.sysHealth`, `api.pet`, `api.bridge`, `api.agy`.\n- If `mcp_execute` returns `APPROVAL_REQUIRED`, invoke the underlying tool once directly via `tools/call` to trigger the desktop approval card.",
+            ws.name, roots_txt, ws.allow_workspace_write, ws.allow_workspace_shell
+        )
     }
 
     pub(in crate::ui::studio) fn handle_copy_workspace_starter_prompt(&mut self) {
-        let Some(ws) = self
-            .assistant
-            .active_workspace()
-            .or_else(|| self.assistant.list_workspaces().into_iter().next())
-        else {
+        let all = self.assistant.list_workspaces();
+        let ws = (!self.selected_ws_id.is_empty())
+            .then(|| all.iter().find(|w| w.id == self.selected_ws_id).cloned())
+            .flatten()
+            .or_else(|| self.assistant.active_workspace())
+            .or_else(|| all.into_iter().next());
+        let Some(ws) = ws else {
             self.set_banner(
                 self.tr("Chưa có Project nào để tạo Prompt.", "No Project yet to create Prompt.", "暂无项目可生成提示词。"),
                 false,
             );
             return;
         };
-        let roots_txt = if ws.roots.is_empty() {
-            "(no root folders configured yet)".to_string()
-        } else {
-            ws.roots.join(", ")
-        };
-        let prompt = format!(
-            "Project: {}\nWorkspace roots: {}\n\nUse the Desktop Pet MCP Code Mode tools (`mcp_search` to discover APIs, `mcp_execute` to run JS with `api.ws.projectInfo`, `api.ws.list`, `api.ws.read`, `api.ws.search`, `api.ws.edit`, `api.ws.runCommand`, and `api.jobs.start`/`poll` for long commands) to inspect and work on this project.",
-            ws.name, roots_txt
-        );
+        let st = self.mcp.status_json();
+        let ep = st
+            .get("tunnel")
+            .and_then(|t| t.get("publicUrl"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("{}/mcp", s.trim_end_matches('/')))
+            .or_else(|| {
+                st.get("port")
+                    .and_then(|v| v.as_u64())
+                    .map(|p| format!("http://127.0.0.1:{p}/mcp"))
+            });
+        let prompt = Self::build_workspace_starter_prompt(&ws, ep.as_deref());
         if write_clipboard_text(&prompt) {
             let msg = match self.lang_code() {
                 "en" => format!("Copied Starter Prompt for \"{}\"!", ws.name),

@@ -21,7 +21,6 @@ pub enum PersonaArchetype {
 }
 
 impl PersonaArchetype {
-    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::GentleWarm => "gentle_warm",
@@ -33,45 +32,6 @@ impl PersonaArchetype {
             Self::ShyReserved => "shy_reserved",
             Self::BossImposing => "boss_imposing",
             Self::MechanicalUnit => "mechanical_unit",
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn display_label(self, lang: &str) -> &'static str {
-        match crate::core::normalize_lang(lang) {
-            "en" => match self {
-                Self::GentleWarm => "Gentle & Warm",
-                Self::CheerfulEnergetic => "Cheerful & Energetic",
-                Self::CoolStoic => "Cool & Stoic",
-                Self::VeteranMature => "Veteran & Mature",
-                Self::FieryHotheaded => "Fiery & Hotheaded",
-                Self::ScholarTactician => "Scholar & Tactician",
-                Self::ShyReserved => "Shy & Reserved",
-                Self::BossImposing => "Boss & Imposing",
-                Self::MechanicalUnit => "Mechanical Unit",
-            },
-            "zh" => match self {
-                Self::GentleWarm => "温柔体贴",
-                Self::CheerfulEnergetic => "活泼开朗",
-                Self::CoolStoic => "冷静沉着",
-                Self::VeteranMature => "沉稳干练",
-                Self::FieryHotheaded => "率直急躁",
-                Self::ScholarTactician => "博学谋略",
-                Self::ShyReserved => "内向害羞",
-                Self::BossImposing => "威严统御",
-                Self::MechanicalUnit => "机械单元",
-            },
-            _ => match self {
-                Self::GentleWarm => "Dịu dàng",
-                Self::CheerfulEnergetic => "Hoạt bát",
-                Self::CoolStoic => "Lạnh lùng",
-                Self::VeteranMature => "Điềm tĩnh",
-                Self::FieryHotheaded => "Nóng nảy",
-                Self::ScholarTactician => "Học giả",
-                Self::ShyReserved => "Nhút nhát",
-                Self::BossImposing => "Uy nghiêm",
-                Self::MechanicalUnit => "Cơ khí",
-            },
         }
     }
 
@@ -103,19 +63,6 @@ pub enum VoiceRegister {
 }
 
 impl VoiceRegister {
-    #[allow(dead_code)]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::YouthF => "youth_f",
-            Self::YouthM => "youth_m",
-            Self::MatureM => "mature_m",
-            Self::MatureF => "mature_f",
-            Self::BluntRebel => "blunt_rebel",
-            Self::Overlord => "overlord",
-            Self::Automaton => "automaton",
-        }
-    }
-
     pub fn pronouns(self, lang: &str) -> (&'static str, &'static str) {
         match crate::core::normalize_lang(lang) {
             "en" => match self {

@@ -166,27 +166,39 @@ fn run_ts_checked(exe: &str, args: &[&str], timeout: Duration) -> (i32, bool, St
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
 
-    let out_reader = thread::Builder::new()
+    const MAX_TS_PIPE_BYTES: usize = 512 * 1024;
+    fn read_bounded<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 4096];
+        while let Ok(n) = r.read(&mut tmp) {
+            if n == 0 {
+                break;
+            }
+            if out.len() < cap {
+                let take = n.min(cap - out.len());
+                out.extend_from_slice(&tmp[..take]);
+            }
+        }
+        out
+    }
+
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let _out_reader = thread::Builder::new()
         .name("TsOutDrain".into())
         .stack_size(256 * 1024)
         .spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = out_pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            buf
+            let buf = out_pipe.map(|p| read_bounded(p, MAX_TS_PIPE_BYTES)).unwrap_or_default();
+            let _ = out_tx.send(buf);
         })
         .ok();
 
-    let err_reader = thread::Builder::new()
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let _err_reader = thread::Builder::new()
         .name("TsErrDrain".into())
         .stack_size(256 * 1024)
         .spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = err_pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            buf
+            let buf = err_pipe.map(|p| read_bounded(p, MAX_TS_PIPE_BYTES)).unwrap_or_default();
+            let _ = err_tx.send(buf);
         })
         .ok();
 
@@ -211,13 +223,11 @@ fn run_ts_checked(exe: &str, args: &[&str], timeout: Duration) -> (i32, bool, St
             }
         }
     };
+    drop(_job);
 
-    let out_bytes = out_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let err_bytes = err_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let drain_wait = if timed_out { Duration::from_millis(250) } else { Duration::from_secs(2) };
+    let out_bytes = out_rx.recv_timeout(drain_wait).unwrap_or_default();
+    let err_bytes = err_rx.recv_timeout(drain_wait).unwrap_or_default();
 
     let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
     let mut stderr = String::from_utf8_lossy(&err_bytes).into_owned();
@@ -410,6 +420,39 @@ pub(super) fn query_tailscale_backend(exe: &str) -> BackendProbe {
     }
 }
 
+pub(in crate::bridges::mcp_server) fn proxy_matches_local_port(proxy: &str, local_port: u16) -> bool {
+    let trimmed = proxy.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let (host, port_str) = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ip_part, p)) = rest.split_once("]:") else {
+            return false;
+        };
+        (ip_part, p)
+    } else {
+        let Some((h, p)) = host_port.split_once(':') else {
+            return false;
+        };
+        if p.contains(':') {
+            return false;
+        }
+        (h, p)
+    };
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    is_loopback && port_str.parse::<u16>().ok().is_some_and(|p| p == local_port)
+}
+
 pub(super) fn query_funnel_active(exe: &str, local_port: u16, dns_name: &mut String) -> (ProbeResult, String) {
     let (rc, out, _) = run_ts(exe, &["funnel", "status", "--json"]);
     if rc != 0 || out.trim().is_empty() {
@@ -423,7 +466,6 @@ pub(super) fn query_funnel_active(exe: &str, local_port: u16, dns_name: &mut Str
     if !has_allow {
         return (ProbeResult::MissingHandler, String::new());
     }
-    let port_needle = format!(":{}", local_port);
     let Some(web_map) = fst.get("Web").and_then(|v| v.as_object()) else {
         return (ProbeResult::MissingHandler, String::new());
     };
@@ -431,7 +473,7 @@ pub(super) fn query_funnel_active(exe: &str, local_port: u16, dns_name: &mut Str
         let Some(handlers) = cfg.get("Handlers").and_then(|v| v.as_object()) else { continue; };
         for hcfg in handlers.values() {
             let proxy = hcfg.get("Proxy").and_then(|v| v.as_str()).unwrap_or("");
-            if proxy.contains(&port_needle) {
+            if proxy_matches_local_port(proxy, local_port) {
                 if dns_name.is_empty() {
                     if let Some((hk, _)) = host_key.rsplit_once(':') {
                         *dns_name = hk.trim().trim_end_matches('.').to_string();
@@ -457,6 +499,9 @@ use std::sync::atomic::AtomicU64;
 use serde_json::{json, Value};
 
 pub(super) fn find_in_path_or_candidates(names: &[&str], candidates: &[&str]) -> Option<String> {
+    if let Some(c) = candidates.iter().find(|c| PathBuf::from(c).is_file()) {
+        return Some((*c).to_string());
+    }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             for name in names {
@@ -465,7 +510,7 @@ pub(super) fn find_in_path_or_candidates(names: &[&str], candidates: &[&str]) ->
             }
         }
     }
-    candidates.iter().find(|c| PathBuf::from(c).is_file()).map(|c| (*c).to_string())
+    None
 }
 
 pub fn find_tailscale_exe() -> Option<String> {

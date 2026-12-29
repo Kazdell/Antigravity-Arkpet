@@ -1,19 +1,11 @@
 pub mod app_profiles;
 mod snapshot;
 mod storage;
+mod theme_cfg;
 
-#[allow(unused_imports)]
-pub use app_profiles::{
-    effective_dnd, effective_social_frequency, resolve_app_profile, AppProfileOverride,
-    ForegroundAppKind,
-};
-
-#[allow(unused_imports)]
-pub use snapshot::{
-    merge_settings_from_snapshot, parse_snapshot_value, parse_snapshot_value_merged,
-    SnapshotMetrics,
-};
+pub use snapshot::{parse_snapshot_value_merged, SnapshotMetrics};
 pub use storage::{load_settings, patch_settings_atomic, runtime_dir};
+pub use theme_cfg::{CatppuccinFlavor, ThemeMode, UiAccent};
 
 use serde::{Deserialize, Serialize};
 
@@ -160,6 +152,91 @@ pub struct PetSettings {
     pub app_profiles_enabled: bool,
     #[serde(default = "default_audio_beat_mode")]
     pub audio_beat_mode: String,
+    #[serde(default = "default_true")]
+    pub ram_alert_enabled: bool,
+    #[serde(default = "default_ram_alert_mode")]
+    pub ram_alert_mode: String,
+    #[serde(default = "default_ram_alert_used_pct")]
+    pub ram_alert_used_pct: u8,
+    #[serde(default = "default_ram_alert_standby_pct")]
+    pub ram_alert_standby_pct: u8,
+    #[serde(default = "default_ram_alert_avail_gb")]
+    pub ram_alert_avail_gb: f32,
+    #[serde(default = "default_ram_alert_standby_gb")]
+    pub ram_alert_standby_gb: f32,
+    #[serde(default = "default_ram_alert_cooldown_min")]
+    pub ram_alert_cooldown_min: u32,
+    #[serde(default = "default_ram_alert_commit_pct")]
+    pub ram_alert_commit_pct: u8,
+    #[serde(default, deserialize_with = "deserialize_ram_whitelist_apps")]
+    pub ram_whitelist_apps: Vec<String>,
+    #[serde(default)]
+    pub ui_theme: CatppuccinFlavor,
+    #[serde(default)]
+    pub ui_theme_mode: Option<ThemeMode>,
+    #[serde(default)]
+    pub ui_dark_theme: Option<CatppuccinFlavor>,
+    #[serde(default)]
+    pub ui_light_theme: Option<CatppuccinFlavor>,
+    #[serde(default)]
+    pub ui_accent: UiAccent,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub dev_mode: Option<bool>,
+}
+
+impl PetSettings {
+    pub fn is_dev_mode(&self) -> bool {
+        self.dev_mode.unwrap_or(false)
+    }
+
+    pub fn effective_theme_mode(&self) -> ThemeMode {
+        self.ui_theme_mode.unwrap_or_else(|| {
+            if self.ui_theme.is_dark() {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
+        })
+    }
+
+    pub fn resolved_theme(&self, os_is_dark: bool) -> CatppuccinFlavor {
+        match self.ui_theme_mode {
+            Some(ThemeMode::System) => {
+                if os_is_dark {
+                    self.ui_dark_theme
+                        .filter(|t| t.is_dark())
+                        .or_else(|| self.ui_theme.is_dark().then_some(self.ui_theme))
+                        .unwrap_or(CatppuccinFlavor::Mocha)
+                } else {
+                    self.ui_light_theme
+                        .filter(|t| !t.is_dark())
+                        .or_else(|| (!self.ui_theme.is_dark()).then_some(self.ui_theme))
+                        .unwrap_or(CatppuccinFlavor::Latte)
+                }
+            }
+            Some(ThemeMode::Dark) => {
+                if self.ui_theme.is_dark() {
+                    self.ui_theme
+                } else {
+                    self.ui_dark_theme
+                        .filter(|t| t.is_dark())
+                        .unwrap_or(CatppuccinFlavor::Mocha)
+                }
+            }
+            Some(ThemeMode::Light) => {
+                if !self.ui_theme.is_dark() {
+                    self.ui_theme
+                } else {
+                    self.ui_light_theme
+                        .filter(|t| !t.is_dark())
+                        .unwrap_or(CatppuccinFlavor::Latte)
+                }
+            }
+            None => self.ui_theme,
+        }
+    }
 }
 
 use crate::core::constants::{
@@ -210,6 +287,37 @@ fn default_voice_volume() -> u8 { 80 }
 fn default_chime_volume() -> u8 { 70 }
 fn default_banter_interval_mins() -> u16 { 15 }
 fn default_audio_beat_mode() -> String { "gsmtc".into() }
+fn default_ram_alert_mode() -> String { "percent".into() }
+fn default_ram_alert_used_pct() -> u8 { 82 }
+fn default_ram_alert_standby_pct() -> u8 { 42 }
+fn default_ram_alert_avail_gb() -> f32 { 4.0 }
+fn default_ram_alert_standby_gb() -> f32 { 10.0 }
+fn default_ram_alert_cooldown_min() -> u32 { 15 }
+fn default_ram_alert_commit_pct() -> u8 { 88 }
+
+/// Normalizes `ram_whitelist_apps` (trim, lowercase, dedupe, cap <= 64 entries) (14P2 #20).
+pub fn normalize_ram_whitelist_apps(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len().min(64));
+    for item in raw {
+        let norm = item.trim().to_ascii_lowercase();
+        if norm.is_empty() || out.contains(&norm) {
+            continue;
+        }
+        out.push(norm);
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
+}
+
+fn deserialize_ram_whitelist_apps<'de, D>(de: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(de)?;
+    Ok(normalize_ram_whitelist_apps(raw))
+}
 
 pub fn normalize_audio_beat_mode(raw: &str) -> String {
     if raw.trim().eq_ignore_ascii_case("wasapi_opt_in") {
@@ -247,12 +355,10 @@ pub fn clamp_companion_scale(v: u8) -> u8 {
     v.clamp(75, 100)
 }
 
-#[allow(dead_code)]
 pub fn clamp_desktop_size(px: i32) -> i32 {
     px.clamp(MIN_DESKTOP_SIZE_PX, MAX_DESKTOP_SIZE_PX)
 }
 
-#[allow(dead_code)]
 pub fn push_recent_pet(list: &mut Vec<String>, pet_id: &str) {
     let trimmed = pet_id.trim();
     if trimmed.is_empty() {
@@ -336,22 +442,38 @@ impl Default for PetSettings {
             banter_interval_mins: default_banter_interval_mins(),
             app_profiles_enabled: true,
             audio_beat_mode: default_audio_beat_mode(),
+            ram_alert_enabled: true,
+            ram_alert_mode: default_ram_alert_mode(),
+            ram_alert_used_pct: default_ram_alert_used_pct(),
+            ram_alert_standby_pct: default_ram_alert_standby_pct(),
+            ram_alert_avail_gb: default_ram_alert_avail_gb(),
+            ram_alert_standby_gb: default_ram_alert_standby_gb(),
+            ram_alert_cooldown_min: default_ram_alert_cooldown_min(),
+            ram_alert_commit_pct: default_ram_alert_commit_pct(),
+            ram_whitelist_apps: Vec::new(),
+            ui_theme: CatppuccinFlavor::default(),
+            ui_theme_mode: None,
+            ui_dark_theme: None,
+            ui_light_theme: None,
+            ui_accent: UiAccent::default(),
+            sidebar_collapsed: false,
+            dev_mode: None,
         }
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct ActiveAgentInfo {
     pub id: String,
     pub title: String,
     pub is_subagent: bool,
     pub status: String,
+    #[allow(dead_code)] // Parsed from telemetry snapshot
     pub age_sec: f64,
+    #[allow(dead_code)] // Parsed from telemetry snapshot
     pub used: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct ConversationItem {
     pub id: String,
@@ -360,26 +482,26 @@ pub struct ConversationItem {
     pub mtime_ms: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct ChatFeedMsg {
     pub role: String,
     pub text: String,
+    #[allow(dead_code)] // Parsed from telemetry snapshot
     pub ts: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct QuotaBucketInfo {
+    #[allow(dead_code)] // Parsed from telemetry snapshot
     pub id: String,
     pub group: String,
+    #[allow(dead_code)] // Parsed from telemetry snapshot
     pub name: String,
     pub window: String,
     pub percent: f32,
     pub countdown: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct UsageModelStat {
     pub short: String,
@@ -388,12 +510,14 @@ pub struct UsageModelStat {
     pub cost_usd: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct UsageWindowStats {
     pub turns: u64,
+    #[allow(dead_code)] // Parsed from telemetry snapshot
     pub input_tokens: u64,
+    #[allow(dead_code)] // Parsed from telemetry snapshot
     pub cache_read_tokens: u64,
+    #[allow(dead_code)] // Parsed from telemetry snapshot
     pub output_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: f64,
@@ -404,6 +528,7 @@ pub struct UsageWindowStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snapshot::{merge_settings_from_snapshot, parse_snapshot_value};
     use serde_json::{Map, Value};
 
     #[test]

@@ -365,11 +365,127 @@ pub fn send_response(
         "Access-Control-Allow-Headers",
         "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, X-API-Key",
     ));
-    hdrs.push(("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id"));
+    hdrs.push((
+        "Access-Control-Expose-Headers",
+        "WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version, X-ArkPet-Auth-Epoch, X-ArkPet-Reconnect, X-ArkPet-Min-Protocol",
+    ));
     for &(k, v) in extra_headers {
         hdrs.push((k, v));
     }
     req.respond(status, &hdrs, &final_body)
+}
+
+pub(crate) struct FramingInfo {
+    pub(crate) content_length: Option<usize>,
+    pub(crate) is_chunked: bool,
+    pub(crate) expect_100_continue: bool,
+}
+
+/// Validates RFC 9110 / RFC 9112 §6.3 framing & single-value header rules (L1-18).
+pub(crate) fn validate_framing(headers: &[(String, String)]) -> Result<FramingInfo, &'static str> {
+    let mut content_length: Option<usize> = None;
+    let mut te_count = 0usize;
+    let mut host_count = 0usize;
+    let mut auth_count = 0usize;
+    let mut origin_count = 0usize;
+    let mut session_count = 0usize;
+    let mut is_chunked = false;
+    let mut expect_100_continue = false;
+
+    for (name, val) in headers {
+        if name.eq_ignore_ascii_case("host") {
+            host_count += 1;
+            if host_count > 1 {
+                return Err("Duplicate Host header");
+            }
+        } else if name.eq_ignore_ascii_case("authorization") {
+            auth_count += 1;
+            if auth_count > 1 {
+                return Err("Duplicate Authorization header");
+            }
+        } else if name.eq_ignore_ascii_case("origin") {
+            origin_count += 1;
+            if origin_count > 1 {
+                return Err("Duplicate Origin header");
+            }
+        } else if name.eq_ignore_ascii_case("mcp-session-id") {
+            session_count += 1;
+            if session_count > 1 {
+                return Err("Duplicate Mcp-Session-Id header");
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err("Invalid Content-Length header");
+            }
+            for part in trimmed.split(',') {
+                let p = part.trim();
+                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("Invalid Content-Length header");
+                }
+                let parsed = p.parse::<usize>().map_err(|_| "Content-Length overflow")?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err("Conflicting Content-Length headers");
+                    }
+                } else {
+                    content_length = Some(parsed);
+                }
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            te_count += 1;
+            if te_count > 1 || !val.trim().eq_ignore_ascii_case("chunked") {
+                return Err("Unsupported or duplicate Transfer-Encoding header");
+            }
+            is_chunked = true;
+        } else if name.eq_ignore_ascii_case("expect")
+            && val.trim().eq_ignore_ascii_case("100-continue")
+        {
+            expect_100_continue = true;
+        }
+    }
+
+    if is_chunked && content_length.is_some() {
+        return Err("Both Content-Length and Transfer-Encoding present");
+    }
+
+    Ok(FramingInfo {
+        content_length,
+        is_chunked,
+        expect_100_continue,
+    })
+}
+
+/// RFC 9110 §5.3 multi-value header normalization after `validate_framing` passes:
+/// - `Cookie` headers are joined with `"; "`
+/// - Duplicate identical `Content-Length` headers collapse to a single value
+/// - Other multi-value headers are joined with `", "`
+pub(crate) fn merge_http_headers(raw: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut merged: Vec<(String, String)> = Vec::with_capacity(raw.len());
+    for (name, val) in raw {
+        if let Some((_, existing)) = merged
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&name))
+        {
+            if name.eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            let sep = if name.eq_ignore_ascii_case("cookie") {
+                "; "
+            } else {
+                ", "
+            };
+            if !existing.is_empty() && !val.is_empty() {
+                existing.push_str(sep);
+                existing.push_str(&val);
+            } else if existing.is_empty() {
+                *existing = val;
+            }
+        } else {
+            merged.push((name, val));
+        }
+    }
+    merged
 }
 
 pub fn send_json(
@@ -400,28 +516,6 @@ pub fn send_err(
     extra_origins: &[String],
 ) -> Option<TcpStream> {
     send_json(req, status, &json!({ "error": msg }), origin_hdr, extra_origins, &[])
-}
-
-pub fn send_unauthorized(
-    req: HttpRequest,
-    state: &McpState,
-    bound_port: u16,
-    origin_hdr: &str,
-    extra_origins: &[String],
-) -> Option<TcpStream> {
-    let www_auth = format!(
-        "Bearer realm=\"antigravity-pet\", resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
-        public_origin(&req, state, bound_port)
-    );
-    let body = json!({ "error": "invalid_token", "error_description": "OAuth Bearer token required" });
-    send_json(
-        req,
-        401,
-        &body,
-        origin_hdr,
-        extra_origins,
-        &[("WWW-Authenticate", &www_auth)],
-    )
 }
 
 pub fn send_oauth_redirect(

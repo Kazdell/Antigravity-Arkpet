@@ -3,9 +3,11 @@
 use taffy::prelude::*;
 
 use crate::platform::gfx::RectI;
-use crate::ui::theme::DpiScale;
+use crate::ui::theme::{DpiScale, ROW_H_DP};
 
-use super::{HEADER_H, SIDEBAR_W};
+use super::{
+    CatalogViewMode, StudioTab, StudioWindow, HEADER_H, SIDEBAR_W_RAIL, STATUSBAR_H,
+};
 
 fn rect_of(tree: &TaffyTree, id: NodeId, ox: f32, oy: f32) -> RectI {
     let Ok(l) = tree.layout(id) else {
@@ -24,6 +26,7 @@ pub struct ShellLayout {
     pub sidebar: RectI,
     pub header: RectI,
     pub content: RectI,
+    pub statusbar: RectI,
     pub btn_min: RectI,
     pub btn_max: RectI,
     pub btn_close: RectI,
@@ -74,7 +77,7 @@ pub struct WorkspacesLayout {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StudioLayoutCache {
-    key: Option<(i32, i32, bool, u32, usize)>,
+    key: Option<(i32, i32, i32, u32, usize)>,
     pub shell: ShellLayout,
     pub catalog: CatalogLayout,
     pub assistant: AssistantLayout,
@@ -83,43 +86,44 @@ pub struct StudioLayoutCache {
 }
 
 impl StudioLayoutCache {
-    /// Returns cached Flexbox layouts for `(win_w, win_h, showcase_mode, scale, comp_max)`,
-    /// recomputing Taffy trees only when window size, DPI scale, showcase mode, or companion cap changes.
+    /// Returns cached Flexbox layouts for `(win_w, win_h, sidebar_w, scale, comp_max)`,
+    /// recomputing Taffy trees only when window size, DPI scale, sidebar width, or companion cap changes.
     pub fn resolve(
         &mut self,
         win_w: i32,
         win_h: i32,
-        showcase_mode: bool,
+        sidebar_w: i32,
         scale: DpiScale,
         comp_max: usize,
     ) -> Self {
         let comp_max = comp_max.clamp(1, 5);
         let scale_bits = scale.0.to_bits();
-        let next_key = (win_w, win_h, showcase_mode, scale_bits, comp_max);
+        let next_key = (win_w, win_h, sidebar_w, scale_bits, comp_max);
         if self.key == Some(next_key) {
             return *self;
         }
         let size_or_scale_changed =
-            self.key.is_none_or(|(w, h, _, s, _)| w != win_w || h != win_h || s != scale_bits);
+            self.key.is_none_or(|(w, h, sw, s, _)| w != win_w || h != win_h || sw != sidebar_w || s != scale_bits);
         let comp_changed = self.key.is_none_or(|(_, _, _, _, c)| c != comp_max);
         if size_or_scale_changed {
-            self.shell = compute_shell(win_w, win_h, scale);
+            self.shell = compute_shell_with_sidebar_w(win_w, win_h, sidebar_w, scale);
             self.assistant = compute_assistant(self.shell.content, scale);
             self.workspaces = compute_workspaces(self.shell.content, scale);
         }
         if size_or_scale_changed || comp_changed {
             self.companions = compute_companions(self.shell.content, scale, comp_max);
         }
-        self.catalog = compute_catalog(self.shell.content, showcase_mode, scale);
+        self.catalog = compute_catalog(self.shell.content, win_w, scale);
         self.key = Some(next_key);
         *self
     }
 }
 
-fn try_compute_shell(win_w: i32, win_h: i32, scale: DpiScale) -> Option<ShellLayout> {
+fn try_compute_shell_w(win_w: i32, win_h: i32, sidebar_w_px: i32, scale: DpiScale) -> Option<ShellLayout> {
     let mut t: TaffyTree<()> = TaffyTree::new();
-    let sidebar_w = scale.dp(SIDEBAR_W) as f32;
+    let sidebar_w = sidebar_w_px.max(scale.dp(SIDEBAR_W_RAIL)) as f32;
     let header_h = scale.dp(HEADER_H) as f32;
+    let status_h = scale.dp(STATUSBAR_H) as f32;
     let btn_w = scale.dp(30) as f32;
     let btn_h = scale.dp(28) as f32;
     let sidebar_n = t.new_leaf(Style {
@@ -170,35 +174,58 @@ fn try_compute_shell(win_w: i32, win_h: i32, scale: DpiScale) -> Option<ShellLay
         &[header_n, content_n],
     ).ok()?;
 
-    let root = t.new_with_children(
+    let main_row = t.new_with_children(
         Style {
             flex_direction: FlexDirection::Row,
-            size: Size { width: length(win_w as f32), height: length(win_h as f32) },
+            flex_grow: 1.0,
+            size: Size { width: percent(1.0), height: auto() },
             ..Default::default()
         },
         &[sidebar_n, right_col],
     ).ok()?;
+    let status_n = t.new_leaf(Style {
+        size: Size { width: percent(1.0), height: length(status_h) },
+        flex_shrink: 0.0,
+        ..Default::default()
+    }).ok()?;
+    let root = t.new_with_children(
+        Style {
+            flex_direction: FlexDirection::Column,
+            size: Size { width: length(win_w as f32), height: length(win_h as f32) },
+            ..Default::default()
+        },
+        &[main_row, status_n],
+    ).ok()?;
 
     t.compute_layout(root, Size::MAX_CONTENT).ok()?;
     let rc_l = t.layout(right_col).ok()?;
+    let mr_l = t.layout(main_row).ok()?;
     let hdr_l = t.layout(header_n).ok()?;
-    let (rc_x, rc_y) = (rc_l.location.x, rc_l.location.y);
+    let (rc_x, rc_y) = (mr_l.location.x + rc_l.location.x, mr_l.location.y + rc_l.location.y);
 
     Some(ShellLayout {
         sidebar: rect_of(&t, sidebar_n, 0.0, 0.0),
         header: rect_of(&t, header_n, rc_x, rc_y),
         content: rect_of(&t, content_n, rc_x, rc_y),
+        statusbar: rect_of(&t, status_n, 0.0, 0.0),
         btn_min: rect_of(&t, min_n, rc_x + hdr_l.location.x, rc_y + hdr_l.location.y),
         btn_max: rect_of(&t, max_n, rc_x + hdr_l.location.x, rc_y + hdr_l.location.y),
         btn_close: rect_of(&t, cls_n, rc_x + hdr_l.location.x, rc_y + hdr_l.location.y),
     })
 }
 
-pub fn compute_shell(win_w: i32, win_h: i32, scale: DpiScale) -> ShellLayout {
-    try_compute_shell(win_w, win_h, scale).unwrap_or_default()
+pub fn compute_shell_with_sidebar_w(win_w: i32, win_h: i32, sidebar_w: i32, scale: DpiScale) -> ShellLayout {
+    try_compute_shell_w(win_w, win_h, sidebar_w, scale).unwrap_or_default()
 }
 
-fn try_compute_catalog(c: RectI, showcase_mode: bool, scale: DpiScale) -> Option<CatalogLayout> {
+#[cfg(test)]
+pub fn compute_shell(win_w: i32, win_h: i32, collapsed: bool, scale: DpiScale) -> ShellLayout {
+    use super::SIDEBAR_W_EXPANDED;
+    let sw = scale.dp(if collapsed { SIDEBAR_W_RAIL } else { SIDEBAR_W_EXPANDED });
+    compute_shell_with_sidebar_w(win_w, win_h, sw, scale)
+}
+
+fn try_compute_catalog(c: RectI, win_w: i32, scale: DpiScale) -> Option<CatalogLayout> {
     let mut t: TaffyTree<()> = TaffyTree::new();
     let bar_h = scale.dp(34) as f32;
     let search_n = t.new_leaf(Style {
@@ -244,11 +271,7 @@ fn try_compute_catalog(c: RectI, showcase_mode: bool, scale: DpiScale) -> Option
         &[topbar, filters_n, grid_n],
     ).ok()?;
 
-    let insp_w = if showcase_mode {
-        (c.w as f32 * 0.48).clamp(scale.dpf(400.0), scale.dpf(640.0))
-    } else {
-        (c.w as f32 * 0.30).clamp(scale.dpf(296.0), scale.dpf(440.0))
-    };
+    let insp_w = scale.dp(if win_w <= scale.dp(1000) { 288 } else { 332 }) as f32;
     let insp_n = t.new_leaf(Style {
         size: Size { width: length(insp_w), height: percent(1.0) },
         flex_shrink: 0.0,
@@ -295,8 +318,8 @@ fn try_compute_catalog(c: RectI, showcase_mode: bool, scale: DpiScale) -> Option
     })
 }
 
-pub fn compute_catalog(c: RectI, showcase_mode: bool, scale: DpiScale) -> CatalogLayout {
-    try_compute_catalog(c, showcase_mode, scale).unwrap_or_default()
+pub fn compute_catalog(c: RectI, win_w: i32, scale: DpiScale) -> CatalogLayout {
+    try_compute_catalog(c, win_w, scale).unwrap_or_default()
 }
 
 fn try_compute_assistant(c: RectI, scale: DpiScale) -> Option<AssistantLayout> {
@@ -503,45 +526,12 @@ pub fn compute_workspaces(c: RectI, scale: DpiScale) -> WorkspacesLayout {
     try_compute_workspaces(c, scale).unwrap_or_default()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_studio_layout_cache_and_bounds() {
-        let mut cache = StudioLayoutCache::default();
-        let small = cache.resolve(80, 80, false, DpiScale::DEFAULT, 3);
-        assert_eq!(small.shell.sidebar.w, SIDEBAR_W);
-        assert!(small.catalog.search_edit.w >= 40);
-
-        let full = cache.resolve(1280, 800, false, DpiScale::DEFAULT, 5);
-        assert!(full.shell.content.w > 800);
-        assert!(full.catalog.inspector.w >= 296);
-        assert_eq!(full.catalog.filters_bar.h, 66);
-        assert!(full.assistant.col_left.w > 0);
-        assert!(full.workspaces.right_col.w > 0);
-        assert_eq!(full.companions.slot_count, 5);
-        assert!(full.companions.slots[4].w > 0);
-
-        let showcase = cache.resolve(1280, 800, true, DpiScale::DEFAULT, 5);
-        assert!(showcase.catalog.inspector.w > full.catalog.inspector.w);
-        assert_eq!(showcase.shell, full.shell);
-
-        let scaled = cache.resolve(1920, 1200, false, DpiScale(1.5), 3);
-        assert_eq!(scaled.shell.sidebar.w, DpiScale(1.5).dp(SIDEBAR_W));
-        assert_eq!(scaled.catalog.filters_bar.h, DpiScale(1.5).dp(66));
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(in crate::ui::studio) enum SettingsFilter {
     #[default]
     Basic,
     Advanced,
 }
-
-use crate::ui::theme::ROW_H_DP;
-use crate::ui::studio::{CatalogViewMode, StudioTab, StudioWindow};
 
 impl StudioWindow {
     pub(in crate::ui::studio) fn settings_user_title_rects(&mut self) -> (RectI, RectI, RectI, RectI, bool) {
@@ -581,7 +571,7 @@ impl StudioWindow {
         let is_wide = area.w >= sc.dp(720);
         match self.cat_view_mode {
             CatalogViewMode::Gallery => {
-                let target_w = sc.dp(if is_wide { 194 } else { 152 });
+                let target_w = sc.dp(if is_wide { 194 } else { 140 });
                 let cols = (area.w / target_w).clamp(2, 6) as usize;
                 let card_h = sc.dp(if is_wide { 210 } else { 176 });
                 let thumb = sc.dp(if is_wide { 116 } else { 88 });
@@ -611,7 +601,8 @@ impl StudioWindow {
             StudioTab::Assistant => g2_y + item_step,
             StudioTab::Mcp => g2_y + 2 * item_step,
             StudioTab::Workspaces => g2_y + 3 * item_step,
-            StudioTab::Settings => g2_y + 4 * item_step,
+            StudioTab::System => g2_y + 4 * item_step,
+            StudioTab::Settings => g2_y + 5 * item_step,
         };
         y as f32
     }
@@ -625,6 +616,7 @@ pub(in crate::ui::studio) struct SettingsCardHeights {
     pub ide_h: i32,
     pub perf_h: i32,
     pub pc_h: i32,
+    pub ui_h: i32,
     pub adv_phys_h: i32,
     pub adv_ai_h: i32,
 }
@@ -646,6 +638,7 @@ pub(in crate::ui::studio) fn compute_settings_card_heights(
     let perf_h = hdr_h + row_h * 8 + pad_b;
     let pc_rows = if is_ollama { 3 } else { 4 };
     let pc_h = hdr_h + row_h * pc_rows + pad_b;
+    let ui_h = hdr_h + row_h * 3 + pad_b;
     let adv_phys_h = hdr_h + kicker_h + row_h * 5 + pad_b;
     let adv_ai_h = hdr_h + kicker_h * 2 + row_h * 7 + pad_b;
     SettingsCardHeights {
@@ -656,7 +649,48 @@ pub(in crate::ui::studio) fn compute_settings_card_heights(
         ide_h,
         perf_h,
         pc_h,
+        ui_h,
         adv_phys_h,
         adv_ai_h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::SIDEBAR_W_EXPANDED;
+    use super::*;
+
+    #[test]
+    fn test_studio_layout_cache_and_bounds() {
+        let mut cache = StudioLayoutCache::default();
+        let small = cache.resolve(80, 80, SIDEBAR_W_EXPANDED, DpiScale::DEFAULT, 3);
+        assert_eq!(small.shell.sidebar.w, SIDEBAR_W_EXPANDED);
+        assert!(small.catalog.search_edit.w >= 40);
+
+        let full = cache.resolve(1280, 800, SIDEBAR_W_EXPANDED, DpiScale::DEFAULT, 5);
+        assert!(full.shell.content.w > 800);
+        assert_eq!(full.catalog.inspector.w, 332);
+        assert_eq!(full.shell.statusbar.h, STATUSBAR_H);
+        assert_eq!(full.shell.statusbar.w, 1280);
+        assert_eq!(full.shell.statusbar.y + full.shell.statusbar.h, 800);
+        assert_eq!(full.shell.content.y + full.shell.content.h, full.shell.statusbar.y);
+        assert_eq!(full.shell.header.h, HEADER_H);
+        assert_eq!(full.catalog.filters_bar.h, 66);
+        assert!(full.assistant.col_left.w > 0);
+        assert!(full.workspaces.right_col.w > 0);
+        assert_eq!(full.companions.slot_count, 5);
+        assert!(full.companions.slots[4].w > 0);
+
+        let rail = cache.resolve(1280, 800, SIDEBAR_W_RAIL, DpiScale::DEFAULT, 5);
+        assert_eq!(rail.shell.sidebar.w, SIDEBAR_W_RAIL);
+        assert_eq!(rail.shell.content.x, SIDEBAR_W_RAIL);
+        let narrow = cache.resolve(1000, 700, SIDEBAR_W_RAIL, DpiScale::DEFAULT, 5);
+        assert_eq!(narrow.catalog.inspector.w, 288);
+        let wide = cache.resolve(1001, 700, SIDEBAR_W_RAIL, DpiScale::DEFAULT, 5);
+        assert_eq!(wide.catalog.inspector.w, 332);
+
+        let scaled = cache.resolve(1920, 1200, DpiScale(1.5).dp(SIDEBAR_W_EXPANDED), DpiScale(1.5), 3);
+        assert_eq!(scaled.shell.sidebar.w, DpiScale(1.5).dp(SIDEBAR_W_EXPANDED));
+        assert_eq!(scaled.catalog.filters_bar.h, DpiScale(1.5).dp(66));
     }
 }

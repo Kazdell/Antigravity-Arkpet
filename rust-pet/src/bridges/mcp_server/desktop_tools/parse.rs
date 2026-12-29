@@ -58,12 +58,22 @@ pub(super) fn envelope_json(
     bounds: CaptureRect,
     hwnd: Option<isize>,
 ) -> Value {
+    envelope_json_with_seq(st, st.last_seq.saturating_add(1), monitor_id, bounds, hwnd)
+}
+
+pub(super) fn envelope_json_with_seq(
+    st: &ControlStatus,
+    seq: u64,
+    monitor_id: &str,
+    bounds: CaptureRect,
+    hwnd: Option<isize>,
+) -> Value {
     json!({
         "sessionId": st.session_id,
         "generationId": st.generation_id,
         "observationId": st.observation_id,
         "sceneRevision": st.scene_revision,
-        "seq": st.last_seq + 1,
+        "seq": seq,
         "monitorId": monitor_id,
         "monitorBounds": rect_json(bounds),
         "expectedHwnd": hwnd,
@@ -74,12 +84,18 @@ pub(super) fn monitor_json(m: &MonitorInfo) -> Value {
     json!({ "id": m.id, "bounds": rect_json(m.bounds), "scaleFactor": m.scale_factor, "primary": m.primary })
 }
 
-/// Builds `{ ok, ..meta, _mcpContent: [image, text] }`.
+/// Builds `{ ok, ..meta, _mcpContent: [image, text] }` (PNG default).
+#[cfg(test)]
 pub(super) fn with_rich_content(meta: Value, png: &[u8]) -> Value {
+    with_rich_content_mime(meta, png, "image/png")
+}
+
+/// Builds `{ ok, ..meta, _mcpContent: [image, text] }` with explicit MIME type.
+pub(super) fn with_rich_content_mime(meta: Value, img: &[u8], mime_type: &str) -> Value {
     let text = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".into());
     let mut out = meta;
     out["_mcpContent"] = json!([
-        { "type": "image", "data": B64.encode(png), "mimeType": "image/png" },
+        { "type": "image", "data": B64.encode(img), "mimeType": mime_type },
         { "type": "text", "text": text }
     ]);
     out

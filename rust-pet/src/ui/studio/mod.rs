@@ -1,4 +1,3 @@
-mod anim;
 mod input;
 mod layout;
 mod live;
@@ -10,6 +9,7 @@ mod tab_mcp;
 mod tab_panels;
 mod tab_quota;
 mod tab_settings;
+mod tab_system;
 mod tab_workspaces;
 pub(in crate::ui::studio) use layout::SettingsFilter;
 pub(in crate::ui::studio) use tab_settings::SettingsPreset;
@@ -38,7 +38,7 @@ use crate::core::affinity::AffinityStore;
 use crate::core::assistant::AssistantStore;
 use crate::core::desktop_control::{DesktopController, SessionState};
 use crate::core::persona::{PersonaArchetype, PersonaStore, ReactionParticle};
-use crate::core::settings::{PetSettings, SnapshotMetrics};
+use crate::core::settings::{CatppuccinFlavor, PetSettings, SnapshotMetrics, ThemeMode, UiAccent};
 use crate::engine::catalog::{CatalogGroup, PublicCatalog};
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::PetPlayer;
@@ -48,7 +48,9 @@ use crate::ui::theme::DpiScale;
 
 const DEFAULT_STUDIO_W: i32 = 1220;
 const DEFAULT_STUDIO_H: i32 = 760;
-const SIDEBAR_W: i32 = 224;
+pub(in crate::ui::studio) const SIDEBAR_W_EXPANDED: i32 = 214;
+pub(in crate::ui::studio) const SIDEBAR_W_RAIL: i32 = 60;
+pub(in crate::ui::studio) const STATUSBAR_H: i32 = 26;
 const HEADER_H: i32 = 46;
 const TIMER_PREVIEW: usize = 91;
 
@@ -66,28 +68,33 @@ pub enum StudioAction {
     SelectPet(String, String), ToggleFavorite(String), AddCompanion(Option<String>),
     RemoveCompanion(String), ClearCompanions, GatherCompanions, ShuffleSwarmModels,
     TestChemPair(String, String), TestChemCircle([String; 3]),
-    ToggleVisible, OpenQuickChat,
+    ToggleVisible,
+    #[allow(dead_code)]
+    OpenQuickChat,
     ApplySettingsPatch(Map<String, Value>), SetSize(i32), SetLanguage(String),
     SetWindowsStartup(bool), CatalogReloaded, StopDesktopControl, SetPinnedConversation(String), ForceReconnectMcp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StudioTab { Catalog, Assistant, Mcp, Workspaces, Companions, Quota, Settings }
+pub enum StudioTab { Catalog, Assistant, Mcp, Workspaces, Companions, Quota, System, Settings }
 
-pub(in crate::ui::studio) use anim::{StudioAnimState, TIMER_STUDIO_ANIM};
+pub(in crate::ui::studio) use widgets::TIMER_STUDIO_ANIM;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui::studio) enum CatFilter { Arknights, Bosses, Favorites, Ready }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(in crate::ui::studio) enum CatalogViewMode { Cards, Gallery, Showcase }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(in crate::ui::studio) enum CatalogArtMode { Model, Portrait }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub(in crate::ui::studio) enum HitCmd {
-    Close, Minimize, ToggleMaximize, Tab(StudioTab), ToggleVisible, QuickChat, Lang(String), FocusEdit(u8),
-    CatFilter(CatFilter), Rarity(i32), CatViewMode(CatalogViewMode), CatArtMode(CatalogArtMode),
-    TogglePreviewFlip, TogglePreviewZoom, SelectGroup(usize), ToggleFav(String),
-    SelectVariant(String), PreviewClip(&'static str), ApplyAsMain(String, String),
+    Close, Minimize, ToggleMaximize, Tab(StudioTab), ToggleVisible, Lang(String), FocusEdit(u8),
+    CatFilter(CatFilter), Rarity(i32), CatViewMode(CatalogViewMode),
+    SelectGroup(usize), ToggleFav(String),
+    PreviewClip(&'static str), ApplyAsMain(String, String),
     AddAsCompanion(String), ImportSpine, PauseDesktopControl, ResumeDesktopControl, StopDesktopControl, GeminiHandoff, OpenGemini, AddNote, AddReminder,
     PinNote(String), DelNote(String), DoneRem(String), DelRem(String),
     CopyBridgeTask(String), CloseBridgeTask(String), ClearDoneBridgeTasks, ToggleMcp,
@@ -96,8 +103,8 @@ pub(in crate::ui::studio) enum HitCmd {
     CreateWorkspace, SelectWorkspace(String), ActivateWorkspace(String), DisableWorkspace,
     DeleteWorkspace(String), AddWorkspaceRoot(String), RemoveWorkspaceRoot(String, String),
     OpenWorkspaceFolder(String), ToggleWorkspaceWrite(String, bool), ToggleWorkspaceShell(String, bool),
-    RemoveSavedAllowRule(String, String), ClearSavedAllowRules(String), ToggleUrlKey, CopyGeminiMcpUrl,
-    RotateUrlToken, CopyWorkspaceStarterPrompt,
+    RemoveSavedAllowRule(String, String), ClearSavedAllowRules(String),
+    CopyWorkspaceStarterPrompt,
     AddRandCompanion, ClearCompanions, GatherCompanions, ShuffleSwarmModels, SetSwarmMax(i32),
     SetSocialFrequency(&'static str),
     RemoveCompanion(String), ToggleSwarmCompanions, ToggleSetting(&'static str),
@@ -105,10 +112,8 @@ pub(in crate::ui::studio) enum HitCmd {
     SetPetChatProvider(PetChatProvider), CheckPetChatModels, PastePetChatKey,
     ClearPetChatKey, TogglePetChatNotes,
     ClearSearch,
-    PersonaFilter(Option<PersonaArchetype>),
     PickCompanionForSlot(usize),
     AssignCompanionSlot(usize, String),
-    TestInspectorReaction,
     ToggleModelPopover,
     ToggleConvPopover,
     SelectPinnedConv(String),
@@ -135,6 +140,22 @@ pub(in crate::ui::studio) enum HitCmd {
     SetMouseMode(&'static str),
     SetPetOpacity(u8),
     ToggleSwarmFocus,
+    ToggleSidebar,
+    ToggleDevMode,
+    ToggleThemeDropdown,
+    SetThemeMode(ThemeMode),
+    SetThemeFlavor(CatppuccinFlavor),
+    SetThemeAccent(UiAccent),
+    StartRenameWorkspace(String),
+    CommitRenameWorkspace,
+    CancelRenameWorkspace,
+    AddQuickWorkspaceRule(String, &'static str),
+    ToggleCmdPalette,
+    ExecCmdPalette(usize),
+    JumpToSystemTab,
+    EquipOutfit(String),
+    Noop,
+    System(tab_system::SysCmd),
 }
 
 pub struct StudioWindow {
@@ -173,6 +194,7 @@ pub struct StudioWindow {
     pub(super) preview_player: Option<PetPlayer>,
     pub(super) preview_rgba: Vec<u8>,
     pub(super) preview_zoom_buf: Vec<u8>,
+    pub(in crate::ui::studio) preview_center_cache: Option<(String, &'static str, usize, usize, bool, bool, i32)>,
     pub(super) last_preview_t: Instant,
     poses: Arc<CustomPoseStore>,
 
@@ -181,8 +203,6 @@ pub struct StudioWindow {
     pub(super) chibi_tx: Option<Sender<(String, String)>>,
     pub(super) grid_scroll: i32,
     pub(super) grid_max_scroll: i32,
-    pub(super) skin_scroll: i32,
-    pub(super) skin_max_scroll: i32,
     pub(super) assist_scroll: i32,
     pub(super) assist_max_scroll: i32,
     pub(super) bridge_scroll: i32,
@@ -194,6 +214,8 @@ pub struct StudioWindow {
     pub(super) ws_list_scroll: i32,
     pub(super) ws_list_max_scroll: i32,
     pub(super) selected_ws_id: String,
+    pub(in crate::ui::studio) ws_renaming_id: Option<String>,
+    pub(in crate::ui::studio) ws_rename_buf: String,
     pub(super) checking_pet_chat_models: bool,
     pet_chat_models_rx: Option<ModelsCheckRx>,
     pub(super) quota_scroll: i32,
@@ -225,6 +247,13 @@ pub struct StudioWindow {
     pub(super) inspector_reaction_msg: Option<(String, Instant)>,
     pub(super) inspector_particles: Vec<ReactionParticle>,
     pub(super) diag_expanded: bool,
+    pub(in crate::ui::studio) theme_dropdown_open: bool,
+    pub(in crate::ui::studio) cmd_palette_open: bool,
+    pub(in crate::ui::studio) cmd_palette_query: String,
+    pub(in crate::ui::studio) cmd_palette_sel: usize,
+    pub(in crate::ui::studio) hover_outfit_idx: Option<usize>,
+    pub(in crate::ui::studio) suppress_flank_hover: bool,
+    pub(in crate::ui::studio) sidebar_auto_collapsed: bool,
     settings_filter: SettingsFilter,
 
     pub(super) win_w: i32,
@@ -248,10 +277,13 @@ pub struct StudioWindow {
     pub(super) canvas: Vec<u8>,
     pub(super) surf: DibSurface,
     pub(super) tmask: GdiTextMask,
+    pub(in crate::ui::studio) sys_tab: tab_system::SystemTabState,
     pub(super) backdrop: BackdropKind,
     pub(in crate::ui::studio) anim: StudioAnimState,
 
     pub(super) dpi_scale: DpiScale,
+    pub(super) os_dpi_scale: DpiScale,
+    pub(super) os_dark_mode: bool,
     pub(super) font_h1: HFONT,
     pub(super) font_h2: HFONT,
     pub(super) font_body: HFONT,
@@ -293,9 +325,19 @@ impl StudioWindow {
         affinity: Arc<AffinityStore>,
         personas: Arc<PersonaStore>,
         desktop_ctl: Arc<DesktopController>,
+        ram_worker: Arc<crate::platform::sys::ram_worker::RamSnapshotWorker>,
+        ram_history: Arc<std::sync::Mutex<crate::core::sys_health::RamHistoryRing>>,
     ) -> Box<Self> {
         let cache_root = rig_data.join("ark-models").join("cache");
-        let edit_brush = unsafe { CreateSolidBrush(crate::ui::theme::EDIT_BG_COLORREF) };
+        let edit_brush = unsafe {
+            CreateSolidBrush(
+                crate::ui::theme::ThemePalette::for_theme(
+                    crate::ui::theme::CatppuccinFlavor::Mocha,
+                    crate::ui::theme::UiAccent::Mauve,
+                )
+                .edit_bg_colorref(),
+            )
+        };
         let dpi_scale = DpiScale::DEFAULT;
 
         Box::new(Self {
@@ -305,19 +347,25 @@ impl StudioWindow {
             cat_view_mode: CatalogViewMode::Gallery, cat_art_mode: CatalogArtMode::Portrait, search_query: String::new(),
             catalog: Some(catalog), filtered_groups: Vec::new(), selected_group_idx: 0, selected_variant_id: String::new(),
             preview_clip: "idle", preview_flip: false, preview_zoom: false, preview_key: String::new(),
-            preview_player: None, preview_rgba: Vec::new(), preview_zoom_buf: Vec::new(), last_preview_t: Instant::now(), poses,
-            thumb_cache: HashMap::new(), pending_chibi: HashSet::new(), chibi_tx: None, grid_scroll: 0, grid_max_scroll: 0, skin_scroll: 0, skin_max_scroll: 0, assist_scroll: 0, assist_max_scroll: 0, bridge_scroll: 0, bridge_max_scroll: 0, mcp_log_scroll: 0, mcp_log_max_scroll: 0, ws_scroll: 0, ws_max_scroll: 0, ws_list_scroll: 0, ws_list_max_scroll: 0, selected_ws_id: String::new(), checking_pet_chat_models: false, pet_chat_models_rx: None, quota_scroll: 0, quota_max_scroll: 0, set_scroll: 0, set_max_scroll: 0, settings_filter: SettingsFilter::default(), chem_scroll: 0, chem_max_scroll: 0, assist_tick: 0, last_assist_fp: 0,
+            preview_player: None, preview_rgba: Vec::new(), preview_zoom_buf: Vec::new(), preview_center_cache: None, last_preview_t: Instant::now(), poses,
+            thumb_cache: HashMap::new(), pending_chibi: HashSet::new(), chibi_tx: None, grid_scroll: 0, grid_max_scroll: 0, assist_scroll: 0, assist_max_scroll: 0, bridge_scroll: 0, bridge_max_scroll: 0, mcp_log_scroll: 0, mcp_log_max_scroll: 0, ws_scroll: 0, ws_max_scroll: 0, ws_list_scroll: 0, ws_list_max_scroll: 0, selected_ws_id: String::new(), ws_renaming_id: None, ws_rename_buf: String::new(), checking_pet_chat_models: false, pet_chat_models_rx: None, quota_scroll: 0, quota_max_scroll: 0, set_scroll: 0, set_max_scroll: 0, settings_filter: SettingsFilter::default(), chem_scroll: 0, chem_max_scroll: 0, assist_tick: 0, last_assist_fp: 0,
             settings: PetSettings::default(), metrics: SnapshotMetrics::default(), antigravity_open: false, pet_visible: true, banner_msg: None,
             focused_edit: None, keyboard_card_focus: false, persona_filter: None, picking_companion_slot: None, ctx_menu: None,
             model_popover_open: false, conv_popover_open: false, conv_popover_rect: RectI::default(), model_popover_rect: RectI::default(), hotkey_capture_active: false, flash_card_until: None,
             inspector_reaction_msg: None, inspector_particles: Vec::new(), diag_expanded: false,
+            theme_dropdown_open: false,
+            cmd_palette_open: false, cmd_palette_query: String::new(), cmd_palette_sel: 0,
+            hover_outfit_idx: None, suppress_flank_hover: false, sidebar_auto_collapsed: false,
             win_w: DEFAULT_STUDIO_W, win_h: DEFAULT_STUDIO_H, maximized: false,
             restore_rc: RECT { left: 160, top: 100, right: 160 + DEFAULT_STUDIO_W, bottom: 100 + DEFAULT_STUDIO_H },
             dragging: false, drag_off: POINT { x: 0, y: 0 }, scroll_drag: None, scrollbar_tracks: Vec::new(), layout_cache: layout::StudioLayoutCache::default(), hover_pt: (-1, -1), last_click_x: 0, last_hit_rect: RectI::default(), last_hover_sig: None, last_live_fp: 0, full_dirty: true, preview_dirty: false, has_full_frame: false, zones: Vec::new(),
             canvas: Vec::new(),
             surf: DibSurface::empty(), tmask: GdiTextMask::new(1120, 44),
+            sys_tab: tab_system::SystemTabState::new(ram_worker, ram_history),
             backdrop: BackdropKind::OpaqueObsidian, anim: StudioAnimState::new(),
             dpi_scale,
+            os_dpi_scale: dpi_scale,
+            os_dark_mode: crate::platform::gfx::backdrop::BackdropKind::is_windows_dark_mode(),
             font_h1: make_role_font(FontRole::Display, dpi_scale.dp(16), true),
             font_h2: make_role_font(FontRole::Text, dpi_scale.dp(13), true),
             font_body: make_role_font(FontRole::Text, dpi_scale.dp(13), false),
@@ -330,6 +378,10 @@ impl StudioWindow {
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    pub fn is_system_tab_open(&self) -> bool {
+        self.visible && self.tab == StudioTab::System
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -345,11 +397,91 @@ impl StudioWindow {
         crate::core::i18n::I18nStore::normalize_lang(&self.settings.language)
     }
 
+    pub(in crate::ui::studio) fn is_sidebar_collapsed(&self) -> bool {
+        self.settings.sidebar_collapsed || self.sidebar_auto_collapsed
+    }
+
+    pub(in crate::ui::studio) fn effective_theme(&self) -> CatppuccinFlavor {
+        self.settings.resolved_theme(self.os_dark_mode)
+    }
+
+    pub(in crate::ui::studio) fn sync_effective_scale(&mut self) {
+        let next = crate::ui::theme::effective_ui_scale(self.os_dpi_scale, self.win_w, self.win_h);
+        if (next.0 - self.dpi_scale.0).abs() > 0.005 {
+            self.dpi_scale = next;
+            self.rebuild_fonts();
+            self.tmask.clear_cache();
+            self.preview_center_cache = None;
+            self.sync_child_edits();
+        }
+    }
+
+    pub(in crate::ui::studio) fn animated_sidebar_w(&self) -> i32 {
+        let rail = self.dpi_scale.dp(SIDEBAR_W_RAIL);
+        let exp = self.dpi_scale.dp(SIDEBAR_W_EXPANDED);
+        let t = self.anim.sidebar_expand_factor(!self.is_sidebar_collapsed());
+        (rail as f32 + (exp - rail) as f32 * t).round() as i32
+    }
+
+    pub(in crate::ui::studio) fn has_active_overlay_popover(&self) -> bool {
+        self.theme_dropdown_open
+            || self.cmd_palette_open
+            || self.ctx_menu.is_some()
+            || self.model_popover_open
+            || self.conv_popover_open
+    }
+
+    pub(in crate::ui::studio) fn visible_tabs_for(dev_mode: bool) -> Vec<StudioTab> {
+        if dev_mode {
+            vec![
+                StudioTab::Catalog,
+                StudioTab::Companions,
+                StudioTab::Assistant,
+                StudioTab::System,
+                StudioTab::Mcp,
+                StudioTab::Workspaces,
+                StudioTab::Quota,
+                StudioTab::Settings,
+            ]
+        } else {
+            vec![
+                StudioTab::Catalog,
+                StudioTab::Companions,
+                StudioTab::Assistant,
+                StudioTab::System,
+                StudioTab::Settings,
+            ]
+        }
+    }
+
+    pub(in crate::ui::studio) fn visible_tabs(&self) -> Vec<StudioTab> {
+        Self::visible_tabs_for(self.settings.is_dev_mode())
+    }
+
+    pub(in crate::ui::studio) fn refresh_theme_resources(&mut self) {
+        let pal = self.palette();
+        unsafe {
+            if !self.edit_brush.is_null() {
+                DeleteObject(self.edit_brush as _);
+            }
+            self.edit_brush = CreateSolidBrush(pal.edit_bg_colorref());
+            if !self.hwnd.is_null() {
+                self.backdrop = crate::platform::gfx::backdrop::apply_studio_backdrop(self.hwnd, pal.is_dark());
+                InvalidateRect(self.hwnd, std::ptr::null(), 0);
+            }
+            for eh in [self.edit_search, self.edit_gemini, self.edit_note, self.edit_ws_name, self.edit_user_title] {
+                if !eh.is_null() {
+                    InvalidateRect(eh, std::ptr::null(), 1);
+                }
+            }
+        }
+    }
+
     pub(super) fn layouts(&mut self) -> layout::StudioLayoutCache {
-        let showcase = self.cat_view_mode == CatalogViewMode::Showcase;
+        let sw = self.animated_sidebar_w();
         let comp_max = self.settings.swarm_max_companions.clamp(1, 5) as usize;
         self.layout_cache
-            .resolve(self.win_w, self.win_h, showcase, self.dpi_scale, comp_max)
+            .resolve(self.win_w, self.win_h, sw, self.dpi_scale, comp_max)
     }
 
     fn rebuild_fonts(&mut self) {
@@ -393,6 +525,7 @@ impl StudioWindow {
             "workspaces" | "workspace" | "projects" => StudioTab::Workspaces,
             "companions" | "swarm" => StudioTab::Companions,
             "quota" | "stats" => StudioTab::Quota,
+            "system" | "ram" | "memory" => StudioTab::System,
             "settings" => StudioTab::Settings,
             _ => StudioTab::Catalog,
         };
@@ -400,16 +533,21 @@ impl StudioWindow {
         self.invalidate();
     }
 
-    pub fn dump_tab_png(
+    #[allow(clippy::too_many_arguments)]
+    pub fn dump_tab_png_sized(
         &mut self,
         tab_name: &str,
         settings: &PetSettings,
         metrics: &SnapshotMetrics,
         online: bool,
         visible: bool,
+        size: (i32, i32),
         out_path: &std::path::Path,
     ) -> Result<(), String> {
         self.ensure_window();
+        self.win_w = self.dpi_scale.dp(size.0).max(self.dpi_scale.dp(960));
+        self.win_h = self.dpi_scale.dp(size.1).max(self.dpi_scale.dp(620));
+        self.sidebar_auto_collapsed = self.win_w <= self.dpi_scale.dp(1000);
         self.settings = settings.clone();
         self.metrics = metrics.clone();
         self.antigravity_open = online;
@@ -417,6 +555,9 @@ impl StudioWindow {
         self.rebuild_filtered_groups();
         self.inspect_current_pet();
         self.set_tab_by_name(tab_name);
+        if self.tab == StudioTab::System {
+            self.sys_tab.refresh_sync_for_dump();
+        }
         self.ensure_surface_buffers();
         self.render_canvas();
         let png = crate::platform::desktop_ctl::capture::encode_rgba_png(
@@ -461,12 +602,18 @@ impl StudioWindow {
     }
 
     pub fn sync_live(&mut self, settings: &PetSettings, metrics: &SnapshotMetrics, online: bool, visible: bool) {
+        let theme_changed = settings.ui_theme != self.settings.ui_theme
+            || settings.ui_theme_mode != self.settings.ui_theme_mode
+            || settings.ui_accent != self.settings.ui_accent;
         let fp = Self::compute_live_fingerprint(settings, metrics, online, visible);
         self.settings = settings.clone();
         self.metrics = metrics.clone();
         self.antigravity_open = online;
         self.pet_visible = visible;
         self.sync_user_title_edit();
+        if theme_changed && !self.hwnd.is_null() {
+            self.refresh_theme_resources();
+        }
         if self.visible && fp != self.last_live_fp {
             self.last_live_fp = fp;
             if self.cat_filter == CatFilter::Favorites {
@@ -476,17 +623,35 @@ impl StudioWindow {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn is_open(&self) -> bool { self.visible }
-
-
-
     pub(super) fn set_banner(&mut self, msg: impl Into<String>, ok: bool) {
         self.banner_msg = Some((msg.into(), ok, Instant::now() + std::time::Duration::from_secs(4)));
         self.invalidate();
     }
 }
 
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::ui::studio) struct Tween {
+    pub(in crate::ui::studio) start: f32,
+    pub(in crate::ui::studio) target: f32,
+    pub(in crate::ui::studio) elapsed: f32,
+    pub(in crate::ui::studio) duration: f32,
+    pub(in crate::ui::studio) active: bool,
+}
+
+pub(in crate::ui::studio) struct StudioAnimState {
+    pub(in crate::ui::studio) reduced_motion: bool,
+    pub(in crate::ui::studio) timer_running: bool,
+    pub(in crate::ui::studio) tab_y: Option<Tween>,
+    pub(in crate::ui::studio) hover_rect: Option<(i32, i32, i32, i32)>,
+    pub(in crate::ui::studio) hover_alpha: Tween,
+    pub(in crate::ui::studio) toggles: HashMap<String, Tween>,
+    pub(in crate::ui::studio) scroll_target: Option<ScrollTarget>,
+    pub(in crate::ui::studio) scroll_tween: Tween,
+    pub(in crate::ui::studio) dev_reveal: Option<Tween>,
+    pub(in crate::ui::studio) sidebar_expand: Option<Tween>,
+    pub(in crate::ui::studio) last_tick: Instant,
+}
 
 #[derive(Debug, Clone)]
 pub(in crate::ui::studio) struct HitZone {
@@ -497,13 +662,13 @@ pub(in crate::ui::studio) struct HitZone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui::studio) enum ScrollTarget {
     CatalogGrid,
-    CatalogSkins,
     Assistant,
     BridgeRelay,
     McpLogs,
     WorkspaceList,
     WorkspaceRight,
     Quota,
+    System,
     Settings,
     SquadChem,
 }

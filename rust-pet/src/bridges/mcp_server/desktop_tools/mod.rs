@@ -5,7 +5,6 @@
 //! `handle_jsonrpc` lifts into `result.content` and `mcp_batch` strips.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 #[cfg(test)]
 use base64::engine::general_purpose::STANDARD as B64;
@@ -13,21 +12,19 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
-use crate::core::assistant::{new_id, now_epoch_f64};
 use crate::core::desktop_control::gate::{classify_semantic_safety, url_resolves_to_private_ip, Safety};
 use crate::core::desktop_control::semantic::{execute_semantic, SystemPlatform};
 #[cfg(test)]
 use crate::core::desktop_control::{ControlStatus, OverlayShape};
 use crate::core::desktop_control::{ControlError, DesktopController, SceneEnvelope, SemanticAction, SessionState};
-#[cfg(test)]
 use crate::platform::desktop_ctl::CaptureRect;
 use crate::platform::desktop_ctl::dpi;
 
-use super::McpPetCommand;
 use super::McpState;
 
-mod observe;
+pub(super) mod observe;
 mod parse;
+mod reflex_tools;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -44,10 +41,24 @@ use self::parse::with_rich_content;
 pub(super) use self::schema::desktop_tools_schema;
 use self::schema::MAX_SHAPES;
 
-const STANDALONE_APPROVAL_SECS: u64 = 25;
 
+#[cfg(test)]
 pub(super) fn execute_desktop_tool(state: &McpState, name: &str, args: &Map<String, Value>, can_write: bool) -> Value {
-    let res = match state.desktop_ctrl() {
+    let (res, detail, verdict) = execute_desktop_tool_raw(state, name, args, can_write);
+    state.record_tool_log(name, &detail, verdict);
+    res
+}
+
+pub(super) fn execute_desktop_tool_raw(
+    state: &McpState,
+    name: &str,
+    args: &Map<String, Value>,
+    can_write: bool,
+) -> (Value, String, &'static str) {
+    let res = if name == "desktop_sys_health" {
+        tool_sys_health(args)
+    } else {
+        match state.desktop_ctrl() {
         None => err_json("UNAVAILABLE", "Desktop control is not initialised"),
         Some(ctrl) => match name {
             "desktop_status" => json!({ "ok": true, "status": status_json(&ctrl.status()) }),
@@ -57,15 +68,30 @@ pub(super) fn execute_desktop_tool(state: &McpState, name: &str, args: &Map<Stri
             "desktop_focus_window" => tool_focus_window(&ctrl, args),
             "desktop_open_url" => tool_open_url(state, &ctrl, args),
             "desktop_act" => tool_act(state, &ctrl, args),
+            "desktop_click_and_verify" => tool_click_and_verify(state, &ctrl, args),
+            "desktop_wait_for_change" => tool_wait_for_change(&ctrl, args),
+            "desktop_start_reflex_session" => reflex_tools::tool_start_reflex_session(state, args),
+            "desktop_reflex_status" => reflex_tools::tool_reflex_status(args),
+            "desktop_stop_reflex_session" => reflex_tools::tool_stop_reflex_session(args),
             "overlay_annotate" => tool_overlay(&ctrl, args),
             "desktop_session" => tool_session(state, &ctrl, args),
             _ => err_json("UNKNOWN_TOOL", &format!("Unknown tool: {name}")),
         },
+        }
     };
-    let verdict = if res.get("ok") == Some(&Value::Bool(true)) { "ok" } else { "error" };
+    // L5-29: Record "approval_required" verdict instead of false "error" when awaiting user approval.
+    let verdict = if res.get("ok") == Some(&Value::Bool(true)) {
+        "ok"
+    } else if matches!(
+        res.get("code").and_then(|v| v.as_str()),
+        Some("APPROVAL_PENDING" | "APPROVAL_REQUIRED" | "USER_AWAY_APPROVAL_DEFERRED")
+    ) {
+        "approval_required"
+    } else {
+        "error"
+    };
     let detail = summarize_desktop_tool(name, args, &res);
-    state.record_tool_log(name, &detail, verdict);
-    res
+    (res, detail, verdict)
 }
 
 fn summarize_desktop_tool(name: &str, args: &Map<String, Value>, res: &Value) -> String {
@@ -77,6 +103,12 @@ fn summarize_desktop_tool(name: &str, args: &Map<String, Value>, res: &Value) ->
         out
     };
     match name {
+        "desktop_sys_health" => {
+            if let Some(pct) = res.get("ram").and_then(|r| r.get("loadPct")).and_then(|v| v.as_u64()) {
+                return format!("ram {pct}%");
+            }
+            "sys_health".into()
+        }
         "desktop_observe" => {
             if let Some(m) = res.get("monitor") {
                 if let (Some(w), Some(h)) = (m.get("imageWidth").and_then(|v| v.as_u64()), m.get("imageHeight").and_then(|v| v.as_u64())) {
@@ -110,6 +142,11 @@ fn summarize_desktop_tool(name: &str, args: &Map<String, Value>, res: &Value) ->
             .and_then(|v| v.as_array())
             .map(|a| if a.is_empty() { "clear".into() } else { format!("{} shapes", a.len()) })
             .unwrap_or_default(),
+        "desktop_click_and_verify" => format!("changed={}", res.get("changed").and_then(|v| v.as_bool()).unwrap_or(false)),
+        "desktop_wait_for_change" => format!("changed={}", res.get("changed").and_then(|v| v.as_bool()).unwrap_or(false)),
+        "desktop_start_reflex_session" | "desktop_reflex_status" | "desktop_stop_reflex_session" => {
+            res.get("sessionId").and_then(|v| v.as_str()).unwrap_or("reflex").to_string()
+        }
         "desktop_act" => {
             if let Some(a) = args.get("action").and_then(|v| v.as_object()) {
                 let kind = a.get("type").and_then(|v| v.as_str()).unwrap_or("act");
@@ -179,24 +216,40 @@ fn run_standalone_semantic(action: SemanticAction) -> Value {
     }
 }
 
-/// Asks the local user (Pet approval card) and waits up to `STANDALONE_APPROVAL_SECS`.
+/// L5-26: Non-blocking fail-fast local approval via `ApprovalBroker` — never blocks worker 25s,
+/// short-circuits compound/script execution immediately with unified `APPROVAL_REQUIRED` payload.
 fn ask_local_approval(state: &McpState, tool: &str, summary: &str, detail: &str, target: &str) -> Result<(), Value> {
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<String>();
-    let now = now_epoch_f64();
-    let payload = json!({
-        "id": new_id("mcp_appr"), "tool": tool, "target": target, "detail": detail, "summary": summary,
-        "kind": "risky", "source": "mcp", "forcePrompt": true,
-        "createdAt": now * 1000.0,
-        "expiresAt": (now + STANDALONE_APPROVAL_SECS as f64) * 1000.0,
-    });
-    if state.cmd_tx.send(McpPetCommand::RequestApproval { payload, reply_tx }).is_err() {
-        return Err(err_json("APPROVAL_DENIED", "Approval channel unavailable"));
+    let caller_sid = crate::bridges::mcp_server::workspace_tools::safety::active_session_id_or_ephemeral();
+    let res = state.approval_broker.submit_non_blocking(
+        &state.cmd_tx,
+        &caller_sid,
+        tool,
+        target,
+        "",
+        detail,
+        summary,
+        None,
+        None,
+    );
+    if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(());
     }
-    match reply_rx.recv_timeout(Duration::from_secs(STANDALONE_APPROVAL_SECS)) {
-        Ok(d) if d == "allow" || d == "allow_always" || d == "allow_folder" => Ok(()),
-        Ok(_) => Err(err_json("APPROVAL_DENIED", "user denied the request")),
-        Err(_) => Err(approval_pending_json("approval timed out; waiting for local approval on Desktop Pet", None)),
-    }
+    let approval_id = res.get("approvalId").and_then(|v| v.as_str()).map(str::to_string);
+    let err_msg = res
+        .get("error")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Waiting for local user approval on Desktop Pet");
+    Err(json!({
+        "ok": false,
+        "code": "APPROVAL_REQUIRED",
+        "pendingApproval": true,
+        "approvalId": approval_id,
+        "error": err_msg,
+        "hint": approval_id
+            .as_deref()
+            .map(|id| format!("Approve on Desktop Pet, poll api.ws.approvalStatus({{ approvalId: \"{id}\" }}), then retry."))
+            .unwrap_or_else(|| "Approve on Desktop Pet, then retry.".into()),
+    }))
 }
 
 fn tool_open_url(state: &McpState, ctrl: &Arc<DesktopController>, args: &Map<String, Value>) -> Value {
@@ -232,7 +285,15 @@ fn tool_open_url(state: &McpState, ctrl: &Arc<DesktopController>, args: &Map<Str
 }
 
 fn push_state(state: &McpState, ctrl: &DesktopController) {
-    state.push_sse_event("notifications/desktop_state", status_json(&ctrl.status()));
+    if let Some(sid) = super::workspace_tools::safety::active_session_id_opt() {
+        if !sid.trim().is_empty() {
+            state.push_sse_event_targeted(
+                "notifications/desktop_state",
+                status_json(&ctrl.status()),
+                Some(sid.as_str()),
+            );
+        }
+    }
 }
 
 fn tool_act(state: &McpState, ctrl: &Arc<DesktopController>, args: &Map<String, Value>) -> Value {
@@ -293,6 +354,176 @@ fn tool_act(state: &McpState, ctrl: &Arc<DesktopController>, args: &Map<String, 
             })
         }
         Err(e) => ctl_err(&e),
+    }
+}
+
+
+fn parse_opt_roi(v: Option<&Value>) -> Option<CaptureRect> {
+    let o = v.and_then(|x| x.as_object())?;
+    let x = o.get("x").and_then(|v| v.as_i64())? as i32;
+    let y = o.get("y").and_then(|v| v.as_i64())? as i32;
+    let w = o.get("width").and_then(|v| v.as_u64()).filter(|&n| n > 0)? as u32;
+    let h = o.get("height").and_then(|v| v.as_u64()).filter(|&n| n > 0)? as u32;
+    Some(CaptureRect::new(x, y, w, h))
+}
+
+#[cfg(test)]
+pub(super) fn parse_compound_action_for_test(a: &Map<String, Value>) -> Result<crate::core::desktop_control::DesktopAction, String> {
+    parse_compound_action(a)
+}
+
+#[cfg(test)]
+pub(in crate::bridges::mcp_server) fn parse_reflex_rule_for_test(args: &Map<String, Value>) -> Result<crate::core::desktop_control::reflex_engine::ReflexRule, String> {
+    reflex_tools::parse_reflex_rule(args)
+}
+
+#[cfg(test)]
+pub(in crate::bridges::mcp_server) fn parse_wait_spec_for_test(w: Option<&Map<String, Value>>, mon_bounds: CaptureRect, default_hwnd: Option<isize>) -> crate::core::desktop_control::compound::WaitSpec {
+    parse_wait_spec(w, mon_bounds, default_hwnd)
+}
+
+fn parse_compound_action(a: &Map<String, Value>) -> Result<crate::core::desktop_control::DesktopAction, String> {
+    if let Some(kind) = a.get("type").or_else(|| a.get("kind")).and_then(|v| v.as_str()) {
+        let mut norm = a.clone();
+        match kind {
+            "double_click" => {
+                norm.insert("type".into(), json!("click"));
+                norm.insert("count".into(), json!(2));
+                return parse_action(&norm);
+            }
+            "type_text" => {
+                norm.insert("type".into(), json!("text"));
+                return parse_action(&norm);
+            }
+            "hotkey" => {
+                norm.insert("type".into(), json!("key"));
+                return parse_action(&norm);
+            }
+            _ => {}
+        }
+    }
+    parse_action(a)
+}
+
+fn parse_wait_spec(w: Option<&Map<String, Value>>, mon_bounds: CaptureRect, default_hwnd: Option<isize>) -> crate::core::desktop_control::compound::WaitSpec {
+    use crate::core::desktop_control::compound::{UiSelector, WaitSpec, DEFAULT_PIXEL_POLL_MS};
+    let kind = w.and_then(|o| o.get("kind")).and_then(|v| v.as_str()).unwrap_or("pixel_change");
+    // L5-26: Clamp timeout_ms (50..=15_000) and poll_ms (>= 50ms) to prevent busy-loop CPU starvation.
+    let timeout_ms = w
+        .and_then(|o| o.get("timeout_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(2_000)
+        .clamp(50, 15_000);
+    if kind == "ui_element" {
+        let hwnd = w.and_then(|o| o.get("hwnd")).and_then(|v| v.as_i64()).map(|n| n as isize).or(default_hwnd).unwrap_or(0);
+        let selector = UiSelector {
+            name: w.and_then(|o| o.get("name")).and_then(|v| v.as_str()).map(str::to_string),
+            automation_id: w.and_then(|o| o.get("automation_id")).and_then(|v| v.as_str()).map(str::to_string),
+            control_type: w.and_then(|o| o.get("control_type")).and_then(|v| v.as_str()).map(str::to_string),
+            max_depth: w.and_then(|o| o.get("max_depth")).and_then(|v| v.as_u64()).map(|n| n as usize),
+        };
+        return WaitSpec::UiElement { hwnd, selector, timeout_ms };
+    }
+    let roi = parse_opt_roi(w.and_then(|o| o.get("roi"))).unwrap_or(mon_bounds);
+    let min_changed_pct = w
+        .and_then(|o| o.get("min_changed_pct"))
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.5)
+        .clamp(0.05, 100.0);
+    let poll_ms = w
+        .and_then(|o| o.get("poll_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_PIXEL_POLL_MS)
+        .clamp(50, 1_000);
+    WaitSpec::PixelChange { roi, min_changed_pct, timeout_ms, poll_ms }
+}
+
+fn tool_click_and_verify(state: &McpState, ctrl: &Arc<DesktopController>, args: &Map<String, Value>) -> Value {
+    use crate::core::desktop_control::compound::{click_and_verify, VerifySpec};
+    use crate::platform::desktop_ctl::wic_jpeg::DEFAULT_JPEG_QUALITY;
+    let env = match args.get("envelope").ok_or_else(|| "envelope is required".to_string()).and_then(parse_envelope) {
+        Ok(e) => e,
+        Err(m) => return err_json("BAD_ARGS", &m),
+    };
+    let Some(act_obj) = args.get("action").and_then(|v| v.as_object()) else {
+        return err_json("BAD_ARGS", "'action' object is required");
+    };
+    let action = match parse_compound_action(act_obj) {
+        Ok(a) => a,
+        Err(m) => return err_json("BAD_ARGS", &m),
+    };
+    let monitors = match dpi::enum_monitors() {
+        Ok(m) => m,
+        Err(e) => return err_json("CAPTURE_FAILED", &e.to_string()),
+    };
+    let Some(mon) = dpi::select_monitor(&monitors, Some(&env.monitor_id)) else {
+        return err_json("MONITOR_NOT_FOUND", "target monitor not found");
+    };
+    let wait_spec = parse_wait_spec(args.get("wait").and_then(|v| v.as_object()), mon.bounds, env.expected_hwnd);
+    let v_obj = args.get("verify").and_then(|v| v.as_object());
+    let verify_spec = VerifySpec {
+        include_image: v_obj.and_then(|o| o.get("include_image")).and_then(|v| v.as_bool()).unwrap_or(false),
+        jpeg_quality: v_obj.and_then(|o| o.get("quality")).and_then(|v| v.as_u64()).map(|n| n as u8).unwrap_or(DEFAULT_JPEG_QUALITY),
+        roi: parse_opt_roi(v_obj.and_then(|o| o.get("roi"))),
+    };
+    let rem_ms = args.get("remaining_deadline_ms").and_then(|v| v.as_u64());
+    let mon_id = env.monitor_id.clone();
+    let res = click_and_verify(ctrl, env, mon, action, wait_spec, verify_spec, rem_ms, None);
+    push_state(state, ctrl);
+    let st_after = ctrl.status();
+    let bounds_after = ctrl.last_observed_bounds().unwrap_or(mon.bounds);
+    let hwnd_after = ctrl.expected_hwnd();
+    let mut out = json!({
+        "ok": res.ok,
+        "changed": res.changed,
+        "elapsedMs": res.elapsed_ms,
+        "receiptSeq": res.receipt_seq,
+        "uipiNote": res.uipi_note,
+        "envelope": envelope_json(&st_after, &mon_id, bounds_after, hwnd_after),
+    });
+    if let Some(delta) = res.ui_delta { out["uiDelta"] = delta; }
+    if let Some(img) = res.snapshot_jpeg_base64 { out["snapshotJpegBase64"] = json!(img); }
+    if let Some(err) = res.error { out["error"] = json!(err); }
+    out
+}
+
+fn tool_wait_for_change(ctrl: &Arc<DesktopController>, args: &Map<String, Value>) -> Value {
+    use crate::core::desktop_control::compound::{wait_for_pixel_change, wait_for_ui_element, WaitSpec};
+    let monitors = match dpi::enum_monitors() {
+        Ok(m) => m,
+        Err(e) => return err_json("CAPTURE_FAILED", &e.to_string()),
+    };
+    let mon_id = args.get("monitor_id").and_then(|v| v.as_str());
+    let Some(mon) = dpi::select_monitor(&monitors, mon_id) else {
+        return err_json("MONITOR_NOT_FOUND", "target monitor not found");
+    };
+    let rem_ms = args.get("remaining_deadline_ms").and_then(|v| v.as_u64());
+    match parse_wait_spec(Some(args), mon.bounds, ctrl.expected_hwnd()) {
+        WaitSpec::PixelChange { roi, min_changed_pct, timeout_ms, poll_ms } => {
+            let r = wait_for_pixel_change(ctrl, mon, roi, min_changed_pct, timeout_ms, poll_ms, rem_ms, None);
+            json!({
+                "ok": r.aborted_reason.is_none(),
+                "changed": r.changed,
+                "changedPct": (r.changed_pct * 100.0).round() / 100.0,
+                "elapsedMs": r.elapsed_ms,
+                "abortedReason": r.aborted_reason,
+            })
+        }
+        WaitSpec::UiElement { hwnd, selector, timeout_ms } => {
+            let r = wait_for_ui_element(ctrl, hwnd, mon.bounds, &selector, timeout_ms, rem_ms, None);
+            let elem = r.element.map(|el| json!({
+                "x": el.x, "y": el.y, "name": el.name, "role": el.role,
+                "rect": { "x": el.rect.x, "y": el.rect.y, "width": el.rect.width, "height": el.rect.height }
+            }));
+            json!({
+                "ok": r.aborted_reason.is_none(),
+                "changed": r.found,
+                "element": elem,
+                "elapsedMs": r.elapsed_ms,
+                "abortedReason": r.aborted_reason,
+            })
+        }
     }
 }
 
@@ -395,5 +626,36 @@ fn tool_session(state: &McpState, ctrl: &Arc<DesktopController>, args: &Map<Stri
         }
         Err(e) => ctl_err(&e),
     }
+}
+
+fn tool_sys_health(args: &Map<String, Value>) -> Value {
+    let limit = u64_of(args, "limit").unwrap_or(10).clamp(1, 20) as usize;
+    let mut ram = crate::platform::sys::memory::read_ram_snapshot();
+    let scan = crate::platform::sys::cleanup::scan_top_process_groups(limit);
+    ram.wsl_running = scan.wsl_running;
+    ram.wsl_mb = scan.wsl_mb;
+    let top_groups: Vec<Value> = scan
+        .groups
+        .iter()
+        .map(|g| {
+            json!({
+                "exeName": g.exe_name,
+                "count": g.count,
+                "workingSetMb": g.working_set_mb,
+                "privateMb": g.private_mb,
+                "userKillable": g.user_killable,
+            })
+        })
+        .collect();
+    let startup_entries = crate::platform::sys::cleanup::list_hkcu_startup_entries();
+    json!({
+        "ok": true,
+        "ram": ram,
+        "topGroups": top_groups,
+        "startupEntries": startup_entries,
+        "wslRunning": scan.wsl_running,
+        "wslMb": scan.wsl_mb,
+        "note": "Read-only snapshot; RAM flush, process termination, and startup toggles require local user action in Desktop Pet Studio or Tray."
+    })
 }
 

@@ -2,11 +2,7 @@ use crate::platform::gfx::{
     draw_divider_1px, draw_prts_panel, fill_circle, RectI,
 };
 use crate::ui::icons::IconKind;
-use crate::ui::theme::{
-    ACCENT_PRTS, BG_SURFACE, BORDER_CONTROL,
-    BORDER_SUBTLE, INK_MUTED, INK_PRIMARY,
-    INK_SECONDARY, OK_FG, RAD_CARD, STATUS_DANGER,
-};
+use crate::ui::theme::{ThemePalette, RAD_CARD};
 
 use super::widgets::BtnTone;
 use super::{HitCmd, StudioTab, StudioWindow};
@@ -16,6 +12,7 @@ mod tunnel;
 
 impl StudioWindow {
     pub(in crate::ui::studio) fn draw_tab_mcp(&mut self, content: RectI) {
+        let p = self.palette();
         let sc = self.dpi_scale;
         let clip = RectI::new(
             content.x + sc.dp(18),
@@ -45,10 +42,11 @@ impl StudioWindow {
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| self.mcp.is_running());
         let has_diag = !diags.is_empty();
+        let surf_bg = p.bg_surface(self.mica_active());
         let bars = [
-            (col_left, if mcp_running { ACCENT_PRTS } else { BORDER_CONTROL }),
-            (ctl_card, if self.desktop_session_active() { ACCENT_PRTS } else { BORDER_CONTROL }),
-            (log_card, if has_diag { STATUS_DANGER } else { BORDER_CONTROL }),
+            (col_left, if mcp_running { p.accent } else { p.border_control }),
+            (ctl_card, if self.desktop_session_active() { p.accent } else { p.border_control }),
+            (log_card, if has_diag { p.status_danger } else { p.border_control }),
         ];
         self.with_pm(|pm| {
             let rad = sc.dpf(RAD_CARD);
@@ -58,19 +56,19 @@ impl StudioWindow {
                     (card.x as f32, card.y as f32, card.w as f32, card.h as f32),
                     rad,
                     sc,
-                    BG_SURFACE,
-                    BORDER_SUBTLE,
+                    surf_bg,
+                    p.border_subtle,
                     bar,
                 );
             }
         });
 
-        self.draw_mcp_left_col(col_left, &mcp_st);
-        self.draw_mcp_desktop_ctl_card(ctl_card);
-        self.draw_mcp_activity_card(log_card, &diags);
+        self.draw_mcp_left_col(col_left, &mcp_st, p);
+        self.draw_mcp_desktop_ctl_card(ctl_card, p);
+        self.draw_mcp_activity_card(log_card, &diags, p);
     }
 
-    pub(in crate::ui::studio) fn draw_mcp_left_col(&mut self, col: RectI, mcp_st: &serde_json::Value) {
+    pub(in crate::ui::studio) fn draw_mcp_left_col(&mut self, col: RectI, mcp_st: &serde_json::Value, p: ThemePalette) {
         let sc = self.dpi_scale;
         let tool_count = mcp_st.get("toolCount").and_then(|v| v.as_u64()).unwrap_or(2);
         let call_count = mcp_st.get("callCount").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -87,9 +85,9 @@ impl StudioWindow {
         let mut y = col.y + sc.dp(14);
 
         self.draw_mcp_server_section(col, x0, cw, &mut y, mcp_st, has_tunnel_url);
-        self.with_pm(|pm| draw_divider_1px(pm, (x0 as f32, y as f32), ((x0 + cw) as f32, y as f32), BORDER_SUBTLE));
+        self.with_pm(|pm| draw_divider_1px(pm, (x0 as f32, y as f32), ((x0 + cw) as f32, y as f32), p.border_subtle));
         y += sc.dp(10);
-        self.draw_mcp_tunnel_section(col, x0, cw, &mut y, tun);
+        self.draw_mcp_tunnel_section(col, x0, cw, &mut y, tun, p);
 
         let (ws_lbl, ws_tone) = match self.assistant.active_workspace() {
             Some(ws) => {
@@ -124,13 +122,13 @@ impl StudioWindow {
         let ws_tr = self.truncate(self.font_badge, &ws_lbl, cw - sc.dp(34));
         self.draw_pill_btn(&ws_r, &ws_tr, ws_tone, Some(IconKind::FolderPlus));
         if matches!(ws_tone, BtnTone::Secondary) && self.assistant.active_workspace().is_some() {
-            self.with_pm(|pm| fill_circle(pm, (ws_r.x + ws_r.w) as f32 - sc.dpf(10.0), ws_r.y as f32 + ws_r.h as f32 * 0.5, sc.dpf(3.0), OK_FG));
+            self.with_pm(|pm| fill_circle(pm, (ws_r.x + ws_r.w) as f32 - sc.dpf(10.0), ws_r.y as f32 + ws_r.h as f32 * 0.5, sc.dpf(3.0), p.status_ok));
         }
         self.zone(ws_r, HitCmd::Tab(StudioTab::Workspaces));
         y += ws_h + sy_gap;
 
         let guide = RectI::new(x0, y, cw, (col.y + col.h - sc.dp(12)) - y);
-        self.draw_mcp_guide_box(guide, mcp_st, tool_count, call_count, last_tool);
+        self.draw_mcp_guide_box(guide, mcp_st, tool_count, call_count, last_tool, p);
     }
 
     pub(in crate::ui::studio) fn draw_mcp_server_section(
@@ -142,6 +140,7 @@ impl StudioWindow {
         mcp_st: &serde_json::Value,
         has_tunnel_url: bool,
     ) {
+        let p = self.palette();
         let sc = self.dpi_scale;
         let running = self.mcp.is_running();
         let port = mcp_st.get("port").and_then(|v| v.as_u64()).unwrap_or(37918);
@@ -156,7 +155,7 @@ impl StudioWindow {
             self.tr("MCP Server & Kết nối AI", "MCP Server & AI Connections", "MCP 服务器与 AI 连接"),
             x0,
             *y,
-            INK_PRIMARY,
+            p.ink_primary,
         );
         let tel_lbl = if sse_n > 0 {
             format!("Code Mode · {tool_count}t · {call_count} calls · {sse_n} SSE")
@@ -169,7 +168,7 @@ impl StudioWindow {
             &tel_lbl,
             col.x + col.w - tw - sc.dp(16),
             *y + sc.dp(3),
-            if running { OK_FG } else { INK_MUTED },
+            if running { p.status_ok } else { p.ink_muted },
             col,
         );
         *y += sc.dp(26);
@@ -193,8 +192,8 @@ impl StudioWindow {
             )
         };
         let st_tr = self.truncate(st_font, &st_line, cw - sc.dp(16));
-        self.with_pm(|pm| fill_circle(pm, x0 as f32 + sc.dpf(5.0), *y as f32 + sc.dpf(8.0), sc.dpf(3.5), if running { OK_FG } else { INK_MUTED }));
-        self.draw_text_clipped(st_font, &st_tr, x0 + sc.dp(14), *y, if running { OK_FG } else { INK_SECONDARY }, col);
+        self.with_pm(|pm| fill_circle(pm, x0 as f32 + sc.dpf(5.0), *y as f32 + sc.dpf(8.0), sc.dpf(3.5), if running { p.status_ok } else { p.ink_muted }));
+        self.draw_text_clipped(st_font, &st_tr, x0 + sc.dp(14), *y, if running { p.status_ok } else { p.ink_secondary }, col);
         *y += sc.dp(22);
 
         let auth_kind = if passcode_set {
@@ -217,7 +216,7 @@ impl StudioWindow {
         let rev_w = (self.measure(self.font_badge, rev_lbl).0 + sc.dp(22)).max(sc.dp(80));
         let oauth_max_w = if oauth_n > 0 { cw - rev_w - sc.dp(10) } else { cw };
         let oauth_tr = self.truncate(self.font_small, &oauth_line, oauth_max_w);
-        self.draw_text_clipped(self.font_small, &oauth_tr, x0, *y, INK_MUTED, col);
+        self.draw_text_clipped(self.font_small, &oauth_tr, x0, *y, p.ink_muted, col);
         if oauth_n > 0 {
             let b_rev = RectI::new(x0 + cw - rev_w, *y - sc.dp(3), rev_w, sc.dp(24));
             self.draw_pill_btn(&b_rev, rev_lbl, BtnTone::StopAction, None);
@@ -277,21 +276,22 @@ impl StudioWindow {
         tool_count: u64,
         call_count: u64,
         last_tool: &str,
+        p: ThemePalette,
     ) {
         let sc = self.dpi_scale;
         if guide.h < sc.dp(76) {
             return;
         }
         self.with_pm(|pm| {
-            draw_divider_1px(pm, (guide.x as f32, guide.y as f32), ((guide.x + guide.w) as f32, guide.y as f32), BORDER_SUBTLE);
+            draw_divider_1px(pm, (guide.x as f32, guide.y as f32), ((guide.x + guide.w) as f32, guide.y as f32), p.border_subtle);
         });
         let gx = guide.x;
         let gw = guide.w;
-        self.draw_text_clipped(self.font_badge, self.tr("HƯỚNG DẪN KẾT NỐI NHANH", "QUICK CONNECTION GUIDE", "快速连接指南"), gx, guide.y + sc.dp(9), INK_MUTED, guide);
+        self.draw_text_clipped(self.font_badge, self.tr("HƯỚNG DẪN KẾT NỐI NHANH", "QUICK CONNECTION GUIDE", "快速连接指南"), gx, guide.y + sc.dp(9), p.ink_muted, guide);
         let steps = [
             self.tr("1. IDE / Desktop: Bật MCP -> Copy Config JSON dán vào config.", "1. IDE / Desktop: Start MCP -> Copy Config JSON into config.", "1. IDE / 桌面端：开启 MCP -> 复制配置 JSON 粘贴到配置。"),
             self.tr("2. Web AI (Gemini/Claude): Bật Tunnel -> Copy HTTPS URL.", "2. Web AI (Gemini/Claude): Start Tunnel -> Copy HTTPS URL.", "2. 网页 AI (Gemini/Claude)：开启隧道 -> 复制 HTTPS URL。"),
-            self.tr("3. Điều khiển màn hình: Bật PRTS-Dive bên phải để AI thao tác.", "3. Screen control: Enable PRTS-Dive on the right to allow desktop actions.", "3. 屏幕控制：在右侧开启 PRTS-Dive 以允许桌面操作。"),
+            self.tr("3. Điều khiển màn hình: Bật Desktop Control bên phải để AI thao tác.", "3. Screen control: Enable Desktop Control on the right to allow desktop actions.", "3. 屏幕控制：在右侧开启 Desktop Control 以允许桌面操作。"),
         ];
         let mut sy = guide.y + sc.dp(28);
         let foot_line_h = sc.dp(15);
@@ -307,9 +307,9 @@ impl StudioWindow {
                 }
             } else {
                 match self.lang_code() {
-                    "en" => format!("Streamable HTTP 2025-03-26 · Max {max_chats} chats · {max_cmds}/m · cap {max_global}/m · {tool_count} tools"),
-                    "zh" => format!("Streamable HTTP 2025-03-26 · 最多 {max_chats} 会话 · {max_cmds}/分 · 上限 {max_global}/分 · {tool_count} 工具"),
-                    _ => format!("Streamable HTTP 2025-03-26 · Tối đa {max_chats} chat · {max_cmds}/p · trần {max_global}/p · {tool_count} tools"),
+                    "en" => format!("Streamable HTTP 2025-06-18 · Max {max_chats} chats · {max_cmds}/m · cap {max_global}/m · {tool_count} tools"),
+                    "zh" => format!("Streamable HTTP 2025-06-18 · 最多 {max_chats} 会话 · {max_cmds}/分 · 上限 {max_global}/分 · {tool_count} 工具"),
+                    _ => format!("Streamable HTTP 2025-06-18 · Tối đa {max_chats} chat · {max_cmds}/p · trần {max_global}/p · {tool_count} tools"),
                 }
             }
         };
@@ -323,15 +323,15 @@ impl StudioWindow {
                 if sy + sc.dp(16) > step_limit {
                     break;
                 }
-                self.draw_text_clipped(self.font_small, &wline, gx, sy, INK_SECONDARY, guide);
+                self.draw_text_clipped(self.font_small, &wline, gx, sy, p.ink_secondary, guide);
                 sy += sc.dp(17);
             }
         }
         self.with_pm(|pm| {
-            draw_divider_1px(pm, (gx as f32, (fy - sc.dp(5)) as f32), ((gx + gw) as f32, (fy - sc.dp(5)) as f32), BORDER_SUBTLE);
+            draw_divider_1px(pm, (gx as f32, (fy - sc.dp(5)) as f32), ((gx + gw) as f32, (fy - sc.dp(5)) as f32), p.border_subtle);
         });
         for fl in foot_lines {
-            self.draw_text_clipped(self.font_mono, &fl, gx, fy, INK_MUTED, guide);
+            self.draw_text_clipped(self.font_mono, &fl, gx, fy, p.ink_muted, guide);
             fy += foot_line_h;
         }
     }

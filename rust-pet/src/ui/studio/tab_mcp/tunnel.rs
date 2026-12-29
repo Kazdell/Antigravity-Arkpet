@@ -2,11 +2,7 @@ use crate::platform::gfx::{
     fill_rr, fill_rr_border, RectI,
 };
 use crate::ui::icons::IconKind;
-use crate::ui::theme::{
-    ACCENT_SOFT_BG, ACCENT_SOFT_FG, BG_BTN_HOV, BG_INSET,
-    BORDER_SUBTLE, ERR_FG, INK_MUTED, INK_PRIMARY,
-    INK_SECONDARY, OK_FG, RAD_CTRL, WARN_FG,
-};
+use crate::ui::theme::{ThemePalette, RAD_CTRL};
 
 use super::super::widgets::BtnTone;
 use super::super::{HitCmd, StudioWindow};
@@ -18,39 +14,40 @@ impl StudioWindow {
         t_state: &str,
         prov_installed: bool,
         prov_logged_in: bool,
+        p: ThemePalette,
     ) -> (&'static str, [u8; 4]) {
         match (t_state, pref_prov) {
             ("running", "cloudflared") => (
                 crate::core::i18n::tr(lang, "Cloudflare Quick Tunnel đang mở (URL tạm thời)", "Cloudflare Quick Tunnel active (temp URL)", "Cloudflare Quick Tunnel 已开启（临时网址）"),
-                OK_FG,
+                p.status_ok,
             ),
             ("running", _) => (
                 crate::core::i18n::tr(lang, "Tailscale Funnel đang mở (URL HTTPS cố định)", "Tailscale Funnel active (fixed HTTPS URL)", "Tailscale Funnel 已开启（固定 HTTPS）"),
-                OK_FG,
+                p.status_ok,
             ),
             ("starting", _) => (
                 crate::core::i18n::tr(lang, "Đang khởi tạo đường hầm HTTPS... vui lòng đợi", "Starting HTTPS tunnel... please wait", "正在启动 HTTPS 隧道... 请稍候"),
-                ACCENT_SOFT_FG,
+                p.accent_soft_fg,
             ),
             (_, "tailscale") if !prov_installed => (
                 crate::core::i18n::tr(lang, "Chưa cài Tailscale · Hãy chuyển sang Cloudflare", "Tailscale not installed · Switch to Cloudflare", "未安装 Tailscale · 请切换至 Cloudflare"),
-                WARN_FG,
+                p.status_warn,
             ),
             (_, "tailscale") if !prov_logged_in => (
                 crate::core::i18n::tr(lang, "Tailscale chưa Sign in · Mở app Tailscale hoặc chọn Cloudflare", "Tailscale not signed in · Sign in or use Cloudflare", "Tailscale 未登录 · 请登录或选用 Cloudflare"),
-                WARN_FG,
+                p.status_warn,
             ),
             (_, "tailscale") => (
                 crate::core::i18n::tr(lang, "Tailscale đã đăng nhập · Sẵn sàng bật Funnel", "Tailscale signed in · Ready for Funnel", "Tailscale 已登录 · 可开启 Funnel"),
-                INK_SECONDARY,
+                p.ink_secondary,
             ),
             (_, _) if !prov_installed => (
                 crate::core::i18n::tr(lang, "Chưa có cloudflared.exe · Cài cloudflared hoặc dùng Tailscale", "cloudflared.exe missing · Install it or use Tailscale", "缺少 cloudflared.exe · 请安装或改用 Tailscale"),
-                WARN_FG,
+                p.status_warn,
             ),
             _ => (
                 crate::core::i18n::tr(lang, "Cloudflare sẵn sàng · Không cần tài khoản", "Cloudflare ready · No account needed", "Cloudflare 就绪 · 无需账号"),
-                INK_SECONDARY,
+                p.ink_secondary,
             ),
         }
     }
@@ -62,6 +59,7 @@ impl StudioWindow {
         cw: i32,
         y: &mut i32,
         tun: Option<&serde_json::Value>,
+        p: ThemePalette,
     ) {
         let pref_prov = tun.and_then(|t| t.get("preferredProvider")).and_then(|v| v.as_str()).unwrap_or("tailscale");
         let t_state = tun.and_then(|t| t.get("state")).and_then(|v| v.as_str()).unwrap_or("stopped");
@@ -78,21 +76,21 @@ impl StudioWindow {
         let prov_logged_in = prov_info.and_then(|p| p.get("loggedIn")).and_then(|v| v.as_bool()).unwrap_or(false);
 
         let sc = self.dpi_scale;
-        self.draw_text_clipped(self.font_h2, "Public HTTPS Tunnel", x0, *y + sc.dp(2), INK_PRIMARY, col);
+        self.draw_text_clipped(self.font_h2, "Public HTTPS Tunnel", x0, *y + sc.dp(2), p.ink_primary, col);
         let seg_w = sc.dp(176).min((cw - sc.dp(120)).max(sc.dp(120)));
         let seg_x = x0 + cw - seg_w;
         let seg_r = RectI::new(seg_x, *y - sc.dp(2), seg_w, sc.dp(25));
-        self.with_pm(|pm| fill_rr_border(pm, (seg_r.x as f32, seg_r.y as f32, seg_r.w as f32, seg_r.h as f32), sc.dpf(RAD_CTRL), BG_INSET, BORDER_SUBTLE));
+        self.with_pm(|pm| fill_rr_border(pm, (seg_r.x as f32, seg_r.y as f32, seg_r.w as f32, seg_r.h as f32), sc.dpf(RAD_CTRL), p.bg_base, p.border_subtle));
         let pw = (seg_w - sc.dp(6)) / 2;
         for (i, (pid, lbl)) in [("tailscale", "Tailscale"), ("cloudflared", "Cloudflare")].iter().enumerate() {
             let pr = RectI::new(seg_x + sc.dp(2) + i as i32 * (pw + sc.dp(2)), seg_r.y + sc.dp(2), pw, sc.dp(21));
             let active = pref_prov == *pid;
             let hov = pr.contains(self.hover_pt.0, self.hover_pt.1);
             if active || hov {
-                self.with_pm(|pm| fill_rr(pm, (pr.x as f32, pr.y as f32, pr.w as f32, pr.h as f32), sc.dpf(RAD_CTRL), if active { ACCENT_SOFT_BG } else { BG_BTN_HOV }));
+                self.with_pm(|pm| fill_rr(pm, (pr.x as f32, pr.y as f32, pr.w as f32, pr.h as f32), sc.dpf(RAD_CTRL), if active { p.accent_soft_bg } else { p.bg_surface1 }));
             }
             let (ptw, pth) = self.measure(self.font_badge, lbl);
-            self.draw_text_clipped(self.font_badge, lbl, pr.x + (pr.w - ptw) / 2, pr.y + (pr.h - pth) / 2, if active { ACCENT_SOFT_FG } else { INK_SECONDARY }, col);
+            self.draw_text_clipped(self.font_badge, lbl, pr.x + (pr.w - ptw) / 2, pr.y + (pr.h - pth) / 2, if active { p.accent_soft_fg } else { p.ink_secondary }, col);
             self.zone(pr, HitCmd::SelectTunnelProvider(pid));
         }
         *y += sc.dp(30);
@@ -100,7 +98,7 @@ impl StudioWindow {
         let (prov_msg, prov_col) = if op_inflight {
             (
                 self.tr("Đang xử lý kết nối Tunnel...", "Updating tunnel state...", "正在更新隧道状态...").to_string(),
-                ACCENT_SOFT_FG,
+                p.accent_soft_fg,
             )
         } else if t_state == "reconnecting" {
             let msg = match self.lang_code() {
@@ -108,14 +106,14 @@ impl StudioWindow {
                 "zh" => format!("Cloudflare 已断开 · 正在自动重连（第 {reconnect_attempt}/{max_reconnect} 次）..."),
                 _ => format!("Cloudflare mất kết nối · Đang tự kết nối lại (lần {reconnect_attempt}/{max_reconnect})..."),
             };
-            (msg, WARN_FG)
+            (msg, p.status_warn)
         } else if t_state == "running" && pref_prov != "cloudflared" && tunnel_desired {
             (
                 self.tr("Tailscale Funnel đang mở · Auto-Heal ON", "Tailscale Funnel active · Auto-Heal ON", "Tailscale Funnel 已开启 · 自动恢复").to_string(),
-                OK_FG,
+                p.status_ok,
             )
         } else {
-            let (m, c) = Self::tunnel_provider_status(&self.settings.language, pref_prov, t_state, prov_installed, prov_logged_in);
+            let (m, c) = Self::tunnel_provider_status(&self.settings.language, pref_prov, t_state, prov_installed, prov_logged_in, p);
             (m.to_string(), c)
         };
         let prov_tr = self.truncate(self.font_small, &prov_msg, cw);
@@ -172,10 +170,10 @@ impl StudioWindow {
         *y += sc.dp(38);
 
         let (t_lbl, t_col, t_font) = if !t_mcp_url.is_empty() {
-            (format!("HTTPS: {t_mcp_url}"), OK_FG, self.font_mono)
+            (format!("HTTPS: {t_mcp_url}"), p.status_ok, self.font_mono)
         } else if !t_err.is_empty() {
             let err_prefix = self.tr("Lỗi", "Error", "错误");
-            (format!("{err_prefix}: {t_err}"), ERR_FG, self.font_small)
+            (format!("{err_prefix}: {t_err}"), p.err_fg, self.font_small)
         } else {
             (
                 self.tr(
@@ -184,7 +182,7 @@ impl StudioWindow {
                     "公网 URL：未启用（仅 Gemini / Claude Web 需要）",
                 )
                 .to_string(),
-                INK_MUTED,
+                p.ink_muted,
                 self.font_small,
             )
         };

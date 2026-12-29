@@ -131,19 +131,84 @@ impl PetPhysics {
         self.roam_duration = self.roam_duration_for(mode);
     }
 
-    #[allow(dead_code)]
-    pub fn is_near_roam_edge(
-        &self,
-        scr: &ScreenMetrics,
-        win_w: i32,
-        pet_w: i32,
-        margin_px: f32,
-    ) -> bool {
-        let (min_x, max_x) = self.roam_x_bounds(scr, win_w, pet_w);
-        if max_x <= min_x {
-            return true;
+    pub(super) fn step_airborne(&mut self, ctx: &StepCtx<'_>) {
+        let floor_y = self.effective_floor_y(ctx.floor_win_y) as f32;
+        let edge_margin = (ctx.pet_w as f32 * 0.24).max(36.0);
+        self.airborne = true;
+        let prev_foot_y = self.y + ctx.foot_offset as f32;
+        self.vy = (self.vy + 1480.0 * ctx.dt).min(980.0);
+        self.vx *= (1.0 - 2.4 * ctx.dt).max(0.0);
+        self.x = (self.x + self.vx * ctx.dt)
+            .clamp(ctx.scr.work_left as f32, (ctx.scr.work_right - ctx.win_w).max(ctx.scr.work_left) as f32);
+        self.y += self.vy * ctx.dt;
+        let new_foot_y = self.y + ctx.foot_offset as f32;
+        let cx = self.x + (ctx.win_w as f32) * 0.5;
+
+        if ctx.window_physics && self.vy >= 0.0 {
+            if let Some(b) = find_landing_barrier(ctx.barriers, cx, edge_margin, prev_foot_y, new_foot_y) {
+                self.land_at((b.top - ctx.foot_offset) as f32, Some(b));
+                return;
+            }
         }
-        let m = margin_px.max(0.0);
-        self.x <= min_x + m || self.x >= max_x - m
+
+        if self.y >= floor_y {
+            self.land_at(floor_y, None);
+        } else {
+            self.altitude = (floor_y - self.y).max(0.0);
+        }
+    }
+
+    pub(super) fn step_roam(&mut self, ctx: &StepCtx<'_>) {
+        self.altitude = 0.0;
+        if (self.roam_mode == RoamMode::Sit && !self.can_sit(ctx.scr))
+            || (self.roam_mode == RoamMode::Sleep && !self.can_sleep())
+        {
+            self.roam_mode = RoamMode::Idle;
+        }
+        if !ctx.free_roam || self.oneshot_clip.is_some() {
+            return;
+        }
+
+        self.roam_elapsed += ctx.dt;
+        if self.roam_elapsed >= self.roam_duration {
+            self.pick_next_roam(ctx.scr, ctx.win_w, ctx.pet_w, ctx.phase);
+        }
+
+        let (min_x, max_x) = self.roam_x_bounds(ctx.scr, ctx.win_w, ctx.pet_w);
+        if matches!(self.roam_mode, RoamMode::WalkLeft | RoamMode::WalkRight) && (max_x - min_x) < 4.0 {
+            self.roam_mode = RoamMode::Idle;
+            self.roam_elapsed = 0.0;
+            return;
+        }
+
+        // Smoothstep ease-in / ease-out over WALK_EASE_SECS for natural walking starts & stops
+        let rem = (self.roam_duration - self.roam_elapsed).max(0.0);
+        let ramp = (self.roam_elapsed / WALK_EASE_SECS)
+            .min(rem / WALK_EASE_SECS)
+            .clamp(0.0, 1.0);
+        let smooth = ramp * ramp * (3.0 - 2.0 * ramp);
+        let speed = WALK_SPEED_PX_SEC * smooth;
+
+        match self.roam_mode {
+            RoamMode::WalkLeft => {
+                self.facing_left = true;
+                self.x -= speed * ctx.dt;
+                if self.x <= min_x {
+                    self.x = min_x;
+                    self.roam_mode = RoamMode::WalkRight;
+                    self.facing_left = false;
+                }
+            }
+            RoamMode::WalkRight => {
+                self.facing_left = false;
+                self.x += speed * ctx.dt;
+                if self.x >= max_x {
+                    self.x = max_x;
+                    self.roam_mode = RoamMode::WalkLeft;
+                    self.facing_left = true;
+                }
+            }
+            _ => {}
+        }
     }
 }

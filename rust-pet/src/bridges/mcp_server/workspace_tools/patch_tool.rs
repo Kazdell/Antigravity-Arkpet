@@ -13,10 +13,30 @@ use super::{active_workspace_and_roots, auth_err_verdict, MAX_READ_FILE_BYTES};
 #[derive(Debug)]
 struct Hunk {
     old_start: usize,
+    old_count: usize,
+    new_count: usize,
     lines: Vec<(char, String)>,
+    new_no_trailing_newline: bool,
 }
 
-fn parse_hunk_header(header: &str) -> Result<usize, String> {
+fn parse_range_pair(part: &str, header: &str) -> Result<(usize, usize), String> {
+    if let Some((start_s, count_s)) = part.split_once(',') {
+        let start = start_s
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid hunk start line: '{start_s}' in {header}"))?;
+        let count = count_s
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid hunk line count: '{count_s}' in {header}"))?;
+        Ok((start, count))
+    } else {
+        let start = part
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid hunk start line: '{part}' in {header}"))?;
+        Ok((start, 1))
+    }
+}
+
+fn parse_hunk_header(header: &str) -> Result<(usize, usize, usize), String> {
     let rest = header
         .strip_prefix("@@ -")
         .ok_or_else(|| format!("Invalid hunk header: {header}"))?;
@@ -24,19 +44,23 @@ fn parse_hunk_header(header: &str) -> Result<usize, String> {
         .find(" @@")
         .ok_or_else(|| format!("Unterminated hunk header: {header}"))?;
     let spec = &rest[..end_idx];
-    let old_part = spec
-        .split_whitespace()
+    let mut parts = spec.split_whitespace();
+    let old_part = parts
         .next()
         .ok_or_else(|| format!("Missing old range in hunk header: {header}"))?;
-    let start_str = old_part.split(',').next().unwrap_or(old_part);
-    start_str
-        .parse::<usize>()
-        .map_err(|_| format!("Invalid hunk old start line: '{start_str}'"))
+    let new_part = parts
+        .next()
+        .and_then(|p| p.strip_prefix('+'))
+        .ok_or_else(|| format!("Missing new range in hunk header: {header}"))?;
+    let (old_start, old_count) = parse_range_pair(old_part, header)?;
+    let (_new_start, new_count) = parse_range_pair(new_part, header)?;
+    Ok((old_start, old_count, new_count))
 }
 
 fn parse_unified_diff(diff: &str) -> Result<Vec<Hunk>, String> {
     let mut hunks = Vec::new();
     let mut current: Option<Hunk> = None;
+    let mut last_op: Option<char> = None;
 
     for raw_line in diff.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -49,24 +73,38 @@ fn parse_unified_diff(diff: &str) -> Result<Vec<Hunk>, String> {
             if let Some(h) = current.take() {
                 hunks.push(h);
             }
-            let old_start = parse_hunk_header(line)?;
+            let (old_start, old_count, new_count) = parse_hunk_header(line)?;
             current = Some(Hunk {
                 old_start,
+                old_count,
+                new_count,
                 lines: Vec::new(),
+                new_no_trailing_newline: false,
             });
+            last_op = None;
             continue;
         }
+        // L5-21: Do NOT count `\ No newline at end of file` into old_count/new_count.
         if line.starts_with("\\ No newline at end of file") {
+            if let Some(ref mut h) = current {
+                if matches!(last_op, Some('+') | Some(' ')) {
+                    h.new_no_trailing_newline = true;
+                }
+            }
             continue;
         }
         if let Some(ref mut h) = current {
             let mut chars = line.chars();
             let Some(prefix) = chars.next() else {
                 h.lines.push((' ', String::new()));
+                last_op = Some(' ');
                 continue;
             };
             match prefix {
-                ' ' | '+' | '-' => h.lines.push((prefix, chars.as_str().to_string())),
+                ' ' | '+' | '-' => {
+                    h.lines.push((prefix, chars.as_str().to_string()));
+                    last_op = Some(prefix);
+                }
                 _ => {
                     return Err(format!("Unexpected line in diff hunk: '{line}'"));
                 }
@@ -79,12 +117,30 @@ fn parse_unified_diff(diff: &str) -> Result<Vec<Hunk>, String> {
     if hunks.is_empty() {
         return Err("No valid @@ unified diff hunks found".to_string());
     }
+    for (idx, h) in hunks.iter().enumerate() {
+        let actual_old = h.lines.iter().filter(|(op, _)| matches!(op, ' ' | '-')).count();
+        let actual_new = h.lines.iter().filter(|(op, _)| matches!(op, ' ' | '+')).count();
+        if actual_old != h.old_count || actual_new != h.new_count {
+            return Err(format!(
+                "Hunk #{} line count mismatch: header says -{} +{}, got -{} +{}",
+                idx + 1,
+                h.old_count,
+                h.new_count,
+                actual_old,
+                actual_new
+            ));
+        }
+    }
     Ok(hunks)
 }
 
 /// Applies all hunks atomically in memory. Preserves CRLF vs LF and trailing newline.
+/// Handles `@@ -1,N +0,0 @@` (full deletion) and `@@ -0,0 +1,N @@` (empty file insertion) cleanly.
 /// If ANY hunk fails context/removal verification, returns Err without modifying anything.
-pub(super) fn apply_unified_diff(original: &str, diff: &str) -> Result<(String, usize), String> {
+pub(in crate::bridges::mcp_server) fn apply_unified_diff(
+    original: &str,
+    diff: &str,
+) -> Result<(String, usize), String> {
     let hunks = parse_unified_diff(diff)?;
     let uses_crlf = original.contains("\r\n");
     let had_trailing_nl = original.ends_with('\n');
@@ -96,8 +152,6 @@ pub(super) fn apply_unified_diff(original: &str, diff: &str) -> Result<(String, 
         original
             .split('\n')
             .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-            .collect::<Vec<_>>()
-            .into_iter()
             .collect()
     };
     let orig_lines = if had_trailing_nl && orig_lines.last().is_some_and(|s| s.is_empty()) {
@@ -110,7 +164,11 @@ pub(super) fn apply_unified_diff(original: &str, diff: &str) -> Result<(String, 
     let mut cursor: usize = 0;
 
     for (h_idx, hunk) in hunks.iter().enumerate() {
-        let target_idx = hunk.old_start.saturating_sub(1);
+        let target_idx = if hunk.old_start == 0 && hunk.old_count == 0 {
+            0
+        } else {
+            hunk.old_start.saturating_sub(1)
+        };
         if target_idx < cursor {
             return Err(format!(
                 "Hunk #{} overlaps previous hunk (old_start={}, cursor={})",
@@ -166,10 +224,24 @@ pub(super) fn apply_unified_diff(original: &str, diff: &str) -> Result<(String, 
             }
         }
     }
+    let last_hunk_touched_eof = cursor >= orig_lines.len();
     out.extend_from_slice(&orig_lines[cursor..]);
 
+    if out.is_empty() {
+        return Ok((String::new(), hunks.len()));
+    }
+    let last_no_nl = last_hunk_touched_eof
+        && hunks.last().is_some_and(|h| h.new_no_trailing_newline);
+    let want_trailing_nl = if last_no_nl {
+        false
+    } else if original.is_empty() {
+        // Empty file populated via @@ -0,0 +1,N @@ without "\ No newline at end of file" gets a single trailing newline.
+        true
+    } else {
+        had_trailing_nl
+    };
     let mut patched = out.join(sep);
-    if had_trailing_nl && !out.is_empty() {
+    if want_trailing_nl {
         patched.push_str(sep);
     }
     Ok((patched, hunks.len()))

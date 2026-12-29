@@ -1,6 +1,6 @@
 //! Owner thread (serial command executor) and takeover sampler thread.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -44,6 +44,8 @@ pub(crate) struct Shared {
     pub shutdown: AtomicBool,
     /// Aborts in-flight actions/approvals; set on Paused/Stopped/Reviewing and on shutdown.
     pub cancel: AtomicBool,
+    pub overlay_hide_depth: AtomicUsize,
+    pub next_seq: AtomicU64,
     pub overlay: Arc<dyn OverlaySink>,
     pub release: Arc<dyn Fn() + Send + Sync>,
     pub cfg: ControlConfig,
@@ -98,6 +100,7 @@ impl Shared {
     }
 
     /// Starts a session atomically: all identity fields are written before `Running` becomes visible.
+    #[cfg(test)]
     pub fn begin(&self, session_id: &str, generation_id: u64) -> Result<(), ControlError> {
         {
             let mut g = self.lock();
@@ -112,11 +115,41 @@ impl Shared {
             g.last_observed_bounds = None;
             g.expected_hwnd = None;
             g.pause_reason = None;
+            self.next_seq.store(0, Ordering::Release);
             self.cancel.store(false, Ordering::SeqCst);
             g.state = SessionState::Running;
         }
         self.cv.notify_all();
         Ok(())
+    }
+
+    /// Atomically starts a new session, incrementing `generation_id` under the same lock.
+    pub fn begin_next(&self, session_id: &str) -> Result<u64, ControlError> {
+        let generation_id = {
+            let mut g = self.lock();
+            if !g.remote_enabled {
+                return Err(ControlError::RemoteDisabled);
+            }
+            match g.state {
+                SessionState::Ready | SessionState::Stopped => {}
+                other => return Err(ControlError::BadState(other)),
+            }
+            let next_gen = g.generation_id.saturating_add(1);
+            g.session_id = session_id.to_string();
+            g.generation_id = next_gen;
+            g.scene_revision = 0;
+            g.observation_id = None;
+            g.last_seq = 0;
+            g.last_observed_bounds = None;
+            g.expected_hwnd = None;
+            g.pause_reason = None;
+            self.next_seq.store(0, Ordering::Release);
+            self.cancel.store(false, Ordering::SeqCst);
+            g.state = SessionState::Running;
+            next_gen
+        };
+        self.cv.notify_all();
+        Ok(generation_id)
     }
 
     /// Blocks on the condvar until `Running`; returns false on shutdown.
@@ -252,7 +285,7 @@ impl Owner {
                 // Running -> Reviewing disarms takeover sampling while the user reads/clicks the card.
                 self.shared.transition_from(Some(SessionState::Running), SessionState::Reviewing)?;
                 if let Some(bounds) = self.shared.lock().last_observed_bounds {
-                    let msg = format!("PRTS // REVIEW: {summary}");
+                    let msg = format!("Desktop Control Review: {summary}");
                     let banner = OverlayShape::Label { x: 0.02, y: 0.02, text: msg.chars().take(80).collect() };
                     self.shared.overlay.show(bounds, &[banner], 25_000);
                 }

@@ -5,52 +5,30 @@
 //! - `sandbox.rs`: pure-Rust `boa_engine` ES2023 sandbox.
 
 mod bindings;
+#[cfg(test)]
+pub(super) use self::bindings::tool_required_scope;
+mod bootstrap;
+mod desktop_sdk;
+pub(super) mod guard;
+pub(super) use self::guard::ScriptExecutionPermit;
+mod preflight;
 pub(super) mod registry;
-mod resources;
-mod rpc;
+pub(super) mod resources;
+pub(super) mod rpc;
 pub(super) use self::rpc::handle_jsonrpc_with_session;
 #[cfg(test)]
 pub(super) use self::rpc::handle_jsonrpc;
 mod sandbox;
 pub(crate) mod spill;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use serde_json::{json, Map, Value};
 
-use super::{McpState, MAX_CONCURRENT_READ_EXEC};
+use super::McpState;
 
 const DEFAULT_CODE_EXEC_TIMEOUT_SECS: u64 = 20;
 const MAX_CODE_EXEC_TIMEOUT_SECS: u64 = 25;
-const MAX_CODE_INPUT_BYTES: usize = 64 * 1024;
-
-pub(super) struct CodeExecSlotGuard<'a>(&'a AtomicUsize);
-
-impl<'a> CodeExecSlotGuard<'a> {
-    pub(super) fn try_acquire(counter: &'a AtomicUsize, limit: usize) -> Option<Self> {
-        let mut cur = counter.load(Ordering::Acquire);
-        loop {
-            if cur >= limit {
-                return None;
-            }
-            match counter.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(Self(counter)),
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-}
-
-impl Drop for CodeExecSlotGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
-}
 
 pub(super) fn tool_mcp_search(state: &McpState, args: &Map<String, Value>, scopes: &[String]) -> Value {
     let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -60,41 +38,48 @@ pub(super) fn tool_mcp_search(state: &McpState, args: &Map<String, Value>, scope
     res
 }
 
+#[cfg(any(test, feature = "perf_probe"))]
 pub(super) fn tool_mcp_execute(
     state: &McpState,
     args: &Map<String, Value>,
     scopes: &[String],
     session_id: &str,
 ) -> Value {
+    tool_mcp_execute_with_rate_mode(state, args, scopes, session_id, false)
+}
+
+pub(super) fn tool_mcp_execute_with_rate_mode(
+    state: &McpState,
+    args: &Map<String, Value>,
+    scopes: &[String],
+    session_id: &str,
+    outer_precharged: bool,
+) -> Value {
     let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
     if code.trim().is_empty() {
         return json!({ "ok": false, "code": "INVALID_ARGS", "error": "code is required" });
     }
-    if code.len() > MAX_CODE_INPUT_BYTES {
+    if code.len() > guard::MAX_SCRIPT_SOURCE_BYTES {
         return json!({
             "ok": false,
             "code": "INVALID_ARGS",
-            "error": format!("code exceeds max {} bytes", MAX_CODE_INPUT_BYTES)
+            "error": format!("code exceeds max {} bytes", guard::MAX_SCRIPT_SOURCE_BYTES)
         });
     }
 
-    let timeout_secs = args
-        .get("timeout_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(DEFAULT_CODE_EXEC_TIMEOUT_SECS)
-        .clamp(1, MAX_CODE_EXEC_TIMEOUT_SECS);
-
-    // P21 (QA-hardened): Acquire Read-lane slot (24) first; Write/Shell lane (12) is acquired lazily in bindings.rs.
-    let Some(_slot) = CodeExecSlotGuard::try_acquire(&state.code_exec_inflight, MAX_CONCURRENT_READ_EXEC) else {
-        state.record_tool_log("mcp_execute", "busy", "rate_limited");
-        return json!({
-            "ok": false,
-            "code": "BUSY",
-            "error": format!("MAX_CONCURRENT_READ_EXEC ({MAX_CONCURRENT_READ_EXEC}) reached; retry shortly")
-        });
+    let timeout_secs = match parse_timeout_secs(args) {
+        Ok(secs) => secs,
+        Err(err_val) => return err_val,
     };
 
-    let res = sandbox::run_js_sandbox(state, code, scopes, session_id, timeout_secs);
+    // P21 (QA-hardened): Acquire Read-lane slot (24) first; Write/Shell lane (12) is acquired lazily in bindings.rs.
+    let Some(_slot) = ScriptExecutionPermit::try_acquire(&state.code_exec_inflight, guard::MAX_INFLIGHT_SCRIPTS) else {
+        state.rejected_busy_total.fetch_add(1, Ordering::Relaxed);
+        state.record_tool_log("mcp_execute", "busy", "rate_limited");
+        return guard::busy_retry_tool_payload();
+    };
+
+    let res = sandbox::run_js_sandbox(state, code, scopes, session_id, timeout_secs, outer_precharged);
     let verdict = if res.get("ok") == Some(&Value::Bool(true)) {
         "ok"
     } else if res.get("code").and_then(|v| v.as_str()) == Some("APPROVAL_REQUIRED") {
@@ -106,6 +91,23 @@ pub(super) fn tool_mcp_execute(
     let dur = res.get("durationMs").and_then(|v| v.as_u64()).unwrap_or(0);
     state.record_tool_log("mcp_execute", &format!("{calls} calls · {dur}ms"), verdict);
     res
+}
+
+/// B2-#70: Strictly validate `timeout_secs` (integer in `1..=MAX_CODE_EXEC_TIMEOUT_SECS`).
+fn parse_timeout_secs(args: &Map<String, Value>) -> Result<u64, Value> {
+    match args.get("timeout_secs") {
+        None | Some(Value::Null) => Ok(DEFAULT_CODE_EXEC_TIMEOUT_SECS),
+        Some(v) => match v.as_u64() {
+            Some(secs) if (1..=MAX_CODE_EXEC_TIMEOUT_SECS).contains(&secs) => Ok(secs),
+            _ => Err(json!({
+                "ok": false,
+                "code": "INVALID_ARGS",
+                "error": format!(
+                    "timeout_secs must be an integer between 1 and {MAX_CODE_EXEC_TIMEOUT_SECS}"
+                )
+            })),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -142,7 +144,7 @@ mod tests {
             )
             .unwrap();
         }
-        let scopes = vec!["pet:read".to_string(), "pet:write".to_string()];
+        let scopes: Vec<String> = crate::core::assistant::AssistantStore::full_mcp_oauth_scope().split_whitespace().map(str::to_string).collect();
         let code = r#"
             const listing = api.ws.list({});
             const files = (listing.entries || []).filter(e => !e.isDir);
@@ -183,7 +185,7 @@ mod tests {
     #[test]
     fn test_ac5_ffi_deadline_clamps_long_command() {
         let (state, dir, _) = mk_state_with_workspace(false, true);
-        let scopes = vec!["pet:read".to_string(), "pet:write".to_string()];
+        let scopes: Vec<String> = crate::core::assistant::AssistantStore::full_mcp_oauth_scope().split_whitespace().map(str::to_string).collect();
         let mut args = Map::new();
         args.insert(
             "code".into(),
@@ -252,7 +254,7 @@ mod tests {
     #[test]
     fn test_ac5_approval_required_fail_fast() {
         let (state, dir, _) = mk_state_with_workspace(false, false);
-        let scopes = vec!["pet:read".to_string(), "pet:write".to_string()];
+        let scopes: Vec<String> = crate::core::assistant::AssistantStore::full_mcp_oauth_scope().split_whitespace().map(str::to_string).collect();
         let target = dir.join("ws").join("needs_approval.txt");
         let mut args = Map::new();
         args.insert(
@@ -322,6 +324,30 @@ mod tests {
         assert_eq!(s_out["ok"], true);
         let dts = s_out["dts"].as_str().unwrap_or("");
         assert!(!dts.contains("write("), "mcp_search leaked ws.write to pet:read: {s_out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_b2_70_timeout_secs_rejects_out_of_range_and_wrong_type() {
+        let (state, dir, _) = mk_state_with_workspace(false, false);
+        let scopes = vec!["pet:read".to_string()];
+
+        for bad in [json!(0), json!(26), json!(-5), json!("5"), json!(1.5), json!(true)] {
+            let mut args = Map::new();
+            args.insert("code".into(), json!("return 1;"));
+            args.insert("timeout_secs".into(), bad.clone());
+            let out = tool_mcp_execute(&state, &args, &scopes, "sess_70");
+            assert_eq!(out["ok"], false, "Expected INVALID_ARGS for timeout_secs={bad}");
+            assert_eq!(out["code"], "INVALID_ARGS", "timeout_secs={bad} out={out}");
+        }
+
+        let mut ok_args = Map::new();
+        ok_args.insert("code".into(), json!("return 7;"));
+        ok_args.insert("timeout_secs".into(), json!(25));
+        let ok = tool_mcp_execute(&state, &ok_args, &scopes, "sess_70");
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["result"], 7);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

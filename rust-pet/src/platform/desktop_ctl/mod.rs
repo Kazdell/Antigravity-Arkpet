@@ -3,7 +3,11 @@
 
 pub mod capture;
 pub mod dpi;
+pub mod dxgi_capture;
+pub mod wic_jpeg;
 pub mod input;
+pub mod killswitch;
+pub mod reflex_vision;
 pub mod uia;
 pub mod windows;
 

@@ -67,6 +67,7 @@ pub(super) fn run_powershell_bounded(
                         let adopted = job_mgr.adopt_running_job(
                             cmd_str,
                             cwd_str,
+                            super::safety::active_session_id_opt(),
                             started_at,
                             child,
                             #[cfg(windows)]

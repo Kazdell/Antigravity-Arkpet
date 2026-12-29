@@ -9,7 +9,7 @@ const MAX_DTS_BYTES: usize = 1320;
 const MAX_TOTAL_TEXT_BYTES: usize = 1850;
 
 #[derive(Clone, Copy)]
-enum ScopeRule {
+pub(super) enum ScopeRule {
     /// Allowed for `pet:read` or `pet:write` (read-only pet data only).
     PetRead,
     /// Requires `pet:write` (or an explicit namespace scope).
@@ -20,18 +20,18 @@ impl ScopeRule {
     fn is_allowed(self, scopes: &[String]) -> bool {
         match self {
             ScopeRule::PetRead => scopes.iter().any(|s| s == "pet:read" || s == "pet:write"),
-            ScopeRule::WriteOr(extra) => scopes.iter().any(|s| s == "pet:write" || s == extra),
+            ScopeRule::WriteOr(extra) => scopes.iter().any(|s| s == extra),
         }
     }
 }
 
 #[derive(Clone, Copy)]
-struct MethodDoc {
-    ns: &'static str,
-    name: &'static str,
-    sig: &'static str,
-    keywords: &'static str,
-    scope: ScopeRule,
+pub(super) struct MethodDoc {
+    pub(super) ns: &'static str,
+    pub(super) name: &'static str,
+    pub(super) sig: &'static str,
+    pub(super) keywords: &'static str,
+    pub(super) scope: ScopeRule,
 }
 
 const NAMESPACE_ORDER: [&str; 6] = ["ws", "jobs", "desktop", "pet", "bridge", "agy"];
@@ -153,7 +153,7 @@ const CATALOG: &[MethodDoc] = &[
     MethodDoc {
         ns: "ws",
         name: "approvalStatus",
-        sig: "approvalStatus(a:{id:string}): {ok:boolean,status:string,expiresInSecs?:number};",
+        sig: "approvalStatus(a:{approvalId:string}): {ok:boolean,status:string,expiresInSecs?:number};",
         keywords: "approval pending broker status poll",
         scope: ScopeRule::WriteOr("ws:read"),
     },
@@ -193,70 +193,7 @@ const CATALOG: &[MethodDoc] = &[
         keywords: "running background status job list",
         scope: ScopeRule::WriteOr("ws:read"),
     },
-    // desktop
-    MethodDoc {
-        ns: "desktop",
-        name: "status",
-        sig: "status(): {state:string,remoteEnabled:boolean};",
-        keywords: "screen remote control session desktop status",
-        scope: ScopeRule::WriteOr("desktop:read"),
-    },
-    MethodDoc {
-        ns: "desktop",
-        name: "observe",
-        sig: "observe(a?:{include_image?:boolean,auto_start?:boolean}): {envelope:any,windows:any[]};",
-        keywords: "screenshot capture screen observe desktop",
-        scope: ScopeRule::WriteOr("desktop:read"),
-    },
-    MethodDoc {
-        ns: "desktop",
-        name: "inspectUi",
-        sig: "inspectUi(a?:{query?:string,role?:string}): {elements:any[]};",
-        keywords: "uia dom button element inspect ui",
-        scope: ScopeRule::WriteOr("desktop:read"),
-    },
-    MethodDoc {
-        ns: "desktop",
-        name: "windows",
-        sig: "windows(a?:{query?:string}): {windows:any[]};",
-        keywords: "hwnd list window desktop",
-        scope: ScopeRule::WriteOr("desktop:read"),
-    },
-    MethodDoc {
-        ns: "desktop",
-        name: "session",
-        sig: "session(a:{op:\"start\"|\"resume\"|\"stop\"|\"status\",observe?:boolean}): any;",
-        keywords: "control start stop resume session desktop",
-        scope: ScopeRule::WriteOr("desktop:write"),
-    },
-    MethodDoc {
-        ns: "desktop",
-        name: "act",
-        sig: "act(a:{envelope:any,action?:any,semantic?:any}): any;",
-        keywords: "click type key scroll drag desktop act",
-        scope: ScopeRule::WriteOr("desktop:write"),
-    },
-    MethodDoc {
-        ns: "desktop",
-        name: "focusWindow",
-        sig: "focusWindow(a:{query:string}): {ok:boolean};",
-        keywords: "foreground activate focus window",
-        scope: ScopeRule::WriteOr("desktop:write"),
-    },
-    MethodDoc {
-        ns: "desktop",
-        name: "openUrl",
-        sig: "openUrl(a:{url:string}): {ok:boolean};",
-        keywords: "browser launch open url",
-        scope: ScopeRule::WriteOr("desktop:write"),
-    },
-    MethodDoc {
-        ns: "desktop",
-        name: "annotate",
-        sig: "annotate(a:{shapes:any[],ttl_ms?:number}): {ok:boolean};",
-        keywords: "overlay highlight box draw annotate",
-        scope: ScopeRule::WriteOr("desktop:write"),
-    },
+    // desktop entries moved to code_mode/desktop_sdk.rs (DESKTOP_CATALOG)
     // pet
     MethodDoc {
         ns: "pet",
@@ -445,8 +382,17 @@ pub fn mcp_search_docs(query: &str, category: Option<&str>, scopes: &[String]) -
         .map(str::to_ascii_lowercase);
     let tokens = tokenize(query);
 
-    let mut scored: Vec<(u32, usize, &MethodDoc)> = CATALOG
+    let desktop_docs = super::desktop_sdk::DESKTOP_METHODS.iter().map(|d| MethodDoc {
+        ns: "desktop",
+        name: d.name,
+        sig: d.sig,
+        keywords: d.keywords,
+        scope: ScopeRule::WriteOr(d.scope_extra),
+    });
+    let mut scored: Vec<(u32, usize, MethodDoc)> = CATALOG
         .iter()
+        .copied()
+        .chain(desktop_docs)
         .enumerate()
         .filter(|(_, m)| m.scope.is_allowed(scopes))
         .filter(|(_, m)| {
@@ -455,7 +401,7 @@ pub fn mcp_search_docs(query: &str, category: Option<&str>, scopes: &[String]) -
                 .is_none_or(|c| m.ns.eq_ignore_ascii_case(c))
         })
         .filter_map(|(idx, m)| {
-            let s = score_entry(m, &tokens);
+            let s = score_entry(&m, &tokens);
             if s > 0 { Some((s, idx, m)) } else { None }
         })
         .collect();
@@ -557,15 +503,9 @@ pub(super) fn tool_signature_hint(tool_name: &str) -> Option<String> {
         "ws_job_poll" => ("jobs", "poll"),
         "ws_job_cancel" => ("jobs", "cancel"),
         "ws_job_list" => ("jobs", "list"),
-        "desktop_status" => ("desktop", "status"),
-        "desktop_observe" => ("desktop", "observe"),
-        "desktop_inspect_ui" => ("desktop", "inspectUi"),
-        "desktop_windows" => ("desktop", "windows"),
-        "desktop_session" => ("desktop", "session"),
-        "desktop_act" => ("desktop", "act"),
-        "desktop_focus_window" => ("desktop", "focusWindow"),
-        "desktop_open_url" => ("desktop", "openUrl"),
-        "overlay_annotate" => ("desktop", "annotate"),
+        t if super::desktop_sdk::desktop_tool_to_method(t).is_some() => {
+            ("desktop", super::desktop_sdk::desktop_tool_to_method(t).unwrap_or(""))
+        }
         "get_pet_status" => ("pet", "status"),
         "list_pets" => ("pet", "list"),
         "list_notes" => ("pet", "notes"),
@@ -584,6 +524,12 @@ pub(super) fn tool_signature_hint(tool_name: &str) -> Option<String> {
         "agy_ask" => ("agy", "ask"),
         _ => return None,
     };
+    if ns == "desktop" {
+        return super::desktop_sdk::DESKTOP_METHODS
+            .iter()
+            .find(|d| d.name == name)
+            .map(|d| format!("api.desktop.{}", d.sig));
+    }
     CATALOG
         .iter()
         .find(|d| d.ns == ns && d.name == name)
@@ -637,7 +583,7 @@ mod tests {
 
     #[test]
     fn test_keyword_search_ws_run_test_under_2kb() {
-        let rw = scopes(&["pet:read", "pet:write"]);
+        let rw = scopes(&["pet:read", "pet:write", "ws:read", "ws:write"]);
         let res = mcp_search_docs("ws run test", None, &rw);
         assert_eq!(res["ok"], true);
         assert_eq!(res["mode"], "js_es2023_only");
@@ -666,7 +612,7 @@ mod tests {
 
     #[test]
     fn test_category_filter_and_size_cap() {
-        let rw = scopes(&["pet:read", "pet:write"]);
+        let rw = scopes(&["pet:read", "pet:write", "ws:read", "ws:write"]);
         let res = mcp_search_docs("", Some("jobs"), &rw);
         let ns: Vec<&str> = res["namespaces"]
             .as_array()

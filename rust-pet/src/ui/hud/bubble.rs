@@ -54,12 +54,8 @@ impl HudRenderer {
         let max_by = (h as f32 - bh - tail_h - 4.0).max(4.0);
         let by = (bottom_y - bh - tail_h).clamp(4.0, max_by);
 
-        let bubble_bg = [
-            crate::ui::theme::BG_SURFACE[0],
-            crate::ui::theme::BG_SURFACE[1],
-            crate::ui::theme::BG_SURFACE[2],
-            242,
-        ];
+        let p = self.palette;
+        let bubble_bg = [p.bg_mantle[0], p.bg_mantle[1], p.bg_mantle[2], 242];
         if let Some(mut pm) = PixmapMut::from_bytes(rgba, w, h) {
             let r = scale.dpf(crate::ui::theme::RAD_CARD).min(bw * 0.5).min(bh * 0.5);
             let k = r * KAPPA;
@@ -108,9 +104,9 @@ impl HudRenderer {
 
                 let mut border = Paint::default();
                 border.set_color(Color::from_rgba8(
-                    crate::ui::theme::BORDER_CONTROL[0],
-                    crate::ui::theme::BORDER_CONTROL[1],
-                    crate::ui::theme::BORDER_CONTROL[2],
+                    p.border_control[0],
+                    p.border_control[1],
+                    p.border_control[2],
                     230,
                 ));
                 border.anti_alias = true;
@@ -133,7 +129,7 @@ impl HudRenderer {
                 self.font_bubble,
                 line,
                 (tx, ty),
-                INK_PRIMARY,
+                p.ink_primary,
             );
         }
     }

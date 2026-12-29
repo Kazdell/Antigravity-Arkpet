@@ -54,7 +54,7 @@ pub(super) fn render_oauth_consent_html(
         .get("scope")
         .filter(|s| !s.is_empty())
         .map(|s| s.as_str())
-        .unwrap_or("pet:read pet:write");
+        .unwrap_or(crate::core::assistant::AssistantStore::full_mcp_oauth_scope());
     let host_disp = redirect_uri
         .split_once("://")
         .map(|(_, r)| r.split(['/', '?', '#']).next().unwrap_or(redirect_uri))
@@ -140,6 +140,6 @@ pub(super) fn render_oauth_consent_html(
 
 pub(super) const CONSENT_HTML_HEADERS: &[(&str, &str)] = &[
     ("X-Frame-Options", "DENY"),
-    ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'"),
+    ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'"),
 ];
 

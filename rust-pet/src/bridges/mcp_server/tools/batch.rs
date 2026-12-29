@@ -1,5 +1,8 @@
 //! MCP batch execution (`mcp_batch`) with step reference interpolation and image forwarding.
 
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
 use serde_json::{json, Map, Value};
 
 use super::super::McpState;
@@ -7,6 +10,8 @@ use super::has_tool_scope;
 
 const MAX_MCP_BATCH_STEPS: usize = 64;
 const MAX_MCP_BATCH_OUTPUT_CHARS: usize = 44_000;
+const DEFAULT_MCP_BATCH_TIMEOUT_SECS: u64 = 60;
+const MAX_MCP_BATCH_TIMEOUT_SECS: u64 = 120;
 
 fn lookup_step_path<'a>(prev_results: &'a [Value], expr: &str) -> Option<&'a Value> {
     let trimmed = expr.trim();
@@ -145,6 +150,7 @@ pub(super) fn tool_mcp_batch(
     state: &McpState,
     args: &Map<String, Value>,
     scopes: &[String],
+    session_id: &str,
     exec_single: fn(&McpState, &str, &Map<String, Value>, &[String]) -> Value,
 ) -> Value {
     let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
@@ -156,9 +162,24 @@ pub(super) fn tool_mcp_batch(
             "error": format!("steps must contain 1..={} items", MAX_MCP_BATCH_STEPS)
         });
     }
+    // L3-24: Charge rate-limit budget for the exact number of sub-calls inside mcp_batch.
+    if let Err((rate_msg, retry_after)) = state.check_tool_cmd_rate(session_id, steps.len()) {
+        return json!({
+            "ok": false,
+            "code": "RATE_LIMITED",
+            "error": rate_msg,
+            "retryAfter": retry_after
+        });
+    }
     let stop_on_error = args.get("stop_on_error").and_then(|v| v.as_bool()).unwrap_or(true);
     let compact = args.get("compact").and_then(|v| v.as_bool()).unwrap_or(true);
     let auto_envelope = args.get("auto_envelope").and_then(|v| v.as_bool()).unwrap_or(true);
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_MCP_BATCH_TIMEOUT_SECS)
+        .clamp(1, MAX_MCP_BATCH_TIMEOUT_SECS);
+    let max_duration = Duration::from_secs(timeout_secs);
     let started = std::time::Instant::now();
 
     let mut raw_results: Vec<Value> = Vec::with_capacity(steps.len());
@@ -167,10 +188,21 @@ pub(super) fn tool_mcp_batch(
     let mut failed = 0usize;
     let mut used_chars = 0usize;
     let mut budget_hit = false;
+    let mut cancelled = false;
+    let mut timed_out = false;
     let mut last_image: Option<Value> = None;
     let mut latest_envelope: Option<Value> = None;
 
     for (idx, item) in steps.iter().enumerate() {
+        // L3-24: Check cancellation/stop flag and wall-clock timeout between steps.
+        if state.stop_flag.load(Ordering::Acquire) {
+            cancelled = true;
+            break;
+        }
+        if started.elapsed() >= max_duration {
+            timed_out = true;
+            break;
+        }
         let Some(step_obj) = item.as_object() else {
             failed += 1;
             let r = json!({ "ok": false, "error": "Each step must be an object" });
@@ -194,6 +226,11 @@ pub(super) fn tool_mcp_batch(
             })
         } else {
             let mut step_args = extract_step_args(step_obj, &raw_results);
+            // L3-24: Strip caller-supplied _sessionId and inject authoritative session_id for ws_job_*.
+            step_args.remove("_sessionId");
+            if matches!(step_tool, "ws_job_start" | "ws_job_poll" | "ws_job_cancel" | "ws_job_list") {
+                step_args.insert("_sessionId".into(), json!(session_id));
+            }
             if auto_envelope
                 && matches!(step_tool, "desktop_act" | "overlay_annotate")
                 && !step_args.contains_key("envelope")
@@ -295,7 +332,7 @@ pub(super) fn tool_mcp_batch(
         }
         results.push(Value::Object(entry));
 
-        if !ok && stop_on_error {
+        if budget_hit || (!ok && stop_on_error) {
             break;
         }
     }
@@ -303,10 +340,10 @@ pub(super) fn tool_mcp_batch(
     let skipped = steps.len().saturating_sub(results.len());
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let summary = format!("{succeeded}/{} ok ({failed} err, {skipped} skip) · {elapsed_ms}ms", steps.len());
-    state.record_tool_log("mcp_batch", &summary, if failed == 0 { "ok" } else { "error" });
+    state.record_tool_log("mcp_batch", &summary, if failed == 0 && !cancelled && !timed_out { "ok" } else { "error" });
 
     let mut out = json!({
-        "ok": failed == 0 && skipped == 0,
+        "ok": failed == 0 && skipped == 0 && !cancelled && !timed_out,
         "total": steps.len(),
         "executed": results.len(),
         "succeeded": succeeded,
@@ -314,6 +351,8 @@ pub(super) fn tool_mcp_batch(
         "skipped": skipped,
         "durationMs": elapsed_ms,
         "truncated": budget_hit,
+        "cancelled": cancelled,
+        "timedOut": timed_out,
         "results": results,
     });
     if let Some(env) = latest_envelope {

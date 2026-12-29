@@ -7,7 +7,7 @@ use crate::core::persona::ReactionParticle;
 use crate::platform::gfx::{
     blit_rgba_premul, ellipse, fill_circle, fill_rr, stroke_rr, DibSurface, GdiTextMask,
 };
-use crate::ui::theme::{AVATAR_RING_BG, INK_PRIMARY};
+use crate::ui::theme::{CatppuccinFlavor, ThemePalette, UiAccent};
 
 #[derive(Default)]
 pub struct CachedBadge {
@@ -154,8 +154,9 @@ pub fn draw_badge_pill(
     let by = 4.0f32;
     let dot_col = status_rgb(status).unwrap_or((52, 211, 153));
 
+    let p = ThemePalette::for_theme(CatppuccinFlavor::Mocha, UiAccent::Mauve);
     if let Some(mut pixmap) = PixmapMut::from_bytes(canvas, cw, ch) {
-        let badge_bg = [AVATAR_RING_BG[0], AVATAR_RING_BG[1], AVATAR_RING_BG[2], 228];
+        let badge_bg = [p.avatar_ring_bg[0], p.avatar_ring_bg[1], p.avatar_ring_bg[2], 228];
         fill_rr(&mut pixmap, (bx, by, bw, bh), 9.0, badge_bg);
         stroke_rr(&mut pixmap, (bx, by, bw, bh), 9.0, 1.0, [dot_col.0, dot_col.1, dot_col.2, 180]);
         fill_circle(&mut pixmap, bx + 9.0, by + bh * 0.5, 3.0, [dot_col.0, dot_col.1, dot_col.2, 255]);
@@ -169,7 +170,7 @@ pub fn draw_badge_pill(
         font_badge,
         &truncated,
         (text_x, text_y),
-        INK_PRIMARY,
+        p.ink_primary,
     );
 }
 

@@ -1,13 +1,24 @@
 use tiny_skia::PixmapMut;
 
-use super::render::{rgb, with_alpha};
+use super::render::rgb;
 use super::{HitAction, MenuInner, MenuPage, TrayAction, TrayMenuSnapshot};
-use crate::platform::gfx::{draw_prts_panel, fill_circle, RectI};
+use crate::platform::gfx::{fill_circle, fill_rr_border, RectI};
 use crate::ui::icons::IconKind;
-use crate::ui::theme::{
-    ACCENT_PRTS, ACCENT_SOFT_FG, AVATAR_RING_BG, BG_SURFACE, BORDER_SUBTLE, INK_MUTED,
-    INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, STATUS_OFFLINE_DOT, WARN_FG,
-};
+use crate::ui::theme::{with_alpha, RAD_CARD};
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn main_menu_pages(dev_mode: bool) -> Vec<MenuPage> {
+    let mut pages = vec![
+        MenuPage::MeetingDnd,
+        MenuPage::Characters,
+        MenuPage::System,
+        MenuPage::QuickSettings,
+    ];
+    if dev_mode {
+        pages.push(MenuPage::DevTools);
+    }
+    pages
+}
 
 impl MenuInner {
     pub(super) fn tr(
@@ -32,60 +43,83 @@ impl MenuInner {
         let win_w = self.win_w;
         let win_h = self.win_h;
         let sc = self.scale;
+        let p = self.palette;
         if let Some(mut pm) = PixmapMut::from_bytes(&mut self.canvas, win_w as u32, win_h as u32) {
-            let hdr_r = (sc.dpf(10.0), sc.dpf(10.0), win_w as f32 - sc.dpf(20.0), sc.dpf(90.0));
-            let rad = sc.dpf(RAD_CARD);
-            draw_prts_panel(&mut pm, hdr_r, rad, sc, BG_SURFACE, BORDER_SUBTLE, ACCENT_PRTS);
-        }
-
-        let (status_txt, status_col) = if snap.online {
-            ("IDE Online", OK_FG)
-        } else {
-            ("IDE Offline", STATUS_OFFLINE_DOT)
-        };
-
-        let mut c = self.ctx();
-        c.blit_avatar_badge(sc.dp(18), sc.dp(18), sc.dp(36), snap);
-        if let Some(mut pm) = PixmapMut::from_bytes(c.canvas, win_w as u32, win_h as u32) {
-            fill_circle(&mut pm, sc.dpf(49.0), sc.dpf(49.0), sc.dpf(5.0), AVATAR_RING_BG);
-            fill_circle(
+            let hdr_r = (
+                sc.dpf(10.0),
+                sc.dpf(10.0),
+                win_w as f32 - sc.dpf(20.0),
+                sc.dpf(82.0),
+            );
+            fill_rr_border(
                 &mut pm,
-                sc.dpf(49.0),
-                sc.dpf(49.0),
-                sc.dpf(3.6),
-                with_alpha(status_col, 255),
+                hdr_r,
+                sc.dpf(RAD_CARD),
+                p.bg_base,
+                p.border_subtle,
             );
         }
 
-        let name = c.tmask.truncate(c.fonts.title, &snap.pet_display_name, win_w - sc.dp(154));
-        c.draw_text(c.fonts.title, &name, (sc.dp(62), sc.dp(17)), INK_PRIMARY);
-
-        let (sw, _) = c.tmask.measure(c.fonts.badge, status_txt);
-        c.draw_text(c.fonts.badge, status_txt, (win_w - sc.dp(20) - sw, sc.dp(20)), status_col);
-
-        if snap.metrics_line.is_empty() {
-            let sub = Self::tr(snap, "Đồng hành Desktop · Spine 3.8", "Desktop Companion · Spine 3.8", "桌面伙伴 · Spine 3.8");
-            c.draw_text(c.fonts.sub, sub, (sc.dp(62), sc.dp(36)), with_alpha(INK_SECONDARY, 240));
+        let vis_col = if snap.visible {
+            p.status_ok
         } else {
-            let sub = c.tmask.truncate(c.fonts.mono, &snap.metrics_line, win_w - sc.dp(84));
-            c.draw_text(c.fonts.mono, &sub, (sc.dp(62), sc.dp(36)), with_alpha(INK_SECONDARY, 245));
+            p.status_offline_dot
+        };
+        let mut c = self.ctx();
+        c.blit_avatar_badge(sc.dp(18), sc.dp(18), sc.dp(32), snap);
+        if let Some(mut pm) = PixmapMut::from_bytes(c.canvas, win_w as u32, win_h as u32) {
+            fill_circle(&mut pm, sc.dpf(47.0), sc.dpf(47.0), sc.dpf(4.6), p.avatar_ring_bg);
+            fill_circle(
+                &mut pm,
+                sc.dpf(47.0),
+                sc.dpf(47.0),
+                sc.dpf(3.2),
+                with_alpha(vis_col, 255),
+            );
         }
 
-        let half_w = (win_w - sc.dp(44)) / 2;
+        let name = c
+            .tmask
+            .truncate(c.fonts.title, &snap.pet_display_name, win_w - sc.dp(82));
+        c.draw_text(c.fonts.title, &name, (sc.dp(59), sc.dp(17)), p.ink_primary);
+
+        let status_line = if snap.visible {
+            Self::tr(
+                snap,
+                "Đang hiện trên Desktop",
+                "Shown on Desktop",
+                "桌面显示中",
+            )
+        } else {
+            Self::tr(
+                snap,
+                "Đang ẩn xuống khay",
+                "Hidden in Tray",
+                "已隐藏到托盘",
+            )
+        };
+        c.draw_text(
+            c.fonts.sub,
+            status_line,
+            (sc.dp(59), sc.dp(35)),
+            with_alpha(p.ink_secondary, 240),
+        );
+
+        let half_w = (win_w - sc.dp(42)) / 2;
         let vis_lbl = if snap.visible {
             Self::tr(snap, "Ẩn xuống khay", "Hide to Tray", "隐藏到托盘")
         } else {
             Self::tr(snap, "Hiện trên Desktop", "Show on Desktop", "显示在桌面")
         };
         c.draw_header_pill(
-            RectI::new(sc.dp(18), sc.dp(62), half_w, sc.dp(28)),
+            RectI::new(sc.dp(18), sc.dp(57), half_w, sc.dp(28)),
             IconKind::Eye(snap.visible),
             vis_lbl,
             false,
             HitAction::Emit(TrayAction::ToggleVisible, true),
         );
         c.draw_header_pill(
-            RectI::new(sc.dp(24) + half_w, sc.dp(62), half_w, sc.dp(28)),
+            RectI::new(sc.dp(24) + half_w, sc.dp(57), half_w, sc.dp(28)),
             IconKind::Paw,
             "Pet Studio",
             true,
@@ -95,15 +129,20 @@ impl MenuInner {
 
     fn build_main_rows(&mut self, snap: &TrayMenuSnapshot) {
         let sc = self.scale;
+        let p = self.palette;
         let mut c = self.ctx();
-        let mut y = sc.dp(108);
-        let row_ink = rgb(INK_SECONDARY);
+        let mut y = sc.dp(100);
+        let row_ink = rgb(p.ink_secondary);
 
-        // 1-click Meeting DND at the top of main rows
         if let Some(rem) = snap.dnd_remaining_min {
             let status_lbl = if rem == 0 {
-                Self::tr(snap, "Đang ẩn họp (Bật luôn)", "Meeting DND (Indefinite)", "会议免打扰（无限期）")
-                    .to_string()
+                Self::tr(
+                    snap,
+                    "Đang ẩn họp (Bật luôn)",
+                    "Meeting DND (Indefinite)",
+                    "会议免打扰（无限期）",
+                )
+                .to_string()
             } else {
                 match Self::lang_code(snap) {
                     "en" => format!("Meeting DND · {rem}m left"),
@@ -111,7 +150,7 @@ impl MenuInner {
                     _ => format!("Đang ẩn họp · còn {rem}p"),
                 }
             };
-            let resume_lbl = Self::tr(snap, "Bật lại Pet ngay", "Resume Pet", "立即恢复宠物");
+            let resume_lbl = Self::tr(snap, "Bật lại", "Resume", "恢复");
             c.draw_dnd_active_banner(y, &status_lbl, resume_lbl);
             y += sc.dp(38);
         } else {
@@ -124,159 +163,114 @@ impl MenuInner {
         c.draw_separator(y);
         y += sc.dp(6);
 
-        let qc_hint = if snap.hotkey.is_empty() { "" } else { snap.hotkey.as_str() };
+        let qc_lbl = if snap.hotkey.is_empty() {
+            Self::tr(snap, "Chat nhanh với Pet", "Quick Chat with Pet", "与宠物快捷聊天")
+                .to_string()
+        } else {
+            match Self::lang_code(snap) {
+                "en" => format!("Quick Chat ({})", snap.hotkey),
+                "zh" => format!("快捷聊天 ({})", snap.hotkey),
+                _ => format!("Chat nhanh với Pet ({})", snap.hotkey),
+            }
+        };
         c.draw_menu_row(
             y,
             IconKind::Chat,
             row_ink,
-            Self::tr(snap, "Chat nhanh với Pet", "Quick Chat with Pet", "与宠物快捷聊天"),
-            qc_hint,
+            &qc_lbl,
+            "",
             HitAction::Emit(TrayAction::QuickChat, true),
         );
         y += sc.dp(32);
-        let (focus_lbl, focus_badge, focus_col) = if snap.focus_active {
-            (
-                Self::tr(snap, "Tắt hẹn giờ tập trung", "Stop Focus Timer", "停止专注计时"),
-                "ON",
-                rgb(WARN_FG),
-            )
-        } else {
-            (
-                Self::tr(snap, "Hẹn giờ tập trung (25p)", "Focus Timer (25m)", "专注计时器 (25分)"),
-                "",
-                row_ink,
-            )
-        };
-        c.draw_menu_row(
+
+        c.draw_toggle_row(
             y,
-            IconKind::Clock,
-            focus_col,
-            focus_lbl,
-            focus_badge,
-            HitAction::Emit(TrayAction::ToggleFocusTimer, true),
+            Self::tr(snap, "Ghost Mode", "Ghost Mode", "穿透模式"),
+            snap.ghost_mode,
+            HitAction::Emit(TrayAction::ToggleGhost, false),
         );
         y += sc.dp(32);
-        c.draw_menu_row(
-            y,
-            IconKind::Target,
-            row_ink,
-            Self::tr(snap, "Ném đồ chơi (Prop)", "Throw Toy (Prop)", "扔出互动道具"),
-            "",
-            HitAction::Emit(TrayAction::ThrowProp, true),
-        );
-        y += sc.dp(32);
-        c.draw_menu_row(
-            y,
-            IconKind::Code,
-            row_ink,
-            Self::tr(snap, "Mở / Đánh thức Antigravity", "Open / Wake Antigravity", "打开 / 唤醒 Antigravity"),
-            "",
-            HitAction::Emit(TrayAction::OpenIde, true),
-        );
-        y += sc.dp(32);
-        c.draw_menu_row(
-            y,
-            IconKind::Bot,
-            row_ink,
-            Self::tr(snap, "Mở Gemini App", "Open Gemini App", "打开 Gemini App"),
-            "",
-            HitAction::Emit(TrayAction::OpenGemini, true),
-        );
-        y += sc.dp(32);
-        c.draw_menu_row(
-            y,
-            IconKind::Shuffle,
-            row_ink,
-            Self::tr(snap, "Kết nối lại MCP", "Force Reconnect MCP", "强制重连 MCP"),
-            "",
-            HitAction::Emit(TrayAction::ForceReconnectMcp, true),
-        );
-        y += sc.dp(36);
+
         c.draw_separator(y);
         y += sc.dp(6);
 
-        let (fav_col, fav_lbl, fav_badge) = Self::favorite_toggle_props(snap);
-        c.draw_menu_row(
-            y,
-            IconKind::Star(snap.current_is_favorite),
-            fav_col,
-            &fav_lbl,
-            fav_badge,
-            HitAction::Emit(TrayAction::ToggleCurrentFavorite, false),
-        );
-        y += sc.dp(32);
-        let fav_col_lbl = match Self::lang_code(snap) {
-            "en" => format!("Favorites ({})", snap.favorites.len()),
-            "zh" => format!("我的收藏 ({})", snap.favorites.len()),
-            _ => format!("Bộ sưu tập Yêu thích ({})", snap.favorites.len()),
-        };
-        c.draw_menu_row(y, IconKind::Star(true), row_ink, &fav_col_lbl, "›", HitAction::GoPage(MenuPage::Favorites));
-        y += sc.dp(32);
-        let rand_badge = match Self::lang_code(snap) {
-            "en" => format!("{} models", snap.all_models_count),
-            "zh" => format!("{} 款", snap.all_models_count),
-            _ => format!("{} mẫu", snap.all_models_count),
-        };
         c.draw_menu_row(
             y,
             IconKind::Shuffle,
             row_ink,
-            Self::tr(snap, "Đổi nhân vật ngẫu nhiên", "Random Character", "随机切换角色"),
-            &rand_badge,
-            HitAction::Emit(TrayAction::RandomModel, true),
+            Self::tr(snap, "Đổi nhân vật", "Switch Character", "切换角色"),
+            "›",
+            HitAction::GoPage(MenuPage::Characters),
         );
         y += sc.dp(32);
-        let act_lbl = if let Some(pin) = snap.pinned_action.as_deref() {
-            let act_name = snap
-                .actions
-                .iter()
-                .find(|a| a.clip == pin)
-                .map_or(pin, |a| a.label.as_str());
-            match Self::lang_code(snap) {
-                "en" => format!("Pet Action: {act_name}"),
-                "zh" => format!("宠物动作: {act_name}"),
-                _ => format!("Động tác: {act_name}"),
-            }
+
+        let ram_used_g = snap.sys_ram.in_use_mb as f64 / 1024.0;
+        let ram_tot_g = snap.sys_ram.total_mb as f64 / 1024.0;
+        let ram_lbl = match Self::lang_code(snap) {
+            "en" => format!("RAM {ram_used_g:.1}/{ram_tot_g:.1}G"),
+            "zh" => format!("内存 {ram_used_g:.1}/{ram_tot_g:.1}G"),
+            _ => format!("RAM {ram_used_g:.1}/{ram_tot_g:.1}G"),
+        };
+        let ram_col = if snap.sys_ram.load_pct >= 85 {
+            rgb(p.status_warn)
         } else {
-            Self::tr(
-                snap,
-                "Đặt động tác cho Pet (Auto)",
-                "Set Pet Action (Auto)",
-                "设置宠物动作 (自动)",
-            )
-            .to_string()
+            row_ink
         };
-        c.draw_menu_row(y, IconKind::Activity, row_ink, &act_lbl, "›", HitAction::GoPage(MenuPage::Actions));
+        c.draw_menu_row(
+            y,
+            IconKind::Activity,
+            ram_col,
+            &ram_lbl,
+            "›",
+            HitAction::GoPage(MenuPage::System),
+        );
         y += sc.dp(32);
-        let comp_lbl = match Self::lang_code(snap) {
-            "en" => format!("Companions & Swarm ({}/{})", snap.companions.len(), snap.max_companions.max(1)),
-            "zh" => format!("副宠与 Swarm ({}/{})", snap.companions.len(), snap.max_companions.max(1)),
-            _ => format!("Pet phụ & Swarm ({}/{})", snap.companions.len(), snap.max_companions.max(1)),
-        };
-        c.draw_menu_row(y, IconKind::Users, row_ink, &comp_lbl, "›", HitAction::GoPage(MenuPage::Companions));
-        y += sc.dp(32);
+
         c.draw_menu_row(
             y,
             IconKind::Sliders,
             row_ink,
-            Self::tr(snap, "Cài đặt nhanh & HUD", "Quick Settings & HUD", "快捷设置与 HUD"),
+            Self::tr(snap, "Cài đặt nhanh", "Quick Settings", "快捷设置"),
             "›",
-            HitAction::GoPage(MenuPage::Settings),
+            HitAction::GoPage(MenuPage::QuickSettings),
         );
-        y += sc.dp(36);
+        y += sc.dp(32);
+
+        if snap.dev_mode {
+            c.draw_menu_row(
+                y,
+                IconKind::Code,
+                rgb(p.accent_soft_fg),
+                "AI & Dev",
+                "›",
+                HitAction::GoPage(MenuPage::DevTools),
+            );
+            y += sc.dp(32);
+        }
+
         if let Some(st) = snap.desktop_ctl_state.as_deref() {
             c.draw_separator(y);
             y += sc.dp(6);
             let (lbl, act, badge, col) = if st == "paused" {
                 (
-                    Self::tr(snap, "PRTS-Dive: Tiếp tục", "PRTS-Dive: Resume", "PRTS-Dive: 继续"),
+                    Self::tr(
+                        snap,
+                        "Desktop Control: Tiếp tục",
+                        "Desktop Control: Resume",
+                        "Desktop Control: 继续",
+                    ),
                     TrayAction::ResumeDesktopControl,
                     "PAUSED",
-                    rgb(WARN_FG),
+                    rgb(p.status_warn),
                 )
             } else {
                 (
-                    Self::tr(snap, "PRTS-Dive: Tạm dừng", "PRTS-Dive: Pause", "PRTS-Dive: 暂停"),
+                    Self::tr(
+                        snap,
+                        "Desktop Control: Tạm dừng",
+                        "Desktop Control: Pause",
+                        "Desktop Control: 暂停",
+                    ),
                     TrayAction::PauseDesktopControl,
                     "LIVE",
                     row_ink,
@@ -288,12 +282,18 @@ impl MenuInner {
                 y,
                 IconKind::Close,
                 row_ink,
-                Self::tr(snap, "PRTS-Dive: Dừng", "PRTS-Dive: Stop", "PRTS-Dive: 停止"),
+                Self::tr(
+                    snap,
+                    "Desktop Control: Dừng ngay",
+                    "Desktop Control: Stop",
+                    "Desktop Control: 立即停止",
+                ),
                 "",
                 HitAction::Emit(TrayAction::StopDesktopControl, true),
             );
             y += sc.dp(36);
         }
+
         c.draw_separator(y);
         y += sc.dp(6);
         c.draw_danger_row(
@@ -306,6 +306,7 @@ impl MenuInner {
 
     pub(super) fn build_meeting_dnd_zones(&mut self, snap: &TrayMenuSnapshot) {
         let sc = self.scale;
+        let p = self.palette;
         let mut c = self.ctx();
         c.draw_subpage_header(Self::tr(
             snap,
@@ -314,13 +315,13 @@ impl MenuInner {
             "会议免打扰（静音并隐藏）",
         ));
         let mut y = sc.dp(52);
-        let row_ink = rgb(INK_SECONDARY);
-        let acc_ink = rgb(ACCENT_SOFT_FG);
+        let row_ink = rgb(p.ink_secondary);
+        let acc_ink = rgb(p.accent_soft_fg);
         if snap.dnd_remaining_min.is_some() {
             c.draw_menu_row(
                 y,
                 IconKind::Eye(true),
-                rgb(OK_FG),
+                rgb(p.status_ok),
                 Self::tr(snap, "Bật lại Pet ngay", "Resume Pet Now", "立即恢复宠物"),
                 "ON",
                 HitAction::Emit(TrayAction::SetMeetingDnd(-1), true),
@@ -351,13 +352,21 @@ impl MenuInner {
             y,
             IconKind::Pin(true),
             row_ink,
-            Self::tr(snap, "Bật luôn (Không giới hạn)", "Hide & Mute Indefinitely", "无限期静音并隐藏"),
+            Self::tr(
+                snap,
+                "Bật luôn (Không giới hạn)",
+                "Hide & Mute Indefinitely",
+                "无限期静音并隐藏",
+            ),
             "∞",
             HitAction::Emit(TrayAction::SetMeetingDnd(0), true),
         );
     }
 
-    fn favorite_toggle_props(snap: &TrayMenuSnapshot) -> ([u8; 3], String, &'static str) {
+    fn favorite_toggle_props(
+        snap: &TrayMenuSnapshot,
+        p: crate::ui::theme::ThemePalette,
+    ) -> ([u8; 3], String, &'static str) {
         let short_name = snap
             .pet_display_name
             .split(" · ")
@@ -369,23 +378,51 @@ impl MenuInner {
                 "zh" => format!("已收藏: {short_name}"),
                 _ => format!("Đã Yêu thích: {short_name}"),
             };
-            (rgb(WARN_FG), lbl, Self::tr(snap, "Bỏ ×", "Remove ×", "移除 ×"))
+            (
+                rgb(p.status_warn),
+                lbl,
+                Self::tr(snap, "Bỏ ×", "Remove ×", "移除 ×"),
+            )
         } else {
             let lbl = match Self::lang_code(snap) {
                 "en" => format!("+ Favorite: {short_name}"),
                 "zh" => format!("+ 收藏: {short_name}"),
                 _ => format!("+ Yêu thích: {short_name}"),
             };
-            (rgb(INK_SECONDARY), lbl, "")
+            (rgb(p.ink_secondary), lbl, "")
         }
     }
 
-    pub(super) fn build_favorites_zones(&mut self, snap: &TrayMenuSnapshot) {
-        let (scroll_y, max_scroll, win_h, sc) = (self.scroll_y, self.max_scroll, self.win_h, self.scale);
+    pub(super) fn build_characters_zones(&mut self, snap: &TrayMenuSnapshot) {
+        let (scroll_y, max_scroll, win_h, sc, p) = (
+            self.scroll_y,
+            self.max_scroll,
+            self.win_h,
+            self.scale,
+            self.palette,
+        );
         let mut c = self.ctx();
-        c.draw_subpage_header(Self::tr(snap, "Bộ sưu tập Yêu thích", "Favorites", "我的收藏"));
+        c.draw_subpage_header(Self::tr(snap, "Đổi nhân vật", "Characters", "切换角色"));
         let mut y = sc.dp(52) - scroll_y;
-        let (fav_col, fav_lbl, fav_badge) = Self::favorite_toggle_props(snap);
+
+        if (sc.dp(48)..=win_h - sc.dp(36)).contains(&y) {
+            let rand_badge = match Self::lang_code(snap) {
+                "en" => format!("{} models", snap.all_models_count),
+                "zh" => format!("{} 款", snap.all_models_count),
+                _ => format!("{} mẫu", snap.all_models_count),
+            };
+            c.draw_menu_row(
+                y,
+                IconKind::Shuffle,
+                rgb(p.accent_soft_fg),
+                Self::tr(snap, "Đổi ngẫu nhiên", "Random Character", "随机切换角色"),
+                &rand_badge,
+                HitAction::Emit(TrayAction::RandomModel, true),
+            );
+        }
+        y += sc.dp(32);
+
+        let (fav_col, fav_lbl, fav_badge) = Self::favorite_toggle_props(snap, p);
         if (sc.dp(48)..=win_h - sc.dp(36)).contains(&y) {
             c.draw_menu_row(
                 y,
@@ -397,17 +434,24 @@ impl MenuInner {
             );
         }
         y += sc.dp(34);
+
         if (sc.dp(48)..=win_h - sc.dp(6)).contains(&y) {
             c.draw_separator(y);
         }
         y += sc.dp(6);
+
         if snap.favorites.is_empty() {
             if (sc.dp(48)..=win_h - sc.dp(26)).contains(&y) {
                 c.draw_text(
                     c.fonts.sub,
-                    Self::tr(snap, "Chưa có nhân vật yêu thích", "No favorite characters yet", "暂无收藏角色"),
+                    Self::tr(
+                        snap,
+                        "Chưa có nhân vật yêu thích",
+                        "No favorite characters yet",
+                        "暂无收藏角色",
+                    ),
                     (sc.dp(18), y + sc.dp(6)),
-                    INK_MUTED,
+                    p.ink_muted,
                 );
             }
             return;
@@ -429,160 +473,129 @@ impl MenuInner {
         c.draw_scrollbar_hint(scroll_y, max_scroll);
     }
 
-    pub(super) fn build_actions_zones(&mut self, snap: &TrayMenuSnapshot) {
-        let (scroll_y, max_scroll, win_h, sc) = (self.scroll_y, self.max_scroll, self.win_h, self.scale);
+    pub(super) fn build_devtools_zones(&mut self, snap: &TrayMenuSnapshot) {
+        let sc = self.scale;
+        let win_w = self.win_w;
+        let win_h = self.win_h;
+        let p = self.palette;
         let mut c = self.ctx();
-        c.draw_subpage_header(Self::tr(snap, "Đặt động tác cho Pet", "Set Pet Action", "设置宠物动作"));
-        let mut y = sc.dp(52) - scroll_y;
-        let is_auto = snap.pinned_action.is_none();
-        if (sc.dp(48)..=win_h - sc.dp(36)).contains(&y) {
-            let auto_lbl = Self::tr(snap, "Tự động (Auto Roam)", "Auto (Follow State)", "自动（跟随状态）");
-            let auto_badge = if is_auto { "ON" } else { "" };
-            c.draw_selectable_row(
-                y,
-                auto_lbl,
-                auto_badge,
-                is_auto,
-                HitAction::Emit(TrayAction::SetPetAction(None), false),
+        c.draw_subpage_header("AI & Dev");
+
+        let mut y = sc.dp(50);
+        let card_x = sc.dp(10);
+        let card_w = win_w - sc.dp(20);
+        let card_h = sc.dp(50);
+        if let Some(mut pm) = PixmapMut::from_bytes(c.canvas, win_w as u32, win_h as u32) {
+            fill_rr_border(
+                &mut pm,
+                (card_x as f32, y as f32, card_w as f32, card_h as f32),
+                sc.dpf(RAD_CARD),
+                with_alpha(p.bg_surface0, 245),
+                p.border_subtle,
             );
         }
-        y += sc.dp(34);
-        if (sc.dp(48)..=win_h - sc.dp(6)).contains(&y) {
-            c.draw_separator(y);
-        }
-        y += sc.dp(6);
-        if snap.actions.is_empty() {
-            if (sc.dp(48)..=win_h - sc.dp(26)).contains(&y) {
-                c.draw_text(
-                    c.fonts.sub,
-                    Self::tr(snap, "Model chưa có danh sách động tác", "No animations loaded for this pet", "当前模型暂无可用动作"),
-                    (sc.dp(18), y + sc.dp(6)),
-                    INK_MUTED,
-                );
-            }
-            return;
-        }
-        for it in &snap.actions {
-            if (sc.dp(48)..=win_h - sc.dp(36)).contains(&y) {
-                let badge = if it.active {
-                    format!("ON · {:.1}s", it.duration_sec)
-                } else {
-                    format!("{:.1}s", it.duration_sec)
-                };
-                c.draw_selectable_row(
-                    y,
-                    &it.label,
-                    &badge,
-                    it.active,
-                    HitAction::Emit(TrayAction::SetPetAction(Some(it.clip.clone())), false),
-                );
-            }
-            y += sc.dp(32);
-        }
-        c.draw_scrollbar_hint(scroll_y, max_scroll);
-    }
-
-    pub(super) fn build_companions_zones(&mut self, snap: &TrayMenuSnapshot) {
-        let (win_h, sc) = (self.win_h, self.scale);
-        let mut c = self.ctx();
-        let row_ink = rgb(INK_SECONDARY);
-        let acc_ink = rgb(ACCENT_SOFT_FG);
-        let sub_hdr = match Self::lang_code(snap) {
-            "en" => format!("Companions & Swarm ({}/{})", snap.companions.len(), snap.max_companions.max(1)),
-            "zh" => format!("副宠与 Swarm ({}/{})", snap.companions.len(), snap.max_companions.max(1)),
-            _ => format!("Pet phụ & Swarm ({}/{})", snap.companions.len(), snap.max_companions.max(1)),
+        let (status_txt, status_col) = if snap.online {
+            ("IDE Online", p.status_ok)
+        } else {
+            ("IDE Offline", p.status_offline_dot)
         };
-        c.draw_subpage_header(&sub_hdr);
-        let mut y = sc.dp(52);
+        c.draw_text(c.fonts.badge, status_txt, (sc.dp(18), y + sc.dp(9)), status_col);
+        let quota_txt = if snap.metrics_line.is_empty() {
+            Self::tr(snap, "Chưa có dữ liệu quota", "No quota metrics yet", "暂无配额数据")
+                .to_string()
+        } else {
+            c.tmask
+                .truncate(c.fonts.mono, &snap.metrics_line, card_w - sc.dp(16))
+        };
+        c.draw_text(
+            c.fonts.mono,
+            &quota_txt,
+            (sc.dp(18), y + sc.dp(28)),
+            with_alpha(p.ink_secondary, 235),
+        );
+        y += card_h + sc.dp(8);
+
+        c.draw_separator(y);
+        y += sc.dp(6);
+
+        let row_ink = rgb(p.ink_secondary);
         c.draw_menu_row(
             y,
-            IconKind::Paw,
-            acc_ink,
-            Self::tr(snap, "+ Thả Pet phụ ngẫu nhiên", "+ Random Companion", "+ 随机添加副宠"),
+            IconKind::Code,
+            row_ink,
+            Self::tr(snap, "Mở Antigravity", "Open Antigravity", "打开 Antigravity"),
             "",
-            HitAction::Emit(TrayAction::AddRandomCompanion, false),
+            HitAction::Emit(TrayAction::OpenIde, true),
         );
         y += sc.dp(32);
         c.draw_menu_row(
             y,
-            IconKind::Target,
+            IconKind::Bot,
             row_ink,
-            Self::tr(snap, "Triệu hồi về gần Pet chính", "Gather Near Main Pet", "召集到主宠身旁"),
+            Self::tr(snap, "Mở Gemini App", "Open Gemini App", "打开 Gemini App"),
             "",
-            HitAction::Emit(TrayAction::GatherCompanions, false),
+            HitAction::Emit(TrayAction::OpenGemini, true),
         );
         y += sc.dp(32);
         c.draw_menu_row(
             y,
             IconKind::Shuffle,
             row_ink,
-            Self::tr(snap, "Đổi Skin Swarm ngẫu nhiên", "Shuffle Swarm Skins", "随机切换 Swarm 皮肤"),
+            Self::tr(snap, "Kết nối lại MCP", "Reconnect MCP", "重连 MCP"),
             "",
-            HitAction::Emit(TrayAction::ShuffleSwarmModels, false),
+            HitAction::Emit(TrayAction::ForceReconnectMcp, true),
         );
-        y += sc.dp(32);
-        c.draw_danger_row(
-            y,
-            IconKind::Close,
-            Self::tr(snap, "Gỡ tất cả Pet phụ", "Remove All Companions", "移除全部副宠"),
-            HitAction::Emit(TrayAction::ClearCompanions, false),
-        );
-        y += sc.dp(36);
-        c.draw_separator(y);
-        y += sc.dp(6);
-        if snap.companions.is_empty() {
-            c.draw_text(
-                c.fonts.sub,
-                Self::tr(snap, "Chưa có Pet phụ nào đang chạy", "No companion pets active", "暂无运行中的副宠"),
-                (sc.dp(18), y + sc.dp(6)),
-                INK_MUTED,
-            );
-        } else {
-            let rem_lbl = Self::tr(snap, "Gỡ ×", "Del ×", "移除 ×");
-            for item in &snap.companions {
-                if y + sc.dp(30) <= win_h - sc.dp(6) {
-                    c.draw_menu_row(
-                        y,
-                        IconKind::Users,
-                        acc_ink,
-                        &item.label,
-                        rem_lbl,
-                        HitAction::Emit(TrayAction::RemoveCompanion(item.id.clone()), false),
-                    );
-                }
-                y += sc.dp(32);
-            }
-        }
     }
 
-    pub(super) fn build_settings_zones(&mut self, snap: &TrayMenuSnapshot) {
-        let (scroll_y, win_w, win_h, sc) = (self.scroll_y, self.win_w, self.win_h, self.scale);
+    pub(super) fn build_quick_settings_zones(&mut self, snap: &TrayMenuSnapshot) {
+        let (win_w, sc, p) = (self.win_w, self.scale, self.palette);
         let mut c = self.ctx();
-        c.draw_subpage_header(Self::tr(snap, "Cài đặt nhanh & HUD", "Quick Settings & HUD", "快捷设置与 HUD"));
-        let mut y = sc.dp(52) - scroll_y;
-        let toggles: [(&str, bool, TrayAction); 8] = [
-            (Self::tr(snap, "Đi lại tự do (Free Roam)", "Free Roam Walking", "桌面自由走动"), snap.free_roam, TrayAction::ToggleRoam),
-            (Self::tr(snap, "Trọng lực & Nóc cửa sổ", "Gravity & Window Perch", "重力与窗口站立"), snap.window_physics, TrayAction::TogglePhysics),
-            (Self::tr(snap, "Hiện bong bóng thoại", "Show Speech Bubble", "显示气泡对话"), snap.show_bubble, TrayAction::ToggleBubble),
-            (Self::tr(snap, "Ẩn Pet khi chụp màn hình", "Hide Pet in Screenshots", "截图时隐藏宠物"), snap.capture_exclude_pet, TrayAction::ToggleCaptureExclude),
-            (Self::tr(snap, "Ghost Mode (Giữ Alt kéo)", "Ghost Mode (Hold Alt)", "穿透模式（按住 Alt）"), snap.ghost_mode, TrayAction::ToggleGhost),
-            (Self::tr(snap, "Luôn nổi trên cùng", "Always on Top", "始终置顶"), snap.always_on_top, TrayAction::ToggleTopmost),
-            (Self::tr(snap, "Tự ẩn khi Fullscreen", "Auto-hide Fullscreen", "全屏自动隐藏"), snap.auto_hide_fullscreen, TrayAction::ToggleFullscreenHide),
-            (Self::tr(snap, "Chạy cùng Windows", "Run at Startup", "开机自启动"), snap.windows_startup, TrayAction::ToggleStartup),
-        ];
-        for (lbl, on, act) in toggles {
-            if y >= sc.dp(46) && y + sc.dp(30) <= win_h - sc.dp(88) {
-                c.draw_toggle_row(y, lbl, on, HitAction::Emit(act, false));
-            }
-            y += sc.dp(32);
-        }
+        c.draw_subpage_header(Self::tr(snap, "Cài đặt nhanh", "Quick Settings", "快捷设置"));
+        let mut y = sc.dp(52);
 
-        let sy = win_h - sc.dp(82);
+        let focus_lbl = Self::tr(
+            snap,
+            "Hẹn giờ tập trung (25p)",
+            "Focus Timer (25m)",
+            "专注计时器 (25分)",
+        );
+        c.draw_toggle_row(
+            y,
+            focus_lbl,
+            snap.focus_active,
+            HitAction::Emit(TrayAction::ToggleFocusTimer, false),
+        );
+        y += sc.dp(32);
+
+        c.draw_toggle_row(
+            y,
+            Self::tr(
+                snap,
+                "Tự ẩn khi Fullscreen",
+                "Auto-hide Fullscreen",
+                "全屏自动隐藏",
+            ),
+            snap.auto_hide_fullscreen,
+            HitAction::Emit(TrayAction::ToggleFullscreenHide, false),
+        );
+        y += sc.dp(32);
+
+        c.draw_toggle_row(
+            y,
+            Self::tr(snap, "Luôn nổi trên cùng", "Always on Top", "始终置顶"),
+            snap.always_on_top,
+            HitAction::Emit(TrayAction::ToggleTopmost, false),
+        );
+        y += sc.dp(36);
+
+        c.draw_separator(y);
+        y += sc.dp(8);
+
         c.draw_text(
             c.fonts.sub,
-            Self::tr(snap, "Kích thước", "Size", "尺寸"),
-            (sc.dp(16), sy + sc.dp(7)),
-            with_alpha(INK_SECONDARY, 240),
+            Self::tr(snap, "Cỡ Pet", "Pet Size", "宠物尺寸"),
+            (sc.dp(16), y + sc.dp(7)),
+            with_alpha(p.ink_secondary, 240),
         );
         let seg_x0 = sc.dp(104);
         let seg_gap = sc.dp(6);
@@ -602,38 +615,10 @@ impl MenuInner {
                 _ => snap.pet_size > 168,
             };
             c.draw_seg_pill(
-                RectI::new(seg_x0 + i as i32 * (seg_w + seg_gap), sy + sc.dp(1), seg_w, pill_h),
+                RectI::new(seg_x0 + i as i32 * (seg_w + seg_gap), y + sc.dp(1), seg_w, pill_h),
                 txt,
                 active,
                 HitAction::Emit(TrayAction::SetSize(*val), false),
-            );
-        }
-
-        let hy = win_h - sc.dp(44);
-        c.draw_text(
-            c.fonts.sub,
-            Self::tr(snap, "Số liệu HUD", "HUD Style", "HUD 位置"),
-            (sc.dp(16), hy + sc.dp(7)),
-            with_alpha(INK_SECONDARY, 240),
-        );
-        for (i, (val, txt)) in [
-            ("top", Self::tr(snap, "Trên đầu", "Top", "顶部")),
-            ("right", Self::tr(snap, "Bên phải", "Right", "右侧")),
-            ("off", Self::tr(snap, "Ẩn", "Hide", "隐藏")),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let active = match *val {
-                "right" => snap.hud_style == "right",
-                "off" => snap.hud_style == "off",
-                _ => snap.hud_style != "right" && snap.hud_style != "off",
-            };
-            c.draw_seg_pill(
-                RectI::new(seg_x0 + i as i32 * (seg_w + seg_gap), hy + sc.dp(1), seg_w, pill_h),
-                txt,
-                active,
-                HitAction::Emit(TrayAction::SetHudStyle((*val).to_string()), false),
             );
         }
     }

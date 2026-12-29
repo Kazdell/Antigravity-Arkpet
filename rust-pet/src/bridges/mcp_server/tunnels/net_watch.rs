@@ -23,25 +23,34 @@ pub(super) fn should_fire_network_change_debounced(
     pending_gen > handled_gen && elapsed_since_last_event_ms >= NET_CHANGE_DEBOUNCE_MS
 }
 
-/// Returns the active default-route local IPv4 address (empty string when offline).
+fn probe_route_local_ip(bind_addr: &str, remote_addr: &str) -> Option<String> {
+    let sock = UdpSocket::bind(bind_addr).ok()?;
+    sock.connect(remote_addr).ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_unspecified() || ip.is_loopback() {
+        None
+    } else {
+        Some(ip.to_string())
+    }
+}
+
+/// Returns a composite active network fingerprint across IPv4, IPv6, and Tailscale routes
+/// (empty string when offline across all probed families).
 pub(super) fn detect_active_ipv4_fingerprint() -> String {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-        return String::new();
-    };
-    if sock.connect("1.1.1.1:80").is_err() {
-        return String::new();
+    let v4 = probe_route_local_ip("0.0.0.0:0", "1.1.1.1:80");
+    let v6 = probe_route_local_ip("[::]:0", "[2606:4700:4700::1111]:80");
+    let ts = probe_route_local_ip("0.0.0.0:0", "100.100.100.100:80");
+    let mut parts = Vec::with_capacity(3);
+    if let Some(ip) = v4 {
+        parts.push(format!("v4={ip}"));
     }
-    match sock.local_addr() {
-        Ok(addr) => {
-            let ip = addr.ip();
-            if ip.is_unspecified() || ip.is_loopback() {
-                String::new()
-            } else {
-                ip.to_string()
-            }
-        }
-        Err(_) => String::new(),
+    if let Some(ip) = v6 {
+        parts.push(format!("v6={ip}"));
     }
+    if let Some(ip) = ts {
+        parts.push(format!("ts={ip}"));
+    }
+    parts.join("|")
 }
 
 /// Pure helper: returns true when network transitioned from offline->online or switched IPv4.
@@ -81,17 +90,23 @@ mod win_notify {
 
     unsafe extern "system" fn on_ip_interface_change(
         caller_context: *mut c_void,
-        _row: *mut c_void,
+        row: *mut c_void,
         _notification_type: u32,
     ) {
+        // L2-21: Never unwind across an extern "system" FFI boundary (UB -> process abort).
+        // `row` (PMIB_IPINTERFACE_ROW) is OPTIONAL and may be NULL (e.g. InitialNotification == TRUE);
+        // we never dereference it when null.
+        let _row_present = !row.is_null();
         if caller_context.is_null() {
             return;
         }
-        // SAFETY: `caller_context` points to a boxed `CallbackCtx` kept alive until
-        // after `CancelMibChangeNotify2` completes in `IpInterfaceWatcher::drop`.
-        let ctx = unsafe { &*(caller_context as *const CallbackCtx) };
-        ctx.gen.fetch_add(1, Ordering::Release);
-        (ctx.wake_fn)();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `caller_context` points to a boxed `CallbackCtx` kept alive until
+            // after `CancelMibChangeNotify2` completes in `IpInterfaceWatcher::drop`.
+            let ctx = unsafe { &*(caller_context as *const CallbackCtx) };
+            ctx.gen.fetch_add(1, Ordering::Release);
+            (ctx.wake_fn)();
+        }));
     }
 
     pub(super) struct IpInterfaceWatcher {

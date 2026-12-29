@@ -37,6 +37,7 @@ fn send_raw_and_read(raw: &[u8], max_body: usize) -> (Result<HttpRequest, ReadRe
                 keep_alive_eligible: ka,
                 server_allows_keep_alive: false,
                 req_id: String::new(),
+                started_at: None,
             }),
             resp,
         );
@@ -108,7 +109,7 @@ fn test_expect_100_continue_handshake() {
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         c.write_all(
-            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",
         )
         .unwrap();
         c.flush().unwrap();
@@ -318,7 +319,7 @@ fn test_keep_alive_reuses_single_tcp_stream_across_three_requests() {
         let lower = resp.to_ascii_lowercase();
         if idx < 2 {
             assert!(lower.contains("connection: keep-alive\r\n"), "got: {resp}");
-            assert!(lower.contains("keep-alive: timeout=5, max=32\r\n"), "got: {resp}");
+            assert!(lower.contains("keep-alive: timeout=120, max=512\r\n"), "got: {resp}");
         } else {
             assert!(lower.contains("connection: close\r\n"), "got: {resp}");
         }

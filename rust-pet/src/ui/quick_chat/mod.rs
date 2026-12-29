@@ -32,7 +32,7 @@ use crate::platform::gfx::{
     make_role_font, wide_null, window_dpi_scale, DibSurface, FontRole, GdiTextMask,
 };
 use crate::platform::sys::{discover_skills, install_edit_subclass};
-use crate::ui::theme::{DpiScale, EDIT_BG_COLORREF, EDIT_FG_COLORREF};
+use crate::ui::theme::{CatppuccinFlavor, DpiScale, ThemePalette, UiAccent};
 use input::{
     edit_subclass_proc, EditSubclassState, WM_APP_EDIT_CHANGED, WM_APP_EDIT_ESC,
     WM_APP_EDIT_FOCUS, WM_APP_EDIT_NAV, WM_APP_EDIT_SUBMIT, WM_APP_EDIT_TAB,
@@ -124,6 +124,8 @@ pub struct QuickChatWindow {
     pub(super) font_mono: HFONT,
     font_edit: HFONT,
     pub(super) dpi_scale: DpiScale,
+    pub(super) ui_theme: CatppuccinFlavor,
+    pub(super) ui_accent: UiAccent,
     pub(super) edit_focused: bool,
     pub(super) surface: DibSurface,
     pub(super) scratch: GdiTextMask,
@@ -183,17 +185,22 @@ impl QuickChatWindow {
             owner,
             hwnd: std::ptr::null_mut(),
             edit_hwnd: std::ptr::null_mut(),
-            edit_bg_brush: unsafe { CreateSolidBrush(EDIT_BG_COLORREF as COLORREF) },
+            edit_bg_brush: unsafe {
+                let p = ThemePalette::for_theme(CatppuccinFlavor::Mocha, UiAccent::Mauve);
+                CreateSolidBrush(p.edit_bg_colorref() as COLORREF)
+            },
             font_title: make_role_font(FontRole::Display, 14, true),
             font_body: make_role_font(FontRole::Text, 13, false),
             font_small: make_role_font(FontRole::Text, 12, false),
             font_mono: make_role_font(FontRole::Mono, 12, true),
             font_edit: make_role_font(FontRole::Text, 13, false),
             dpi_scale: DpiScale::DEFAULT,
+            ui_theme: CatppuccinFlavor::Mocha,
+            ui_accent: UiAccent::Mauve,
             edit_focused: false,
-            surface: DibSurface::new(DRAWER_W, DRAWER_H),
+            surface: DibSurface::empty(),
             scratch: GdiTextMask::new(400, 40),
-            rgba: vec![0u8; (DRAWER_W * DRAWER_H * 4) as usize],
+            rgba: Vec::new(),
             visible: false,
             mode: ChatTargetMode::PetChat,
             mode_user_locked: false,
@@ -279,9 +286,11 @@ impl QuickChatWindow {
         self.dpi_scale = new_scale;
         self.rebuild_fonts();
         let (w, h) = (self.win_w(), self.win_h());
-        self.surface = DibSurface::new(w, h);
         self.scratch = GdiTextMask::new(w.max(400), self.dp(44).max(40));
-        self.rgba.resize((w * h * 4) as usize, 0);
+        if self.visible {
+            self.surface = DibSurface::new(w, h);
+            self.rgba.resize((w * h * 4) as usize, 0);
+        }
         if let Some((x, y)) = resize_pos {
             if !self.hwnd.is_null() {
                 unsafe {
@@ -298,6 +307,28 @@ impl QuickChatWindow {
             }
         }
         self.layout_and_repaint();
+    }
+
+    pub fn set_theme(&mut self, flavor: CatppuccinFlavor, accent: UiAccent) {
+        if self.ui_theme == flavor && self.ui_accent == accent {
+            return;
+        }
+        self.ui_theme = flavor;
+        self.ui_accent = accent;
+        let p = ThemePalette::for_theme(flavor, accent);
+        unsafe {
+            if !self.edit_bg_brush.is_null() {
+                DeleteObject(self.edit_bg_brush as _);
+            }
+            self.edit_bg_brush = CreateSolidBrush(p.edit_bg_colorref() as COLORREF);
+            if !self.hwnd.is_null() {
+                crate::platform::gfx::backdrop::apply_window_theme(self.hwnd, p.is_dark());
+                InvalidateRect(self.hwnd, std::ptr::null(), 0);
+            }
+            if !self.edit_hwnd.is_null() {
+                InvalidateRect(self.edit_hwnd, std::ptr::null(), 1);
+            }
+        }
     }
 
     pub fn is_visible(&self) -> bool {
@@ -342,6 +373,8 @@ impl QuickChatWindow {
             self.dpi_scale = window_dpi_scale(hwnd);
             let pref: u32 = 3;
             let _ = DwmSetWindowAttribute(hwnd, 33, &pref as *const u32 as *const std::ffi::c_void, 4);
+            let p = ThemePalette::for_theme(self.ui_theme, self.ui_accent);
+            crate::platform::gfx::backdrop::apply_window_theme(hwnd, p.is_dark());
 
             let empty = wide_null("");
             let style = WS_CHILD
@@ -392,6 +425,7 @@ impl QuickChatWindow {
         if cur_scale != self.dpi_scale {
             self.apply_dpi_scale(cur_scale, None);
         }
+        self.set_theme(settings.ui_theme, settings.ui_accent);
         self.sync_snapshot(snap, settings, lang);
         self.last_anchor = anchor;
         self.saved_pos = settings.quick_chat_x.zip(settings.quick_chat_y);
@@ -420,7 +454,15 @@ impl QuickChatWindow {
         self.visible = false;
         self.conv_open = false;
         self.slash_open = false;
+        self.release_buffers();
         self.actions.push_back(QuickChatAction::Closed);
+    }
+
+    pub(super) fn release_buffers(&mut self) {
+        self.surface = DibSurface::empty();
+        self.rgba.clear();
+        self.rgba.shrink_to_fit();
+        self.scratch.clear_cache();
     }
 
     pub fn poll_actions(&mut self) -> Vec<QuickChatAction> {
@@ -565,8 +607,9 @@ impl QuickChatWindow {
             }
             WM_CTLCOLOREDIT => {
                 let hdc = wparam as HDC;
-                SetTextColor(hdc, EDIT_FG_COLORREF);
-                SetBkColor(hdc, EDIT_BG_COLORREF);
+                let p = ThemePalette::for_theme(this.ui_theme, this.ui_accent);
+                SetTextColor(hdc, p.edit_fg_colorref());
+                SetBkColor(hdc, p.edit_bg_colorref());
                 this.edit_bg_brush as LRESULT
             }
             WM_MOUSEMOVE => { this.handle_mouse_move(hwnd, lparam); 0 }

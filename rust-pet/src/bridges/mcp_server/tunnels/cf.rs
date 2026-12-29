@@ -241,6 +241,16 @@ impl CloudflaredTunnelManager {
             .spawn(move || {
                 let started_at = Instant::now();
                 let mut recent: VecDeque<String> = VecDeque::with_capacity(8);
+                let stdout_handle = stdout.and_then(|p| {
+                    let inner_s = Arc::clone(&inner);
+                    let seq_s = Arc::clone(&status_seq);
+                    let gen_s = Arc::clone(&generation);
+                    thread::Builder::new()
+                        .name("CloudflaredStdout".into())
+                        .stack_size(256 * 1024)
+                        .spawn(move || Self::read_pipe_for_origin(p, &inner_s, &seq_s, &gen_s, my_gen, None))
+                        .ok()
+                });
                 let mut got_url = false;
                 if let Some(p) = stderr {
                     got_url |= Self::read_pipe_for_origin(
@@ -252,8 +262,8 @@ impl CloudflaredTunnelManager {
                         Some(&mut recent),
                     );
                 }
-                if let Some(p) = stdout {
-                    got_url |= Self::read_pipe_for_origin(p, &inner, &status_seq, &generation, my_gen, None);
+                if let Some(h) = stdout_handle {
+                    got_url |= h.join().unwrap_or(false);
                 }
                 {
                     let mut g = lock_mutex(&inner);
@@ -264,7 +274,10 @@ impl CloudflaredTunnelManager {
                         g.state = "error".to_string();
                         let err_msg = recent
                             .back()
-                            .map(|s| format!("Tunnel exited early: {}", &s[..s.len().min(180)]))
+                            .map(|s| {
+                                let preview: String = s.chars().take(180).collect();
+                                format!("Tunnel exited early: {preview}")
+                            })
                             .unwrap_or_else(|| "Tunnel exited before URL was assigned".to_string());
                         crate::core::record_diagnostic("tunnel", &format!("cloudflared: {err_msg}"));
                         g.error = err_msg;

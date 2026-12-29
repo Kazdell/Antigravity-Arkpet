@@ -76,7 +76,21 @@ fn load_index(dir: &Path) -> Vec<UndoEntry> {
     let Ok(raw) = fs::read_to_string(&idx_path) else {
         return Vec::new();
     };
-    serde_json::from_str::<Vec<UndoEntry>>(&raw).unwrap_or_default()
+    match serde_json::from_str::<Vec<UndoEntry>>(&raw) {
+        Ok(entries) => entries,
+        Err(err) => {
+            // L5-17: Preserve corrupt index.json as .corrupt instead of silently wiping history.
+            if !raw.trim().is_empty() {
+                let backup = dir.join("index.json.corrupt");
+                let _ = fs::copy(&idx_path, &backup);
+                crate::core::record_diagnostic(
+                    "undo_store",
+                    &format!("Corrupt undo index.json backed up to index.json.corrupt: {err}"),
+                );
+            }
+            Vec::new()
+        }
+    }
 }
 
 fn save_index(dir: &Path, entries: &[UndoEntry]) {

@@ -77,20 +77,10 @@ impl WindowSnapState {
         self.snap_ready_bar = None;
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[inline]
     pub fn is_ready(&self) -> bool {
         self.snap_ready_bar.is_some()
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub fn dwell_progress(&self) -> f32 {
-        if self.snap_ready_bar.is_some() {
-            1.0
-        } else {
-            (self.dwell_secs / SNAP_DWELL_SECS).clamp(0.0, 1.0)
-        }
     }
 
     /// Updates dwell state during drag.
@@ -145,6 +135,49 @@ impl WindowSnapState {
             self.snap_ready_bar = None;
         }
         self.snap_ready_bar
+    }
+}
+
+impl super::PetPhysics {
+    /// Snaps a dragged pet onto a window title bar if released gently inside its upper strip.
+    pub fn try_snap_drop_to_window(
+        &mut self,
+        barriers: &[WindowBarrier],
+        win_w: i32,
+        pet_w: i32,
+        foot_offset: i32,
+    ) -> bool {
+        if self.vy.abs() > 650.0 {
+            return false;
+        }
+        let edge_margin = (pet_w as f32 * 0.24).max(36.0);
+        let cx = self.x + (win_w as f32) * 0.5;
+        let foot_y = self.y + foot_offset as f32;
+        let mut chosen: Option<WindowBarrier> = None;
+        for (idx, b) in barriers.iter().enumerate() {
+            if !b.landable {
+                continue;
+            }
+            if cx < (b.left as f32 + edge_margin) || cx > (b.right as f32 - edge_margin) {
+                continue;
+            }
+            if is_barrier_occluded(barriers, idx, cx) {
+                continue;
+            }
+            let top_f = b.top as f32;
+            if foot_y >= top_f - 18.0
+                && foot_y <= top_f + 56.0
+                && chosen.is_none_or(|lb| b.top < lb.top)
+            {
+                chosen = Some(*b);
+            }
+        }
+        if let Some(b) = chosen {
+            self.land_at((b.top - foot_offset) as f32, Some(b));
+            self.just_landed_impact = 0.0;
+            return true;
+        }
+        false
     }
 }
 

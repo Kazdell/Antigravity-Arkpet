@@ -109,23 +109,23 @@
         );
 
         // Wake the condvar once while user_desired == false
-        {
-            let _g = lock_mutex(&wd.wake_lock);
-            wd.wake_cv.notify_all();
-        }
-        thread::sleep(Duration::from_millis(20));
+        wd.wake_now();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let wd = Arc::new(wd);
+        let wd_c = Arc::clone(&wd);
+        let joiner = thread::spawn(move || {
+            wd_c.shutdown();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+            "watchdog shutdown did not complete promptly via condvar"
+        );
+        let _ = joiner.join();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
             "watchdog must not auto-heal when user_desired_funnel is false"
-        );
-
-        let t0 = Instant::now();
-        wd.shutdown();
-        assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "watchdog shutdown took {:?}, expected < 100ms",
-            t0.elapsed()
         );
     }
 

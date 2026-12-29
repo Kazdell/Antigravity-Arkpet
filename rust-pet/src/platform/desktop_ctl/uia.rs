@@ -27,8 +27,6 @@ struct UiaNativeElem {
 }
 
 extern "C" {
-    #[allow(dead_code)]
-    fn uia_inspect_window_c(hwnd_raw: isize, out_buf: *mut UiaNativeElem, max_out: i32) -> i32;
     fn uia_inspect_window_typed_c(
         hwnd_raw: isize,
         control_type: i32,
@@ -323,7 +321,7 @@ fn inspect_via_uia_typed(
 }
 
 /// Filters inspected UI elements by optional case-insensitive substring on `name` or `role`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn filter_ui_elements(items: Vec<UiElementInfo>, query: Option<&str>, limit: usize) -> Vec<UiElementInfo> {
     filter_ui_elements_ex(items, query, None, false, false, limit)
 }
@@ -368,6 +366,122 @@ pub fn filter_ui_elements_ex(
 pub fn format_ui_element_compact(e: &UiElementInfo) -> String {
     let suffix = if e.is_enabled { "" } else { " [disabled]" };
     format!("{} \"{}\" ({:.3},{:.3}){suffix}", e.role, e.name, e.center_x, e.center_y)
+}
+
+/// Fast UIA filter (Sub-Plan 14B) keeping traversal < 20ms and JSON payload < 8 KB.
+#[derive(Debug, Clone, Default)]
+pub struct UiaFastFilter {
+    pub control_type: Option<String>,
+    pub name_contains: Option<String>,
+    pub automation_id: Option<String>,
+    pub max_depth: usize,
+    pub only_enabled: bool,
+    pub max_items: usize,
+}
+
+impl UiaFastFilter {
+    pub fn effective_max_depth(&self) -> usize {
+        if self.max_depth == 0 { 8 } else { self.max_depth.clamp(1, 16) }
+    }
+
+    pub fn effective_max_items(&self) -> usize {
+        if self.max_items == 0 { 48 } else { self.max_items.clamp(1, 64) }
+    }
+}
+
+/// Compact UIA element match with physical pixel center coordinates for direct click/verify.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiElementMatch {
+    pub x: i32,
+    pub y: i32,
+    pub rect: CaptureRect,
+    pub name: String,
+    pub role: String,
+    pub is_enabled: bool,
+}
+
+impl UiElementMatch {
+    pub fn from_info(e: &UiElementInfo) -> Self {
+        let cx = e.bounds.x.saturating_add((e.bounds.width / 2) as i32);
+        let cy = e.bounds.y.saturating_add((e.bounds.height / 2) as i32);
+        Self {
+            x: cx,
+            y: cy,
+            rect: e.bounds,
+            name: e.name.clone(),
+            role: e.role.clone(),
+            is_enabled: e.is_enabled,
+        }
+    }
+}
+
+/// Pure deterministic fast filter on UIA elements (by control_type, name_contains, automation_id).
+pub fn filter_ui_elements_fast(items: Vec<UiElementInfo>, filter: &UiaFastFilter) -> Vec<UiElementMatch> {
+    let want_role = filter
+        .control_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let want_name = filter
+        .name_contains
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let want_auto = filter
+        .automation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let limit = filter.effective_max_items();
+
+    items
+        .into_iter()
+        .filter(|e| {
+            if filter.only_enabled && !e.is_enabled {
+                return false;
+            }
+            if let Some(ref role) = want_role {
+                if e.role.to_ascii_lowercase() != *role {
+                    return false;
+                }
+            }
+            if let Some(ref needle) = want_name {
+                if !e.name.to_lowercase().contains(needle) {
+                    return false;
+                }
+            }
+            if let Some(ref auto_id) = want_auto {
+                if !e.name.to_lowercase().contains(auto_id) {
+                    return false;
+                }
+            }
+            true
+        })
+        .take(limit)
+        .map(|e| UiElementMatch::from_info(&e))
+        .collect()
+}
+
+/// Fast UIA inspection capped by `UiaFastFilter` (no cold retry, bounded items -> < 20ms, < 8 KB).
+pub fn inspect_window_ui_fast(
+    hwnd: isize,
+    monitor_bounds: CaptureRect,
+    filter: &UiaFastFilter,
+) -> Vec<UiElementMatch> {
+    let depth_cap = filter.effective_max_depth().saturating_mul(16).min(128);
+    let fetch_cap = filter.effective_max_items().max(depth_cap);
+    let items = inspect_window_ui_typed(
+        hwnd,
+        monitor_bounds,
+        filter.control_type.as_deref(),
+        filter.only_enabled,
+        fetch_cap,
+        false,
+    );
+    filter_ui_elements_fast(items, filter)
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::assistant::AssistantStore;
+use crate::core::assistant::{new_id, AssistantStore};
 use crate::core::desktop_control::{ApprovalPrompter, ControlConfig, OverlaySink, Win32Backend};
 use std::sync::mpsc;
 
@@ -142,7 +142,7 @@ fn test_rich_mcp_content_and_typed_schema() {
         names,
         [
             "desktop_status", "desktop_observe", "desktop_windows", "desktop_inspect_ui", "desktop_focus_window",
-            "desktop_open_url", "desktop_act", "overlay_annotate", "desktop_session"
+            "desktop_open_url", "desktop_act", "overlay_annotate", "desktop_session", "desktop_click_and_verify", "desktop_wait_for_change", "desktop_start_reflex_session", "desktop_reflex_status", "desktop_stop_reflex_session", "desktop_sys_health"
         ]
     );
     for t in tools {

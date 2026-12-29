@@ -1,13 +1,16 @@
 //! Desktop control core: session FSM, safety gate, semantic actions, owner thread.
 
+pub mod compound;
 pub mod gate;
+pub mod reflex_engine;
+pub mod reflex_policy;
 pub(crate) mod owner;
 pub mod semantic;
 pub mod state;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -171,6 +174,8 @@ impl DesktopController {
             busy: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
+            overlay_hide_depth: AtomicUsize::new(0),
+            next_seq: AtomicU64::new(0),
             overlay,
             release: backend.releaser(),
             cfg,
@@ -193,8 +198,19 @@ impl DesktopController {
     }
 
     /// Atomic: identity fields are written and `cancel` cleared before `Running` is visible.
+    #[cfg(test)]
     pub fn begin_session(&self, session_id: &str, generation_id: u64) -> Result<(), ControlError> {
         self.shared.begin(session_id, generation_id)
+    }
+
+    /// Atomically transitions Ready|Stopped -> Running with an incremented `generation_id`.
+    pub fn begin_next_session(&self, session_id: &str) -> Result<u64, ControlError> {
+        self.shared.begin_next(session_id)
+    }
+
+    /// Atomically allocates the next monotonic envelope sequence number.
+    pub fn alloc_seq(&self) -> u64 {
+        self.shared.next_seq.fetch_add(1, Ordering::AcqRel).saturating_add(1)
     }
 
     /// Test helper: records a fresh observation without server-side context.
@@ -209,6 +225,7 @@ impl DesktopController {
 
     /// Records an observation with server-owned bounds/window; later envelopes must match them
     /// and carry `observation_id` (+ `expected_hwnd` when one is recorded).
+    #[cfg(test)]
     pub fn advance_scene_ctx(&self, rev: u64, obs_id: u64, bounds: CaptureRect, hwnd: Option<isize>) {
         let mut g = self.shared.lock();
         g.scene_revision = rev;
@@ -217,12 +234,37 @@ impl DesktopController {
         g.expected_hwnd = hwnd;
     }
 
+    /// Atomically increments `scene_revision` and `observation_id` under the controller lock.
+    pub fn next_scene_ctx(&self, bounds: CaptureRect, hwnd: Option<isize>) -> ControlStatus {
+        let mut g = self.shared.lock();
+        g.scene_revision = g.scene_revision.saturating_add(1);
+        g.observation_id = Some(g.observation_id.unwrap_or(0).saturating_add(1));
+        g.last_observed_bounds = Some(bounds);
+        g.expected_hwnd = hwnd;
+        ControlStatus {
+            state: g.state,
+            remote_enabled: g.remote_enabled,
+            session_id: g.session_id.clone(),
+            generation_id: g.generation_id,
+            scene_revision: g.scene_revision,
+            observation_id: g.observation_id,
+            last_seq: g.last_seq,
+            actions_done: g.actions_done,
+            pause_reason: g.pause_reason.clone(),
+        }
+    }
+
     pub fn expected_hwnd(&self) -> Option<isize> {
         self.shared.lock().expected_hwnd
     }
 
     pub fn last_observed_bounds(&self) -> Option<CaptureRect> {
         self.shared.lock().last_observed_bounds
+    }
+
+    /// True once cancel or shutdown has been signalled (polled by compound waits on every tick).
+    pub fn is_cancelled(&self) -> bool {
+        self.shared.cancel.load(Ordering::Acquire) || self.shared.shutdown.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -333,7 +375,23 @@ impl DesktopController {
     }
 
     pub fn set_overlay_hidden_for_capture(&self, hidden: bool) {
-        self.shared.overlay.set_hidden_for_capture(hidden);
+        if hidden {
+            if self.shared.overlay_hide_depth.fetch_add(1, Ordering::AcqRel) == 0 {
+                self.shared.overlay.set_hidden_for_capture(true);
+            }
+        } else if self
+            .shared
+            .overlay_hide_depth
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| (d > 0).then_some(d - 1))
+            == Ok(1)
+        {
+            self.shared.overlay.set_hidden_for_capture(false);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn overlay_hide_depth(&self) -> usize {
+        self.shared.overlay_hide_depth.load(Ordering::Acquire)
     }
 }
 

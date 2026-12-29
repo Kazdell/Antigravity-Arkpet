@@ -1,7 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use serde::ser::SerializeSeq;
 use serde::Serialize;
+
+fn serialize_arc_vec<S: serde::Serializer>(
+    items: &[Arc<CatalogVariant>],
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    let mut seq = s.serialize_seq(Some(items.len()))?;
+    for item in items {
+        seq.serialize_element(item.as_ref())?;
+    }
+    seq.end()
+}
 use serde_json::Value;
 
 use crate::core::i18n::I18nStore;
@@ -42,7 +55,8 @@ pub struct CatalogGroup {
     pub is_custom: bool,
     pub any_baked: bool,
     pub search_text: String,
-    pub variants: Vec<CatalogVariant>,
+    #[serde(serialize_with = "serialize_arc_vec")]
+    pub variants: Vec<Arc<CatalogVariant>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,9 +65,10 @@ pub struct PublicCatalog {
     pub lang: String,
     pub operator_groups: Vec<CatalogGroup>,
     pub boss_groups: Vec<CatalogGroup>,
-    pub baked_items: Vec<CatalogVariant>,
+    #[serde(serialize_with = "serialize_arc_vec")]
+    pub baked_items: Vec<Arc<CatalogVariant>>,
     #[serde(skip)]
-    pub by_id: HashMap<String, CatalogVariant>,
+    pub by_id: HashMap<String, Arc<CatalogVariant>>,
     #[serde(skip)]
     pub by_safe_key: HashMap<String, String>,
 }
@@ -62,17 +77,17 @@ impl PublicCatalog {
     /// O(1) lookup by canonical id, `ark:` alias, safe_key or ark_key.
     pub fn find_variant(&self, pet_id: &str) -> Option<&CatalogVariant> {
         if let Some(v) = self.by_id.get(pet_id) {
-            return Some(v);
+            return Some(v.as_ref());
         }
         let raw = pet_id.strip_prefix("ark:").unwrap_or(pet_id);
         if let Some(v) = self.by_id.get(&format!("ark:{raw}")) {
-            return Some(v);
+            return Some(v.as_ref());
         }
-        self.by_safe_key.get(raw).and_then(|id| self.by_id.get(id))
+        self.by_safe_key.get(raw).and_then(|id| self.by_id.get(id).map(AsRef::as_ref))
     }
 }
 
-fn index_by_safe_key(by_id: &HashMap<String, CatalogVariant>) -> HashMap<String, String> {
+fn index_by_safe_key(by_id: &HashMap<String, Arc<CatalogVariant>>) -> HashMap<String, String> {
     let mut out = HashMap::with_capacity(by_id.len() * 2);
     for v in by_id.values() {
         out.entry(v.safe_key.clone()).or_insert_with(|| v.id.clone());
@@ -195,10 +210,10 @@ struct ArkCatalogCtx<'a> {
 }
 
 struct CatalogAccumulator {
-    by_id: HashMap<String, CatalogVariant>,
+    by_id: HashMap<String, Arc<CatalogVariant>>,
     op_groups: HashMap<String, CatalogGroup>,
     boss_groups: HashMap<String, CatalogGroup>,
-    baked_items: Vec<CatalogVariant>,
+    baked_items: Vec<Arc<CatalogVariant>>,
 }
 
 fn resolve_boss_names(
@@ -240,11 +255,6 @@ fn push_ark_variant(
     display_name: String,
     variant: CatalogVariant,
 ) {
-    if variant.is_baked {
-        acc.baked_items.push(variant.clone());
-    }
-    acc.by_id.insert(variant.id.clone(), variant.clone());
-
     let bucket = if is_op { &mut acc.op_groups } else { &mut acc.boss_groups };
     let gkey = name_en.to_ascii_lowercase();
     let grp = bucket.entry(gkey.clone()).or_insert_with(|| CatalogGroup {
@@ -260,7 +270,7 @@ fn push_ark_variant(
     if variant.rarity > grp.rarity {
         grp.rarity = variant.rarity;
     }
-    grp.variants.push(variant);
+    grp.variants.push(Arc::new(variant));
 }
 
 fn process_ark_entry(
@@ -384,10 +394,8 @@ fn collect_custom_models(custom_raw: &Value, ctx: &ArkCatalogCtx<'_>, acc: &mut 
             avatar_path,
             portrait_path,
         };
-        if is_ready {
-            acc.baked_items.push(variant.clone());
-        }
-        acc.by_id.insert(pid, variant.clone());
+        let _ = pid;
+        let search_text = variant.search_text.clone();
         acc.op_groups.insert(
             format!("custom:{skey}"),
             CatalogGroup {
@@ -397,8 +405,8 @@ fn collect_custom_models(custom_raw: &Value, ctx: &ArkCatalogCtx<'_>, acc: &mut 
                 rarity: 7,
                 is_custom: true,
                 any_baked: is_ready,
-                search_text: variant.search_text.clone(),
-                variants: vec![variant],
+                search_text,
+                variants: vec![Arc::new(variant)],
             },
         );
     }
@@ -425,7 +433,13 @@ fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
         .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
-fn finalize_ark_groups(map: HashMap<String, CatalogGroup>, lc: &str, is_boss: bool, by_id: &mut HashMap<String, CatalogVariant>) -> Vec<CatalogGroup> {
+fn finalize_ark_groups(
+    map: HashMap<String, CatalogGroup>,
+    lc: &str,
+    is_boss: bool,
+    by_id: &mut HashMap<String, Arc<CatalogVariant>>,
+    baked_items: &mut Vec<Arc<CatalogVariant>>,
+) -> Vec<CatalogGroup> {
     let mut out: Vec<CatalogGroup> = map.into_values().collect();
     for g in &mut out {
         g.variants.sort_by(|a, b| {
@@ -437,13 +451,17 @@ fn finalize_ark_groups(map: HashMap<String, CatalogGroup>, lc: &str, is_boss: bo
         });
         if is_boss {
             for (idx, v) in g.variants.iter_mut().enumerate() {
-                v.is_default = idx == 0;
-                v.skin_label = format_boss_variant_label(lc, idx, &v.ark_key);
-                if let Some(m) = by_id.get_mut(&v.id) {
-                    m.is_default = v.is_default;
-                    m.skin_label = v.skin_label.clone();
+                if let Some(vm) = Arc::get_mut(v) {
+                    vm.is_default = idx == 0;
+                    vm.skin_label = format_boss_variant_label(lc, idx, &vm.ark_key);
                 }
             }
+        }
+        for v in &g.variants {
+            if v.is_baked {
+                baked_items.push(Arc::clone(v));
+            }
+            by_id.insert(v.id.clone(), Arc::clone(v));
         }
         g.any_baked = g.variants.iter().any(|v| v.is_baked);
         g.search_text = g
@@ -506,8 +524,10 @@ where
     collect_ark_models(&raw_index, &ctx, &mut acc);
     collect_custom_models(&custom_raw, &ctx, &mut acc);
 
-    let operator_groups = finalize_ark_groups(acc.op_groups, lc, false, &mut acc.by_id);
-    let boss_groups = finalize_ark_groups(acc.boss_groups, lc, true, &mut acc.by_id);
+    let operator_groups =
+        finalize_ark_groups(acc.op_groups, lc, false, &mut acc.by_id, &mut acc.baked_items);
+    let boss_groups =
+        finalize_ark_groups(acc.boss_groups, lc, true, &mut acc.by_id, &mut acc.baked_items);
 
     let by_safe_key = index_by_safe_key(&acc.by_id);
     PublicCatalog {
@@ -572,8 +592,8 @@ mod tests {
                 portrait_path: None,
             },
         ];
-        let by_id: HashMap<String, CatalogVariant> =
-            entries.into_iter().map(|v| (v.id.clone(), v)).collect();
+        let by_id: HashMap<String, Arc<CatalogVariant>> =
+            entries.into_iter().map(|v| (v.id.clone(), Arc::new(v))).collect();
         let by_safe_key = index_by_safe_key(&by_id);
         let cat = PublicCatalog {
             lang: "en".into(),
@@ -669,6 +689,13 @@ mod tests {
         assert_eq!(cat.baked_items.len(), 1);
         assert_eq!(cat.baked_items[0].id, "ark:char_002_amiya");
         assert_eq!(cat.boss_groups[0].variants[0].skin_label, "Default");
+        // M2: Arc sharing across groups, by_id, and baked_items (no deep clones)
+        let amiya_grp = &cat.operator_groups[1].variants[0];
+        let amiya_map = &cat.by_id["ark:char_002_amiya"];
+        assert!(Arc::ptr_eq(amiya_grp, amiya_map));
+        assert!(Arc::ptr_eq(amiya_grp, &cat.baked_items[0]));
+        let boss_grp = &cat.boss_groups[0].variants[0];
+        assert!(Arc::ptr_eq(boss_grp, &cat.by_id[&boss_grp.id]));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -41,16 +41,31 @@ pub(super) fn tool_ws_write_file(state: &McpState, args: &Map<String, Value>) ->
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Ok(existing_bytes) = fs::read(&path) {
-            let actual = super::fs_extra::sha256_hex(&existing_bytes);
-            if !actual.eq_ignore_ascii_case(expected) {
+        // L5-13: When caller explicitly passes expectedSha256, any fs::read error (including NotFound) MUST return CONFLICT.
+        match fs::read(&path) {
+            Ok(existing_bytes) => {
+                let actual = super::fs_extra::sha256_hex(&existing_bytes);
+                if !actual.eq_ignore_ascii_case(expected) {
+                    return (
+                        json!({
+                            "ok": false,
+                            "code": "CONFLICT",
+                            "error": format!("File modified concurrently (expectedSha256 mismatch for {})", path_str),
+                            "expectedSha256": expected,
+                            "actualSha256": actual,
+                        }),
+                        path_str,
+                        "error",
+                    );
+                }
+            }
+            Err(e) => {
                 return (
                     json!({
                         "ok": false,
                         "code": "CONFLICT",
-                        "error": format!("File modified concurrently (expectedSha256 mismatch for {})", path_str),
+                        "error": format!("Cannot verify expectedSha256 for {} ({})", path_str, e),
                         "expectedSha256": expected,
-                        "actualSha256": actual,
                     }),
                     path_str,
                     "error",
@@ -131,14 +146,15 @@ pub(super) fn tool_ws_edit_file(state: &McpState, args: &Map<String, Value>) -> 
         Err(e) => return (json!({ "ok": false, "error": e }), log_target, auth_err_verdict(&e)),
     };
     let path_str = path.to_string_lossy().to_string();
-    let Ok(meta) = fs::metadata(&path) else {
+    // L5-12: Check symlink/reparse safety BEFORE metadata and use symlink_metadata (no follow).
+    if let Err(e) = ensure_path_and_parent_safe(&path) {
+        return (json!({ "ok": false, "error": e }), path_str, "denied");
+    }
+    let Ok(meta) = fs::symlink_metadata(&path) else {
         return (json!({ "ok": false, "error": format!("File not found: {}", path.display()) }), path_str, "error");
     };
     if meta.len() > MAX_READ_FILE_BYTES {
         return (json!({ "ok": false, "error": "File too large to edit (> 2 MB)" }), path_str, "error");
-    }
-    if let Err(e) = ensure_path_and_parent_safe(&path) {
-        return (json!({ "ok": false, "error": e }), path_str, "denied");
     }
     let mut updated = match fs::read_to_string(&path) {
         Ok(t) => t,

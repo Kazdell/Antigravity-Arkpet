@@ -115,14 +115,35 @@ fn probe_local_http(port: u16, req: &str) -> (bool, u64) {
         return (false, t0.elapsed().as_millis() as u64);
     }
     let mut buf = [0u8; 1024];
-    let n = stream.read(&mut buf).unwrap_or(0);
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].windows(2).any(|w| w == b"\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
     let ms = t0.elapsed().as_millis() as u64;
-    if n == 0 {
+    if total == 0 {
         return (false, ms);
     }
-    let text = String::from_utf8_lossy(&buf[..n]);
+    let text = String::from_utf8_lossy(&buf[..total]);
     let ok = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
     (ok, ms)
+}
+
+struct SelfTestOpGuard(Arc<McpState>);
+
+impl Drop for SelfTestOpGuard {
+    fn drop(&mut self) {
+        self.0.self_test_inflight.store(false, Ordering::Release);
+        self.0.bump_status_seq();
+    }
 }
 
 /// P19: Non-blocking 3-stage MCP self-test (local /health, public HTTPS /health, authenticated JSON-RPC ping).
@@ -142,6 +163,7 @@ pub(crate) fn spawn_self_test(state: Arc<McpState>) -> Value {
         .name("PetMcpSelfTest".into())
         .stack_size(512 * 1024)
         .spawn(move || {
+            let _guard = SelfTestOpGuard(Arc::clone(&st));
             let port = st.bound_port.load(Ordering::Relaxed);
             let eff_port = if port > 0 { port } else { DEFAULT_MCP_PORT };
 
@@ -179,8 +201,6 @@ pub(crate) fn spawn_self_test(state: Arc<McpState>) -> Value {
 
             let summary = format!("{s1} · {s2} · {s3}");
             *lock_mutex(&st.last_self_test) = summary.clone();
-            st.self_test_inflight.store(false, Ordering::Release);
-            st.bump_status_seq();
             crate::core::record_diagnostic("mcp_test", &summary);
         });
 
@@ -195,6 +215,7 @@ fn st_reset_self_test(state: &McpState) {
     state.self_test_inflight.store(false, Ordering::Release);
     state.bump_status_seq();
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -220,6 +241,26 @@ mod tests {
         assert!(res["error"].as_str().unwrap_or("").contains("already in progress"));
 
         state.tunnel.release_op();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_b2_38_self_test_op_guard_resets_flag_on_panic() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_b2_38_guard_{}", new_id("st")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = Arc::new(McpState::new_for_test(store, tx));
+
+        state.self_test_inflight.store(true, std::sync::atomic::Ordering::Release);
+        let st_clone = Arc::clone(&state);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = super::SelfTestOpGuard(st_clone);
+            panic!("simulated panic during self-test");
+        }));
+        assert!(res.is_err());
+        assert!(!state.self_test_inflight.load(std::sync::atomic::Ordering::Acquire));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

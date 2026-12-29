@@ -1,10 +1,6 @@
 use crate::platform::gfx::{draw_divider_1px, draw_prts_panel, fill_rr, fill_rr_border, RectI};
 use crate::ui::icons::IconKind;
-use crate::ui::theme::{
-    ACCENT_AMBER, ACCENT_PRTS, ACCENT_SOFT_FG, AMBER_BORDER, AMBER_SOFT_BG, BG_ELEVATED, BG_INSET,
-    BG_SURFACE, BORDER_CONTROL, BORDER_SUBTLE, HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY,
-    INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, WARN_FG,
-};
+use crate::ui::theme::{RAD_CARD, RAD_CTRL};
 
 use super::widgets::BtnTone;
 use super::{HitCmd, ScrollTarget, StudioTab, StudioWindow};
@@ -48,6 +44,7 @@ impl StudioWindow {
     pub(super) fn draw_tab_assistant(&mut self, _content: RectI) {
         let l = self.layouts().assistant;
         let sc = self.dpi_scale;
+        let p = self.palette();
         let has_pending = self
             .assistant
             .list_bridge_tasks(None, None, 24)
@@ -56,9 +53,9 @@ impl StudioWindow {
         self.with_pm(|pm| {
             let r_card = sc.dpf(RAD_CARD);
             let bars = [
-                (l.gemini_card, ACCENT_PRTS),
-                (l.col_left, BORDER_CONTROL),
-                (l.col_right, if has_pending { ACCENT_AMBER } else { BORDER_CONTROL }),
+                (l.gemini_card, p.accent),
+                (l.col_left, p.border_control),
+                (l.col_right, if has_pending { p.status_warn } else { p.border_control }),
             ];
             for (card, bar) in bars {
                 draw_prts_panel(
@@ -66,19 +63,19 @@ impl StudioWindow {
                     (card.x as f32, card.y as f32, card.w as f32, card.h as f32),
                     r_card,
                     sc,
-                    BG_SURFACE,
-                    BORDER_SUBTLE,
+                    p.bg_mantle,
+                    p.border_subtle,
                     bar,
                 );
             }
             for ibox in [l.gemini_box, l.note_box] {
-                fill_rr_border(pm, (ibox.x as f32, ibox.y as f32, ibox.w as f32, ibox.h as f32), sc.dpf(RAD_CTRL), BG_INSET, BORDER_SUBTLE);
+                fill_rr_border(pm, (ibox.x as f32, ibox.y as f32, ibox.w as f32, ibox.h as f32), sc.dpf(RAD_CTRL), p.bg_base, p.border_subtle);
             }
         });
-        self.draw_text(self.font_h2, self.tr("Gửi nhanh sang Google Gemini App", "Quick Send to Google Gemini App", "快速发送至 Google Gemini App"), l.gemini_card.x + sc.dp(14), l.gemini_card.y + sc.dp(10), INK_PRIMARY);
+        self.draw_text(self.font_h2, self.tr("Gửi nhanh sang Google Gemini App", "Quick Send to Google Gemini App", "快速发送至 Google Gemini App"), l.gemini_card.x + sc.dp(14), l.gemini_card.y + sc.dp(10), p.ink_primary);
         if !self.edit_has_text(1) {
             let ph = self.tr("Nhập câu hỏi / prompt muốn gửi sang Gemini...", "Enter question / prompt for Gemini...", "输入要发送给 Gemini 的问题或提示词...");
-            self.draw_text_clipped(self.font_small, ph, l.gemini_box.x + sc.dp(12), l.gemini_box.y + sc.dp(8), INK_MUTED, l.gemini_box);
+            self.draw_text_clipped(self.font_small, ph, l.gemini_box.x + sc.dp(12), l.gemini_box.y + sc.dp(8), p.ink_muted, l.gemini_box);
         }
         self.zone(l.gemini_box, HitCmd::FocusEdit(1));
         let note_txt = self.read_edit(self.edit_note);
@@ -105,7 +102,7 @@ impl StudioWindow {
 
         if note_txt.is_empty() {
             let ph = self.tr("vd: 15m Nghỉ mắt · 18:30 Review code...", "e.g. 15m Break · 18:30 Code review...", "例：15m 休息 · 18:30 代码审查...");
-            self.draw_text_clipped(self.font_small, ph, l.note_box.x + sc.dp(10), l.note_box.y + sc.dp(7), INK_MUTED, l.note_box);
+            self.draw_text_clipped(self.font_small, ph, l.note_box.x + sc.dp(10), l.note_box.y + sc.dp(7), p.ink_muted, l.note_box);
         }
         self.zone(l.note_box, HitCmd::FocusEdit(2));
         let note_tone = if !note_txt.trim().is_empty() && !is_rem_prefix { BtnTone::AccentOutline } else { BtnTone::Secondary };
@@ -128,6 +125,7 @@ impl StudioWindow {
         ly: &mut i32,
     ) {
         let sc = self.dpi_scale;
+        let p = self.palette();
         let rh = sc.dp(34);
         for r in rems {
             let rid = r.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -137,17 +135,17 @@ impl StudioWindow {
                 let row_hov = row_r.contains(self.hover_pt.0, self.hover_pt.1);
                 self.with_pm(|pm| {
                     if row_hov {
-                        fill_rr(pm, (row_r.x as f32, row_r.y as f32, row_r.w as f32, row_r.h as f32), sc.dpf(RAD_CTRL), HOVER_ROW_BG);
+                        fill_rr(pm, (row_r.x as f32, row_r.y as f32, row_r.w as f32, row_r.h as f32), sc.dpf(RAD_CTRL), p.hover_row_bg);
                     }
-                    crate::ui::icons::draw_icon(pm, IconKind::Clock, col.x as f32 + sc.dpf(21.0), *ly as f32 + rh as f32 * 0.5, sc.dpf(13.0), WARN_FG);
+                    crate::ui::icons::draw_icon(pm, IconKind::Clock, col.x as f32 + sc.dpf(21.0), *ly as f32 + rh as f32 * 0.5, sc.dpf(13.0), p.status_warn);
                 });
                 let lbl = self.truncate(self.font_small, txt, col.w - sc.dp(104) - row_right_pad);
-                self.draw_text_clipped(self.font_small, &lbl, col.x + sc.dp(34), *ly + sc.dp(9), WARN_FG, list_clip);
+                self.draw_text_clipped(self.font_small, &lbl, col.x + sc.dp(34), *ly + sc.dp(9), p.status_warn, list_clip);
                 let btn_y = *ly + (rh - sc.dp(22)) / 2;
                 let ok_r = RectI::new(col.x + col.w - sc.dp(64) - row_right_pad, btn_y, sc.dp(24), sc.dp(22));
                 let dl_r = RectI::new(col.x + col.w - sc.dp(36) - row_right_pad, btn_y, sc.dp(24), sc.dp(22));
-                self.draw_icon_btn(&ok_r, IconKind::Check, if row_hov { OK_FG } else { INK_MUTED });
-                self.draw_icon_btn(&dl_r, IconKind::Trash, if row_hov { INK_SECONDARY } else { BORDER_CONTROL });
+                self.draw_icon_btn(&ok_r, IconKind::Check, if row_hov { p.status_ok } else { p.ink_muted });
+                self.draw_icon_btn(&dl_r, IconKind::Trash, if row_hov { p.ink_secondary } else { p.border_control });
                 self.zone(ok_r, HitCmd::DoneRem(rid.clone()));
                 self.zone(dl_r, HitCmd::DelRem(rid));
             }
@@ -164,6 +162,7 @@ impl StudioWindow {
         ly: &mut i32,
     ) {
         let sc = self.dpi_scale;
+        let p = self.palette();
         let rh = sc.dp(34);
         for n in notes {
             let nid = n.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -174,17 +173,17 @@ impl StudioWindow {
                 let row_hov = row_r.contains(self.hover_pt.0, self.hover_pt.1);
                 self.with_pm(|pm| {
                     if row_hov {
-                        fill_rr(pm, (row_r.x as f32, row_r.y as f32, row_r.w as f32, row_r.h as f32), sc.dpf(RAD_CTRL), HOVER_ROW_BG);
+                        fill_rr(pm, (row_r.x as f32, row_r.y as f32, row_r.w as f32, row_r.h as f32), sc.dpf(RAD_CTRL), p.hover_row_bg);
                     }
-                    crate::ui::icons::draw_icon(pm, IconKind::Pin(pinned), col.x as f32 + sc.dpf(21.0), *ly as f32 + rh as f32 * 0.5, sc.dpf(12.5), if pinned { ACCENT_SOFT_FG } else { INK_MUTED });
+                    crate::ui::icons::draw_icon(pm, IconKind::Pin(pinned), col.x as f32 + sc.dpf(21.0), *ly as f32 + rh as f32 * 0.5, sc.dpf(12.5), if pinned { p.accent_soft_fg } else { p.ink_muted });
                 });
                 let lbl = self.truncate(self.font_small, txt, col.w - sc.dp(104) - row_right_pad);
-                self.draw_text_clipped(self.font_small, &lbl, col.x + sc.dp(34), *ly + sc.dp(9), INK_SECONDARY, list_clip);
+                self.draw_text_clipped(self.font_small, &lbl, col.x + sc.dp(34), *ly + sc.dp(9), p.ink_secondary, list_clip);
                 let btn_y = *ly + (rh - sc.dp(22)) / 2;
                 let pn_r = RectI::new(col.x + col.w - sc.dp(64) - row_right_pad, btn_y, sc.dp(24), sc.dp(22));
                 let dl_r = RectI::new(col.x + col.w - sc.dp(36) - row_right_pad, btn_y, sc.dp(24), sc.dp(22));
-                let pin_col = if pinned { ACCENT_SOFT_FG } else if row_hov { INK_SECONDARY } else { BORDER_CONTROL };
-                let del_col = if row_hov { INK_SECONDARY } else { BORDER_CONTROL };
+                let pin_col = if pinned { p.accent_soft_fg } else if row_hov { p.ink_secondary } else { p.border_control };
+                let del_col = if row_hov { p.ink_secondary } else { p.border_control };
                 self.draw_icon_btn(&pn_r, IconKind::Pin(pinned), pin_col);
                 self.draw_icon_btn(&dl_r, IconKind::Trash, del_col);
                 self.zone(pn_r, HitCmd::PinNote(nid.clone()));
@@ -196,6 +195,7 @@ impl StudioWindow {
 
     fn draw_assistant_left_col(&mut self, col: RectI) {
         let sc = self.dpi_scale;
+        let p = self.palette();
         let notes = self.assistant.list_notes(30);
         let rems = self.assistant.list_reminders(false, 30);
         let hdr = match self.lang_code() {
@@ -203,7 +203,7 @@ impl StudioWindow {
             "zh" => format!("提醒 ({}) 与 笔记 ({})", rems.len(), notes.len()),
             _ => format!("Nhắc nhở ({}) & Ghi chú ({})", rems.len(), notes.len()),
         };
-        self.draw_text(self.font_h2, &hdr, col.x + sc.dp(14), col.y + sc.dp(12), INK_PRIMARY);
+        self.draw_text(self.font_h2, &hdr, col.x + sc.dp(14), col.y + sc.dp(12), p.ink_primary);
 
         // Input bar occupies col.y + 42..72; list starts at col.y + 82
         let list_top = col.y + sc.dp(82);
@@ -235,7 +235,7 @@ impl StudioWindow {
                 self.tr("Chưa có nhắc nhở hay ghi chú nào — bấm chip trên để hẹn nhanh 1 chạm.", "No reminders or notes yet — click a preset chip above.", "暂无提醒或笔记 — 点击上方芯片快速创建。"),
                 col.x + sc.dp(14),
                 cy + sc.dp(34),
-                INK_MUTED,
+                p.ink_muted,
                 list_clip,
             );
             return;
@@ -252,6 +252,7 @@ impl StudioWindow {
 
     fn draw_assistant_bridge_col(&mut self, col: RectI) {
         let sc = self.dpi_scale;
+        let p = self.palette();
         let mut bridge_tasks: Vec<_> = self
             .assistant
             .list_bridge_tasks(None, None, 24)
@@ -280,7 +281,7 @@ impl StudioWindow {
         let hdr = format!("Bridge Relay (AGY <-> Gemini) · {}", bridge_tasks.len());
         let hdr_max_w = (left_most_btn_x - col.x - sc.dp(22)).max(60);
         let hdr_tr = self.truncate(self.font_h2, &hdr, hdr_max_w);
-        self.draw_text_clipped(self.font_h2, &hdr_tr, col.x + sc.dp(14), col.y + sc.dp(12), INK_PRIMARY, col);
+        self.draw_text_clipped(self.font_h2, &hdr_tr, col.x + sc.dp(14), col.y + sc.dp(12), p.ink_primary, col);
         self.draw_pill_btn(&mcp_btn, open_mcp_lbl, BtnTone::Secondary, Some(IconKind::Target));
         self.zone(mcp_btn, HitCmd::Tab(StudioTab::Mcp));
 
@@ -294,7 +295,7 @@ impl StudioWindow {
                 self.tr("Chưa có Bridge Task nào đang mở.", "No active Bridge Tasks.", "暂无进行中的 Bridge 任务。"),
                 col.x + sc.dp(14),
                 list_clip.y + sc.dp(6),
-                INK_MUTED,
+                p.ink_muted,
                 list_clip,
             );
         } else {
@@ -313,25 +314,25 @@ impl StudioWindow {
                     let (tag, p_bg, p_br, p_fg, title_fg) = if is_done {
                         (
                             self.tr("DONE", "DONE", "已完成"),
-                            BG_INSET,
-                            BORDER_SUBTLE,
-                            INK_MUTED,
-                            INK_MUTED,
+                            p.bg_base,
+                            p.border_subtle,
+                            p.ink_muted,
+                            p.ink_muted,
                         )
                     } else {
                         (
                             self.tr("CHỜ", "WAIT", "待办"),
-                            AMBER_SOFT_BG,
-                            AMBER_BORDER,
-                            ACCENT_AMBER,
-                            INK_PRIMARY,
+                            p.warn_soft_bg,
+                            p.warn_border,
+                            p.status_warn,
+                            p.ink_primary,
                         )
                     };
                     let pw = self.measure(self.font_badge, tag).0 + sc.dp(14);
                     let pill_r = RectI::new(col.x + sc.dp(12), ry + sc.dp(8), pw, sc.dp(20));
                     self.with_pm(|pm| {
                         fill_rr_border(pm, (pill_r.x as f32, pill_r.y as f32, pill_r.w as f32, pill_r.h as f32), sc.dpf(RAD_CTRL), p_bg, p_br);
-                        draw_divider_1px(pm, (col.x as f32 + sc.dpf(12.0), (ry + row_h) as f32), ((col.x + col.w - sc.dp(14) - rpad) as f32, (ry + row_h) as f32), HAIRLINE);
+                        draw_divider_1px(pm, (col.x as f32 + sc.dpf(12.0), (ry + row_h) as f32), ((col.x + col.w - sc.dp(14) - rpad) as f32, (ry + row_h) as f32), p.border_subtle);
                     });
                     self.draw_text_clipped(self.font_badge, tag, pill_r.x + sc.dp(6), pill_r.y + sc.dp(3), p_fg, pill_r);
 
@@ -354,8 +355,8 @@ impl StudioWindow {
                                 pm,
                                 (copy_r.x as f32, copy_r.y as f32, copy_r.w as f32, copy_r.h as f32),
                                 sc.dpf(RAD_CTRL),
-                                if chov { BG_ELEVATED } else { BG_INSET },
-                                BORDER_SUBTLE,
+                                if chov { p.bg_surface0 } else { p.bg_base },
+                                p.border_subtle,
                             );
                         });
                         let (cw2, ch2) = self.measure(self.font_small, copy_lbl);
@@ -364,13 +365,13 @@ impl StudioWindow {
                             copy_lbl,
                             copy_r.x + (copy_r.w - cw2) / 2,
                             copy_r.y + (copy_r.h - ch2) / 2,
-                            if chov { INK_SECONDARY } else { INK_MUTED },
+                            if chov { p.ink_secondary } else { p.ink_muted },
                             copy_r,
                         );
                     } else {
                         self.draw_pill_btn(&copy_r, copy_lbl, BtnTone::Secondary, None);
                     }
-                    self.draw_icon_btn(&cls_r, IconKind::Close, INK_MUTED);
+                    self.draw_icon_btn(&cls_r, IconKind::Close, p.ink_muted);
                     self.zone(copy_r, HitCmd::CopyBridgeTask(t.id.clone()));
                     self.zone(cls_r, HitCmd::CloseBridgeTask(t.id.clone()));
                 }
@@ -380,19 +381,19 @@ impl StudioWindow {
         }
 
         let fy = col.y + col.h - foot_h;
-        self.with_pm(|pm| draw_divider_1px(pm, (col.x as f32 + sc.dpf(12.0), fy as f32), ((col.x + col.w - sc.dp(12)) as f32, fy as f32), HAIRLINE));
+        self.with_pm(|pm| draw_divider_1px(pm, (col.x as f32 + sc.dpf(12.0), fy as f32), ((col.x + col.w - sc.dp(12)) as f32, fy as f32), p.border_subtle));
         let hint = self.tr(
             "Dùng /gemini-bridge hoặc Copy Prompt để chuyển tiếp nhanh với Gemini Web.",
             "Use /gemini-bridge or Copy Prompt to relay tasks with Gemini Web.",
             "使用 /gemini-bridge 或复制提示词与 Gemini Web 联动任务。",
         );
         let htr = self.truncate(self.font_badge, hint, col.w - sc.dp(28));
-        self.draw_text_clipped(self.font_badge, &htr, col.x + sc.dp(14), fy + sc.dp(12), INK_MUTED, col);
+        self.draw_text_clipped(self.font_badge, &htr, col.x + sc.dp(14), fy + sc.dp(12), p.ink_muted, col);
     }
 }
 
 impl StudioWindow {
-    /// Compact `PRTS-Dive` badge + stop button in the Gemini card header while an AI session runs.
+    /// Compact `Desktop Control` badge + stop button in the Gemini card header while an AI session runs.
     fn draw_desktop_session_badge(&mut self, card: RectI) {
         if !self.desktop_session_active() {
             return;
@@ -407,7 +408,7 @@ impl StudioWindow {
             return;
         }
         if badge.x >= title_end {
-            self.draw_pill_btn(&badge, "PRTS-Dive", BtnTone::SoftActive, None);
+            self.draw_pill_btn(&badge, "Desktop Control", BtnTone::SoftActive, None);
         }
         self.draw_pill_btn(&stop, self.tr("Dừng", "Stop", "停止"), BtnTone::Secondary, None);
         self.zone(stop, HitCmd::StopDesktopControl);

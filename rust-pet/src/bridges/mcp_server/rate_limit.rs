@@ -19,7 +19,7 @@ pub(super) struct SessionInflightGuard<'a> {
 
 impl<'a> SessionInflightGuard<'a> {
     pub(super) fn try_acquire(state: &'a McpState, session_id: &str) -> Result<Self, (String, u64)> {
-        let trimmed = session_id.trim();
+        let trimmed = if session_id.trim().starts_with("ephem_") { "" } else { session_id.trim() };
         let is_anon = trimmed.is_empty();
         let bucket = if is_anon {
             "__anon__".to_string()
@@ -69,28 +69,74 @@ pub(super) struct ToolRateLimiter {
 }
 
 impl McpState {
-    pub(super) fn check_passcode_rate_limit(&self) -> bool {
+    /// L1-24: Resolve client rate-limit source key safely behind Tailscale Funnel.
+    /// Only trusts the right-most valid IP in `X-Forwarded-For` when peer is loopback,
+    /// `trust_tailscale_funnel` is enabled, and `Tailscale-Funnel-Request: ?1` is present.
+    pub(super) fn extract_client_source_key(
+        peer_ip: Option<std::net::IpAddr>,
+        xff: &str,
+        funnel_hdr: &str,
+        trust_funnel: bool,
+    ) -> String {
+        if peer_ip.is_some_and(|ip| ip.is_loopback())
+            && trust_funnel
+            && funnel_hdr.trim() == "?1"
+        {
+            for part in xff.rsplit(',') {
+                let cand = part.trim();
+                if let Ok(ip) = cand.parse::<std::net::IpAddr>() {
+                    return format!("funnel:{ip}");
+                }
+            }
+            return "funnel:unknown".to_string();
+        }
+        match peer_ip {
+            Some(ip) => format!("local:{ip}"),
+            None => "local:unknown".to_string(),
+        }
+    }
+
+    pub(super) fn client_source_key(&self, req: &super::http_transport::HttpRequest) -> String {
+        let xff = req.header("X-Forwarded-For");
+        let funnel_hdr = req.header("Tailscale-Funnel-Request");
+        let trust_funnel = self.store.get_mcp_config().get("tunnelMode").and_then(|v| v.as_str()) == Some("tailscale");
+        Self::extract_client_source_key(req.peer_ip(), &xff, &funnel_hdr, trust_funnel)
+    }
+
+    pub(super) fn check_passcode_rate_limit_for(&self, key: &str) -> bool {
         let now = now_epoch_f64();
         let mut g = lock_mutex(&self.auth_fail_state);
-        if g.1 > now {
-            return false;
-        }
-        if g.1 > 0.0 && g.1 <= now {
-            *g = (0, 0.0);
+        if let Some(entry) = g.get_mut(key) {
+            if entry.1 > now {
+                return false;
+            }
+            if entry.1 > 0.0 && entry.1 <= now {
+                *entry = (0, 0.0);
+            }
         }
         true
     }
 
-    pub(super) fn record_passcode_result(&self, ok: bool) {
+    pub(super) fn record_passcode_result_for(&self, key: &str, ok: bool) {
+        const MAX_AUTH_FAIL_KEYS: usize = 256;
         let now = now_epoch_f64();
         let mut g = lock_mutex(&self.auth_fail_state);
         if ok {
-            *g = (0, 0.0);
-        } else {
-            g.0 = g.0.saturating_add(1);
-            if g.0 >= 5 {
-                g.1 = now + RATE_WINDOW_SECS;
+            g.remove(key);
+            return;
+        }
+        if !g.contains_key(key) && g.len() >= MAX_AUTH_FAIL_KEYS {
+            g.retain(|_, (_, until)| *until > now);
+            if g.len() >= MAX_AUTH_FAIL_KEYS {
+                if let Some(oldest) = g.keys().next().cloned() {
+                    g.remove(&oldest);
+                }
             }
+        }
+        let entry = g.entry(key.to_string()).or_insert((0, 0.0));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= 5 {
+            entry.1 = now + RATE_WINDOW_SECS;
         }
     }
 
@@ -160,7 +206,7 @@ impl McpState {
                 retry_after,
             ));
         }
-        let sid_trimmed = session_id.trim();
+        let sid_trimmed = if session_id.trim().starts_with("ephem_") { "" } else { session_id.trim() };
         let is_anon = sid_trimmed.is_empty();
         let bucket_key = if is_anon { "__anon__" } else { sid_trimmed };
         let chat_limit = if is_anon {

@@ -39,7 +39,6 @@ fn normalize_exe_name(raw: &str) -> String {
 
 /// Resolves a foreground window's exe name & title into a temporary `AppProfileOverride`.
 /// Falls back to matching `window_title` when `exe_name` is empty (elevated process) or UWP `ApplicationFrameHost.exe`.
-#[allow(dead_code)]
 pub fn resolve_app_profile(
     exe_name: &str,
     window_title: &str,
@@ -85,13 +84,12 @@ pub fn resolve_app_profile(
 
 /// Combines user-controlled `manual_dnd` with temporary `profile_auto_dnd` without ever
 /// overwriting or clearing `manual_dnd` when leaving a meeting app.
-#[allow(dead_code)]
 pub const fn effective_dnd(manual_dnd: bool, profile_auto_dnd: bool) -> bool {
     manual_dnd || profile_auto_dnd
 }
 
 /// Returns the active `social_frequency` after applying any temporary foreground profile override.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn effective_social_frequency<'a>(
     configured: &'a str,
     profile: &AppProfileOverride,

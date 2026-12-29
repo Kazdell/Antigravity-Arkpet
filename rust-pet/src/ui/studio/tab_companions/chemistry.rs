@@ -21,10 +21,7 @@ use crate::platform::gfx::{
     RectI,
 };
 use crate::ui::icons::IconKind;
-use crate::ui::theme::{
-    ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG,
-    BG_SURFACE, BORDER_CONTROL, BORDER_SUBTLE, HAIRLINE, HOVER_ROW_BG, INK_MUTED, INK_PRIMARY, OK_FG, OK_SOFT_BG, RAD_CARD, RAD_CTRL,
-};
+use crate::ui::theme::{RAD_CARD, RAD_CTRL};
 
 use super::super::widgets::BtnTone;
 use super::super::{HitCmd, ScrollTarget, StudioWindow};
@@ -44,6 +41,7 @@ impl StudioWindow {
         cmd: HitCmd,
     ) {
         let sc = self.dpi_scale;
+        let p = self.palette();
         let vis_y = row_r.y.max(list_clip.y);
         let vis_bot = (row_r.y + row_r.h).min(list_clip.y + list_clip.h);
         if vis_bot - vis_y <= sc.dp(8) {
@@ -55,12 +53,12 @@ impl StudioWindow {
         self.with_pm(|pm| {
             let r_f = (vis_r.x as f32, vis_r.y as f32, vis_r.w as f32, vis_r.h as f32);
             if is_circle {
-                fill_rr_border(pm, r_f, sc.dpf(RAD_CTRL), ACCENT_SOFT_BG, if hov { ACCENT_RING } else { BORDER_SUBTLE });
+                fill_rr_border(pm, r_f, sc.dpf(RAD_CTRL), p.accent_soft_bg, if hov { p.accent_ring } else { p.border_subtle });
             } else {
                 if hov {
-                    fill_rr(pm, r_f, sc.dpf(RAD_CTRL), HOVER_ROW_BG);
+                    fill_rr(pm, r_f, sc.dpf(RAD_CTRL), p.hover_row_bg);
                 }
-                draw_divider_1px(pm, (vis_r.x as f32, (vis_r.y + vis_r.h) as f32), ((vis_r.x + vis_r.w) as f32, (vis_r.y + vis_r.h) as f32), HAIRLINE);
+                draw_divider_1px(pm, (vis_r.x as f32, (vis_r.y + vis_r.h) as f32), ((vis_r.x + vis_r.w) as f32, (vis_r.y + vis_r.h) as f32), p.border_subtle);
             }
         });
 
@@ -115,7 +113,7 @@ impl StudioWindow {
             &title_tr,
             title_x,
             row_r.y + ((row_r.h - th) / 2).max(1),
-            if is_circle { ACCENT_SOFT_FG } else { INK_PRIMARY },
+            if is_circle { p.accent_soft_fg } else { p.ink_primary },
             list_clip,
         );
 
@@ -124,15 +122,16 @@ impl StudioWindow {
 
     pub(in crate::ui::studio) fn draw_squad_chemistry_card(&mut self, card: RectI, lang: &str) {
         let sc = self.dpi_scale;
+        let p = self.palette();
         self.with_pm(|pm| {
             draw_prts_panel(
                 pm,
                 (card.x as f32, card.y as f32, card.w as f32, card.h as f32),
                 sc.dpf(RAD_CARD),
                 sc,
-                BG_SURFACE,
-                BORDER_SUBTLE,
-                BORDER_CONTROL,
+                p.bg_mantle,
+                p.border_subtle,
+                p.border_control,
             );
         });
 
@@ -178,7 +177,7 @@ impl StudioWindow {
             &hdr_tr,
             card.x + sc.dp(16),
             card.y + sc.dp(12),
-            INK_PRIMARY,
+            p.ink_primary,
             card,
         );
 
@@ -220,7 +219,7 @@ impl StudioWindow {
                     ltxt,
                     card.x + sc.dp(16),
                     card.y + sc.dp(46) + li as i32 * sc.dp(18),
-                    INK_MUTED,
+                    p.ink_muted,
                     card,
                 );
             }
@@ -269,7 +268,7 @@ impl StudioWindow {
                 &title,
                 &badge,
                 circle_btn,
-                (ACCENT_SOFT_BG, ACCENT_SOFT_FG),
+                (p.accent_soft_bg, p.accent_soft_fg),
                 true,
                 HitCmd::PlayChemCircle(circle.ids.clone()),
             );
@@ -287,9 +286,9 @@ impl StudioWindow {
             let dyn_tier = bond_tier_label(dynamic_bonds.tier(&bond.left_id, &bond.right_id), lang);
             let badge_txt = format!("{base_badge} · {dyn_tier} ({dyn_score})");
             let pill_colors = if bond.is_main_link {
-                (ACCENT_SOFT_BG, ACCENT_SOFT_FG)
+                (p.accent_soft_bg, p.accent_soft_fg)
             } else {
-                (OK_SOFT_BG, OK_FG)
+                (p.ok_soft_bg, p.status_ok)
             };
             self.draw_chem_action_row(
                 RectI::new(list_clip.x, ry, row_w, row_h),

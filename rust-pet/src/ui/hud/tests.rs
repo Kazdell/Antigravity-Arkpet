@@ -43,6 +43,12 @@
 
         assert_ne!(fp1, compute_hud_cache_fp(&ctx1, Some((0.5, true))));
         assert_ne!(compute_hud_cache_fp(&ctx1, Some((0.5, true))), compute_hud_cache_fp(&ctx1, Some((0.5, false))));
+
+        let s_latte = PetSettings { ui_theme: CatppuccinFlavor::Latte, ..settings.clone() };
+        assert_ne!(fp1, compute_hud_cache_fp(&HudRenderCtx { settings: &s_latte, ..ctx1 }, None));
+
+        let s_peach = PetSettings { ui_accent: UiAccent::Peach, ..settings.clone() };
+        assert_ne!(fp1, compute_hud_cache_fp(&HudRenderCtx { settings: &s_peach, ..ctx1 }, None));
     }
 
     #[test]

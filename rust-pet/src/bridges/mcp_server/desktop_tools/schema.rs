@@ -136,13 +136,16 @@ pub(in crate::bridges::mcp_server) fn desktop_tools_schema() -> Value {
         },
         {
             "name": "desktop_observe",
-            "description": "Screenshot (PNG) + top visible windows (hwnd/exe/title/bounds/norm) + active window + scene envelope for desktop_act. Needs remote control ON. Read scope returns no envelope; auto_start needs pet:write.",
+            "description": "Screenshot (PNG/JPEG, optional physical-pixel ROI) + top visible windows (hwnd/exe/title/bounds/norm) + active window + scene envelope for desktop_act. Needs remote control ON. Read scope returns no envelope; auto_start needs desktop:write.",
             "inputSchema": { "type": "object", "properties": {
                 "monitor_id": { "type": "string" },
                 "max_size": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2, "description": "[maxWidth, maxHeight] to downscale the image." },
                 "auto_start": { "type": "boolean", "default": false, "description": "If the session is Ready/Stopped, start it first so an envelope is returned." },
                 "include_windows": { "type": "boolean", "default": true },
-                "include_image": { "type": "boolean", "default": true, "description": "false = metadata only (no PNG), cheaper." }
+                "include_image": { "type": "boolean", "default": true, "description": "false = metadata only (no image), cheaper." },
+                "roi": { "type": "object", "description": "Optional physical-pixel ROI {x,y,width,height} clamped to monitor bounds.", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "width": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 1 } }, "required": ["x", "y", "width", "height"] },
+                "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png" },
+                "quality": { "type": "integer", "minimum": 50, "maximum": 95, "default": 75, "description": "JPEG quality (when format=jpeg)." }
             }, "additionalProperties": false }
         },
         {
@@ -210,6 +213,83 @@ pub(in crate::bridges::mcp_server) fn desktop_tools_schema() -> Value {
                 "include_image": { "type": "boolean", "default": true, "description": "Only with op=start & observe=true." },
                 "include_windows": { "type": "boolean", "default": true, "description": "Only with op=start & observe=true." }
             }, "required": ["op"], "additionalProperties": false }
+        },
+        {
+            "name": "desktop_click_and_verify",
+            "description": "Compound action -> wait for pixel/UIA change -> compact UIA-first verify in 1 call. Honors DesktopGate & window ownership; optional ROI JPEG when include_image:true.",
+            "inputSchema": { "type": "object", "properties": {
+                "envelope": envelope.clone(),
+                "action": action_schema(),
+                "wait": { "type": "object", "properties": {
+                    "kind": { "type": "string", "enum": ["pixel_change", "ui_element"] },
+                    "roi": { "type": "object", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "width": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 1 } }, "required": ["x", "y", "width", "height"] },
+                    "min_changed_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+                    "timeout_ms": { "type": "integer", "minimum": 16, "maximum": 10000 },
+                    "poll_ms": { "type": "integer", "minimum": 16, "maximum": 1000 }
+                } },
+                "verify": { "type": "object", "properties": {
+                    "include_image": { "type": "boolean" },
+                    "format": { "type": "string", "enum": ["png", "jpeg"] },
+                    "quality": { "type": "integer", "minimum": 50, "maximum": 95 }
+                } },
+                "remaining_deadline_ms": { "type": "integer", "minimum": 1, "maximum": 10000 }
+            }, "required": ["envelope", "action"], "additionalProperties": false }
+        },
+        {
+            "name": "desktop_wait_for_change",
+            "description": "Wait for pixel change in ROI (DXGI dirty_rects/BGRA, zero encoding in loop) or UIA element appearance (timeout <= 10000ms, poll >= 16ms).",
+            "inputSchema": { "type": "object", "properties": {
+                "kind": { "type": "string", "enum": ["pixel_change", "ui_element"], "default": "pixel_change" },
+                "roi": { "type": "object", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "width": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 1 } }, "required": ["x", "y", "width", "height"] },
+                "min_changed_pct": { "type": "number", "default": 0.5 },
+                "timeout_ms": { "type": "integer", "minimum": 16, "maximum": 10000, "default": 2000 },
+                "poll_ms": { "type": "integer", "minimum": 16, "maximum": 1000, "default": 25 },
+                "hwnd": { "type": "integer" },
+                "name": { "type": "string" },
+                "automation_id": { "type": "string" },
+                "control_type": { "type": "string" },
+                "max_depth": { "type": "integer", "minimum": 1, "maximum": 16 },
+                "monitor_id": { "type": "string" },
+                "remaining_deadline_ms": { "type": "integer", "minimum": 1, "maximum": 10000 }
+            }, "additionalProperties": false }
+        },
+        {
+            "name": "desktop_start_reflex_session",
+            "description": "Start local Rust reflex loop (<50ms) gated by 14D KillSwitch (ESC), Anti-Cheat denylist, and non-blocking ApprovalBroker (returns APPROVAL_PENDING + approvalId).",
+            "inputSchema": { "type": "object", "properties": {
+                "target_hwnd": { "type": "integer" },
+                "roi": { "type": "object" },
+                "rule": { "type": "object" },
+                "max_duration_ms": { "type": "integer", "minimum": 500, "maximum": 60000, "default": 15000 },
+                "max_actions_per_sec": { "type": "integer", "minimum": 1, "maximum": 60, "default": 20 },
+                "max_total_actions": { "type": "integer", "minimum": 1, "maximum": 1500, "default": 300 },
+                "dry_run": { "type": "boolean", "default": false },
+                "tick_ms": { "type": "integer", "minimum": 4, "maximum": 50, "default": 10 },
+                "monitor_id": { "type": "string" }
+            }, "additionalProperties": false }
+        },
+        {
+            "name": "desktop_reflex_status",
+            "description": "Read-only telemetry snapshot (frames, hits, actions, p50/p95 ms, stopReason) of the active or last local reflex session.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": { "type": "object", "properties": {
+                "session_id": { "type": "string" }
+            }, "additionalProperties": false }
+        },
+        {
+            "name": "desktop_stop_reflex_session",
+            "description": "Immediately stop the active local reflex session (equivalent to pressing ESC).",
+            "inputSchema": { "type": "object", "properties": {
+                "session_id": { "type": "string" }
+            }, "additionalProperties": false }
+        },
+        {
+            "name": "desktop_sys_health",
+            "description": "Read-only Windows RAM snapshot (total/inUse/avail/standby/kernel/WSL) and top process memory groups. Never kills processes or triggers UAC.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": { "type": "object", "properties": {
+                "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 10 }
+            }, "additionalProperties": false }
         }
     ])
 }

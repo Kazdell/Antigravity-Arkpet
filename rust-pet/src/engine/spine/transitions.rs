@@ -194,6 +194,7 @@ impl SpinePlayer {
     }
 
     /// Returns `(clip_id, raw_anim_name, duration_sec)` for all distinct animations on this Spine rig.
+    #[cfg(test)]
     pub fn available_actions(&self) -> Vec<(String, String, f32)> {
         let mut out = Vec::new();
         let mut covered_raw: Vec<String> = Vec::new();

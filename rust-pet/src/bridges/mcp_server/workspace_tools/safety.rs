@@ -1,6 +1,52 @@
 use std::fs;
 use std::io::Write;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+
+thread_local! {
+    static ACTIVE_CALLER_SESSION: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// M1 (`L5-01`): RAII scope guard binding the real caller `session_id` on the current worker thread.
+pub(in crate::bridges::mcp_server) struct SessionScopeGuard {
+    prev: Option<String>,
+}
+
+impl SessionScopeGuard {
+    pub(in crate::bridges::mcp_server) fn enter(session_id: &str) -> Self {
+        let trimmed = session_id.trim();
+        let next = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        let prev = ACTIVE_CALLER_SESSION.with(|cell| cell.replace(next));
+        Self { prev }
+    }
+}
+
+impl Drop for SessionScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_CALLER_SESSION.with(|cell| {
+            let _ = cell.replace(prev);
+        });
+    }
+}
+
+/// Returns the active caller `session_id`, or mints an ephemeral per-call key (NEVER `"default"`).
+pub(in crate::bridges::mcp_server) fn active_session_id_or_ephemeral() -> String {
+    ACTIVE_CALLER_SESSION.with(|cell| {
+        if let Some(sid) = cell.borrow().as_ref() {
+            return sid.clone();
+        }
+        format!("ephem_{}", crate::core::assistant::random_urlsafe_token(10))
+    })
+}
+
+pub(in crate::bridges::mcp_server) fn active_session_id_opt() -> Option<String> {
+    ACTIVE_CALLER_SESSION.with(|cell| cell.borrow().clone())
+}
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -39,7 +85,15 @@ pub(super) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<(
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".arkpet_tmp_{}_{}", std::process::id(), seq));
     let result = (|| {
-        let mut f = fs::File::create(&tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // L5-14/15/16: FILE_FLAG_OPEN_REPARSE_POINT prevents following a planted symlink/junction.
+            opts.custom_flags(0x0020_0000);
+        }
+        let mut f = opts.open(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -98,11 +152,39 @@ fn ensure_not_symlink_or_reparse(p: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn ensure_path_and_parent_safe(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        ensure_not_symlink_or_reparse(parent)?;
+/// L5-14/15/16: Reject Windows ADS (`:` in component) and reserved device names (`CON`, `NUL`, `PRN`, `AUX`, `COM1..9`, `LPT1..9`).
+pub(in crate::bridges::mcp_server) fn check_windows_path_hygiene(path: &Path) -> Result<(), String> {
+    for comp in path.components() {
+        if let std::path::Component::Normal(os_name) = comp {
+            let name = os_name.to_string_lossy();
+            if name.contains(':') {
+                return Err(format!("ACCESS_DENIED: NTFS Alternate Data Stream path is not allowed: {}", path.display()));
+            }
+            let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_ascii_uppercase();
+            let is_reserved = matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL"
+                    | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+                    | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+            );
+            if is_reserved {
+                return Err(format!("ACCESS_DENIED: reserved Windows device name is not allowed: {}", path.display()));
+            }
+        }
     }
-    ensure_not_symlink_or_reparse(path)
+    Ok(())
+}
+
+pub(super) fn ensure_path_and_parent_safe(path: &Path) -> Result<(), String> {
+    check_windows_path_hygiene(path)?;
+    // L5-14/15/16: Walk every existing ancestor recursively to catch nested NTFS Junctions/reparse points.
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        ensure_not_symlink_or_reparse(anc)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -123,9 +205,10 @@ fn request_approval(
     } else {
         None
     };
+    let approval_session_id = active_session_id_or_ephemeral();
     let res = state.approval_broker.submit_non_blocking(
         &state.cmd_tx,
-        ws_id,
+        &approval_session_id,
         tool,
         target,
         cwd,

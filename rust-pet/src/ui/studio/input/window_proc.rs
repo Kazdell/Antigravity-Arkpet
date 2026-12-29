@@ -5,16 +5,18 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, IsZoomed,
-    KillTimer, LoadCursorW, LoadIconW, LoadImageW, RegisterClassW, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, NCCALCSIZE_PARAMS,
-    SIZE_MINIMIZED, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SWP_NOACTIVATE,
-    SWP_NOZORDER, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, IsZoomed, KillTimer, LoadCursorW, LoadIconW, LoadImageW, RegisterClassW,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MINMAXINFO, NCCALCSIZE_PARAMS, SIZE_MINIMIZED, SM_CXPADDEDBORDER,
+    SM_CXSIZEFRAME, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
+    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::platform::gfx::backdrop::apply_studio_backdrop;
@@ -114,6 +116,7 @@ impl StudioWindow {
                 );
             }
             let init_scale = window_dpi_scale(self.hwnd);
+            self.os_dpi_scale = init_scale;
             if init_scale != self.dpi_scale {
                 self.dpi_scale = init_scale;
                 self.rebuild_fonts();
@@ -138,14 +141,13 @@ impl StudioWindow {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            self.sync_effective_scale();
             self.restore_rc = RECT {
                 left: sx,
                 top: sy,
                 right: sx + self.win_w,
                 bottom: sy + self.win_h,
             };
-            self.backdrop = apply_studio_backdrop(self.hwnd);
-
             let layouts = self.layouts();
             let cat_l = layouts.catalog;
             let ast_l = layouts.assistant;
@@ -155,6 +157,16 @@ impl StudioWindow {
             self.edit_note = self.spawn_edit(ast_l.note_edit, 2);
             self.edit_ws_name = self.spawn_edit(ws_l.name_edit, 3);
             self.edit_user_title = self.spawn_edit(RectI::new(0, 0, 10, 10), 4);
+            self.refresh_theme_resources();
+            SetWindowPos(
+                self.hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             self.sync_user_title_edit();
             self.sync_child_edits();
         }
@@ -179,23 +191,59 @@ impl StudioWindow {
 
         match msg {
             WM_NCCALCSIZE => {
-                if wparam != 0 {
-                    if IsZoomed(hwnd) != 0 {
-                        let p = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
-                        let pad = GetSystemMetrics(SM_CXPADDEDBORDER);
-                        let fx = GetSystemMetrics(SM_CXSIZEFRAME) + pad;
-                        let fy = GetSystemMetrics(SM_CYSIZEFRAME) + pad;
-                        p.rgrc[0].left += fx;
-                        p.rgrc[0].top += fy;
-                        p.rgrc[0].right -= fx;
-                        p.rgrc[0].bottom -= fy;
-                    }
-                    return 0;
+                if wparam != 0 && IsZoomed(hwnd) != 0 {
+                    let p = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
+                    let pad = GetSystemMetrics(SM_CXPADDEDBORDER);
+                    let fx = GetSystemMetrics(SM_CXSIZEFRAME) + pad;
+                    let fy = GetSystemMetrics(SM_CYSIZEFRAME) + pad;
+                    p.rgrc[0].left += fx;
+                    p.rgrc[0].top += fy;
+                    p.rgrc[0].right -= fx;
+                    p.rgrc[0].bottom -= fy;
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                0
+            }
+            WM_NCACTIVATE => {
+                this.invalidate();
+                1
+            }
+            WM_NCHITTEST => {
+                if !this.maximized {
+                    let sx = (lparam & 0xFFFF) as i16 as i32;
+                    let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                    let mut wr: RECT = std::mem::zeroed();
+                    if GetWindowRect(hwnd, &mut wr) != 0 {
+                        let border = this.dpi_scale.dp(6).max(4);
+                        let left = sx < wr.left + border;
+                        let right = sx >= wr.right - border;
+                        let top = sy < wr.top + border;
+                        let bottom = sy >= wr.bottom - border;
+                        let ht = match (left, right, top, bottom) {
+                            (true, _, true, _) => HTTOPLEFT,
+                            (_, true, true, _) => HTTOPRIGHT,
+                            (true, _, _, true) => HTBOTTOMLEFT,
+                            (_, true, _, true) => HTBOTTOMRIGHT,
+                            (true, _, _, _) => HTLEFT,
+                            (_, true, _, _) => HTRIGHT,
+                            (_, _, true, _) => HTTOP,
+                            (_, _, _, true) => HTBOTTOM,
+                            _ => HTCLIENT,
+                        };
+                        return ht as LRESULT;
+                    }
+                }
+                HTCLIENT as LRESULT
+            }
+            WM_GETMINMAXINFO => {
+                let mmi = &mut *(lparam as *mut MINMAXINFO);
+                mmi.ptMinTrackSize.x = this.os_dpi_scale.dp(960);
+                mmi.ptMinTrackSize.y = this.os_dpi_scale.dp(620);
+                0
             }
             WM_SETTINGCHANGE => {
-                this.backdrop = apply_studio_backdrop(hwnd);
+                this.os_dark_mode = crate::platform::gfx::backdrop::BackdropKind::is_windows_dark_mode();
+                this.backdrop = apply_studio_backdrop(hwnd, this.palette().is_dark());
+                this.refresh_theme_resources();
                 this.anim.refresh_reduced_motion();
                 if !this.anim.is_active() {
                     this.stop_anim_timer();
@@ -217,7 +265,8 @@ impl StudioWindow {
                 let only_preview = this.has_full_frame
                     && !this.full_dirty
                     && this.preview_dirty
-                    && this.tab == StudioTab::Catalog;
+                    && this.tab == StudioTab::Catalog
+                    && !this.has_active_overlay_popover();
                 if only_preview {
                     let box_r = this.render_preview_only();
                     this.preview_dirty = false;
@@ -264,20 +313,29 @@ impl StudioWindow {
                     ((lparam >> 16) & 0xFFFF) as i16 as i32,
                 );
                 if nw > 0 && nh > 0 {
+                    let was_narrow = this.win_w <= this.os_dpi_scale.dp(1000);
+                    let is_narrow = nw <= this.os_dpi_scale.dp(1000);
+                    if is_narrow != was_narrow {
+                        this.sidebar_auto_collapsed = is_narrow && !this.settings.sidebar_collapsed;
+                        this.anim.set_sidebar_expanded(!this.is_sidebar_collapsed());
+                        this.ensure_anim_timer();
+                    }
                     this.resize_buffers(nw, nh);
+                    this.sync_effective_scale();
                 }
                 0
             }
             WM_DPICHANGED => {
                 let new_scale = window_dpi_scale(hwnd);
-                if new_scale != this.dpi_scale {
+                if new_scale != this.os_dpi_scale {
+                    this.os_dpi_scale = new_scale;
                     this.dpi_scale = new_scale;
                     this.rebuild_fonts();
                     this.tmask.clear_cache();
                     this.anim.snap_all();
                     let sug = &*(lparam as *const RECT);
-                    let nw = (sug.right - sug.left).max(640);
-                    let nh = (sug.bottom - sug.top).max(480);
+                    let nw = (sug.right - sug.left).max(new_scale.dp(960));
+                    let nh = (sug.bottom - sug.top).max(new_scale.dp(620));
                     SetWindowPos(
                         hwnd,
                         std::ptr::null_mut(),
@@ -288,6 +346,7 @@ impl StudioWindow {
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                     this.resize_buffers(nw, nh);
+                    this.sync_effective_scale();
                     this.invalidate();
                 }
                 0
@@ -306,9 +365,33 @@ impl StudioWindow {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
             }
+            WM_CHAR => {
+                let ws_rename_handled = if this.tab == StudioTab::Workspaces && this.ws_renaming_id.is_some() {
+                    if let Some(ch) = char::from_u32(wparam as u32) {
+                        if ch >= ' ' && !ch.is_control() && this.ws_rename_buf.chars().count() < 80 {
+                            this.ws_rename_buf.push(ch);
+                            this.invalidate();
+                        }
+                    }
+                    true
+                } else {
+                    false
+                };
+                let handled = (this.cmd_palette_open && this.handle_palette_char(wparam as u32))
+                    || (this.tab == StudioTab::System
+                        && this.sys_tab.editing_field.is_some()
+                        && this.handle_sys_numeric_char(wparam as u32))
+                    || ws_rename_handled;
+                if handled {
+                    0
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
             WM_CTLCOLOREDIT => {
-                SetTextColor(wparam as HDC, crate::ui::theme::EDIT_FG_COLORREF);
-                SetBkColor(wparam as HDC, crate::ui::theme::EDIT_BG_COLORREF);
+                let pal = this.palette();
+                SetTextColor(wparam as HDC, pal.edit_fg_colorref());
+                SetBkColor(wparam as HDC, pal.edit_bg_colorref());
                 this.edit_brush as LRESULT
             }
             WM_TIMER => {

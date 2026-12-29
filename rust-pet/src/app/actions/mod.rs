@@ -109,8 +109,23 @@ impl AppState {
         let prev_top = self.settings.always_on_top;
         let prev_hud = self.settings.desktop_hud_style.clone();
         let prev_sz = self.pet_size;
+        let prev_ui = (
+            self.settings.ui_theme,
+            self.settings.ui_theme_mode,
+            self.settings.ui_accent,
+            self.settings.dev_mode,
+            self.settings.sidebar_collapsed,
+        );
         self.metrics = metrics;
         self.settings = merged_st;
+        let ui_changed = prev_ui
+            != (
+                self.settings.ui_theme,
+                self.settings.ui_theme_mode,
+                self.settings.ui_accent,
+                self.settings.dev_mode,
+                self.settings.sidebar_collapsed,
+            );
         if self.settings.desktop_size != prev_sz || self.settings.desktop_hud_style != prev_hud {
             self.apply_size(self.settings.desktop_size, false);
         }
@@ -129,6 +144,10 @@ impl AppState {
             let dname = self.metrics.pet_display_name.clone();
             self.switch_pet_by_id(&pid, &dname, false);
         }
+        if ui_changed {
+            self.sync_ui_theme_surfaces();
+            self.sync_studio_shared();
+        }
         self.push_mcp_pet_status();
         self.broadcast_state_sync();
     }
@@ -139,7 +158,22 @@ impl AppState {
         let prev_sz = self.pet_size;
         let prev_hud = self.settings.desktop_hud_style.clone();
         let prev_hk = self.registered_hotkey.clone();
+        let prev_ui = (
+            self.settings.ui_theme,
+            self.settings.ui_theme_mode,
+            self.settings.ui_accent,
+            self.settings.dev_mode,
+            self.settings.sidebar_collapsed,
+        );
         self.settings = load_settings(&self.rt_dir);
+        let ui_changed = prev_ui
+            != (
+                self.settings.ui_theme,
+                self.settings.ui_theme_mode,
+                self.settings.ui_accent,
+                self.settings.dev_mode,
+                self.settings.sidebar_collapsed,
+            );
         if self.settings.desktop_size != prev_sz || self.settings.desktop_hud_style != prev_hud {
             self.apply_size(self.settings.desktop_size, false);
         }
@@ -167,9 +201,24 @@ impl AppState {
             self.hotkey_ok = ok;
             self.registered_hotkey = self.settings.global_hotkey.clone();
         }
+        if ui_changed {
+            self.sync_ui_theme_surfaces();
+            self.sync_studio_shared();
+        }
         self.sync_desktop_control_settings();
         self.sync_telemetry_prefs();
         self.broadcast_state_sync();
+    }
+
+    pub(crate) fn sync_ui_theme_surfaces(&mut self) {
+        let flavor = self
+            .settings
+            .resolved_theme(crate::platform::gfx::backdrop::BackdropKind::is_windows_dark_mode());
+        let accent = self.settings.ui_accent;
+        self.hover_dock.set_theme(flavor, accent);
+        self.quick_chat.set_theme(flavor, accent);
+        self.approval_card.set_theme(flavor, accent);
+        self.prts_overlay.set_theme(flavor, accent);
     }
 
     fn sync_desktop_control_settings(&mut self) {

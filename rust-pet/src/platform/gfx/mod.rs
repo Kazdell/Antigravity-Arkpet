@@ -17,7 +17,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
-use crate::ui::theme::{DpiScale, FOCUS_RING};
+use crate::ui::theme::{CatppuccinFlavor, DpiScale, ThemePalette, UiAccent};
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -323,6 +323,14 @@ pub fn blit_rgba_premul_clipped(
     }
 }
 
+pub mod backdrop;
+mod draw;
+mod dwrite_text;
+mod text;
+
+pub use self::draw::*;
+pub use self::text::*;
+
 #[cfg(test)]
 mod tests {
     use super::{compute_visible_vbounds, stroke_focus_ring, window_dpi_scale};
@@ -335,12 +343,6 @@ mod tests {
         let mut mut_pm = pm.as_mut();
         stroke_focus_ring(&mut mut_pm, (4.0, 4.0, 24.0, 24.0), 4.0, DpiScale(1.5));
         assert!(pm.data().as_chunks::<4>().0.iter().any(|px| px[3] > 0));
-
-        let mut prts = tiny_skia::Pixmap::new(48, 48).unwrap();
-        let mut prts_pm = prts.as_mut();
-        super::fill_dot_matrix(&mut prts_pm, (0.0, 0.0, 48.0, 48.0), 12.0, 1.0, [166, 178, 198, 60]);
-        super::stroke_prts_brackets(&mut prts_pm, (2.0, 2.0, 44.0, 44.0), 10.0, 1.5, [56, 189, 248, 200]);
-        assert!(prts.data().as_chunks::<4>().0.iter().any(|px| px[3] > 0));
     }
 
     #[test]
@@ -365,13 +367,3 @@ mod tests {
         assert_eq!(compute_visible_vbounds(&[], 0, h), (0, h));
     }
 }
-
-pub mod backdrop;
-mod draw;
-mod dwrite_text;
-mod text;
-
-#[allow(unused_imports)]
-pub use self::backdrop::{apply_studio_backdrop, BackdropKind};
-pub use self::draw::*;
-pub use self::text::*;

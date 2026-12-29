@@ -16,6 +16,8 @@ use super::{
 mod dispatch;
 mod keyboard;
 mod window_proc;
+#[cfg(test)]
+pub(in crate::ui::studio) use keyboard::EscAction;
 
 impl StudioWindow {
     pub(in crate::ui::studio) fn handle_double_click(&mut self, x: i32, y: i32) {
@@ -39,10 +41,10 @@ impl StudioWindow {
         };
         if let Some(v0) = self.filtered_groups.get(idx).and_then(|g| g.variants.first()).cloned() {
             if let Some(slot) = self.picking_companion_slot {
-                self.dispatch_cmd(HitCmd::AssignCompanionSlot(slot, v0.id));
+                self.dispatch_cmd(HitCmd::AssignCompanionSlot(slot, v0.id.clone()));
             } else {
                 self.dispatch_cmd(HitCmd::SelectGroup(idx));
-                self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id, v0.name));
+                self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id.clone(), v0.name.clone()));
             }
             self.flash_card_until = Some((idx, Instant::now() + Duration::from_millis(420)));
             self.invalidate();
@@ -118,9 +120,21 @@ impl StudioWindow {
                 }
                 self.last_click_x = x;
                 self.last_hit_rect = z.rect;
+                if self.sys_tab.editing_field.is_some()
+                    && !matches!(
+                        z.cmd,
+                        HitCmd::System(super::tab_system::SysCmd::FocusNumericField(_))
+                    )
+                {
+                    self.commit_sys_numeric_edit();
+                }
                 self.dispatch_cmd(z.cmd);
                 return;
             }
+        }
+        if self.sys_tab.editing_field.is_some() {
+            self.commit_sys_numeric_edit();
+            self.invalidate();
         }
         if self.ctx_menu.take().is_some() || self.model_popover_open || self.conv_popover_open {
             self.model_popover_open = false;
@@ -186,6 +200,9 @@ impl StudioWindow {
                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
             );
         } else {
+            if (mx, my) != self.hover_pt {
+                self.suppress_flank_hover = false;
+            }
             self.hover_pt = (mx, my);
             let sig = self.hover_sig(mx, my);
             if sig != self.last_hover_sig {
@@ -198,6 +215,7 @@ impl StudioWindow {
     }
 
     pub(in crate::ui::studio) fn handle_anim_timer(&mut self) {
+        let sidebar_was_anim = self.anim.sidebar_expand.is_some_and(|t| t.active);
         let active = self.anim.tick_now();
         if let Some((target, val)) = self.anim.active_scroll_step() {
             let prev_set = self.set_scroll;
@@ -207,6 +225,9 @@ impl StudioWindow {
             if target == ScrollTarget::Settings && (self.set_scroll - prev_set).abs() >= 1 {
                 self.sync_child_edits();
             }
+        }
+        if sidebar_was_anim {
+            self.sync_child_edits();
         }
         self.invalidate();
         if !active {
@@ -224,7 +245,30 @@ impl StudioWindow {
         let cat_l = layouts.catalog;
         let wheel_spec: Option<(ScrollTarget, i32, i32, i32)> = match self.tab {
             StudioTab::Catalog if cur.x - rc.left >= cat_l.inspector.x => {
-                Some((ScrollTarget::CatalogSkins, self.skin_scroll, self.skin_max_scroll, step))
+                if !self.has_active_overlay_popover() {
+                    let variants = self
+                        .filtered_groups
+                        .get(self.selected_group_idx)
+                        .map(|g| g.variants.clone())
+                        .unwrap_or_default();
+                    if variants.len() > 1 {
+                        let cur_idx = variants
+                            .iter()
+                            .position(|v| v.id == self.selected_variant_id)
+                            .unwrap_or(0);
+                        let next_idx = super::tab_catalog::cycle_outfit_index(
+                            variants.len(),
+                            cur_idx,
+                            step > 0,
+                        );
+                        self.selected_variant_id = variants[next_idx].id.clone();
+                        self.hover_outfit_idx = None;
+                        self.suppress_flank_hover = true;
+                        self.ensure_preview_loaded();
+                        self.invalidate();
+                    }
+                }
+                return;
             }
             StudioTab::Catalog => {
                 Some((ScrollTarget::CatalogGrid, self.grid_scroll, self.grid_max_scroll, step))
@@ -251,6 +295,9 @@ impl StudioWindow {
             }
             StudioTab::Quota => {
                 Some((ScrollTarget::Quota, self.quota_scroll, self.quota_max_scroll, step))
+            }
+            StudioTab::System => {
+                Some((ScrollTarget::System, self.sys_tab.scroll, self.sys_tab.max_scroll, step))
             }
             StudioTab::Settings => {
                 Some((ScrollTarget::Settings, self.set_scroll, self.set_max_scroll, step))

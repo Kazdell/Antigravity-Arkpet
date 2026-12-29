@@ -6,11 +6,11 @@ use serde_json::{json, Map, Value};
 
 use crate::core::assistant::new_id;
 use crate::core::desktop_control::{ControlError, ControlStatus, DesktopController, SessionState};
-use crate::platform::desktop_ctl::{capture, dpi, uia, windows, MonitorInfo};
+use crate::platform::desktop_ctl::{capture, dpi, dxgi_capture, uia, wic_jpeg, windows, CaptureRect, MonitorInfo};
 
 use super::parse::{
-    bool_arg, ctl_err, envelope_json, err_json, monitor_json, rect_json, state_name, u64_of,
-    window_json, with_rich_content,
+    bool_arg, ctl_err, envelope_json_with_seq, err_json, monitor_json, rect_json, state_name,
+    u64_of, window_json, with_rich_content_mime,
 };
 use super::schema::MAX_UI_ELEMENTS;
 
@@ -18,20 +18,39 @@ const MAX_WINDOWS_IN_OBSERVE: usize = 12;
 const MAX_CAPTURE_WIDTH: u64 = 1920;
 const MAX_CAPTURE_HEIGHT: u64 = 1080;
 
-/// Restores overlay visibility on every exit path (including panics).
-struct OverlayHiddenGuard<'a>(&'a DesktopController);
+/// L5-29: Refcounted overlay hide guard using `fetch_update` + `checked_sub(1)` to prevent underflow;
+/// restores overlay visibility only when the last overlapping capture drops (`prev == 1`).
+static OVERLAY_HIDE_REFCOUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(in crate::bridges::mcp_server) struct OverlayHiddenGuard<'a>(&'a DesktopController);
 
 impl<'a> OverlayHiddenGuard<'a> {
-    fn new(ctrl: &'a DesktopController) -> Self {
-        ctrl.set_overlay_hidden_for_capture(true);
+    pub(in crate::bridges::mcp_server) fn new(ctrl: &'a DesktopController) -> Self {
+        let prev = OVERLAY_HIDE_REFCOUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 0 {
+            ctrl.set_overlay_hidden_for_capture(true);
+        }
         Self(ctrl)
     }
 }
 
 impl Drop for OverlayHiddenGuard<'_> {
     fn drop(&mut self) {
-        self.0.set_overlay_hidden_for_capture(false);
+        if let Ok(prev) = OVERLAY_HIDE_REFCOUNT.try_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |c| c.checked_sub(1),
+        ) {
+            if prev == 1 {
+                self.0.set_overlay_hidden_for_capture(false);
+            }
+        }
     }
+}
+
+#[cfg(test)]
+pub(in crate::bridges::mcp_server) fn overlay_hide_refcount() -> usize {
+    OVERLAY_HIDE_REFCOUNT.load(std::sync::atomic::Ordering::Acquire)
 }
 
 pub(super) fn require_remote(ctrl: &DesktopController) -> Result<(), Value> {
@@ -49,18 +68,9 @@ pub(super) fn pick_monitor(monitor_id: Option<&str>) -> Result<MonitorInfo, Valu
         .ok_or_else(|| err_json("CAPTURE_FAILED", "monitor not found"))
 }
 
-/// Resets Ready|Stopped and begins a fresh session (needs remote control).
+/// Resets Ready|Stopped and begins a fresh session atomically (needs remote control).
 pub(super) fn start_session(ctrl: &DesktopController) -> Result<(), ControlError> {
-    let st = ctrl.status();
-    if !st.remote_enabled {
-        return Err(ControlError::RemoteDisabled);
-    }
-    match st.state {
-        SessionState::Ready => Ok(()),
-        SessionState::Stopped => ctrl.reset(),
-        other => Err(ControlError::BadState(other)),
-    }
-    .and_then(|()| ctrl.begin_session(&new_id("desk"), st.generation_id + 1))
+    ctrl.begin_next_session(&new_id("desk")).map(|_| ())
 }
 
 pub(super) fn observe_note(st: &ControlStatus, can_write: bool) -> Option<String> {
@@ -74,7 +84,7 @@ pub(super) fn observe_note(st: &ControlStatus, can_write: bool) -> Option<String
         ),
         SessionState::Reviewing => Some("A pending action awaits local user approval.".into()),
         SessionState::Running if !can_write => {
-            Some("Read-only scope: no envelope issued. desktop_act needs pet:write.".into())
+            Some("Read-only scope: no envelope issued. desktop_act needs desktop:write.".into())
         }
         SessionState::Running => None,
     }
@@ -89,7 +99,7 @@ pub(super) fn observe_flow(
     require_remote(ctrl)?;
     if bool_arg(args, "auto_start", false) {
         if !can_write {
-            return Err(err_json("ACCESS_DENIED", "auto_start requires pet:write"));
+            return Err(err_json("ACCESS_DENIED", "auto_start requires desktop:write"));
         }
         let s = ctrl.status().state;
         if matches!(s, SessionState::Ready | SessionState::Stopped) {
@@ -97,35 +107,94 @@ pub(super) fn observe_flow(
         }
     }
     let monitor_id = args.get("monitor_id").and_then(|v| v.as_str());
-    let max_size = args.get("max_size").and_then(|v| v.as_array()).and_then(|a| {
-        let w = a.first()?.as_u64()?.clamp(1, MAX_CAPTURE_WIDTH) as u32;
-        let h = a.get(1)?.as_u64()?.clamp(1, MAX_CAPTURE_HEIGHT) as u32;
-        Some([w, h])
-    });
+    let max_size = match args.get("max_size") {
+        None => None,
+        Some(v) => {
+            let Some(a) = v.as_array().filter(|a| a.len() == 2) else {
+                return Err(err_json("INVALID_ARGS", "max_size must be [width, height]"));
+            };
+            let (Some(w), Some(h)) = (a[0].as_u64(), a[1].as_u64()) else {
+                return Err(err_json("INVALID_ARGS", "max_size elements must be positive integers"));
+            };
+            if w == 0 || h == 0 {
+                return Err(err_json("INVALID_ARGS", "max_size elements must be >= 1"));
+            }
+            Some([w.min(MAX_CAPTURE_WIDTH) as u32, h.min(MAX_CAPTURE_HEIGHT) as u32])
+        }
+    };
     let include_image = bool_arg(args, "include_image", true);
     let include_windows = bool_arg(args, "include_windows", true);
+    let roi = match args.get("roi") {
+        None => None,
+        Some(v) => {
+            let Some(o) = v.as_object() else {
+                return Err(err_json("INVALID_ARGS", "roi must be an object {x,y,width,height}"));
+            };
+            let (Some(x), Some(y), Some(w), Some(h)) = (
+                o.get("x").and_then(|v| v.as_i64()),
+                o.get("y").and_then(|v| v.as_i64()),
+                o.get("width").and_then(|v| v.as_u64()),
+                o.get("height").and_then(|v| v.as_u64()),
+            ) else {
+                return Err(err_json("INVALID_ARGS", "roi requires integer x, y, width, height"));
+            };
+            if w == 0 || h == 0 {
+                return Err(err_json("INVALID_ARGS", "roi width and height must be >= 1"));
+            }
+            Some(CaptureRect::new(
+                x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                w.min(16_384) as u32,
+                h.min(16_384) as u32,
+            ))
+        }
+    };
+    let format = match args.get("format") {
+        None => capture::ImageFormat::Png,
+        Some(v) => match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("png") => capture::ImageFormat::Png,
+            Some("jpeg" | "jpg") => capture::ImageFormat::Jpeg,
+            _ => return Err(err_json("INVALID_ARGS", "format must be 'png' or 'jpeg'")),
+        },
+    };
+    let jpeg_quality = match args.get("quality") {
+        None => wic_jpeg::DEFAULT_JPEG_QUALITY,
+        Some(v) => {
+            let Some(q) = v.as_u64() else {
+                return Err(err_json("INVALID_ARGS", "quality must be an integer 50..=95"));
+            };
+            wic_jpeg::clamp_jpeg_quality(q.min(100) as u8)
+        }
+    };
 
-    let (png, dims, monitor, active) = if include_image {
-        let (captured, active) = {
-            let _hidden = OverlayHiddenGuard::new(ctrl);
-            (capture::capture_monitor_png(monitor_id, max_size), windows::active_window_info())
+    let (cap_out, monitor, active) = if include_image {
+        let opts = capture::CaptureOptions {
+            roi,
+            format,
+            jpeg_quality,
+            max_size: max_size.unwrap_or(capture::DEFAULT_MAX_CAPTURE_SIZE),
         };
-        let (png, w, h, mon) = captured.map_err(|e| err_json("CAPTURE_FAILED", &e.to_string()))?;
-        (Some(png), Some((w, h)), mon, active)
+        let captured = {
+            let _hidden = OverlayHiddenGuard::new(ctrl);
+            capture::capture_monitor(monitor_id, opts)
+        };
+        let active = windows::active_window_info();
+        let out = captured.map_err(|e| err_json("CAPTURE_FAILED", &e.to_string()))?;
+        let mon = out.monitor.clone();
+        (Some(out), mon, active)
     } else {
-        (None, None, pick_monitor(monitor_id)?, windows::active_window_info())
+        (None, pick_monitor(monitor_id)?, windows::active_window_info())
     };
 
     let hwnd = active.as_ref().map(|w| w.hwnd);
     let mut st = ctrl.status();
     if st.state == SessionState::Running && can_write {
-        ctrl.advance_scene_ctx(st.scene_revision + 1, st.observation_id.unwrap_or(0) + 1, monitor.bounds, hwnd);
-        st = ctrl.status();
+        st = ctrl.next_scene_ctx(monitor.bounds, hwnd);
     }
     let mut mon_json = monitor_json(&monitor);
-    if let Some((w, h)) = dims {
-        mon_json["imageWidth"] = json!(w);
-        mon_json["imageHeight"] = json!(h);
+    if let Some(ref c) = cap_out {
+        mon_json["imageWidth"] = json!(c.width);
+        mon_json["imageHeight"] = json!(c.height);
     }
     let mut meta = json!({
         "ok": true,
@@ -137,7 +206,8 @@ pub(super) fn observe_flow(
         "activeWindow": active.as_ref().map(|w| window_json(w, monitor.bounds)),
     });
     if st.state == SessionState::Running && can_write {
-        meta["envelope"] = envelope_json(&st, &monitor.id, monitor.bounds, hwnd);
+        let seq = ctrl.alloc_seq();
+        meta["envelope"] = envelope_json_with_seq(&st, seq, &monitor.id, monitor.bounds, hwnd);
     }
     if include_windows {
         let list: Vec<Value> = windows::list_visible_windows(MAX_WINDOWS_IN_OBSERVE)
@@ -149,8 +219,18 @@ pub(super) fn observe_flow(
     if let Some(note) = observe_note(&st, can_write) {
         meta["note"] = json!(note);
     }
-    Ok(match png {
-        Some(p) => with_rich_content(meta, &p),
+    if let Some(ref c) = cap_out {
+        meta["capture"] = json!({
+            "backend": c.backend,
+            "format": c.format.as_str(),
+            "unchanged": c.unchanged,
+            "dirtyRects": c.dirty_rect_count,
+            "rect": rect_json(c.captured_rect),
+            "uipiNote": dxgi_capture::UIPI_USER_MODE_NOTE,
+        });
+    }
+    Ok(match cap_out {
+        Some(c) => with_rich_content_mime(meta, &c.bytes, c.format.mime_type()),
         None => meta,
     })
 }
@@ -203,7 +283,13 @@ pub(super) fn tool_inspect_ui(ctrl: &Arc<DesktopController>, args: &Map<String, 
     let compact = bool_arg(args, "compact", true);
     let fetch_cap = if query.is_some() || role.is_some() || only_enabled { 512 } else { max };
     let target = match args.get("hwnd").and_then(|v| v.as_i64()) {
-        Some(h) => windows::list_visible_windows(200).into_iter().find(|w| w.hwnd == h as isize),
+        Some(h) => {
+            if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(h as _) } == 0 {
+                None
+            } else {
+                windows::list_visible_windows(200).into_iter().find(|w| w.hwnd == h as isize)
+            }
+        }
         None => windows::active_window_info(),
     };
     let Some(win) = target else {

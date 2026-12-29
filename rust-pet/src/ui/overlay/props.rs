@@ -11,7 +11,6 @@ pub const PROP_IDLE_TTL_SECS: f32 = 25.0;
 const MAX_ACTIVE_PROPS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum PropKind {
     Ball,
     OriginitePrime,
@@ -31,7 +30,6 @@ pub struct PropEntity {
     pub grounded: bool,
 }
 
-#[allow(dead_code)]
 impl PropEntity {
     pub fn new(id: u64, kind: PropKind, x: f32, y: f32, vx: f32, vy: f32) -> Self {
         let radius = match kind {
@@ -135,7 +133,6 @@ pub struct PropManager {
     retarget_generation: u64,
 }
 
-#[allow(dead_code)]
 impl PropManager {
     pub fn spawn(&mut self, kind: PropKind, x: f32, y: f32, vx: f32, vy: f32) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
@@ -148,6 +145,7 @@ impl PropManager {
         id
     }
 
+    #[cfg(test)]
     pub fn retarget_generation(&self) -> u64 {
         self.retarget_generation
     }
@@ -163,10 +161,6 @@ impl PropManager {
 
     pub fn is_empty(&self) -> bool {
         self.props.is_empty()
-    }
-
-    pub fn clear(&mut self) {
-        self.props.clear();
     }
 
     pub fn step_all(&mut self, dt: f32, work_rect: (i32, i32, i32, i32), barriers: &[WindowBarrier]) {
@@ -226,10 +220,12 @@ fn draw_originite_prime(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, angle: f32
     };
     if let Some(outer) = poly(r * 0.85, r) {
         let mut fill = Paint::default();
+        // Intentional Arknights Originite Prime semantic prop colors
         fill.set_color(Color::from_rgba8(245, 166, 35, 245));
         fill.anti_alias = true;
         pm.fill_path(&outer, &fill, FillRule::Winding, Transform::identity(), None);
         let mut edge = Paint::default();
+        // Intentional Arknights Originite Prime semantic prop colors
         edge.set_color(Color::from_rgba8(255, 244, 214, 240));
         edge.anti_alias = true;
         let st = Stroke { width: 1.4, ..Default::default() };
@@ -237,6 +233,7 @@ fn draw_originite_prime(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, angle: f32
     }
     if let Some(inner) = poly(r * 0.45, r * 0.56) {
         let mut core = Paint::default();
+        // Intentional Arknights Originite Prime semantic prop colors
         core.set_color(Color::from_rgba8(255, 224, 130, 235));
         core.anti_alias = true;
         pm.fill_path(&inner, &core, FillRule::Winding, Transform::identity(), None);

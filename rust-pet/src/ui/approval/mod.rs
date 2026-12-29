@@ -27,10 +27,10 @@ use crate::platform::gfx::{
     GdiTextMask,
 };
 use crate::platform::sys::{play_subtle_chime, wake_or_focus_antigravity};
-use crate::ui::theme::DpiScale;
+use crate::ui::theme::{CatppuccinFlavor, DpiScale, ThemePalette, UiAccent};
 use render::{
     draw_approval_card, draw_waiting_card, present_card_surface, ApprovalRenderCtx, CardFonts,
-    CardRects, CARD_W_APPROVAL, MAX_CARD_H,
+    CardRects, CARD_W_APPROVAL,
 };
 pub use state::{detect_risk_tags, waiting_threshold_sec, ApprovalCardOutcome, ApprovalDecision};
 use state::{should_auto_allow, CardMode, IpcQueuedReq};
@@ -61,6 +61,8 @@ pub struct ApprovalCardWindow {
     last_outcome: Option<ApprovalCardOutcome>,
     cur_w: i32,
     cur_h: i32,
+    ui_theme: CatppuccinFlavor,
+    ui_accent: UiAccent,
 }
 
 impl ApprovalCardWindow {
@@ -82,9 +84,9 @@ impl ApprovalCardWindow {
                 mono: make_role_font(FontRole::Mono, 12, false),
                 btn: make_role_font(FontRole::Text, 12, true),
             },
-            surface: DibSurface::new(CARD_W_APPROVAL, MAX_CARD_H),
+            surface: DibSurface::empty(),
             scratch: GdiTextMask::new(CARD_W_APPROVAL.max(540), 32),
-            rgba: vec![0u8; (CARD_W_APPROVAL * MAX_CARD_H * 4) as usize],
+            rgba: Vec::new(),
             mode: CardMode::Hidden,
             ipc_queue: VecDeque::new(),
             active_req: None,
@@ -98,6 +100,20 @@ impl ApprovalCardWindow {
             last_outcome: None,
             cur_w: CARD_W_APPROVAL,
             cur_h: 220,
+            ui_theme: CatppuccinFlavor::Mocha,
+            ui_accent: UiAccent::Mauve,
+        }
+    }
+
+    pub fn set_theme(&mut self, flavor: CatppuccinFlavor, accent: UiAccent) {
+        if self.ui_theme == flavor && self.ui_accent == accent {
+            return;
+        }
+        self.ui_theme = flavor;
+        self.ui_accent = accent;
+        if self.is_open() {
+            self.hover_pt = (-1, -1);
+            self.last_chime_id.clear();
         }
     }
 
@@ -143,7 +159,6 @@ impl ApprovalCardWindow {
     }
 
     /// Toggles WDA_EXCLUDEFROMCAPTURE (default: excluded at creation).
-    #[allow(dead_code)]
     pub fn set_capture_excluded(&self, exclude: bool) {
         crate::platform::desktop_ctl::capture::set_exclude_from_capture(self.hwnd, exclude);
     }
@@ -176,15 +191,21 @@ impl ApprovalCardWindow {
         }
     }
 
-    /// Renders a sample PRTS/MCP approval card to a PNG file for isolated visual QA.
-    pub fn dump_sample_png(&mut self, out_path: &std::path::Path, lang: &str) -> Result<(), String> {
+    /// Renders a sample Desktop Control/MCP approval card to a PNG file for isolated visual QA.
+    pub fn dump_sample_png(
+        &mut self,
+        out_path: &std::path::Path,
+        lang: &str,
+        flavor: CatppuccinFlavor,
+        accent: UiAccent,
+    ) -> Result<(), String> {
         let now = now_ms();
         let req = json!({
             "id": "qa_sample",
             "tool": "desktop_control",
             "target": "active window",
             "summary": "Fill UI field",
-            "detail": "clipboard_paste -> Gemini (\"PRTS-Dive test\")",
+            "detail": "clipboard_paste -> Gemini (\"Desktop Control test\")",
             "kind": "risky",
             "source": "mcp",
             "createdAt": now,
@@ -199,6 +220,7 @@ impl ApprovalCardWindow {
             t_ms: now + 3_000.0,
             q_total: 1,
             hover_pt: (-1, -1),
+            palette: ThemePalette::for_theme(flavor, accent),
         };
         let (w, h) = draw_approval_card(&mut self.rgba, &mut self.scratch, &self.fonts, &mut self.rects, &ctx);
         if crate::core::thumb_io::write_unpremul_rgba_png(out_path, w as u32, h as u32, &self.rgba) {
@@ -321,6 +343,10 @@ impl ApprovalCardWindow {
                 ShowWindow(self.hwnd, SW_HIDE);
             }
         }
+        self.surface = DibSurface::empty();
+        self.rgba.clear();
+        self.rgba.shrink_to_fit();
+        self.scratch.clear_cache();
     }
 
     fn prune_expired_ipc(&mut self, t_ms: f64) {
@@ -561,6 +587,7 @@ impl ApprovalCardWindow {
             is_risky,
             risk_lbl,
             scale: self.dpi_scale,
+            palette: ThemePalette::for_theme(self.ui_theme, self.ui_accent),
         };
         let (w, h) = draw_approval_card(&mut self.rgba, &mut self.scratch, &self.fonts, &mut self.rects, &ctx);
         self.commit_layered_window(w, h, anchor);
@@ -569,7 +596,8 @@ impl ApprovalCardWindow {
     fn render_waiting(&mut self, pending: &Value, lang: &str, anchor: (i32, i32, i32, i32)) {
         self.ensure_window();
         self.sync_dpi_scale();
-        let (w, h) = draw_waiting_card(&mut self.rgba, &mut self.scratch, &self.fonts, &mut self.rects, pending, lang, self.dpi_scale);
+        let palette = ThemePalette::for_theme(self.ui_theme, self.ui_accent);
+        let (w, h) = draw_waiting_card(&mut self.rgba, &mut self.scratch, &self.fonts, &mut self.rects, pending, lang, self.dpi_scale, palette);
         self.commit_layered_window(w, h, anchor);
     }
 }

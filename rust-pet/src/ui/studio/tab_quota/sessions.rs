@@ -4,10 +4,7 @@ use crate::platform::gfx::{fill_circle, fill_rr, fill_rr_border, fill_rr_shadow,
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::studio::widgets::BtnTone;
 use crate::ui::studio::{HitCmd, StudioWindow};
-use crate::ui::theme::{
-    ACCENT_AMBER, ACCENT_PRTS, ACCENT_RING, BG_CARD_HOV, BG_ELEVATED, BG_INSET, BORDER_CONTROL, HOVER_ROW_BG,
-    INK_MUTED, INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL,
-};
+use crate::ui::theme::{ThemePalette, RAD_CARD, RAD_CTRL};
 
 use super::format_compact_tokens;
 
@@ -50,7 +47,7 @@ impl StudioWindow {
     }
 
     /// Auto/Unpin pill + clickable session selector inside the Context Window detail card.
-    pub(super) fn draw_session_controls(&mut self, card: RectI, x0: i32, w_in: i32, vc: RectI) {
+    pub(super) fn draw_session_controls(&mut self, card: RectI, x0: i32, w_in: i32, vc: RectI, p: ThemePalette) {
         let sc = self.dpi_scale;
         let pinned = self.metrics.is_conv_pinned;
         let pill = RectI::new(x0 + w_in - sc.dp(104), card.y + sc.dp(36), sc.dp(104), sc.dp(22));
@@ -71,13 +68,13 @@ impl StudioWindow {
             return;
         }
         let hov = sel.contains(self.hover_pt.0, self.hover_pt.1);
-        let border = if self.conv_popover_open || hov { ACCENT_PRTS } else { BORDER_CONTROL };
+        let border = if self.conv_popover_open || hov { p.accent } else { p.border_control };
         self.with_pm(|pm| {
             fill_rr_border(
                 pm,
                 (sel.x as f32, sel.y as f32, sel.w as f32, sel.h as f32),
                 sc.dpf(RAD_CTRL),
-                BG_INSET,
+                p.bg_base,
                 border,
             )
         });
@@ -90,10 +87,10 @@ impl StudioWindow {
         };
         let txt = self.truncate(self.font_badge, &format!("{sess}{tag}: {title}"), sel.w - sc.dp(30));
         let (_, th) = self.measure(self.font_badge, &txt);
-        let fg = if pinned { ACCENT_AMBER } else { INK_SECONDARY };
+        let fg = if pinned { p.status_warn } else { p.ink_secondary };
         self.draw_text_clipped(self.font_badge, &txt, sel.x + sc.dp(8), sel.y + ((sel.h - th) / 2).max(1), fg, vc);
         let is_open = self.conv_popover_open;
-        let chev_col = if is_open || hov { ACCENT_PRTS } else { INK_MUTED };
+        let chev_col = if is_open || hov { p.accent } else { p.ink_muted };
         self.with_pm(|pm| {
             draw_icon(
                 pm,
@@ -108,8 +105,8 @@ impl StudioWindow {
         self.conv_popover_rect = sel;
     }
 
-    pub(super) fn draw_recent_sessions_card(&mut self, card: RectI, clip: RectI) {
-        let Some(vc) = self.draw_card_box_clipped(card, clip) else { return };
+    pub(super) fn draw_recent_sessions_card(&mut self, card: RectI, clip: RectI, p: ThemePalette) {
+        let Some(vc) = self.draw_card_box_clipped(card, clip, p) else { return };
         let sc = self.dpi_scale;
         let pats = self.settings.pet_count;
         let rems = self.assistant.pending_count();
@@ -119,13 +116,13 @@ impl StudioWindow {
             "zh" => format!("摸头次数: {pats}   ·   待办提醒: {rems}   ·   运行中 Swarm: {sws}"),
             _ => format!("Lượt vỗ đầu: {pats}   ·   Nhắc nhở chờ: {rems}   ·   Swarm đang chạy: {sws}"),
         };
-        self.draw_text_clipped(self.font_mono, &summary, card.x + sc.dp(16), card.y + sc.dp(14), INK_PRIMARY, vc);
+        self.draw_text_clipped(self.font_mono, &summary, card.x + sc.dp(16), card.y + sc.dp(14), p.ink_primary, vc);
         self.draw_text_clipped(
             self.font_badge,
             self.tr("PHIÊN LÀM VIỆC GẦN ĐÂY", "RECENT SESSIONS", "近期会话"),
             card.x + sc.dp(16),
             card.y + sc.dp(44),
-            INK_MUTED,
+            p.ink_muted,
             vc,
         );
 
@@ -147,8 +144,8 @@ impl StudioWindow {
             if inside(row_r, vc) {
                 let dot_cx = (txt_x - sc.dp(7)) as f32;
                 let dot_cy = (card.y + sc.dp(51)) as f32;
-                self.with_pm(|pm| fill_circle(pm, dot_cx, dot_cy, sc.dpf(3.0), OK_FG));
-                self.draw_text_clipped(self.font_badge, status_txt, txt_x, card.y + sc.dp(40) + (sc.dp(22) - th) / 2, INK_MUTED, vc);
+                self.with_pm(|pm| fill_circle(pm, dot_cx, dot_cy, sc.dpf(3.0), p.status_ok));
+                self.draw_text_clipped(self.font_badge, status_txt, txt_x, card.y + sc.dp(40) + (sc.dp(22) - th) / 2, p.ink_muted, vc);
             }
         }
 
@@ -165,11 +162,11 @@ impl StudioWindow {
             let active = !active_id.is_empty() && c.id == active_id;
             let hov = row.contains(self.hover_pt.0, self.hover_pt.1);
             if active || hov {
-                let bg = if active { BG_ELEVATED } else { HOVER_ROW_BG };
+                let bg = if active { p.bg_surface0 } else { p.hover_row_bg };
                 self.with_pm(|pm| fill_rr(pm, (row.x as f32, row.y as f32, row.w as f32, row.h as f32), sc.dpf(RAD_CTRL), bg));
             }
             if active {
-                let bar = if is_pinned { ACCENT_AMBER } else { ACCENT_PRTS };
+                let bar = if is_pinned { p.status_warn } else { p.accent };
                 self.with_pm(|pm| fill_rr(pm, (row.x as f32, (row.y + sc.dp(4)) as f32, sc.dpf(2.0), (row.h - sc.dp(8)) as f32), 0.0, bar));
             }
             let stats = if c.used > 0 {
@@ -179,10 +176,10 @@ impl StudioWindow {
             };
             let (tw, th) = self.measure(self.font_mono, &stats);
             let ty = row.y + ((row.h - th) / 2).max(1);
-            self.draw_text_clipped(self.font_mono, &stats, row.x + row.w - sc.dp(10) - tw, ty, INK_MUTED, vc);
+            self.draw_text_clipped(self.font_mono, &stats, row.x + row.w - sc.dp(10) - tw, ty, p.ink_muted, vc);
             let prefix = if !active { "" } else if is_pinned { pin_tag } else { live_tag };
             let title = self.truncate(self.font_small, &format!("{prefix}{}", c.title), row.w - tw - sc.dp(36));
-            let fg = if active { INK_PRIMARY } else { INK_SECONDARY };
+            let fg = if active { p.ink_primary } else { p.ink_secondary };
             self.draw_text_clipped(self.font_small, &title, row.x + sc.dp(12), row.y + ((row.h - th) / 2).max(1), fg, vc);
             let cmd = if !pinned_id.is_empty() && pinned_id == c.id {
                 HitCmd::SelectPinnedConv(String::new())
@@ -201,13 +198,13 @@ impl StudioWindow {
                 ),
                 card.x + sc.dp(16),
                 cy,
-                INK_MUTED,
+                p.ink_muted,
                 vc,
             );
         }
     }
 
-    pub(super) fn draw_conv_popover_overlay(&mut self, bounds: RectI) {
+    pub(super) fn draw_conv_popover_overlay(&mut self, bounds: RectI, p: ThemePalette) {
         let anchor = self.conv_popover_rect;
         if !self.conv_popover_open || anchor.w <= 0 {
             return;
@@ -229,7 +226,7 @@ impl StudioWindow {
         self.with_pm(|pm| {
             let rf = (pop.x as f32, pop.y as f32, pop.w as f32, pop.h as f32);
             fill_rr_shadow(pm, rf, sc.dpf(RAD_CARD), 96);
-            fill_rr_border(pm, rf, sc.dpf(RAD_CARD), BG_CARD_HOV, ACCENT_RING);
+            fill_rr_border(pm, rf, sc.dpf(RAD_CARD), p.bg_surface0, p.accent_ring);
         });
         let is_pinned = self.metrics.is_conv_pinned;
         let active_id = self.metrics.active_conv_id.clone();
@@ -251,17 +248,17 @@ impl StudioWindow {
             let ir = RectI::new(pop.x + pad, pop.y + pad + idx as i32 * item_h, pop.w - pad * 2, item_h);
             let hov = ir.contains(self.hover_pt.0, self.hover_pt.1);
             if selected || hov {
-                let bg = if selected { BG_ELEVATED } else { HOVER_ROW_BG };
+                let bg = if selected { p.bg_surface0 } else { p.hover_row_bg };
                 self.with_pm(|pm| fill_rr(pm, (ir.x as f32, ir.y as f32, ir.w as f32, ir.h as f32), sc.dpf(RAD_CTRL), bg));
             }
             let (tw, th) = self.measure(self.font_mono, &stats);
             let ty = ir.y + ((ir.h - th) / 2).max(1);
             if tw > 0 {
-                self.draw_text_clipped(self.font_mono, &stats, ir.x + ir.w - sc.dp(8) - tw, ty, INK_MUTED, bounds);
+                self.draw_text_clipped(self.font_mono, &stats, ir.x + ir.w - sc.dp(8) - tw, ty, p.ink_muted, bounds);
             }
             let prefix = if selected && !id.is_empty() { "✓ " } else { "" };
             let txt = self.truncate(self.font_small, &format!("{prefix}{title}"), ir.w - tw - sc.dp(28));
-            let fg = if selected { INK_PRIMARY } else { INK_SECONDARY };
+            let fg = if selected { p.ink_primary } else { p.ink_secondary };
             self.draw_text_clipped(self.font_small, &txt, ir.x + sc.dp(8), ir.y + ((ir.h - th) / 2).max(1), fg, bounds);
             self.zone(ir, HitCmd::SelectPinnedConv(id));
         }

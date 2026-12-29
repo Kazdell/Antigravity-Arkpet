@@ -44,7 +44,9 @@ impl AssistantStore {
             return Err("bridge task id is required".to_string());
         }
         self.mutate_and_save(|guard| {
-            let arr = ensure_array_mut(&mut guard.data, "bridgeTasks");
+            let Some(arr) = ensure_array_mut(&mut guard.data, "bridgeTasks") else {
+                return (Err("bridge store unavailable".to_string()), false);
+            };
             for item in arr.iter_mut() {
                 let Ok(mut task) = serde_json::from_value::<BridgeTask>(item.clone()) else {
                     continue;
@@ -101,7 +103,9 @@ impl AssistantStore {
 
         let val = serde_json::to_value(&task).map_err(|e| e.to_string())?;
         self.mutate_and_save(|guard| {
-            let arr = ensure_array_mut(&mut guard.data, "bridgeTasks");
+            let Some(arr) = ensure_array_mut(&mut guard.data, "bridgeTasks") else {
+                return ((), false);
+            };
             arr.push(val);
             if arr.len() > MAX_BRIDGE_TASKS {
                 let excess = arr.len() - MAX_BRIDGE_TASKS;
@@ -166,7 +170,9 @@ impl AssistantStore {
     pub fn close_done_bridge_tasks(&self) -> usize {
         let now = now_epoch_f64();
         self.mutate_and_save(|guard| {
-            let arr = ensure_array_mut(&mut guard.data, "bridgeTasks");
+            let Some(arr) = ensure_array_mut(&mut guard.data, "bridgeTasks") else {
+                return (0, false);
+            };
             let mut closed = 0usize;
             for item in arr.iter_mut() {
                 let Ok(mut task) = serde_json::from_value::<BridgeTask>(item.clone()) else {

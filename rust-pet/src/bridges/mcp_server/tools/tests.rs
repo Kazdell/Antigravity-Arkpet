@@ -31,7 +31,7 @@ fn test_compact_schema_returns_three_core_tools() {
 #[test]
 fn test_mcp_batch_chaining_and_guards() {
     let state = mk_state();
-    let scopes = vec!["pet:read".to_string(), "pet:write".to_string()];
+    let scopes: Vec<String> = crate::core::assistant::AssistantStore::full_mcp_oauth_scope().split_whitespace().map(str::to_string).collect();
     let mut args = Map::new();
     args.insert(
         "steps".into(),
@@ -74,7 +74,7 @@ fn test_mcp_batch_chaining_and_guards() {
 #[test]
 fn test_has_tool_scope_classification() {
     let ro = vec!["pet:read".to_string()];
-    let rw = vec!["pet:write".to_string()];
+    let rw: Vec<String> = crate::core::assistant::AssistantStore::full_mcp_oauth_scope().split_whitespace().map(str::to_string).collect();
     let ws_ro = vec!["ws:read".to_string()];
     let ws_rw = vec!["ws:write".to_string()];
     let dt_ro = vec!["desktop:read".to_string()];
@@ -109,7 +109,7 @@ fn test_has_tool_scope_classification() {
     assert!(has_tool_scope("desktop_act", &dt_rw));
     assert!(has_tool_scope("desktop_session", &dt_rw));
 
-    // pet:write grants all tools
+    // pet:write grants pet + non-privileged desktop/ws tools per registry scope matrix
     assert!(has_tool_scope("desktop_act", &rw));
     assert!(has_tool_scope("ws_job_start", &rw));
     assert!(has_tool_scope("ws_job_cancel", &rw));
@@ -154,7 +154,7 @@ fn test_mcp_batch_auto_envelope_and_compact_output() {
     let ctrl = DesktopController::new(Box::new(Win32Backend::default()), Arc::new(NoOverlay), Arc::new(AllowAll), cfg);
     *lock_mutex(&state.desktop_ctl) = Some(Arc::new(ctrl));
 
-    let scopes = vec!["pet:read".to_string(), "pet:write".to_string()];
+    let scopes: Vec<String> = crate::core::assistant::AssistantStore::full_mcp_oauth_scope().split_whitespace().map(str::to_string).collect();
     let mut args = Map::new();
     args.insert(
         "steps".into(),
@@ -174,3 +174,42 @@ fn test_mcp_batch_auto_envelope_and_compact_output() {
     assert!(out["results"][1].get("envelope").is_none(), "compact mode omits per-step envelope");
 }
 
+#[test]
+fn test_desktop_sys_health_scope_and_read_only_without_desktop_ctrl() {
+    assert!(super::is_read_only_tool("desktop_sys_health"));
+    assert!(has_tool_scope("desktop_sys_health", &["desktop:read".into()]));
+    assert!(!has_tool_scope("desktop_sys_health", &["pet:write".into()]));
+    assert!(has_tool_scope("desktop_sys_health", &["desktop:read".into()]));
+    assert!(!has_tool_scope("desktop_sys_health", &["pet:read".into()]));
+    assert!(!has_tool_scope("desktop_sys_health", &["ws:read".into()]));
+
+    let state = mk_state();
+    // desktop_ctl is None by default in mk_state()
+    let mut a = Map::new();
+    a.insert("limit".into(), json!(5));
+    let out = execute_tool(&state, "desktop_sys_health", &a, &["desktop:read".into()]);
+    assert_eq!(out["ok"], true, "sys_health should work when desktop_ctrl is None: {out}");
+    assert!(out["ram"]["totalMb"].as_u64().unwrap_or(0) > 0);
+    assert!(out["topGroups"].is_array());
+    assert!(out["startupEntries"].is_array());
+}
+
+#[test]
+fn test_13c_no_privileged_ram_cleanup_startup_tools_in_mcp() {
+    let forbidden = [
+        "flush_ram", "ram_flush", "kill_process", "terminate_process",
+        "toggle_startup", "startup_toggle", "clean_temp", "clean_cache", "shutdown_wsl",
+    ];
+    for name in forbidden {
+        assert!(
+            !super::is_read_only_tool(name),
+            "forbidden privileged tool leaked into read-only list: {name}"
+        );
+        let state = mk_state();
+        let res = execute_tool(&state, name, &Map::new(), &["pet:write".into()]);
+        assert_eq!(res["ok"], false, "forbidden privileged tool must not execute: {name}");
+    }
+    assert!(super::is_read_only_tool("desktop_sys_health"));
+    assert!(has_tool_scope("desktop_sys_health", &["desktop:read".into()]));
+    assert!(!has_tool_scope("desktop_sys_health", &["pet:read".into()]));
+}

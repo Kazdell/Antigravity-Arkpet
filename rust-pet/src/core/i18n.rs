@@ -140,27 +140,6 @@ impl I18nStore {
             .and_then(|v| Self::extract_items(Some(v)))
     }
 
-    #[allow(dead_code)]
-    pub fn pick_quote(&mut self, lang: &str, dot_key: &str, name: Option<&str>) -> String {
-        let lc = Self::normalize_lang(lang);
-        let chosen = match self.lookup(lc, dot_key) {
-            Some(Value::Array(arr)) if !arr.is_empty() => {
-                let items: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
-                self.pick_from_items(format!("{lc}:{dot_key}"), &items)
-            }
-            Some(Value::String(s)) => s.clone(),
-            _ => String::new(),
-        };
-        if let Some(n) = name {
-            chosen.replace("{name}", n)
-        } else {
-            chosen
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn pick_persona_quote(
         &mut self,

@@ -170,6 +170,7 @@ impl AppState {
                             || v.name.to_ascii_lowercase().contains(&q_lc)
                     })
                 })
+                .map(AsRef::as_ref)
         });
         let (resolved_id, resolved_name) = match matched {
             Some(v) => (v.id.clone(), self.resolve_pet_display(&v.id)),

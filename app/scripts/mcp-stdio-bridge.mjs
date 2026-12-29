@@ -20,7 +20,7 @@ const INIT_TIMEOUT_MS = 1500;
 const CALL_TIMEOUT_MS = 35_000;
 const MAX_HEADER_BYTES = 8 * 1024;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
-const SUPPORTED_VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
+const SUPPORTED_VERSIONS = new Set(['2025-11-25', '2025-06-18']);
 
 const FALLBACK_TOOLS = Object.freeze([
   {
@@ -191,7 +191,7 @@ export async function resolveRuntimeConfig(env = process.env, cache = createAssi
   };
 }
 
-function postJsonRpc(port, token, payload, sessionId, timeoutMs) {
+function postJsonRpc(port, token, payload, sessionId, timeoutMs, protocolVersion = '') {
   const body = JSON.stringify(payload);
   const headers = {
     Host: `127.0.0.1:${port}`,
@@ -201,13 +201,31 @@ function postJsonRpc(port, token, payload, sessionId, timeoutMs) {
   };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+  if (protocolVersion && payload?.method !== 'initialize') {
+    headers['MCP-Protocol-Version'] = protocolVersion;
+  }
 
   return new Promise((resolveDone, rejectDone) => {
+    let settled = false;
+    const finishOk = (val) => {
+      if (settled) return;
+      settled = true;
+      resolveDone(val);
+    };
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      rejectDone(err);
+    };
     const req = httpRequest(
       { host: '127.0.0.1', port, path: '/mcp', method: 'POST', headers },
       (res) => {
         const chunks = [];
         let total = 0;
+        res.on('aborted', () => {
+          finishErr(Object.assign(new Error('RESPONSE_ABORTED'), { code: 'ECONNRESET' }));
+        });
+        res.on('error', (err) => finishErr(err));
         res.on('data', (chunk) => {
           total += chunk.length;
           if (total > MAX_BODY_BYTES) {
@@ -217,8 +235,17 @@ function postJsonRpc(port, token, payload, sessionId, timeoutMs) {
           chunks.push(chunk);
         });
         res.on('end', () => {
+          if (!res.complete) {
+            finishErr(Object.assign(new Error('INCOMPLETE_RESPONSE'), { code: 'ECONNRESET' }));
+            return;
+          }
           const text = Buffer.concat(chunks).toString('utf8');
           const nextSessionId = String(res.headers['mcp-session-id'] || '').trim();
+          const reconnectHeader = String(res.headers['x-arkpet-reconnect'] || '').trim().toLowerCase();
+          const retryAfterRaw = Number.parseInt(String(res.headers['retry-after'] || ''), 10);
+          const retryAfterMs = Number.isFinite(retryAfterRaw) && retryAfterRaw > 0
+            ? Math.min(retryAfterRaw * 1000, 2000)
+            : 0;
           let json = null;
           if (text.trim()) {
             try {
@@ -227,14 +254,14 @@ function postJsonRpc(port, token, payload, sessionId, timeoutMs) {
               json = null;
             }
           }
-          resolveDone({ status: res.statusCode || 0, sessionId: nextSessionId, json, text });
+          finishOk({ status: res.statusCode || 0, sessionId: nextSessionId, reconnectHeader, retryAfterMs, json, text });
         });
       },
     );
     req.setTimeout(timeoutMs, () => {
       req.destroy(Object.assign(new Error('TIMEOUT'), { code: 'ETIMEDOUT' }));
     });
-    req.on('error', (err) => rejectDone(err));
+    req.on('error', (err) => finishErr(err));
     req.write(body);
     req.end();
   });
@@ -253,7 +280,7 @@ function toolError(id, code, message) {
 
 function negotiateVersion(clientVersion) {
   const v = String(clientVersion || '').trim();
-  return SUPPORTED_VERSIONS.has(v) ? v : '2025-03-26';
+  return SUPPORTED_VERSIONS.has(v) ? v : '2025-06-18';
 }
 
 function fallbackInitResult(id, params) {
@@ -271,6 +298,8 @@ function fallbackInitResult(id, params) {
 export function createBridgeHandler({ env = process.env, notify = () => {} } = {}) {
   const cache = createAssistantCache();
   let upstreamSessionId = '';
+  let negotiatedProtocol = '2025-06-18';
+  let initInflight = null;
   let lastInitParams = {};
   let servedFallbackTools = false;
   let lastEndpointKey = '';
@@ -285,29 +314,48 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
 
   async function ensureUpstreamSession(cfg, timeoutMs) {
     if (upstreamSessionId) return true;
-    const initPayload = {
-      jsonrpc: '2.0',
-      id: '__bridge_init__',
-      method: 'initialize',
-      params: lastInitParams && Object.keys(lastInitParams).length > 0
-        ? lastInitParams
-        : { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'antigravity-mcp-bridge', version: '1.0.0' } },
-    };
-    const res = await postJsonRpc(cfg.port, cfg.token, initPayload, '', timeoutMs);
-    if (res.status === 200) {
-      if (res.sessionId) upstreamSessionId = res.sessionId;
-      return true;
+    if (initInflight) return initInflight;
+    initInflight = (async () => {
+      const initPayload = {
+        jsonrpc: '2.0',
+        id: '__bridge_init__',
+        method: 'initialize',
+        params: lastInitParams && Object.keys(lastInitParams).length > 0
+          ? lastInitParams
+          : { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'antigravity-mcp-bridge', version: '1.0.0' } },
+      };
+      const res = await postJsonRpc(cfg.port, cfg.token, initPayload, '', timeoutMs, '');
+      if (res.status === 200) {
+        if (res.sessionId) upstreamSessionId = res.sessionId;
+        negotiatedProtocol = negotiateVersion(res.json?.result?.protocolVersion || negotiatedProtocol);
+        if (upstreamSessionId) {
+          postJsonRpc(
+            cfg.port,
+            cfg.token,
+            { jsonrpc: '2.0', method: 'notifications/initialized' },
+            upstreamSessionId,
+            500,
+            negotiatedProtocol,
+          ).catch(() => {});
+        }
+        return true;
+      }
+      if (res.status === 401) {
+        const err = new Error('UNAUTHORIZED');
+        err.status = 401;
+        throw err;
+      }
+      return false;
+    })();
+    try {
+      return await initInflight;
+    } finally {
+      initInflight = null;
     }
-    if (res.status === 401) {
-      const err = new Error('UNAUTHORIZED');
-      err.status = 401;
-      throw err;
-    }
-    return false;
   }
 
   async function forwardWithRetry(payload, timeoutMs, { allowRetry = true, lazyInit = false } = {}) {
-    const cfg = await resolveRuntimeConfig(env, cache);
+    let cfg = await resolveRuntimeConfig(env, cache);
     syncEndpointKey(cfg);
     if (!cfg.hasConfig || !cfg.token) {
       return { error: 'CONFIG_MISSING', cfg };
@@ -320,12 +368,27 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
       if (lazyInit && !upstreamSessionId && payload?.method !== 'initialize') {
         await ensureUpstreamSession(activeCfg, INIT_TIMEOUT_MS);
       }
-      return postJsonRpc(activeCfg.port, activeCfg.token, payload, upstreamSessionId, timeoutMs);
+      return postJsonRpc(activeCfg.port, activeCfg.token, payload, upstreamSessionId, timeoutMs, negotiatedProtocol);
     };
 
     try {
       let res = await doSend(cfg);
       if (res.sessionId) upstreamSessionId = res.sessionId;
+
+      const wantsReconnect = res.status === 404
+        || ((res.status === 401 || res.status === 400) && res.reconnectHeader === 'reinitialize');
+      if (wantsReconnect && allowRetry && payload?.method !== 'initialize') {
+        upstreamSessionId = '';
+        if (res.status === 401) {
+          cache.invalidate();
+          cfg = await resolveRuntimeConfig(env, cache);
+          if (!cfg.token) return { error: 'CONFIG_MISSING', cfg };
+        }
+        await ensureUpstreamSession(cfg, INIT_TIMEOUT_MS);
+        res = await postJsonRpc(cfg.port, cfg.token, payload, upstreamSessionId, timeoutMs, negotiatedProtocol);
+        if (res.sessionId) upstreamSessionId = res.sessionId;
+        return { res, cfg };
+      }
 
       if (res.status === 401 && allowRetry) {
         cache.invalidate();
@@ -337,11 +400,15 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
         return { res, cfg: refreshed };
       }
 
-      if (res.status === 404 && allowRetry && payload?.method !== 'initialize') {
-        upstreamSessionId = '';
-        await ensureUpstreamSession(cfg, INIT_TIMEOUT_MS);
-        res = await postJsonRpc(cfg.port, cfg.token, payload, upstreamSessionId, timeoutMs);
-        if (res.sessionId) upstreamSessionId = res.sessionId;
+      if (res.status === 503 && allowRetry) {
+        const busyBackoffs = [250, 600];
+        for (const fallbackMs of busyBackoffs) {
+          const waitMs = res.retryAfterMs > 0 ? res.retryAfterMs : fallbackMs;
+          await new Promise((r) => setTimeout(r, waitMs));
+          res = await doSend(cfg);
+          if (res.sessionId) upstreamSessionId = res.sessionId;
+          if (res.status !== 503) break;
+        }
       }
 
       return { res, cfg };
@@ -355,10 +422,13 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
           return forwardWithRetry(payload, timeoutMs, { allowRetry: false, lazyInit });
         }
         const errCode = String(err?.code || err?.cause?.code || '').toUpperCase();
+        const isNonIdempotentToolCall = payload?.method === 'tools/call';
         const retryable = !err?.status && err?.message !== 'RESPONSE_TOO_LARGE' && (
-          !errCode
-          || ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNABORTED', 'UND_ERR_CONNECT_TIMEOUT', 'FETCH_ERROR']
-            .includes(errCode)
+          isNonIdempotentToolCall
+            ? errCode === 'ECONNREFUSED'
+            : (!errCode
+              || ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNABORTED', 'UND_ERR_CONNECT_TIMEOUT', 'FETCH_ERROR']
+                .includes(errCode))
         );
         if (retryable) {
           const backoffs = [150, 400, 800];
@@ -404,7 +474,7 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
       if (method === 'notifications/initialized' && upstreamSessionId) {
         const cfg = await resolveRuntimeConfig(env, cache);
         if (cfg.enabled && cfg.running !== false && cfg.token) {
-          postJsonRpc(cfg.port, cfg.token, msg, upstreamSessionId, 500).catch(() => {});
+          postJsonRpc(cfg.port, cfg.token, msg, upstreamSessionId, 500, negotiatedProtocol).catch(() => {});
         }
       }
       return null;
@@ -420,6 +490,7 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
       const out = await forwardWithRetry(msg, INIT_TIMEOUT_MS, { allowRetry: true });
       if (out.res?.status === 200 && out.res.json?.result) {
         const result = { ...out.res.json.result };
+        negotiatedProtocol = negotiateVersion(result.protocolVersion || negotiatedProtocol);
         result.capabilities = {
           ...(result.capabilities && typeof result.capabilities === 'object' ? result.capabilities : {}),
           tools: {
@@ -536,19 +607,15 @@ function startStdioBridge() {
       maybeExitAfterDrain();
     };
     if (Array.isArray(parsed)) {
-      Promise.all(
-        parsed.map((item) =>
-          handleMessage(item).catch((err) => (item?.id !== undefined ? internalErr(item, err) : null))
-        )
-      )
-        .then((results) => {
-          const out = results.filter(Boolean);
-          if (out.length > 0) writeMessage(out, mode);
-        })
-        .catch(() => {
-          // Per-item errors already mapped to JSON-RPC -32603 above
-        })
-        .finally(done);
+      writeMessage(
+        {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Invalid Request: batching removed in MCP 2025-06-18' },
+        },
+        mode,
+      );
+      done();
       return;
     }
     handleMessage(parsed)

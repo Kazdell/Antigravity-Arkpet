@@ -24,6 +24,15 @@ pub(super) fn is_pet_mcp_health_response(resp: &str) -> bool {
     resp.starts_with("HTTP/1.1 200") && resp.contains("antigravity-pet-assistant")
 }
 
+pub(super) fn should_allow_keep_alive(
+    req_idx: usize,
+    max_requests: usize,
+    stopping: bool,
+    pool_saturated: bool,
+) -> bool {
+    !stopping && req_idx + 1 < max_requests && !pool_saturated
+}
+
 pub(super) fn should_start_tunnel_warmup(port_fell_back: bool, existing_pet_instance: bool) -> bool {
     !(port_fell_back && existing_pet_instance)
 }
@@ -99,13 +108,20 @@ impl McpServerHandle {
         let status_seq = Arc::new(AtomicU64::new(1));
         let last_public_probe_ok = Arc::new(AtomicBool::new(false));
         let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq), Arc::clone(&last_public_probe_ok));
+        let _ = store.ensure_current_auth_epoch();
         let persisted_sessions = store.load_mcp_sessions();
+        let session_epochs: HashMap<String, u64> = persisted_sessions
+            .keys()
+            .map(|k| (k.clone(), crate::core::assistant::CURRENT_AUTH_EPOCH))
+            .collect();
         let state = Arc::new(McpState {
             store, cmd_tx, pet_status: Mutex::new(initial_pet_status), pet_catalog: Mutex::new(json!([])), tunnel,
             csrf_nonces: Mutex::new(HashMap::new()),
             active_sessions: Mutex::new(persisted_sessions),
-            revoked_sessions: Mutex::new(VecDeque::with_capacity(64)),
-            auth_fail_state: Mutex::new((0, 0.0)),
+            session_epochs: Mutex::new(session_epochs),
+            revoked_sessions: Mutex::new(VecDeque::with_capacity(512)),
+            session_principals: Mutex::new(HashMap::new()),
+            auth_fail_state: Mutex::new(HashMap::new()),
             register_timestamps: Mutex::new(VecDeque::new()),
             authorize_timestamps: Mutex::new(VecDeque::new()),
             token_timestamps: Mutex::new(VecDeque::new()),
@@ -120,11 +136,12 @@ impl McpServerHandle {
             access_logs: Mutex::new(VecDeque::with_capacity(40)),
             tool_logs: Mutex::new(VecDeque::with_capacity(40)),
             bound_port: AtomicU16::new(0),
-            running: AtomicBool::new(false), status_seq, call_count: AtomicU64::new(0),
+            running: AtomicBool::new(false), status_seq, last_log_seq_bump_ms: AtomicU64::new(0), call_count: AtomicU64::new(0),
             agy_ask_inflight: AtomicUsize::new(0),
             ws_cmd_inflight: Arc::new(AtomicUsize::new(0)),
             code_exec_inflight: Arc::new(AtomicUsize::new(0)),
             code_exec_write_inflight: Arc::new(AtomicUsize::new(0)),
+            rejected_busy_total: AtomicU64::new(0),
             spill_store: super::code_mode::spill::SpillStore::new(),
             ws_search_inflight: AtomicUsize::new(0),
             job_manager: Arc::new(super::workspace_tools::JobManager::new()),
@@ -132,15 +149,18 @@ impl McpServerHandle {
             cancelled_requests: Mutex::new(VecDeque::new()),
             last_tool_name: Mutex::new(String::new()), last_call_at: Mutex::new(0.0),
             last_activity_secs: AtomicU64::new(crate::core::assistant::now_epoch_f64().max(0.0) as u64),
+            started_at: super::monotonic_origin(),
+            last_activity_mono_secs: AtomicU64::new(1),
             last_public_probe_ok,
             last_public_probe_ms: AtomicU64::new(0),
             consecutive_public_fails: AtomicU32::new(0),
             fast_probe_gen: AtomicU64::new(1),
             req_id_seq: AtomicU64::new(0),
             structured_logs: Mutex::new(VecDeque::with_capacity(http_transport::MAX_STRUCTURED_LOGS)),
+            trace_ring: Mutex::new(http_transport::TraceRing::new()),
             last_self_test: Mutex::new(String::new()),
             self_test_inflight: AtomicBool::new(false),
-            bound_addr: Mutex::new(None), acceptor_thread: Mutex::new(None),
+            bound_addr: Mutex::new(None), worker_pool: Mutex::new(None), acceptor_thread: Mutex::new(None),
             stop_flag: AtomicBool::new(false), threads: Mutex::new(Vec::new()),
         });
         *lock_mutex(active_job_mgr_slot()) = Some(Arc::clone(&state.job_manager));
@@ -151,49 +171,78 @@ impl McpServerHandle {
         handle
     }
 
-    fn spawn_mcp_worker(
+    fn handle_worker_conn(
         idx: usize,
-        rx_w: Arc<Mutex<mpsc::Receiver<(TcpStream, Instant)>>>,
-        st_w: Arc<McpState>,
-    ) -> Option<JoinHandle<()>> {
-        thread::Builder::new()
-            .name(format!("PetMcpWorker-{}", idx))
-            .stack_size(WORKER_STACK_BYTES)
-            .spawn(move || loop {
-                let Some((mut stream, enqueued_at)) = lock_mutex(&rx_w).recv().ok() else { break };
-                if st_w.stop_flag.load(Ordering::Acquire) { break; }
-                let wait_ms = enqueued_at.elapsed().as_millis() as u64;
-                if is_queue_wait_expired(wait_ms) {
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                    http_transport::send_plain_error(&mut stream, 503, "Server busy: request queue timeout");
-                    continue;
-                }
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Ok(mut req) = http_transport::read_request(stream, route_max_body_bytes) {
-                        // Always send `Connection: close` on non-SSE responses so Go's net/http.Transport
-                        // (tailscaled Funnel ReverseProxy, 90s idle pool) never reuses a closing loopback
-                        // socket for non-idempotent POST /mcp. Streamable HTTP SSE (GET /mcp) stays open
-                        // via `into_stream()` + `Transfer-Encoding: chunked`.
-                        req.set_server_allows_keep_alive(false);
-                        let _ = handle_http_request(req, &st_w);
+        mut stream: TcpStream,
+        enqueued_at: Instant,
+        st_w: &Arc<McpState>,
+        pool_saturated: &AtomicBool,
+    ) {
+        if st_w.stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let wait_ms = enqueued_at.elapsed().as_millis() as u64;
+        if is_queue_wait_expired(wait_ms) {
+            http_transport::send_busy_503_with_trace(
+                &mut stream,
+                st_w,
+                "Server busy: request queue timeout",
+                "queue_timeout",
+            );
+            return;
+        }
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cur = stream;
+            for req_idx in 0..http_transport::KEEP_ALIVE_MAX_REQUESTS {
+                http_transport::reset_active_trace();
+                let res = if req_idx == 0 {
+                    http_transport::read_request(cur, route_max_body_bytes)
+                } else {
+                    http_transport::read_request_keep_alive_cancellable(
+                        cur,
+                        http_transport::KEEP_ALIVE_IDLE_TIMEOUT,
+                        true,
+                        Some(&st_w.stop_flag),
+                        route_max_body_bytes,
+                    )
+                };
+                match res {
+                    Ok(mut req) => {
+                        let allow_ka = should_allow_keep_alive(
+                            req_idx,
+                            http_transport::KEEP_ALIVE_MAX_REQUESTS,
+                            st_w.stop_flag.load(Ordering::Acquire),
+                            pool_saturated.load(Ordering::Acquire),
+                        );
+                        req.set_server_allows_keep_alive(allow_ka);
+                        match handle_http_request(req, st_w) {
+                            Some(next_stream) => cur = next_stream,
+                            None => break,
+                        }
                     }
-                })) {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("unknown panic");
-                    crate::core::record_diagnostic("mcp", &format!("worker-{idx} panicked: {msg}"));
+                    Err(_) => {
+                        let span = http_transport::take_active_trace();
+                        if span.transport_err.is_some() { st_w.record_trace_span(span); }
+                        break;
+                    }
                 }
-            })
-            .ok()
+            }
+        })) {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            crate::core::record_diagnostic("mcp", &format!("worker-{idx} panicked: {msg}"));
+        }
     }
 
     fn spawn_mcp_acceptor(
         listener: TcpListener,
-        tx: mpsc::SyncSender<(TcpStream, Instant)>,
+        pool: Arc<http_transport::worker_pool::DynamicWorkerPool<(TcpStream, Instant)>>,
         st_acc: Arc<McpState>,
     ) -> Option<JoinHandle<()>> {
+        use http_transport::worker_pool::SubmitError;
         thread::Builder::new()
             .name("PetMcpAcceptor".into())
             .spawn(move || {
@@ -204,13 +253,12 @@ impl McpServerHandle {
                                 drop(stream);
                                 break;
                             }
-                            match tx.try_send((stream, Instant::now())) {
+                            match pool.try_submit((stream, Instant::now())) {
                                 Ok(()) => {}
-                                Err(mpsc::TrySendError::Full((mut s, _))) => {
-                                    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-                                    http_transport::send_plain_error(&mut s, 503, "Server busy");
+                                Err(SubmitError::Full((mut s, _))) => {
+                                    http_transport::send_busy_503_fast(&mut s, &st_acc, "Server busy", "queue_full");
                                 }
-                                Err(mpsc::TrySendError::Disconnected(_)) => break,
+                                Err(SubmitError::Closed(_)) => break,
                             }
                         }
                         Err(_) => {
@@ -222,7 +270,9 @@ impl McpServerHandle {
                     }
                 }
                 drop(listener);
-                drop(tx);
+                pool.close_with(|(mut s, _)| {
+                    http_transport::send_busy_503_fast(&mut s, &st_acc, "Server shutting down", "server_shutdown");
+                });
                 if !st_acc.stop_flag.load(Ordering::SeqCst) {
                     crate::core::record_diagnostic(
                         "mcp",
@@ -234,86 +284,97 @@ impl McpServerHandle {
             .ok()
     }
 
-    fn spawn_listener(&self) -> bool {
-        self.state.stop_flag.store(false, Ordering::SeqCst);
-        let cfg = self.state.store.get_mcp_config();
-        let pref_port = cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MCP_PORT as u64) as u16;
-        const BIND_RETRY_ATTEMPTS: usize = 40;
-        let mut bound = None;
-        for attempt in 0..BIND_RETRY_ATTEMPTS {
-            if self.state.stop_flag.load(Ordering::Acquire) {
-                self.state.running.store(false, Ordering::SeqCst);
-                return false;
-            }
-            if let Ok(l) = TcpListener::bind(("127.0.0.1", pref_port)) {
-                bound = Some(l);
-                break;
-            }
-            if attempt + 1 < BIND_RETRY_ATTEMPTS {
-                thread::sleep(Duration::from_millis(100));
-            }
+    fn finish_listener_startup(state: &Arc<McpState>, listener: TcpListener, pref_port: u16, existing_pet: bool) {
+        if state.stop_flag.load(Ordering::Acquire) {
+            state.bound_port.store(0, Ordering::SeqCst);
+            *lock_mutex(&state.bound_addr) = None;
+            state.running.store(false, Ordering::SeqCst);
+            return;
         }
-        let mut existing_pet_instance = false;
-        let listener = match bound {
-            Some(l) => l,
-            None => {
-                existing_pet_instance = probe_existing_pet_mcp_instance(pref_port);
-                let Ok(l) = TcpListener::bind(("127.0.0.1", 0)) else {
-                    self.state.running.store(false, Ordering::SeqCst);
-                    crate::core::record_diagnostic(
-                        "mcp",
-                        &format!("failed to bind preferred port {pref_port} and fallback 127.0.0.1:0"),
-                    );
-                    return false;
-                };
-                let fb_port = l.local_addr().map(|a| a.port()).unwrap_or(0);
-                crate::core::record_diagnostic(
-                    "mcp",
-                    &format!(
-                        "preferred port {pref_port} unavailable (existing_pet_instance={existing_pet_instance}); fell back to 127.0.0.1:{fb_port}"
-                    ),
-                );
-                l
-            }
-        };
-        let actual_addr = listener
-            .local_addr()
-            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], pref_port)));
+        let actual_addr = listener.local_addr().unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], pref_port)));
         let actual_port = actual_addr.port();
-
-        self.state.stop_flag.store(false, Ordering::SeqCst);
-        self.state.bound_port.store(actual_port, Ordering::SeqCst);
-        self.state.running.store(true, Ordering::SeqCst);
-        *lock_mutex(&self.state.bound_addr) = Some(actual_addr);
-
-        let (tx, rx) = mpsc::sync_channel::<(TcpStream, Instant)>(ACCEPT_QUEUE_CAPACITY);
-        let rx_arc = Arc::new(Mutex::new(rx));
-        let mut handles = Vec::with_capacity(WORKER_POOL_SIZE + 1);
-        for i in 0..WORKER_POOL_SIZE {
-            if let Some(jh) = Self::spawn_mcp_worker(i, Arc::clone(&rx_arc), Arc::clone(&self.state)) {
-                handles.push(jh);
-            }
-        }
-        self.state.note_mcp_activity();
-        if let Some(kw) = super::tunnels::keep_warm::spawn_keep_warm_watchdog(Arc::clone(&self.state)) {
+        state.bound_port.store(actual_port, Ordering::SeqCst);
+        state.running.store(true, Ordering::SeqCst);
+        *lock_mutex(&state.bound_addr) = Some(actual_addr);
+        let st_pool = Arc::clone(state);
+        let pool_cfg = http_transport::worker_pool::PoolConfig {
+            core_workers: http_transport::worker_pool::CORE_WORKERS,
+            max_workers: WORKER_POOL_SIZE,
+            queue_capacity: ACCEPT_QUEUE_CAPACITY,
+            stack_size_bytes: WORKER_STACK_BYTES,
+            overflow_idle_timeout: Duration::from_secs(http_transport::worker_pool::OVERFLOW_IDLE_TIMEOUT_SECS),
+            thread_name_prefix: "PetMcpWorker",
+        };
+        let pool_sat = Arc::new(AtomicBool::new(false));
+        let pool_sat_w = Arc::clone(&pool_sat);
+        let (pool, mut handles) = http_transport::worker_pool::DynamicWorkerPool::start_with_saturated_flag(
+            pool_cfg,
+            pool_sat,
+            Arc::new(move |idx, (stream, enqueued_at)| Self::handle_worker_conn(idx, stream, enqueued_at, &st_pool, &pool_sat_w)),
+        );
+        state.note_mcp_activity();
+        if let Some(kw) = super::tunnels::keep_warm::spawn_keep_warm_watchdog(Arc::clone(state)) {
             handles.push(kw);
         }
-        let acc_jh = Self::spawn_mcp_acceptor(listener, tx, Arc::clone(&self.state));
-        *lock_mutex(&self.state.acceptor_thread) = acc_jh;
-        *lock_mutex(&self.state.threads) = handles;
-        self.state.bump_status_seq();
-        let port_fell_back = actual_port != pref_port;
-        if should_start_tunnel_warmup(port_fell_back, existing_pet_instance) {
-            self.state.tunnel.warmup(actual_port, port_fell_back);
-        } else {
-            crate::core::record_diagnostic(
-                "mcp",
-                &format!(
-                    "another antigravity-pet-assistant instance already owns port {pref_port}; skipping tunnel warmup and FunnelWatchdog"
-                ),
-            );
+        if state.stop_flag.load(Ordering::Acquire) {
+            pool.close_with(|(mut s, _)| http_transport::send_busy_503_fast(&mut s, state, "Server shutting down", "server_shutdown"));
+            for h in handles { let _ = h.join(); }
+            state.bound_port.store(0, Ordering::SeqCst);
+            *lock_mutex(&state.bound_addr) = None;
+            state.running.store(false, Ordering::SeqCst);
+            return;
         }
-        true
+        *lock_mutex(&state.worker_pool) = Some(Arc::clone(&pool));
+        *lock_mutex(&state.acceptor_thread) = Self::spawn_mcp_acceptor(listener, pool, Arc::clone(state));
+        lock_mutex(&state.threads).extend(handles);
+        state.bump_status_seq();
+        let fell_back = actual_port != pref_port;
+        if should_start_tunnel_warmup(fell_back, existing_pet) {
+            state.tunnel.warmup(actual_port, fell_back);
+        } else {
+            crate::core::record_diagnostic("mcp", &format!("port {pref_port} owned by another instance; skipping tunnel warmup"));
+        }
+    }
+
+    fn spawn_listener(&self) -> bool {
+        self.state.stop_flag.store(false, Ordering::SeqCst);
+        let pref_port = self.state.store.get_mcp_config().get("port").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MCP_PORT as u64) as u16;
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", pref_port)) {
+            Self::finish_listener_startup(&self.state, listener, pref_port, false);
+            return true;
+        }
+        // B2-#37: Move bind-port retry loop (up to ~4s) off caller thread onto background thread.
+        let st = Arc::clone(&self.state);
+        let binder = thread::Builder::new().name("PetMcpBinder".into()).stack_size(256 * 1024).spawn(move || {
+            let mut bound = None;
+            for _ in 0..39 {
+                if st.stop_flag.load(Ordering::Acquire) { st.running.store(false, Ordering::SeqCst); return; }
+                thread::sleep(Duration::from_millis(100));
+                if let Ok(l) = TcpListener::bind(("127.0.0.1", pref_port)) { bound = Some(l); break; }
+            }
+            let mut existing_pet = false;
+            let listener = match bound {
+                Some(l) => l,
+                None => {
+                    existing_pet = probe_existing_pet_mcp_instance(pref_port);
+                    let Ok(l) = TcpListener::bind(("127.0.0.1", 0)) else {
+                        st.running.store(false, Ordering::SeqCst);
+                        crate::core::record_diagnostic("mcp", &format!("failed to bind {pref_port} and fallback 127.0.0.1:0"));
+                        return;
+                    };
+                    let fb = l.local_addr().map(|a| a.port()).unwrap_or(0);
+                    crate::core::record_diagnostic("mcp", &format!("port {pref_port} busy (existing={existing_pet}); fell back to 127.0.0.1:{fb}"));
+                    l
+                }
+            };
+            if !st.stop_flag.load(Ordering::Acquire) {
+                Self::finish_listener_startup(&st, listener, pref_port, existing_pet);
+            }
+        });
+        match binder {
+            Ok(h) => { lock_mutex(&self.state.threads).push(h); true }
+            Err(_) => false,
+        }
     }
 
     pub fn set_desktop_controller(&self, ctrl: Arc<crate::core::desktop_control::DesktopController>) {
@@ -331,6 +392,10 @@ impl McpServerHandle {
     pub fn on_system_resume(&self) {
         if self.state.running.load(Ordering::Acquire) {
             self.state.note_mcp_activity();
+            // Invalidate cached public probe status so FunnelWatchdog actively probes HTTPS
+            // instead of trusting stale pre-sleep `public_probe_ok == true` and sleeping 120s.
+            self.state.last_public_probe_ok.store(false, Ordering::Release);
+            self.state.consecutive_public_fails.store(0, Ordering::Release);
             self.state.fast_probe_gen.fetch_add(1, Ordering::AcqRel);
             {
                 let _g = lock_mutex(&self.state.sse_wake_lock);
@@ -418,18 +483,6 @@ impl McpServerHandle {
         tok
     }
 
-    pub fn set_url_key_enabled(&self, enabled: bool) {
-        self.state.store.update_mcp_config(&json!({ "urlKeyEnabled": enabled }));
-        self.state.bump_status_seq();
-    }
-
-    pub fn rotate_url_token(&self) -> String {
-        let tok = self.state.store.update_mcp_config(&json!({ "rotateUrlToken": true }))
-            .get("urlToken").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        self.state.bump_status_seq();
-        tok
-    }
-
     pub fn access_logs(&self) -> Vec<String> {
         lock_mutex(&self.state.access_logs).iter().cloned().collect()
     }
@@ -462,7 +515,7 @@ impl McpServerHandle {
         match name {
             "mcp_search" => super::code_mode::tool_mcp_search(&self.state, args, scopes),
             "mcp_execute" => super::code_mode::tool_mcp_execute(&self.state, args, scopes, "perf-probe"),
-            other => super::tools::execute_leaf_tool(&self.state, other, args, scopes),
+            other => super::tools::execute_leaf_tool_with_session(&self.state, other, args, scopes, "inproc"),
         }
     }
 
@@ -505,8 +558,6 @@ impl McpServerHandle {
             "enabled": cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
             "running": running, "port": port, "localUrl": format!("http://127.0.0.1:{}/mcp", port),
             "token": cfg.get("token").and_then(|v| v.as_str()).unwrap_or(""),
-            "urlToken": cfg.get("urlToken").and_then(|v| v.as_str()).unwrap_or(""),
-            "urlKeyEnabled": cfg.get("urlKeyEnabled").and_then(|v| v.as_bool()).unwrap_or(false),
             "passcodeConfigured": cfg.get("passcodeConfigured").and_then(|v| v.as_bool()).unwrap_or(false),
             "oauthClientId": cfg.get("oauthClientId").and_then(|v| v.as_str()).unwrap_or("antigravity-pet-mcp"),
             "oauthConnectedCount": cfg.get("oauthConnectedCount").and_then(|v| v.as_u64()).unwrap_or(0),
@@ -518,9 +569,13 @@ impl McpServerHandle {
             "maxGlobalCmdsPerMin": MAX_GLOBAL_CMDS_PER_MIN,
             "activeSseStreams": self.state.sse_streams.load(Ordering::Relaxed),
             "workerPoolSize": WORKER_POOL_SIZE,
-            "busyWorkers": self.state.code_exec_inflight.load(Ordering::Relaxed)
-                + self.state.code_exec_write_inflight.load(Ordering::Relaxed)
-                + self.state.ws_cmd_inflight.load(Ordering::Relaxed),
+            "busyWorkers": lock_mutex(&self.state.worker_pool)
+                .as_ref()
+                .map(|p| {
+                    let s = p.stats();
+                    s.total.saturating_sub(s.idle)
+                })
+                .unwrap_or(0),
             "activeSessions": lock_mutex(&self.state.active_sessions).len(),
             "lastSelfTest": *lock_mutex(&self.state.last_self_test),
             "warmWindowSecs": super::tunnels::keep_warm::MCP_WARM_WINDOW_SECS,
@@ -553,6 +608,7 @@ impl McpServerHandle {
         if let Some(acc) = lock_mutex(&self.state.acceptor_thread).take() {
             let _ = acc.join();
         }
+        *lock_mutex(&self.state.worker_pool) = None;
         let handles: Vec<JoinHandle<()>> = lock_mutex(&self.state.threads).drain(..).collect();
         if !handles.is_empty() {
             let total = handles.len();
@@ -610,163 +666,4 @@ impl Drop for McpServerHandle {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_http_get_mcp_sse_and_405_without_accept() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::net::{TcpListener, TcpStream};
-
-        let free_port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let dir = std::env::temp_dir().join(format!("rust_pet_sse_test_{}", crate::core::assistant::new_id("se")));
-        let _ = std::fs::create_dir_all(&dir);
-        let store = Arc::new(AssistantStore::load(&dir));
-        store.update_mcp_config(&json!({ "enabled": true, "port": free_port }));
-        let tok = store.get_mcp_config()["token"].as_str().unwrap().to_string();
-        let (tx, _rx) = mpsc::channel();
-
-        let srv = McpServerHandle::start(store, dir.clone(), tx, json!({ "petId": "amiya" }));
-        let port = srv.state.bound_port.load(Ordering::Relaxed);
-
-        let mut s405 = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        s405.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        write!(
-            s405,
-            "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-        ).unwrap();
-        let mut r405 = String::new();
-        std::io::Read::read_to_string(&mut s405, &mut r405).unwrap();
-        assert!(r405.starts_with("HTTP/1.1 405"), "Expected 405, got: {r405}");
-
-        let mut sse = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        sse.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        write!(
-            sse,
-            "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nAccept: text/event-stream\r\n\r\n"
-        ).unwrap();
-        let mut br = BufReader::new(sse);
-        let mut status_line = String::new();
-        br.read_line(&mut status_line).unwrap();
-        assert!(status_line.starts_with("HTTP/1.1 200"), "Expected 200 SSE, got: {status_line}");
-        let mut saw_ct = false;
-        let mut saw_connected = false;
-        for _ in 0..16 {
-            let mut line = String::new();
-            if br.read_line(&mut line).unwrap_or(0) == 0 { break; }
-            if line.to_ascii_lowercase().contains("text/event-stream") { saw_ct = true; }
-            if line.contains(": connected") { saw_connected = true; break; }
-        }
-        assert!(saw_ct && saw_connected, "Expected text/event-stream & ': connected' comment");
-        drop(br);
-
-        srv.stop();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_status_json_reports_code_mode_and_tunnel_wave8_flags() {
-        let dir = std::env::temp_dir().join(format!(
-            "rust_pet_status_json_{}",
-            crate::core::assistant::new_id("s")
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let store = Arc::new(AssistantStore::load(&dir));
-        store.set_tunnel_desired(true);
-        let (tx, _rx) = mpsc::channel();
-        let srv = McpServerHandle::start_with_enabled(store, dir.clone(), tx, json!({}), false);
-        let st = srv.status_json();
-        assert_eq!(st["toolCount"], 2);
-        let names: Vec<&str> = st["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
-            .collect();
-        assert_eq!(names, vec!["mcp_search", "mcp_execute"]);
-        assert!(st.get("compactTools").is_none());
-        assert_eq!(st["tunnel"]["opInflight"], false);
-        assert_eq!(st["tunnel"]["tunnelDesired"], true);
-        assert_eq!(st["lastPublicProbeOk"], false);
-        assert_eq!(st["lastPublicProbeMs"], 0);
-        assert_eq!(st["consecutivePublicFails"], 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_m2_queue_wait_expiry_boundary() {
-        assert!(!is_queue_wait_expired(0));
-        assert!(!is_queue_wait_expired(7_999));
-        assert!(!is_queue_wait_expired(8_000));
-        assert!(is_queue_wait_expired(8_001));
-    }
-
-    #[test]
-    fn test_m15_single_instance_funnel_guard_logic() {
-        assert!(is_pet_mcp_health_response(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"server\":\"antigravity-pet-assistant\"}"
-        ));
-        assert!(!is_pet_mcp_health_response("HTTP/1.1 200 OK\r\n\r\n{\"ok\":true,\"server\":\"other\"}"));
-        assert!(!is_pet_mcp_health_response("HTTP/1.1 503 Service Unavailable\r\n\r\n"));
-        assert!(should_start_tunnel_warmup(false, false));
-        assert!(should_start_tunnel_warmup(false, true));
-        assert!(should_start_tunnel_warmup(true, false));
-        assert!(!should_start_tunnel_warmup(true, true));
-    }
-
-    #[test]
-    fn test_m21_health_public_vs_detail_requires_auth_and_sets_request_id() {
-        let free_port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let dir = std::env::temp_dir().join(format!(
-            "rust_pet_health_detail_{}",
-            crate::core::assistant::new_id("hd")
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let store = Arc::new(AssistantStore::load(&dir));
-        store.update_mcp_config(&json!({ "enabled": true, "port": free_port }));
-        let tok = store.get_mcp_config()["token"].as_str().unwrap().to_string();
-        let (tx, _rx) = mpsc::channel();
-        let srv = McpServerHandle::start(store, dir.clone(), tx, json!({ "petId": "amiya" }));
-        let port = srv.state.bound_port.load(Ordering::Relaxed);
-
-        let send_raw = |raw_req: &str| -> String {
-            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            s.write_all(raw_req.as_bytes()).unwrap();
-            let mut out = String::new();
-            let _ = s.read_to_string(&mut out);
-            out
-        };
-
-        // 1. Public /health stays 200 without auth and includes X-Request-Id.
-        let r_pub = send_raw(&format!(
-            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-        ));
-        assert!(r_pub.starts_with("HTTP/1.1 200"), "got: {r_pub}");
-        assert!(r_pub.contains("X-Request-Id: r0"), "missing X-Request-Id: {r_pub}");
-        assert!(r_pub.contains("antigravity-pet-assistant"));
-
-        // 2. /health?detail=1 MUST return 401 without token even from 127.0.0.1.
-        let r_unauth = send_raw(&format!(
-            "GET /health?detail=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-        ));
-        assert!(r_unauth.starts_with("HTTP/1.1 401"), "expected 401, got: {r_unauth}");
-
-        // 3. /health?detail=1 with valid Bearer token returns 200 with structured telemetry.
-        let r_auth = send_raw(&format!(
-            "GET /health?detail=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
-        ));
-        assert!(r_auth.starts_with("HTTP/1.1 200"), "expected 200, got: {r_auth}");
-        assert!(r_auth.contains("\"workerPoolSize\":48"), "missing workerPoolSize: {r_auth}");
-        assert!(r_auth.contains("\"recentRequests\":["), "missing recentRequests: {r_auth}");
-
-        srv.stop();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

@@ -307,8 +307,14 @@ fn tool_title(name: &str) -> &'static str {
         "mcp_batch" => "Universal MCP Pipeline Batch",
         "mcp_search" => "Search Code Mode SDK",
         "mcp_execute" => "Execute Sandboxed JS",
+        "desktop_sys_health" => "System RAM Health",
         "desktop_observe" => "Observe Desktop",
         "desktop_act" => "Act on Desktop",
+        "desktop_click_and_verify" => "Click and Verify Desktop",
+        "desktop_wait_for_change" => "Wait for Desktop Change",
+        "desktop_start_reflex_session" => "Start Local Reflex Session",
+        "desktop_reflex_status" => "Local Reflex Session Status",
+        "desktop_stop_reflex_session" => "Stop Local Reflex Session",
         "overlay_annotate" => "Annotate Desktop Overlay",
         "desktop_session" => "Desktop Control Session",
         _ => "Desktop Pet Tool",
@@ -329,6 +335,8 @@ fn tool_annotations(name: &str) -> Value {
             | "mcp_batch"
             | "mcp_execute"
             | "desktop_act"
+            | "desktop_click_and_verify"
+            | "desktop_start_reflex_session"
     );
     let idempotent = read_only
         || matches!(
@@ -349,6 +357,10 @@ fn tool_annotations(name: &str) -> Value {
             | "mcp_batch"
             | "mcp_execute"
             | "desktop_act"
+            | "desktop_click_and_verify"
+            | "desktop_wait_for_change"
+            | "desktop_start_reflex_session"
+            | "desktop_stop_reflex_session"
             | "desktop_open_url"
             | "desktop_focus_window"
     );

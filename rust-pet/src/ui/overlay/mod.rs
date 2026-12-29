@@ -20,7 +20,7 @@ use crate::platform::desktop_ctl::capture::set_exclude_from_capture;
 use crate::platform::desktop_ctl::dpi::PhysicalPixels;
 use crate::platform::desktop_ctl::CaptureRect;
 use crate::platform::gfx::{present_layered_surface, wide_null, DibSurface};
-#[allow(unused_imports)]
+use crate::ui::theme::{CatppuccinFlavor, ThemePalette, UiAccent};
 pub use props::{PropEntity, PropKind, PropManager};
 pub use render::{OverlayGraphic, SessionHudBanner};
 
@@ -39,6 +39,8 @@ struct State {
     hidden_for_capture: bool,
     /// Bumped on every `show` so the window thread re-arms the TTL timer.
     epoch: u64,
+    ui_theme: CatppuccinFlavor,
+    ui_accent: UiAccent,
 }
 
 struct Shared {
@@ -63,6 +65,8 @@ impl AnnotationOverlayHandle {
                 ttl_ms: DEFAULT_TTL_MS,
                 hidden_for_capture: false,
                 epoch: 0,
+                ui_theme: CatppuccinFlavor::Mocha,
+                ui_accent: UiAccent::Mauve,
             }),
             hwnd: AtomicIsize::new(0),
         });
@@ -113,7 +117,6 @@ impl AnnotationOverlayHandle {
     }
 
     /// Updates shared 2D props rendered on the click-through overlay (auto-hides when empty).
-    #[allow(dead_code)]
     pub fn set_props(&self, bounds: CaptureRect, props: Vec<PropEntity>) {
         let changed = if let Ok(mut st) = self.shared.state.lock() {
             let next_bounds = if props.is_empty() { None } else { Some(bounds) };
@@ -138,6 +141,23 @@ impl AnnotationOverlayHandle {
             st.hidden_for_capture = hidden;
         }
         self.notify();
+    }
+
+    pub fn set_theme(&self, flavor: CatppuccinFlavor, accent: UiAccent) {
+        let changed = if let Ok(mut st) = self.shared.state.lock() {
+            if st.ui_theme == flavor && st.ui_accent == accent {
+                false
+            } else {
+                st.ui_theme = flavor;
+                st.ui_accent = accent;
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.notify();
+        }
     }
 
     fn notify(&self) {
@@ -225,7 +245,7 @@ fn window_thread(shared: Arc<Shared>, ready: mpsc::Sender<()>) {
 }
 
 unsafe fn sync_window(hwnd: HWND, ctx: &mut WinCtx) {
-    let (gfx_bounds, graphics, session_banner, props, props_bounds, ttl, hidden, epoch) = match ctx.shared.state.lock() {
+    let (gfx_bounds, graphics, session_banner, props, props_bounds, ttl, hidden, epoch, ui_theme, ui_accent) = match ctx.shared.state.lock() {
         Ok(st) => (
             st.bounds,
             st.graphics.clone(),
@@ -235,6 +255,8 @@ unsafe fn sync_window(hwnd: HWND, ctx: &mut WinCtx) {
             st.ttl_ms,
             st.hidden_for_capture,
             st.epoch,
+            st.ui_theme,
+            st.ui_accent,
         ),
         Err(_) => return,
     };
@@ -276,7 +298,8 @@ unsafe fn sync_window(hwnd: HWND, ctx: &mut WinCtx) {
         .as_ref()
         .filter(|(br, _)| *br == active_bounds || !has_gfx)
         .map(|(_, b)| b);
-    render::render_overlay_full(&mut c.rgba, w as u32, h as u32, (active_bounds.x, active_bounds.y), &graphics, banner_ref, &props);
+    let palette = ThemePalette::for_theme(ui_theme, ui_accent);
+    render::render_overlay_full(&mut c.rgba, w as u32, h as u32, (active_bounds.x, active_bounds.y), &graphics, banner_ref, &props, &palette);
     c.surface.present_rgba(&c.rgba);
     present_layered_surface(hwnd, &c.surface, POINT { x: active_bounds.x, y: active_bounds.y });
     SetWindowPos(

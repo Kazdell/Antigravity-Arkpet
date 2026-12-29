@@ -3,12 +3,7 @@ use crate::platform::gfx::{
     RectI,
 };
 use crate::ui::icons::IconKind;
-use crate::ui::theme::{
-    ACCENT_AMBER, ACCENT_PRTS, BG_ELEVATED, BG_INSET,
-    BG_SURFACE, BORDER_CONTROL, BORDER_SUBTLE, INK_MUTED, INK_PRIMARY,
-    INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, RARITY_4, RARITY_5, RARITY_6,
-    RARITY_BOSS, RARITY_LOW,
-};
+use crate::ui::theme::{RAD_CARD, RAD_CTRL};
 
 use super::widgets::BtnTone;
 use super::{HitCmd, StudioWindow};
@@ -20,6 +15,7 @@ impl StudioWindow {
     pub(in crate::ui::studio) fn draw_tab_companions(&mut self, _content: RectI) {
         let l = self.layouts().companions;
         let sc = self.dpi_scale;
+        let p = self.palette();
         let lang = self.lang_code();
         let max_c = self.settings.swarm_max_companions.clamp(1, 5);
         let sub_hdr = match lang {
@@ -32,7 +28,7 @@ impl StudioWindow {
             &sub_hdr,
             l.action_row.x,
             l.action_row.y + sc.dp(2),
-            INK_SECONDARY,
+            p.ink_secondary,
         );
 
         let btn_y = l.action_row.y + sc.dp(24);
@@ -78,15 +74,15 @@ impl StudioWindow {
                     .cloned();
                 let (nm, series, rarity) = self.resolve_pet_display_and_persona(&pid);
                 let bar_col = if series.eq_ignore_ascii_case("ark-boss") || series.to_ascii_lowercase().contains("boss") {
-                    RARITY_BOSS
+                    p.rarity_boss
                 } else if rarity >= 6 {
-                    RARITY_6
+                    p.rarity_6
                 } else if rarity == 5 {
-                    RARITY_5
+                    p.rarity_5
                 } else if rarity == 4 {
-                    RARITY_4
+                    p.rarity_4
                 } else {
-                    RARITY_LOW
+                    p.rarity_low
                 };
                 self.with_pm(|pm| {
                     let sr = (slot.x as f32, slot.y as f32, slot.w as f32, slot.h as f32);
@@ -94,8 +90,8 @@ impl StudioWindow {
                         pm,
                         sr,
                         sc.dpf(RAD_CARD),
-                        if slot_hov { BG_ELEVATED } else { BG_SURFACE },
-                        if slot_hov { BORDER_CONTROL } else { BORDER_SUBTLE },
+                        if slot_hov { p.bg_surface0 } else { p.bg_mantle },
+                        if slot_hov { p.border_control } else { p.border_subtle },
                     );
                     fill_rr(
                         pm,
@@ -103,14 +99,14 @@ impl StudioWindow {
                         0.0,
                         bar_col,
                     );
-                    fill_circle(pm, slot.x as f32 + slot.w as f32 - sc.dpf(14.0), slot.y as f32 + sc.dpf(13.0), sc.dpf(3.0), OK_FG);
+                    fill_circle(pm, slot.x as f32 + slot.w as f32 - sc.dpf(14.0), slot.y as f32 + sc.dpf(13.0), sc.dpf(3.0), p.status_ok);
                 });
                 self.draw_text_clipped(
                     self.font_mono,
                     &slot_code,
                     slot.x + sc.dp(10),
                     slot.y + sc.dp(7),
-                    INK_MUTED,
+                    p.ink_muted,
                     *slot,
                 );
 
@@ -122,7 +118,7 @@ impl StudioWindow {
                         pm,
                         (thumb_x as f32, thumb_y as f32, thumb_side as f32, thumb_side as f32),
                         sc.dpf(RAD_CTRL),
-                        BG_INSET,
+                        p.bg_base,
                     );
                 });
                 if let Some(ref v) = variant_opt {
@@ -142,7 +138,7 @@ impl StudioWindow {
                 let (nw, _) = self.measure(self.font_h2, &tr);
                 let name_x = slot.x + ((slot.w - nw) / 2).max(sc.dp(6));
                 let name_y = thumb_y + thumb_side + sc.dp(8);
-                self.draw_text_clipped(self.font_h2, &tr, name_x, name_y, INK_PRIMARY, *slot);
+                self.draw_text_clipped(self.font_h2, &tr, name_x, name_y, p.ink_primary, *slot);
 
                 let sub_st = self.tr("Follow", "Follow", "跟随");
                 let (sw, _) = self.measure(self.font_mono, sub_st);
@@ -151,7 +147,7 @@ impl StudioWindow {
                     sub_st,
                     slot.x + ((slot.w - sw) / 2).max(sc.dp(6)),
                     name_y + sc.dp(19),
-                    ACCENT_AMBER,
+                    p.status_warn,
                     *slot,
                 );
 
@@ -185,31 +181,31 @@ impl StudioWindow {
                         pm,
                         sr,
                         sc.dpf(RAD_CARD),
-                        if slot_hov { BG_ELEVATED } else { BG_SURFACE },
+                        if slot_hov { p.bg_surface0 } else { p.bg_mantle },
                     );
                     stroke_rr_dashed(
                         pm,
                         sr,
                         sc.dpf(RAD_CARD),
                         1.0,
-                        if slot_hov { ACCENT_PRTS } else { BORDER_CONTROL },
+                        if slot_hov { p.accent } else { p.border_control },
                         sc.dpf(5.0),
                         sc.dpf(4.0),
                     );
                     let cx = slot.x as f32 + slot.w as f32 * 0.5;
                     let cy = slot.y as f32 + slot.h as f32 * 0.44;
-                    draw_divider_1px(pm, (cx - sc.dpf(8.0), cy), (cx + sc.dpf(8.0), cy), ACCENT_PRTS);
-                    draw_divider_1px(pm, (cx, cy - sc.dpf(8.0)), (cx, cy + sc.dpf(8.0)), ACCENT_PRTS);
+                    draw_divider_1px(pm, (cx - sc.dpf(8.0), cy), (cx + sc.dpf(8.0), cy), p.accent);
+                    draw_divider_1px(pm, (cx, cy - sc.dpf(8.0)), (cx, cy + sc.dpf(8.0)), p.accent);
                 });
                 let lbl1 = self.tr("Chọn Pet", "Select Pet", "选择干员");
                 let (w1, _) = self.measure(self.font_small, lbl1);
-                self.draw_text_clipped(self.font_mono, &slot_code, slot.x + sc.dp(10), slot.y + sc.dp(8), INK_MUTED, *slot);
+                self.draw_text_clipped(self.font_mono, &slot_code, slot.x + sc.dp(10), slot.y + sc.dp(8), p.ink_muted, *slot);
                 self.draw_text_clipped(
                     self.font_small,
                     lbl1,
                     slot.x + ((slot.w - w1) / 2).max(sc.dp(6)),
                     slot.y + (slot.h * 58 / 100),
-                    if slot_hov { INK_PRIMARY } else { INK_SECONDARY },
+                    if slot_hov { p.ink_primary } else { p.ink_secondary },
                     *slot,
                 );
                 self.zone(*slot, HitCmd::PickCompanionForSlot(i));
@@ -233,15 +229,16 @@ impl StudioWindow {
 
     pub(in crate::ui::studio) fn draw_swarm_options_card(&mut self, sw: RectI) {
         let sc = self.dpi_scale;
+        let p = self.palette();
         self.with_pm(|pm| {
             draw_prts_panel(
                 pm,
                 (sw.x as f32, sw.y as f32, sw.w as f32, sw.h as f32),
                 sc.dpf(RAD_CARD),
                 sc,
-                BG_SURFACE,
-                BORDER_SUBTLE,
-                BORDER_CONTROL,
+                p.bg_mantle,
+                p.border_subtle,
+                p.border_control,
             );
         });
         self.draw_text_clipped(
@@ -253,7 +250,7 @@ impl StudioWindow {
             ),
             sw.x + sc.dp(16),
             sw.y + sc.dp(12),
-            INK_PRIMARY,
+            p.ink_primary,
             sw,
         );
         let workers = self.active_swarm_workers();
@@ -267,7 +264,7 @@ impl StudioWindow {
             &worker_lbl,
             sw.x + sc.dp(16),
             sw.y + sc.dp(34),
-            INK_SECONDARY,
+            p.ink_secondary,
             sw,
         );
 
@@ -293,17 +290,17 @@ impl StudioWindow {
             self.tr("Swarm: TẮT", "Swarm: OFF", "Swarm: 关闭")
         };
         self.with_pm(|pm| {
-            let bg = if swarm_on { crate::ui::theme::OK_SOFT_BG } else { crate::ui::theme::BG_INSET };
-            let br = if swarm_on { crate::ui::theme::STATUS_OK_BORDER } else { crate::ui::theme::BORDER_SUBTLE };
-            crate::platform::gfx::fill_rr_border(pm, (st_r.x as f32, st_r.y as f32, st_r.w as f32, st_r.h as f32), sc.dpf(crate::ui::theme::RAD_CTRL), bg, br);
-            crate::platform::gfx::fill_circle(pm, st_r.x as f32 + sc.dpf(11.0), st_r.y as f32 + st_r.h as f32 * 0.5, sc.dpf(3.0), if swarm_on { crate::ui::theme::OK_FG } else { crate::ui::theme::INK_MUTED });
+            let bg = if swarm_on { p.ok_soft_bg } else { p.bg_base };
+            let br = if swarm_on { p.status_ok_border } else { p.border_subtle };
+            crate::platform::gfx::fill_rr_border(pm, (st_r.x as f32, st_r.y as f32, st_r.w as f32, st_r.h as f32), sc.dpf(RAD_CTRL), bg, br);
+            crate::platform::gfx::fill_circle(pm, st_r.x as f32 + sc.dpf(11.0), st_r.y as f32 + st_r.h as f32 * 0.5, sc.dpf(3.0), if swarm_on { p.status_ok } else { p.ink_muted });
         });
         self.draw_text_clipped(
             self.font_badge,
             st_pill_lbl,
             st_r.x + sc.dp(19),
             st_r.y + sc.dp(5),
-            if swarm_on { crate::ui::theme::OK_FG } else { crate::ui::theme::INK_MUTED },
+            if swarm_on { p.status_ok } else { p.ink_muted },
             st_r,
         );
 
@@ -389,7 +386,7 @@ impl StudioWindow {
                     ),
                     sw.x + sc.dp(16),
                     summary_y,
-                    INK_MUTED,
+                    p.ink_muted,
                     sw,
                 );
             } else {
@@ -405,7 +402,7 @@ impl StudioWindow {
                     &tr,
                     sw.x + sc.dp(16),
                     summary_y,
-                    INK_SECONDARY,
+                    p.ink_secondary,
                     sw,
                 );
             }

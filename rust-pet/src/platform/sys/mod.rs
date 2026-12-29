@@ -516,6 +516,9 @@ pub fn os_idle_secs() -> f32 {
 
 
 pub mod audio_voice;
+pub mod cleanup;
+pub mod memory;
+pub mod ram_worker;
 mod desktop;
 pub mod audio_wasapi;
 pub mod media_gsmtc;

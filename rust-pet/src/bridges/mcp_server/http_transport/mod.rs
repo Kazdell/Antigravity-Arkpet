@@ -3,10 +3,11 @@
 // - True multi-threaded reading: each of the 24 MCP workers reads/parses its own `TcpStream`.
 // - Enforces RFC 9112 §6.3 request smuggling guards (rejects CL+TE, conflicting CLs, non-chunked TE).
 // - 2-phase body limit by route (`256 KB` public/OAuth, `2 MB` `/mcp`) + `Expect: 100-continue`.
-// - Bounded HTTP/1.1 Keep-Alive support (non-SSE currently uses `Connection: close` for Go ReverseProxy).
+// - Bounded HTTP/1.1 Keep-Alive support (105s idle timeout aligned above Go ReverseProxy 90s).
 
 mod helpers;
 mod telemetry;
+pub(crate) mod worker_pool;
 #[cfg(test)]
 mod tests;
 pub use self::helpers::*;
@@ -14,10 +15,14 @@ pub use self::telemetry::*;
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
-pub(super) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const KEEP_ALIVE_MAX_REQUESTS: usize = 512;
+const READ_SLICE_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 64;
 const MAX_TRAILER_BYTES: usize = 4 * 1024;
@@ -32,6 +37,7 @@ pub(super) struct HttpRequest {
     keep_alive_eligible: bool,
     server_allows_keep_alive: bool,
     req_id: String,
+    started_at: Option<Instant>,
 }
 
 impl HttpRequest {
@@ -63,6 +69,10 @@ impl HttpRequest {
         &self.body
     }
 
+    pub(super) fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.stream.as_ref().and_then(|s| s.peer_addr().ok()).map(|a| a.ip())
+    }
+
     pub(super) fn into_stream(mut self) -> Option<TcpStream> {
         self.stream.take()
     }
@@ -80,6 +90,10 @@ impl HttpRequest {
         self.req_id = req_id;
     }
 
+    pub(super) fn set_started_at(&mut self, started_at: Instant) {
+        self.started_at = Some(started_at);
+    }
+
     pub(super) fn respond(
         mut self,
         status: u16,
@@ -93,18 +107,31 @@ impl HttpRequest {
             self.server_allows_keep_alive,
             status,
         );
-        let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(headers.len() + 1);
+        let dur_us_str = self.started_at.map(|t| t.elapsed().as_micros().min(u32::MAX as u128).to_string());
+        let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(headers.len() + 3);
         hdrs.extend_from_slice(headers);
-        if !self.req_id.is_empty()
-            && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-request-id"))
-        {
-            hdrs.push(("X-Request-Id", self.req_id.as_str()));
+        if !self.req_id.is_empty() {
+            if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-request-id")) {
+                hdrs.push(("X-Request-Id", self.req_id.as_str()));
+            }
+            if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-arkpet-req-id")) {
+                hdrs.push(("X-ArkPet-Req-Id", self.req_id.as_str()));
+            }
         }
+        if let Some(ref dur_s) = dur_us_str {
+            if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-arkpet-dur-us")) {
+                hdrs.push(("X-ArkPet-Dur-Us", dur_s.as_str()));
+            }
+        }
+        let _ = stream.set_write_timeout(Some(DEFAULT_WRITE_TIMEOUT));
+        let write_t0 = Instant::now();
         let ok = write_http_response(&mut stream, status, &hdrs, body, is_head, keep_alive);
+        let write_us = write_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        telemetry::set_active_write_result(write_us, if ok { None } else { Some("write_broken_pipe") });
         if keep_alive && ok {
             Some(stream)
         } else {
-            let _ = stream.shutdown(Shutdown::Write);
+            graceful_close_stream(&mut stream);
             None
         }
     }
@@ -154,7 +181,7 @@ fn write_http_response(
         head.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     if keep_alive {
-        head.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=5, max=32\r\n");
+        head.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=120, max=512\r\n");
     } else {
         head.push_str("Connection: close\r\n");
     }
@@ -186,6 +213,83 @@ fn write_http_response(
     ok
 }
 
+/// Drain bounded unread bytes from SO_RCVBUF and send FIN before drop so Winsock emits FIN instead of RST.
+pub(super) fn graceful_close_stream(stream: &mut TcpStream) {
+    const MAX_DRAIN_BYTES: usize = 16 * 1024;
+    let _ = stream.set_nonblocking(true);
+    let mut scratch = [0u8; 1024];
+    let mut drained = 0usize;
+    while drained < MAX_DRAIN_BYTES {
+        match stream.read(&mut scratch) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained = drained.saturating_add(n),
+        }
+    }
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(15)));
+    while drained < MAX_DRAIN_BYTES {
+        match stream.read(&mut scratch) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained = drained.saturating_add(n),
+        }
+    }
+}
+
+pub(super) fn send_busy_503_with_trace(
+    stream: &mut TcpStream,
+    state: &super::McpState,
+    msg: &str,
+    err_kind: &'static str,
+) {
+    send_busy_503_inner(stream, state, msg, err_kind, false);
+}
+
+/// Non-blocking 503 rejection for the acceptor thread so it never stalls the listen backlog.
+pub(super) fn send_busy_503_fast(
+    stream: &mut TcpStream,
+    state: &super::McpState,
+    msg: &str,
+    err_kind: &'static str,
+) {
+    send_busy_503_inner(stream, state, msg, err_kind, true);
+}
+
+fn send_busy_503_inner(
+    stream: &mut TcpStream,
+    state: &super::McpState,
+    msg: &str,
+    err_kind: &'static str,
+    nonblocking: bool,
+) {
+    let req_id = next_request_id(state.req_id_seq.fetch_add(1, Ordering::Relaxed) + 1);
+    let body = serde_json::json!({ "error": msg }).to_string();
+    let hdrs = [
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Retry-After", "1"),
+        ("X-Request-Id", req_id.as_str()),
+        ("X-ArkPet-Req-Id", req_id.as_str()),
+    ];
+    if nonblocking {
+        let _ = stream.set_nonblocking(true);
+        let _ = write_http_response(stream, 503, &hdrs, body.as_bytes(), false, false);
+        let _ = stream.shutdown(Shutdown::Write);
+    } else {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+        let _ = write_http_response(stream, 503, &hdrs, body.as_bytes(), false, false);
+        graceful_close_stream(stream);
+    }
+    state.record_trace_span(RequestTraceSpan {
+        req_id,
+        route: "/mcp",
+        status_code: 503,
+        transport_err: Some(err_kind),
+        ..RequestTraceSpan::default()
+    });
+}
+
 pub(super) fn send_plain_error(stream: &mut TcpStream, status: u16, msg: &str) {
     let body = serde_json::json!({ "error": msg }).to_string();
     let mut hdrs: Vec<(&str, &str)> = vec![
@@ -196,6 +300,7 @@ pub(super) fn send_plain_error(stream: &mut TcpStream, status: u16, msg: &str) {
     if status == 503 || status == 429 {
         hdrs.push(("Retry-After", "2"));
     }
+    let _ = stream.set_write_timeout(Some(DEFAULT_WRITE_TIMEOUT));
     let _ = write_http_response(
         stream,
         status,
@@ -204,18 +309,25 @@ pub(super) fn send_plain_error(stream: &mut TcpStream, status: u16, msg: &str) {
         false,
         false,
     );
-    let _ = stream.shutdown(Shutdown::Write);
+    graceful_close_stream(stream);
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
-fn set_remaining_read_timeout(stream: &TcpStream, deadline: Instant) -> Result<(), ReadRequestError> {
+fn set_remaining_read_timeout(
+    stream: &TcpStream,
+    deadline: Instant,
+    stop_flag: Option<&AtomicBool>,
+) -> Result<(), ReadRequestError> {
+    if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(ReadRequestError::Closed);
+    }
     let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
         return Err(ReadRequestError::Timeout);
     };
-    let clamped = rem.max(Duration::from_millis(1));
+    let clamped = rem.min(READ_SLICE_TIMEOUT).max(Duration::from_millis(1));
     let _ = stream.set_read_timeout(Some(clamped));
     Ok(())
 }
@@ -225,15 +337,22 @@ struct BodyReader<'a> {
     buf: Vec<u8>,
     pos: usize,
     deadline: Instant,
+    stop_flag: Option<&'a AtomicBool>,
 }
 
 impl<'a> BodyReader<'a> {
-    fn new(stream: &'a mut TcpStream, leftover: Vec<u8>, deadline: Instant) -> Self {
+    fn new(
+        stream: &'a mut TcpStream,
+        leftover: Vec<u8>,
+        deadline: Instant,
+        stop_flag: Option<&'a AtomicBool>,
+    ) -> Self {
         Self {
             stream,
             buf: leftover,
             pos: 0,
             deadline,
+            stop_flag,
         }
     }
 
@@ -242,22 +361,30 @@ impl<'a> BodyReader<'a> {
     }
 
     fn fill(&mut self) -> Result<usize, ReadRequestError> {
-        set_remaining_read_timeout(self.stream, self.deadline)?;
         let mut tmp = [0u8; 8192];
-        match self.stream.read(&mut tmp) {
-            Ok(0) => Ok(0),
-            Ok(n) => {
-                if self.pos > 0 {
-                    self.buf.drain(..self.pos);
-                    self.pos = 0;
+        loop {
+            set_remaining_read_timeout(self.stream, self.deadline, self.stop_flag)?;
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Ok(0),
+                Ok(n) => {
+                    if self.pos > 0 {
+                        self.buf.drain(..self.pos);
+                        self.pos = 0;
+                    }
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    return Ok(n);
                 }
-                self.buf.extend_from_slice(&tmp[..n]);
-                Ok(n)
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    if self.stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                        return Err(ReadRequestError::Closed);
+                    }
+                    if Instant::now() >= self.deadline {
+                        return Err(ReadRequestError::Timeout);
+                    }
+                    continue;
+                }
+                Err(_) => return Err(ReadRequestError::Closed),
             }
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                Err(ReadRequestError::Timeout)
-            }
-            Err(_) => Err(ReadRequestError::Closed),
         }
     }
 
@@ -299,68 +426,6 @@ impl<'a> BodyReader<'a> {
     }
 }
 
-struct FramingInfo {
-    content_length: Option<usize>,
-    is_chunked: bool,
-    expect_100_continue: bool,
-}
-
-/// Validates RFC 9112 §6.3 framing rules and rejects smuggling vectors.
-fn validate_framing(headers: &[(String, String)]) -> Result<FramingInfo, &'static str> {
-    let mut content_length: Option<usize> = None;
-    let mut te_count = 0usize;
-    let mut host_count = 0usize;
-    let mut is_chunked = false;
-    let mut expect_100_continue = false;
-
-    for (name, val) in headers {
-        if name.eq_ignore_ascii_case("host") {
-            host_count += 1;
-            if host_count > 1 {
-                return Err("Duplicate Host header");
-            }
-        } else if name.eq_ignore_ascii_case("content-length") {
-            let trimmed = val.trim();
-            if trimmed.is_empty() {
-                return Err("Invalid Content-Length header");
-            }
-            for part in trimmed.split(',') {
-                let p = part.trim();
-                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("Invalid Content-Length header");
-                }
-                let parsed = p.parse::<usize>().map_err(|_| "Content-Length overflow")?;
-                if let Some(prev) = content_length {
-                    if prev != parsed {
-                        return Err("Conflicting Content-Length headers");
-                    }
-                } else {
-                    content_length = Some(parsed);
-                }
-            }
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            te_count += 1;
-            if te_count > 1 || !val.trim().eq_ignore_ascii_case("chunked") {
-                return Err("Unsupported or duplicate Transfer-Encoding header");
-            }
-            is_chunked = true;
-        } else if name.eq_ignore_ascii_case("expect")
-            && val.trim().eq_ignore_ascii_case("100-continue")
-        {
-            expect_100_continue = true;
-        }
-    }
-
-    if is_chunked && content_length.is_some() {
-        return Err("Both Content-Length and Transfer-Encoding present");
-    }
-
-    Ok(FramingInfo {
-        content_length,
-        is_chunked,
-        expect_100_continue,
-    })
-}
 
 fn read_chunked_body(reader: &mut BodyReader<'_>, max_body: usize) -> Result<Vec<u8>, ReadRequestError> {
     let mut body = Vec::new();
@@ -420,16 +485,27 @@ pub(super) fn read_request_with_timeout(
 }
 
 pub(super) fn read_request_keep_alive(
-    mut stream: TcpStream,
+    stream: TcpStream,
     read_timeout: Duration,
     is_keep_alive_reuse: bool,
     route_max_body_fn: impl FnOnce(&str, &str) -> usize,
 ) -> Result<HttpRequest, ReadRequestError> {
+    read_request_keep_alive_cancellable(stream, read_timeout, is_keep_alive_reuse, None, route_max_body_fn)
+}
+
+pub(super) fn read_request_keep_alive_cancellable(
+    mut stream: TcpStream,
+    read_timeout: Duration,
+    is_keep_alive_reuse: bool,
+    stop_flag: Option<&AtomicBool>,
+    route_max_body_fn: impl FnOnce(&str, &str) -> usize,
+) -> Result<HttpRequest, ReadRequestError> {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(read_timeout));
+    let _ = stream.set_read_timeout(Some(read_timeout.min(READ_SLICE_TIMEOUT).max(Duration::from_millis(1))));
     let _ = stream.set_write_timeout(Some(DEFAULT_WRITE_TIMEOUT));
 
-    let deadline = Instant::now() + read_timeout;
+    let read_started = Instant::now();
+    let mut deadline = read_started + read_timeout;
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 4096];
 
@@ -441,28 +517,60 @@ pub(super) fn read_request_keep_alive(
             send_plain_error(&mut stream, 431, "Request headers too large");
             return Err(ReadRequestError::Responded(431));
         }
-        if let Err(err) = set_remaining_read_timeout(&stream, deadline) {
-            if is_keep_alive_reuse && buf.is_empty() {
+        match set_remaining_read_timeout(&stream, deadline, stop_flag) {
+            Ok(()) => {}
+            Err(ReadRequestError::Closed) => {
+                if is_keep_alive_reuse {
+                    graceful_close_stream(&mut stream);
+                }
                 return Err(ReadRequestError::Closed);
             }
-            send_plain_error(&mut stream, 408, "Request timeout");
-            return Err(err);
-        }
-        match stream.read(&mut tmp) {
-            Ok(0) => return Err(ReadRequestError::Closed),
-            Ok(n) => {
-                // Never discard bytes read past MAX_HEADER_BYTES: body bytes may coalesce into the
-                // same TCP read as the end of a large (13-16 KB) header block.
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+            Err(err) => {
                 if is_keep_alive_reuse && buf.is_empty() {
+                    graceful_close_stream(&mut stream);
                     return Err(ReadRequestError::Closed);
                 }
                 send_plain_error(&mut stream, 408, "Request timeout");
+                return Err(err);
+            }
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                if buf.is_empty() && !is_keep_alive_reuse {
+                    telemetry::set_active_transport_err("eof_before_headers");
+                }
+                return Err(ReadRequestError::Closed);
+            }
+            Ok(n) => {
+                if is_keep_alive_reuse && buf.is_empty() {
+                    deadline = Instant::now() + DEFAULT_READ_TIMEOUT;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    if is_keep_alive_reuse {
+                        graceful_close_stream(&mut stream);
+                    }
+                    return Err(ReadRequestError::Closed);
+                }
+                if Instant::now() < deadline {
+                    continue;
+                }
+                if is_keep_alive_reuse && buf.is_empty() {
+                    graceful_close_stream(&mut stream);
+                    return Err(ReadRequestError::Closed);
+                }
+                telemetry::set_active_transport_err("read_timeout");
+                send_plain_error(&mut stream, 408, "Request timeout");
                 return Err(ReadRequestError::Timeout);
             }
-            Err(_) => return Err(ReadRequestError::Closed),
+            Err(e) => {
+                if buf.is_empty() && !is_keep_alive_reuse && matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) {
+                    telemetry::set_active_transport_err("eof_before_headers");
+                }
+                return Err(ReadRequestError::Closed);
+            }
         }
     };
 
@@ -471,6 +579,8 @@ pub(super) fn read_request_keep_alive(
         return Err(ReadRequestError::Responded(431));
     }
 
+    let header_read_us = read_started.elapsed().as_micros().min(u32::MAX as u128) as u32;
+    let parse_started = Instant::now();
     let (method, url, version_minor, headers, parsed_len) = {
         let mut raw_headers = [httparse::EMPTY_HEADER; 128];
         let mut req = httparse::Request::new(&mut raw_headers);
@@ -504,17 +614,40 @@ pub(super) fn read_request_keep_alive(
             return Err(ReadRequestError::Responded(400));
         }
     };
+    let headers = merge_http_headers(headers);
+
+    // L1-04/05/06: Enforce HTTP/1.1 Host presence BEFORE 100-Continue or body reads.
+    let has_host = headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("host") && !v.trim().is_empty());
+    if version_minor >= 1 && !has_host {
+        send_plain_error(&mut stream, 400, "Missing Host header");
+        return Err(ReadRequestError::Responded(400));
+    }
 
     let max_body = route_max_body_fn(&method, &url);
     if let Some(cl) = framing.content_length {
         if cl > max_body {
+            telemetry::set_active_transport_err("body_too_large");
             send_plain_error(&mut stream, 413, "Payload too large");
             return Err(ReadRequestError::Responded(413));
         }
     }
 
+    // L1-04: Do not send 100-Continue or read large (>64 KB) unauthenticated bodies on /mcp.
+    let is_mcp_route = url == "/mcp" || url.starts_with("/mcp?");
+    let has_basic_auth = headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && !v.trim().is_empty());
+    if is_mcp_route && !has_basic_auth && framing.content_length.unwrap_or(0) > 64 * 1024 {
+        send_plain_error(&mut stream, 401, "Authorization required for large /mcp payload");
+        return Err(ReadRequestError::Responded(401));
+    }
+
     let leftover = buf[parsed_len..].to_vec();
+    let allow_100_continue = !is_mcp_route || has_basic_auth;
     if framing.expect_100_continue
+        && allow_100_continue
         && version_minor >= 1
         && leftover.is_empty()
         && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || stream.flush().is_err())
@@ -523,7 +656,7 @@ pub(super) fn read_request_keep_alive(
     }
 
     let (body, has_leftover) = if framing.is_chunked {
-        let mut reader = BodyReader::new(&mut stream, leftover, deadline);
+        let mut reader = BodyReader::new(&mut stream, leftover, deadline, stop_flag);
         match read_chunked_body(&mut reader, max_body) {
             Ok(b) => (b, reader.has_leftover()),
             Err(ReadRequestError::Responded(code)) => {
@@ -538,7 +671,7 @@ pub(super) fn read_request_keep_alive(
             Err(e) => return Err(e),
         }
     } else if let Some(cl) = framing.content_length {
-        let mut reader = BodyReader::new(&mut stream, leftover, deadline);
+        let mut reader = BodyReader::new(&mut stream, leftover, deadline, stop_flag);
         let mut out = Vec::with_capacity(cl.min(64 * 1024));
         match reader.read_exact_into(&mut out, cl) {
             Ok(()) => (out, reader.has_leftover()),
@@ -553,6 +686,9 @@ pub(super) fn read_request_keep_alive(
         (Vec::new(), has_extra)
     };
 
+    let parse_us = parse_started.elapsed().as_micros().min(u32::MAX as u128) as u32;
+    let total_read_us = read_started.elapsed().as_micros().min(u32::MAX as u128) as u32;
+    telemetry::set_active_read_parse(total_read_us.saturating_sub(parse_us).max(header_read_us.min(total_read_us)), parse_us);
     let keep_alive_eligible = compute_keep_alive_eligible(version_minor, &headers, has_leftover);
 
     Ok(HttpRequest {
@@ -565,5 +701,6 @@ pub(super) fn read_request_keep_alive(
         keep_alive_eligible,
         server_allows_keep_alive: false,
         req_id: String::new(),
+        started_at: None,
     })
 }

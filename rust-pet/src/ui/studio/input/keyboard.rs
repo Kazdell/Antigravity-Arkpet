@@ -11,11 +11,65 @@ use super::super::{
     HitCmd, ScrollTarget, StudioTab, StudioWindow,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui::studio) enum EscAction {
+    CloseCtxMenu,
+    CloseThemeDropdown,
+    CloseCmdPalette,
+    CloseConvPopover,
+    CloseModelPopover,
+    CancelPickCompanion,
+    ClearSearch,
+    CloseWindow,
+}
+
 impl StudioWindow {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::ui::studio) fn resolve_esc_action(
+        ctx_menu: bool,
+        theme_open: bool,
+        cmd_palette_open: bool,
+        conv_popover_open: bool,
+        model_popover_open: bool,
+        picking_companion: bool,
+        in_catalog_with_query: bool,
+    ) -> EscAction {
+        if ctx_menu {
+            EscAction::CloseCtxMenu
+        } else if theme_open {
+            EscAction::CloseThemeDropdown
+        } else if cmd_palette_open {
+            EscAction::CloseCmdPalette
+        } else if conv_popover_open {
+            EscAction::CloseConvPopover
+        } else if model_popover_open {
+            EscAction::CloseModelPopover
+        } else if picking_companion {
+            EscAction::CancelPickCompanion
+        } else if in_catalog_with_query {
+            EscAction::ClearSearch
+        } else {
+            EscAction::CloseWindow
+        }
+    }
+
+    pub(in crate::ui::studio) fn handle_palette_char(&mut self, ch: u32) -> bool {
+        if ch < 0x20 || ch == 0x7F {
+            return false;
+        }
+        if let Some(c) = char::from_u32(ch) {
+            self.cmd_palette_query.push(c);
+            self.cmd_palette_sel = 0;
+            self.invalidate();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(in crate::ui::studio) fn apply_scroll_value(&mut self, target: ScrollTarget, val: i32) {
         match target {
             ScrollTarget::CatalogGrid => self.grid_scroll = val.clamp(0, self.grid_max_scroll.max(0)),
-            ScrollTarget::CatalogSkins => self.skin_scroll = val.clamp(0, self.skin_max_scroll.max(0)),
             ScrollTarget::Assistant => self.assist_scroll = val.clamp(0, self.assist_max_scroll.max(0)),
             ScrollTarget::BridgeRelay => self.bridge_scroll = val.clamp(0, self.bridge_max_scroll.max(0)),
             ScrollTarget::McpLogs => self.mcp_log_scroll = val.clamp(0, self.mcp_log_max_scroll.max(0)),
@@ -24,6 +78,7 @@ impl StudioWindow {
             }
             ScrollTarget::WorkspaceRight => self.ws_scroll = val.clamp(0, self.ws_max_scroll.max(0)),
             ScrollTarget::Quota => self.quota_scroll = val.clamp(0, self.quota_max_scroll.max(0)),
+            ScrollTarget::System => self.sys_tab.scroll = val.clamp(0, self.sys_tab.max_scroll.max(0)),
             ScrollTarget::Settings => self.set_scroll = val.clamp(0, self.set_max_scroll.max(0)),
             ScrollTarget::SquadChem => self.chem_scroll = val.clamp(0, self.chem_max_scroll.max(0)),
         }
@@ -33,34 +88,98 @@ impl StudioWindow {
         if self.handle_hotkey_capture_key(vk as u32) {
             return true;
         }
-        let ctrl_down = unsafe { (GetKeyState(0x11) as u16 & 0x8000) != 0 };
-        if vk == 0x1B {
-            if self.ctx_menu.take().is_some() {
-                self.invalidate();
-                return true;
+        if self.tab == StudioTab::System && self.sys_tab.editing_field.is_some() {
+            return self.handle_sys_numeric_keydown(vk);
+        }
+        if self.tab == StudioTab::Workspaces && self.ws_renaming_id.is_some() {
+            match vk {
+                0x0D => self.dispatch_cmd(HitCmd::CommitRenameWorkspace),
+                0x1B => self.dispatch_cmd(HitCmd::CancelRenameWorkspace),
+                0x08 => {
+                    self.ws_rename_buf.pop();
+                    self.invalidate();
+                }
+                _ => {}
             }
-            if self.conv_popover_open {
-                self.conv_popover_open = false;
-                self.invalidate();
-                return true;
-            }
-            if self.model_popover_open {
-                self.model_popover_open = false;
-                self.invalidate();
-                return true;
-            }
-            if self.picking_companion_slot.take().is_some() {
-                self.invalidate();
-                return true;
-            }
-            if self.tab == StudioTab::Catalog && !self.search_query.is_empty() {
-                self.dispatch_cmd(HitCmd::ClearSearch);
-                return true;
-            }
-            self.dispatch_cmd(HitCmd::Close);
             return true;
         }
-        if (ctrl_down && (vk == 0x46 || vk == 0x4B)) || (!ctrl_down && vk == 0xBF && self.focused_edit.is_none()) {
+        let ctrl_down = unsafe { (GetKeyState(0x11) as u16 & 0x8000) != 0 };
+        if vk == 0x1B {
+            match Self::resolve_esc_action(
+                self.ctx_menu.is_some(),
+                self.theme_dropdown_open,
+                self.cmd_palette_open,
+                self.conv_popover_open,
+                self.model_popover_open,
+                self.picking_companion_slot.is_some(),
+                self.tab == StudioTab::Catalog && !self.search_query.is_empty(),
+            ) {
+                EscAction::CloseCtxMenu => {
+                    self.ctx_menu = None;
+                    self.invalidate();
+                }
+                EscAction::CloseThemeDropdown => {
+                    self.theme_dropdown_open = false;
+                    self.invalidate();
+                }
+                EscAction::CloseCmdPalette => {
+                    self.cmd_palette_open = false;
+                    self.cmd_palette_query.clear();
+                    self.cmd_palette_sel = 0;
+                    self.invalidate();
+                }
+                EscAction::CloseConvPopover => {
+                    self.conv_popover_open = false;
+                    self.invalidate();
+                }
+                EscAction::CloseModelPopover => {
+                    self.model_popover_open = false;
+                    self.invalidate();
+                }
+                EscAction::CancelPickCompanion => {
+                    self.picking_companion_slot = None;
+                    self.invalidate();
+                }
+                EscAction::ClearSearch => self.dispatch_cmd(HitCmd::ClearSearch),
+                EscAction::CloseWindow => self.dispatch_cmd(HitCmd::Close),
+            }
+            return true;
+        }
+        if ctrl_down && vk == 0x42 {
+            self.dispatch_cmd(HitCmd::ToggleSidebar);
+            return true;
+        }
+        if ctrl_down && vk == 0x4B {
+            self.dispatch_cmd(HitCmd::ToggleCmdPalette);
+            return true;
+        }
+        if self.cmd_palette_open {
+            let len = self.cmd_palette_entries().len();
+            return match vk {
+                0x26 => {
+                    self.cmd_palette_sel = Self::move_palette_sel(self.cmd_palette_sel, len, false);
+                    self.invalidate();
+                    true
+                }
+                0x28 => {
+                    self.cmd_palette_sel = Self::move_palette_sel(self.cmd_palette_sel, len, true);
+                    self.invalidate();
+                    true
+                }
+                0x0D => {
+                    self.dispatch_cmd(HitCmd::ExecCmdPalette(self.cmd_palette_sel));
+                    true
+                }
+                0x08 => {
+                    self.cmd_palette_query.pop();
+                    self.cmd_palette_sel = 0;
+                    self.invalidate();
+                    true
+                }
+                _ => false,
+            };
+        }
+        if (ctrl_down && vk == 0x46) || (!ctrl_down && vk == 0xBF && self.focused_edit.is_none()) {
             self.tab = StudioTab::Catalog;
             self.sync_child_edits();
             if !self.edit_search.is_null() {
@@ -73,17 +192,11 @@ impl StudioWindow {
             return true;
         }
         if ctrl_down {
-            if let 0x31..=0x37 = vk {
-                let target = match vk {
-                    0x31 => StudioTab::Catalog,
-                    0x32 => StudioTab::Companions,
-                    0x33 => StudioTab::Quota,
-                    0x34 => StudioTab::Assistant,
-                    0x35 => StudioTab::Mcp,
-                    0x36 => StudioTab::Workspaces,
-                    _ => StudioTab::Settings,
-                };
-                self.dispatch_cmd(HitCmd::Tab(target));
+            if let 0x31..=0x38 = vk {
+                let tabs = self.visible_tabs();
+                if let Some(&target) = tabs.get(vk - 0x31) {
+                    self.dispatch_cmd(HitCmd::Tab(target));
+                }
                 return true;
             }
             return false;
@@ -125,9 +238,9 @@ impl StudioWindow {
                     .cloned()
                 {
                     if let Some(slot) = self.picking_companion_slot {
-                        self.dispatch_cmd(HitCmd::AssignCompanionSlot(slot, v0.id));
+                        self.dispatch_cmd(HitCmd::AssignCompanionSlot(slot, v0.id.clone()));
                     } else {
-                        self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id, v0.name));
+                        self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id.clone(), v0.name.clone()));
                     }
                     self.flash_card_until = Some((
                         self.selected_group_idx,
@@ -138,9 +251,9 @@ impl StudioWindow {
                 true
             }
             0x20 => {
-                const CLIPS: [&str; 6] = ["idle", "move", "interact", "special", "grab", "fall"];
-                let pos = CLIPS.iter().position(|c| *c == self.preview_clip).unwrap_or(0);
-                self.preview_clip = CLIPS[(pos + 1) % CLIPS.len()];
+                let clips = self.preview_available_clips();
+                let pos = clips.iter().position(|(k, _)| *k == self.preview_clip).unwrap_or(0);
+                self.preview_clip = clips[(pos + 1) % clips.len()].0;
                 self.invalidate();
                 true
             }
@@ -167,7 +280,7 @@ impl StudioWindow {
             4 => self.dispatch_cmd(HitCmd::SaveUserTitle),
             _ => {
                 if let Some(v0) = self.filtered_groups.first().and_then(|g| g.variants.first()).cloned() {
-                    self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id, v0.name));
+                    self.dispatch_cmd(HitCmd::ApplyAsMain(v0.id.clone(), v0.name.clone()));
                 }
             }
         }

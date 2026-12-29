@@ -28,7 +28,7 @@ fn http_post_json(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
     let mut req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         payload.len()
     );
     if let Some(sid) = session_id {
@@ -220,12 +220,12 @@ fn test_shutdown_listener_releases_exact_port_immediately_no_fallback_to_zero() 
     let srv = McpServerHandle::start(store, dir.clone(), tx, json!({ "petId": "amiya" }));
     assert_eq!(srv.bound_port(), free_port);
 
-    // Send a request to ensure the listener is actively serving
+    // Send an initialize request to ensure the listener is actively serving
     let (st, _, _) = http_post_json(
         free_port,
         &tok,
         None,
-        &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
     )
     .unwrap();
     assert_eq!(st, 200);
@@ -258,18 +258,18 @@ fn test_rate_limit_no_double_counting_zero_api_costs_1_five_api_costs_5() {
     let scopes = vec!["pet:read".into(), "pet:write".into()];
 
     // Case 1: 0 api.* calls in mcp_execute -> router charges 1, bindings charges 0 (total = 1)
-    let sid0 = "sess_zero_api";
-    let (_, _, _) = handle_post_mcp_body(
+    let (_, _, sid0_opt) = handle_post_mcp_body(
         &state,
-        sid0,
+        "",
         &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
         &scopes,
     );
+    let sid0 = sid0_opt.expect("init sid0");
     // Simulate router charging 1 + running mcp_execute with 0 api.* calls
-    assert!(state.check_tool_cmd_rate(sid0, 1).is_ok());
+    assert!(state.check_tool_cmd_rate(&sid0, 1).is_ok());
     let (st0, resp0, _) = handle_post_mcp_body(
         &state,
-        sid0,
+        &sid0,
         &json!({
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": { "name": "mcp_execute", "arguments": { "code": "return 40 + 2;" } }
@@ -279,21 +279,21 @@ fn test_rate_limit_no_double_counting_zero_api_costs_1_five_api_costs_5() {
     assert_eq!(st0, 200);
     assert_eq!(resp0.unwrap()["result"]["isError"], false);
     // Remaining budget for sid0 must be MAX_CMDS_PER_CHAT_PER_MIN - 1
-    assert!(state.check_tool_cmd_rate(sid0, MAX_CMDS_PER_CHAT_PER_MIN - 1).is_ok());
-    assert!(state.check_tool_cmd_rate(sid0, 1).is_err());
+    assert!(state.check_tool_cmd_rate(&sid0, MAX_CMDS_PER_CHAT_PER_MIN - 1).is_ok());
+    assert!(state.check_tool_cmd_rate(&sid0, 1).is_err());
 
     // Case 2: 5 api.* calls in mcp_execute -> router charges 1, bindings charges 4 (total = 5, NOT 6)
-    let sid5 = "sess_five_api";
-    let (_, _, _) = handle_post_mcp_body(
+    let (_, _, sid5_opt) = handle_post_mcp_body(
         &state,
-        sid5,
+        "",
         &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
         &scopes,
     );
-    assert!(state.check_tool_cmd_rate(sid5, 1).is_ok());
+    let sid5 = sid5_opt.expect("init sid5");
+    assert!(state.check_tool_cmd_rate(&sid5, 1).is_ok());
     let (st5, resp5, _) = handle_post_mcp_body(
         &state,
-        sid5,
+        &sid5,
         &json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": {
@@ -309,10 +309,10 @@ fn test_rate_limit_no_double_counting_zero_api_costs_1_five_api_costs_5() {
     assert_eq!(resp5.unwrap()["result"]["isError"], false);
     // Remaining budget for sid5 must be EXACTLY MAX_CMDS_PER_CHAT_PER_MIN - 5
     assert!(
-        state.check_tool_cmd_rate(sid5, MAX_CMDS_PER_CHAT_PER_MIN - 5).is_ok(),
+        state.check_tool_cmd_rate(&sid5, MAX_CMDS_PER_CHAT_PER_MIN - 5).is_ok(),
         "5 api.* calls must cost 5 points total, not 6"
     );
-    assert!(state.check_tool_cmd_rate(sid5, 1).is_err());
+    assert!(state.check_tool_cmd_rate(&sid5, 1).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -326,25 +326,23 @@ fn test_anonymous_mcp_execute_charges_anon_bucket_for_all_api_calls() {
     let state = McpState::new_for_test(store, tx);
     let scopes = vec!["pet:read".into(), "pet:write".into()];
 
-    // Anonymous POST /mcp (empty Mcp-Session-Id): router charges 1 to __anon__,
-    // and mcp_execute's remaining 4 api.* calls must ALSO charge __anon__ (not a random session).
-    assert!(state.check_tool_cmd_rate("", 1).is_ok());
-    let (st, resp, new_sid) = handle_post_mcp_body(
-        &state,
-        "",
-        &json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {
-                "name": "mcp_execute",
-                "arguments": {
-                    "code": "for (let i = 0; i < 5; i++) { api.pet.status(); } return { ok: true };"
-                }
+    let payload = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "mcp_execute",
+            "arguments": {
+                "code": "for (let i = 0; i < 5; i++) { api.pet.status(); } return { ok: true };"
             }
-        }),
-        &scopes,
-    );
-    assert_eq!(st, 200);
+        }
+    });
+    // M4: HTTP POST /mcp without Mcp-Session-Id is rejected with 400.
+    let (st_http, _, new_sid) = handle_post_mcp_body(&state, "", &payload, &scopes);
+    assert_eq!(st_http, 400);
     assert!(new_sid.is_none());
+
+    // Direct JSON-RPC dispatch with empty session still charges all 5 calls to __anon__.
+    assert!(state.check_tool_cmd_rate("", 1).is_ok());
+    let resp = super::code_mode::rpc::handle_jsonrpc_with_session(&state, &payload, &scopes, "");
     assert_eq!(resp.unwrap()["result"]["isError"], false);
 
     // Remaining __anon__ budget must be EXACTLY MAX_ANON_CMDS_PER_MIN - 5
@@ -377,8 +375,7 @@ fn test_m22_8_parallel_clients_burst_sse_last_event_id_and_delete_race() {
     let store = Arc::new(AssistantStore::load(&dir));
     store.update_mcp_config(&json!({
         "enabled": true,
-        "port": free_port,
-        "mcpStatelessFallback": true
+        "port": free_port
     }));
     let tok = store.get_mcp_config()["token"].as_str().unwrap().to_string();
     let (tx, _rx) = mpsc::channel();
@@ -448,7 +445,7 @@ fn test_m22_8_parallel_clients_burst_sse_last_event_id_and_delete_race() {
     assert!(!saw_other, "targeted event for other_sid must NOT leak to target_sid");
     drop(br);
 
-    // 3. DELETE /mcp race with mcpStatelessFallback=true -> revoked_sessions blocks immediate rehydration (M18).
+    // 3. DELETE /mcp -> revoked_sessions returns 404 (M4: no stateless rehydration).
     let del_sid = &sessions[2];
     let mut s_del = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s_del.set_read_timeout(Some(Duration::from_secs(2))).unwrap();

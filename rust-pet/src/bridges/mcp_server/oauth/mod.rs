@@ -8,10 +8,13 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::core::assistant::{constant_time_eq_str, now_epoch_f64, random_urlsafe_token};
+use crate::core::assistant::{constant_time_eq_str, now_epoch_f64, random_urlsafe_token, RefreshTokenLookup};
+pub use crate::core::assistant::is_allowed_oauth_redirect_uri;
+
+pub(super) mod epoch;
 
 use super::http_transport::{
-    extract_hostname, get_header, parse_query_params, public_origin, read_bounded_body_from_reader,
+    get_header, parse_query_params, public_origin, read_bounded_body_from_reader,
     send_json, send_oauth_redirect, send_response, url_decode_component, HttpRequest,
 };
 use super::{mcp_code_mode_tools_schema, McpState};
@@ -19,41 +22,6 @@ use super::{mcp_code_mode_tools_schema, McpState};
 pub fn pkce_s256(verifier: &str) -> String {
     let digest = Sha256::digest(verifier.as_bytes());
     URL_SAFE_NO_PAD.encode(digest)
-}
-
-pub fn is_allowed_oauth_redirect_uri(uri: &str) -> bool {
-    let raw = uri.trim();
-    if raw.is_empty() || raw.len() > 2048 {
-        return false;
-    }
-    let Some((scheme_raw, after_scheme)) = raw.split_once("://") else {
-        return false;
-    };
-    let scheme = scheme_raw.to_ascii_lowercase();
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    let host = extract_hostname(authority);
-    if host.is_empty() {
-        return false;
-    }
-    if (scheme == "http" || scheme == "https")
-        && matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
-    {
-        return true;
-    }
-    if scheme != "https" {
-        return false;
-    }
-    host == "googleusercontent.com"
-        || host.ends_with(".googleusercontent.com")
-        || host == "google.com"
-        || host.ends_with(".google.com")
-        || matches!(host.as_str(), "claude.ai" | "chatgpt.com" | "chat.openai.com")
 }
 
 
@@ -117,23 +85,35 @@ pub(super) fn handle_oauth_auth_server_metadata(
             "bridge:read", "bridge:write",
             "agy:read", "agy:write"
         ],
-        "client_id_metadata_document_supported": true,
+        "client_id_metadata_document_supported": false,
     });
     send_json(req, 200, &meta, origin_hdr, extra_origins, &[])
 }
 
+fn default_oauth_client_id(store: &crate::core::assistant::AssistantStore) -> String {
+    store
+        .get_mcp_config()
+        .get("oauthClientId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("antigravity-pet-mcp")
+        .to_string()
+}
+
+/// M1 (`L3-01`): Fail-closed redirect_uri binding check.
+/// Rejects empty or unregistered `client_id` (except configured default `cfg_cid` with allowlisted URI).
 fn validate_client_redirect_uri(state: &McpState, client_id: &str, redirect_uri: &str) -> bool {
     let cid = client_id.trim();
     if cid.is_empty() {
-        return true;
+        return false;
     }
-    let Some(client_rec) = state.store.find_oauth_client(cid) else {
-        return true;
-    };
-    client_rec
-        .get("redirect_uris")
-        .and_then(|v| v.as_array())
-        .is_some_and(|uris| uris.iter().any(|u| u.as_str() == Some(redirect_uri)))
+    if let Some(client_rec) = state.store.find_oauth_client(cid) {
+        return client_rec
+            .get("redirect_uris")
+            .and_then(|v| v.as_array())
+            .is_some_and(|uris| uris.iter().any(|u| u.as_str() == Some(redirect_uri)));
+    }
+    cid == default_oauth_client_id(state.store.as_ref())
+        && is_allowed_oauth_redirect_uri(redirect_uri)
 }
 
 pub(super) fn handle_oauth_authorize_get(
@@ -144,6 +124,9 @@ pub(super) fn handle_oauth_authorize_get(
     origin_hdr: &str,
     extra_origins: &[String],
 ) -> Option<TcpStream> {
+    if !state.check_authorize_rate() {
+        return oauth_err(req, 429, "too_many_requests", Some("Authorization rate limit exceeded"), origin_hdr, extra_origins);
+    }
     let params = parse_query_params(query_str);
     if params.get("response_type").map(|s| s.as_str()) != Some("code") {
         return oauth_err(req, 400, "unsupported_response_type", None, origin_hdr, extra_origins);
@@ -178,10 +161,7 @@ pub(super) fn handle_oauth_authorize_get(
         "text/html; charset=utf-8",
         origin_hdr,
         extra_origins,
-        &[
-            ("X-Frame-Options", "DENY"),
-            ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'"),
-        ],
+        CONSENT_HTML_HEADERS,
     )
 }
 
@@ -192,6 +172,11 @@ pub(super) fn handle_oauth_register_post(
     origin_hdr: &str,
     extra_origins: &[String],
 ) -> (u16, Option<TcpStream>) {
+    if !origin_hdr.trim().is_empty()
+        && super::http_transport::resolve_allowed_origin(origin_hdr, extra_origins).is_none()
+    {
+        return (403, oauth_err(req, 403, "access_denied", Some("Disallowed Origin"), origin_hdr, extra_origins));
+    }
     if !state.check_register_rate() {
         return (429, oauth_err(req, 429, "too_many_requests", Some("Client registration rate limit exceeded"), origin_hdr, extra_origins));
     }
@@ -335,7 +320,8 @@ pub(super) fn handle_oauth_authorize_post(
         }
         return (303, send_oauth_redirect(req, redirect_uri, &qp, origin_hdr, extra_origins));
     }
-    if !state.check_passcode_rate_limit() {
+    let src_key = state.client_source_key(&req);
+    if !state.check_passcode_rate_limit_for(&src_key) {
         let html = render_oauth_consent_html(state, &form, &origin, "Too many failed attempts. Please wait 60 seconds.");
         return (429, send_response(req, 429, html, "text/html; charset=utf-8", origin_hdr, extra_origins, CONSENT_HTML_HEADERS));
     }
@@ -344,7 +330,7 @@ pub(super) fn handle_oauth_authorize_post(
         .map(|s| s.as_str())
         .filter(|s| !s.is_empty())
         .is_some_and(|p| state.store.verify_passcode(p));
-    state.record_passcode_result(passcode_valid);
+    state.record_passcode_result_for(&src_key, passcode_valid);
     if !passcode_valid {
         let html = render_oauth_consent_html(state, &form, &origin, "Invalid Access Token / Passcode.");
         return (403, send_response(req, 403, html, "text/html; charset=utf-8", origin_hdr, extra_origins, CONSENT_HTML_HEADERS));
@@ -352,7 +338,7 @@ pub(super) fn handle_oauth_authorize_post(
     let code = state.store.create_auth_code(
         form.get("client_id").map(|s| s.as_str()).unwrap_or(""),
         redirect_uri,
-        form.get("scope").map(|s| s.as_str()).unwrap_or("pet:read pet:write"),
+        form.get("scope").map(|s| s.as_str()).filter(|s| !s.trim().is_empty()).unwrap_or(crate::core::assistant::AssistantStore::full_mcp_oauth_scope()),
         form.get("code_challenge").map(|s| s.as_str()).unwrap_or(""),
         form.get("code_challenge_method").map(|s| s.as_str()).unwrap_or(""),
         form.get("resource").map(|s| s.as_str()).unwrap_or(""),
@@ -407,20 +393,8 @@ fn handle_auth_code_grant(
             &[],
         ));
     };
-    let rec_ruri = rec.get("redirect_uri").and_then(|v| v.as_str()).unwrap_or("");
-    let param_ruri = params.get("redirect_uri").map(|s| s.as_str()).unwrap_or("");
-    if !rec_ruri.is_empty() && !param_ruri.is_empty() && rec_ruri != param_ruri {
-        return (400, send_json(
-            req,
-            400,
-            &json!({ "error": "invalid_grant", "error_description": "redirect_uri mismatch" }),
-            origin_hdr,
-            extra_origins,
-            &[],
-        ));
-    }
     let rec_cid = rec.get("client_id").and_then(|v| v.as_str()).unwrap_or("");
-    if !rec_cid.is_empty() && !client_id.is_empty() && rec_cid != client_id {
+    if rec_cid.is_empty() || client_id.is_empty() || rec_cid != client_id {
         return (400, send_json(
             req,
             400,
@@ -430,11 +404,36 @@ fn handle_auth_code_grant(
             &[],
         ));
     }
-    let eff_cid = if client_id.is_empty() { rec_cid } else { client_id };
+    let rec_ruri = rec.get("redirect_uri").and_then(|v| v.as_str()).unwrap_or("");
+    let ruri_ok = match params.get("redirect_uri").map(|s| s.as_str()) {
+        Some(param_ruri) => !rec_ruri.is_empty() && param_ruri == rec_ruri,
+        None => {
+            // OAuth 2.1: omitting redirect_uri is only valid if client has a single bound redirect_uri.
+            state.store.find_oauth_client(rec_cid)
+                .and_then(|c| c.get("redirect_uris").and_then(|v| v.as_array()).map(|a| a.len() == 1))
+                .unwrap_or(false)
+        }
+    };
+    if !ruri_ok {
+        return (400, send_json(
+            req,
+            400,
+            &json!({ "error": "invalid_grant", "error_description": "redirect_uri mismatch" }),
+            origin_hdr,
+            extra_origins,
+            &[],
+        ));
+    }
+    let eff_cid = rec_cid;
 
     let challenge = rec.get("code_challenge").and_then(|v| v.as_str()).unwrap_or("");
+    let ccm = rec.get("code_challenge_method").and_then(|v| v.as_str()).unwrap_or("");
     let verifier = params.get("code_verifier").map(|s| s.trim()).unwrap_or("");
-    if challenge.is_empty() || verifier.is_empty() || !constant_time_eq_str(&pkce_s256(verifier), challenge) {
+    let pkce_s256_ok = ccm == "S256"
+        && !challenge.is_empty()
+        && !verifier.is_empty()
+        && constant_time_eq_str(&pkce_s256(verifier), challenge);
+    if !pkce_s256_ok {
         return (400, send_json(
             req,
             400,
@@ -445,11 +444,16 @@ fn handle_auth_code_grant(
         ));
     }
 
-    if !verify_oauth_client(state.store.as_ref(), eff_cid, client_secret) {
+    let src_key = state.client_source_key(&req);
+    if !verify_oauth_client_checked(state, &src_key, eff_cid, client_secret, true) {
         return (401, send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]));
     }
 
-    let scope = rec.get("scope").and_then(|v| v.as_str()).unwrap_or("pet:read pet:write");
+    let scope = rec
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(crate::core::assistant::AssistantStore::full_mcp_oauth_scope());
     let tok_resp = state.store.create_token_pair(eff_cid, scope);
     (200, send_json(req, 200, &tok_resp, origin_hdr, extra_origins, &[]))
 }
@@ -499,28 +503,30 @@ pub(super) fn handle_oauth_token_post(
             if ref_tok.is_empty() {
                 return (400, send_json(req, 400, &json!({ "error": "invalid_request" }), origin_hdr, extra_origins, &[]));
             }
-            let Some(stored_cid) = state.store.find_refresh_token_client_id(ref_tok) else {
-                return (400, send_json(
-                    req,
-                    400,
-                    &json!({ "error": "invalid_grant", "error_description": "Invalid refresh token" }),
-                    origin_hdr,
-                    extra_origins,
-                    &[],
-                ));
-            };
-            if !stored_cid.is_empty() {
-                if (!client_id.is_empty() && client_id != stored_cid)
-                    || !verify_oauth_client(state.store.as_ref(), &stored_cid, &client_secret)
-                {
-                    return (401, send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]));
+            let stored_cid = match state.store.lookup_refresh_token_client(ref_tok) {
+                RefreshTokenLookup::Valid(cid) => cid,
+                RefreshTokenLookup::StaleEpoch => {
+                    return (400, epoch::send_refresh_epoch_expired(req, origin_hdr, extra_origins));
                 }
-            } else if !client_id.is_empty()
-                && !verify_oauth_client(state.store.as_ref(), &client_id, &client_secret)
-            {
+                RefreshTokenLookup::NotFound => {
+                    return (400, send_json(
+                        req,
+                        400,
+                        &json!({ "error": "invalid_grant", "error_description": "Invalid refresh token" }),
+                        origin_hdr,
+                        extra_origins,
+                        &[],
+                    ));
+                }
+            };
+            let src_key = state.client_source_key(&req);
+            if stored_cid.is_empty() || client_id.is_empty() || client_id != stored_cid {
                 return (401, send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]));
             }
-            let eff_cid = if client_id.is_empty() { stored_cid.as_str() } else { client_id.as_str() };
+            if !verify_oauth_client_checked(state, &src_key, &stored_cid, &client_secret, true) {
+                return (401, send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]));
+            }
+            let eff_cid = stored_cid.as_str();
             match state.store.refresh_access_token(ref_tok, eff_cid) {
                 Some(tok_resp) => (200, send_json(req, 200, &tok_resp, origin_hdr, extra_origins, &[])),
                 None => (400, send_json(
@@ -575,6 +581,23 @@ pub(super) fn handle_oauth_revoke_post(
     } else {
         parse_query_params(&String::from_utf8_lossy(&raw))
     };
+    let auth_hdr = get_header(&req, "Authorization");
+    let mut client_id = params.get("client_id").map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut client_secret = params.get("client_secret").map(|s| s.trim().to_string()).unwrap_or_default();
+    let bearer_authed = auth_hdr.len() > 7
+        && auth_hdr[..7].eq_ignore_ascii_case("bearer ")
+        && state.store.verify_bearer_token(auth_hdr[7..].trim()).is_some();
+    if !bearer_authed {
+        if !extract_basic_client_creds(&auth_hdr, &mut client_id, &mut client_secret) {
+            return (401, send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]));
+        }
+        let src_key = state.client_source_key(&req);
+        if client_id.is_empty()
+            || !verify_oauth_client_checked(state, &src_key, &client_id, &client_secret, false)
+        {
+            return (401, send_json(req, 401, &json!({ "error": "invalid_client" }), origin_hdr, extra_origins, &[]));
+        }
+    }
     let token = params.get("token").map(|s| s.trim()).unwrap_or("");
     if !token.is_empty() && state.store.revoke_oauth_token(token) {
         state.bump_status_seq();
@@ -582,33 +605,65 @@ pub(super) fn handle_oauth_revoke_post(
     (200, send_json(req, 200, &json!({ "ok": true, "revoked": true }), origin_hdr, extra_origins, &[]))
 }
 
-pub(super) fn is_valid_cimd_client_id(client_id: &str) -> bool {
-    let raw = client_id.trim();
-    if raw.len() > 512 || raw.chars().any(char::is_whitespace) {
+
+/// M1 (`L3-04` & `L3-14`): Fail-closed OAuth 2.1 client authentication.
+/// - Confidential DCR client (non-empty stored `client_secret`): MUST present matching secret.
+/// - Public DCR client (empty stored `client_secret`): allowed when secret is empty.
+/// - Default `cfg_cid`: empty secret allowed ONLY when `pkce_s256_verified == true`;
+///   non-empty secret is verified through `passcode_rate_limit`.
+pub(super) fn verify_oauth_client_checked(
+    state: &McpState,
+    source_key: &str,
+    client_id: &str,
+    client_secret: &str,
+    pkce_s256_verified: bool,
+) -> bool {
+    let cid = client_id.trim();
+    if cid.is_empty() {
         return false;
     }
-    let Some(after) = raw.strip_prefix("https://") else {
+    if let Some(dcr) = state.store.find_oauth_client(cid) {
+        let stored_sec = dcr.get("client_secret").and_then(|v| v.as_str()).unwrap_or("");
+        if stored_sec.is_empty() {
+            return client_secret.is_empty();
+        }
+        return !client_secret.is_empty() && constant_time_eq_str(client_secret, stored_sec);
+    }
+    let cfg_cid = default_oauth_client_id(state.store.as_ref());
+    if cid != cfg_cid {
         return false;
-    };
-    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
-    !authority.is_empty() && !authority.contains('@') && !extract_hostname(authority).is_empty()
+    }
+    if client_secret.is_empty() {
+        return pkce_s256_verified;
+    }
+    if !state.check_passcode_rate_limit_for(source_key) {
+        return false;
+    }
+    let ok = state.store.verify_passcode(client_secret);
+    state.record_passcode_result_for(source_key, ok);
+    ok
 }
 
-pub(super) fn verify_oauth_client(store: &crate::core::assistant::AssistantStore, client_id: &str, client_secret: &str) -> bool {
-    if let Some(dcr) = store.find_oauth_client(client_id) {
+#[cfg(test)]
+pub(super) fn verify_oauth_client(
+    store: &crate::core::assistant::AssistantStore,
+    client_id: &str,
+    client_secret: &str,
+) -> bool {
+    let cid = client_id.trim();
+    if cid.is_empty() {
+        return false;
+    }
+    if let Some(dcr) = store.find_oauth_client(cid) {
         let stored_sec = dcr.get("client_secret").and_then(|v| v.as_str()).unwrap_or("");
-        return stored_sec.is_empty() || (!client_secret.is_empty() && constant_time_eq_str(client_secret, stored_sec));
+        if stored_sec.is_empty() {
+            return client_secret.is_empty();
+        }
+        return !client_secret.is_empty() && constant_time_eq_str(client_secret, stored_sec);
     }
-    if client_secret.is_empty() && is_valid_cimd_client_id(client_id) {
-        return true;
-    }
-    let cfg_cid = store
-        .get_mcp_config()
-        .get("oauthClientId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("antigravity-pet-mcp")
-        .to_string();
-    client_id == cfg_cid && (client_secret.is_empty() || store.verify_passcode(client_secret))
+    cid == default_oauth_client_id(store)
+        && !client_secret.is_empty()
+        && store.verify_passcode(client_secret)
 }
 
 mod html;

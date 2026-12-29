@@ -86,6 +86,7 @@ impl PetPlayer {
         }
     }
 
+    #[cfg(test)]
     pub fn available_actions(&self) -> Vec<(String, String, f32)> {
         match self {
             Self::None => Vec::new(),
@@ -93,6 +94,7 @@ impl PetPlayer {
         }
     }
 
+    #[cfg(test)]
     pub fn ideal_aspect(&self) -> f32 {
         match self {
             Self::Spine(p) => p.ideal_aspect(),

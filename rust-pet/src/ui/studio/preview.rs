@@ -1,5 +1,7 @@
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc;
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{HWND, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -18,7 +20,7 @@ use crate::core::persona::{PersonaArchetype, PersonaStore};
 use crate::core::spine_import::import_custom_spine_folder;
 use crate::engine::catalog::CatalogGroup;
 use crate::engine::PetPlayer;
-use crate::platform::gfx::DibSurface;
+use crate::platform::gfx::{DibSurface, RectI};
 use crate::core::desktop_control::semantic::handoff_prompt_to_gemini_opts;
 use crate::platform::sys::{pick_folder_dialog, read_clipboard_text, write_clipboard_text};
 
@@ -27,18 +29,23 @@ use super::{StudioAction, StudioTab, StudioWindow, TIMER_PREVIEW, WM_APP_MODELS_
 use super::CatFilter;
 
 impl StudioWindow {
+    pub(in crate::ui::studio) fn preview_box_rect(insp: RectI, sc: crate::ui::theme::DpiScale) -> (RectI, i32) {
+        let h = (insp.h - sc.dp(192)).clamp(sc.dp(188), sc.dp(374));
+        let w = (insp.w - sc.dp(24)).max(sc.dp(120));
+        (RectI::new(insp.x + sc.dp(12), insp.y + sc.dp(12), w, h), h)
+    }
+
     pub(super) fn invalidate_preview_only(&mut self) {
         if self.hwnd.is_null() {
             return;
         }
         let l = self.layouts().catalog;
-        let insp = l.inspector;
-        let preview_box_h = ((insp.w - 24).min((insp.h as f32 * 0.43) as i32)).clamp(168, 400);
+        let (box_r, _) = Self::preview_box_rect(l.inspector, self.dpi_scale);
         let rc = RECT {
-            left: insp.x + 12,
-            top: insp.y + 12,
-            right: insp.x + insp.w - 12,
-            bottom: insp.y + 12 + preview_box_h,
+            left: box_r.x,
+            top: box_r.y,
+            right: box_r.x + box_r.w,
+            bottom: box_r.y + box_r.h,
         };
         self.preview_dirty = true;
         unsafe { InvalidateRect(self.hwnd, &rc, 0) };
@@ -96,7 +103,6 @@ impl StudioWindow {
         };
         if let Some(i) = idx {
             self.selected_group_idx = i;
-            self.skin_scroll = 0;
             self.selected_variant_id = pid.to_string();
             let l = self.layouts().catalog;
             let top_h = self.catalog_top_strip_height();
@@ -152,9 +158,9 @@ impl StudioWindow {
         self.grid_scroll = 0;
     }
 
-    pub(super) fn ensure_preview_loaded(&mut self) {
+    pub(in crate::ui::studio) fn ensure_preview_loaded_for(&mut self, id: &str) {
         let Some(cat) = &self.catalog else { return };
-        let Some(v) = cat.by_id.get(&self.selected_variant_id).cloned() else {
+        let Some(v) = cat.by_id.get(id).cloned() else {
             self.preview_player = None;
             self.preview_key.clear();
             return;
@@ -165,12 +171,24 @@ impl StudioWindow {
         self.preview_key = v.id.clone();
         let p = PetPlayer::load_by_id(&v.id, &self.cache_root, &self.poses);
         self.preview_player = (!matches!(p, PetPlayer::None)).then_some(p);
+        if self
+            .preview_player
+            .as_ref()
+            .is_some_and(|pl| !pl.has_clip(self.preview_clip))
+        {
+            self.preview_clip = "idle";
+        }
+    }
+
+    pub(super) fn ensure_preview_loaded(&mut self) {
+        let id = self.selected_variant_id.clone();
+        self.ensure_preview_loaded_for(&id);
     }
 
     pub(super) fn handle_select_group(&mut self, idx: usize) {
         let Some(g) = self.filtered_groups.get(idx) else { return };
         self.selected_group_idx = idx;
-        self.skin_scroll = 0;
+        self.hover_outfit_idx = None;
         self.selected_variant_id = g.variants.first().map(|v| v.id.clone()).unwrap_or_default();
         self.ensure_preview_loaded();
         self.invalidate();
@@ -226,10 +244,16 @@ impl StudioWindow {
             self.inspector_particles.retain(|p| p.alpha > 0.02);
             need_preview = true;
         }
+        if self.poll_sys_tab_events() {
+            need_full = true;
+        }
         if need_full {
             self.invalidate();
         }
-        if self.tab == StudioTab::Catalog && (self.preview_player.is_some() || need_preview) {
+        if self.tab == StudioTab::Catalog
+            && (self.preview_player.is_some() || need_preview)
+            && !self.has_active_overlay_popover()
+        {
             self.invalidate_preview_only();
         } else if matches!(self.tab, StudioTab::Assistant | StudioTab::Mcp | StudioTab::Workspaces) {
             self.assist_tick = self.assist_tick.wrapping_add(1);
@@ -529,70 +553,6 @@ pub(super) fn filter_catalog_groups_with_persona(
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::catalog::CatalogVariant;
-
-    #[test]
-    fn test_filter_catalog_groups_with_persona_filter() {
-        let g_boss = CatalogGroup {
-            group_id: "b1".into(),
-            series: "ark-boss".into(),
-            name: "Patriot".into(),
-            rarity: 6,
-            is_custom: false,
-            any_baked: true,
-            search_text: "patriot boss".into(),
-            variants: vec![CatalogVariant {
-                id: "ark:enemy_1506_patriot".into(),
-                ark_key: "enemy_1506_patriot".into(),
-                safe_key: "enemy_1506_patriot".into(),
-                kind: "boss".into(),
-                series: "ark-boss".into(),
-                name: "Patriot".into(),
-                skin_label: "Default".into(),
-                rarity: 6,
-                is_default: true,
-                is_custom: false,
-                is_baked: true,
-                has_thumb: false,
-                avatar_path: None,
-                portrait_path: None,
-                search_text: "patriot".into(),
-            }],
-        };
-        let g_op = CatalogGroup {
-            group_id: "o1".into(),
-            series: "arknights".into(),
-            name: "SilverAsh".into(),
-            rarity: 6,
-            is_custom: false,
-            any_baked: true,
-            search_text: "silverash".into(),
-            variants: vec![],
-        };
-        let personas = PersonaStore::empty();
-        let src = vec![&g_boss, &g_op];
-        assert_eq!(
-            filter_catalog_groups_with_persona(&src, "", 0, None, &personas).len(),
-            2
-        );
-        let bosses = filter_catalog_groups_with_persona(
-            &src,
-            "",
-            0,
-            Some(PersonaArchetype::BossImposing),
-            &personas,
-        );
-        assert_eq!(bosses.len(), 1);
-        assert_eq!(bosses[0].name, "Patriot");
-    }
-}
-
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::time::Instant;
-
 impl StudioWindow {
     pub(in crate::ui::studio) fn compute_assist_ui_fp(&self) -> u64 {
         let mut h = DefaultHasher::new();
@@ -622,22 +582,6 @@ impl StudioWindow {
     }
 }
 
-#[cfg(test)]
-mod studio_filter_tests {
-    use super::*;
-
-    #[test]
-    fn test_filter_catalog_groups_rarity_and_search() {
-        let g1 = CatalogGroup { group_id: "g1".into(), series: "arknights".into(), name: "Ceobe".into(), rarity: 6, is_custom: false, any_baked: true, search_text: "ceobe honey biscuit 6".into(), variants: vec![] };
-        let g2 = CatalogGroup { group_id: "g2".into(), series: "arknights".into(), name: "Fang".into(), rarity: 3, is_custom: false, any_baked: true, search_text: "fang 3".into(), variants: vec![] };
-        let src = vec![&g1, &g2];
-        assert_eq!(filter_catalog_groups(&src, "", 0).len(), 2);
-        assert_eq!(filter_catalog_groups(&src, "ceobe", 6).len(), 1);
-        assert_eq!(filter_catalog_groups(&src, "", 3).len(), 1);
-        assert_eq!(filter_catalog_groups(&src, "ceobe", 3).len(), 0);
-    }
-}
-
 pub(in crate::ui::studio) fn merge_active_swarm_workers(metrics: &super::SnapshotMetrics) -> Vec<(String, String, String)> {
     let mut out = Vec::with_capacity(metrics.active_swarms.len() + metrics.active_agents.len());
     let mut seen = HashSet::new();
@@ -663,4 +607,81 @@ pub(in crate::ui::studio) fn merge_active_swarm_workers(metrics: &super::Snapsho
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::catalog::CatalogVariant;
+
+    #[test]
+    fn test_filter_catalog_groups_with_persona_filter() {
+        let g_boss = CatalogGroup {
+            group_id: "b1".into(),
+            series: "ark-boss".into(),
+            name: "Patriot".into(),
+            rarity: 6,
+            is_custom: false,
+            any_baked: true,
+            search_text: "patriot boss".into(),
+            variants: vec![std::sync::Arc::new(CatalogVariant {
+                id: "ark:enemy_1506_patriot".into(),
+                ark_key: "enemy_1506_patriot".into(),
+                safe_key: "enemy_1506_patriot".into(),
+                kind: "boss".into(),
+                series: "ark-boss".into(),
+                name: "Patriot".into(),
+                skin_label: "Default".into(),
+                rarity: 6,
+                is_default: true,
+                is_custom: false,
+                is_baked: true,
+                has_thumb: false,
+                avatar_path: None,
+                portrait_path: None,
+                search_text: "patriot".into(),
+            })],
+        };
+        let g_op = CatalogGroup {
+            group_id: "o1".into(),
+            series: "arknights".into(),
+            name: "SilverAsh".into(),
+            rarity: 6,
+            is_custom: false,
+            any_baked: true,
+            search_text: "silverash".into(),
+            variants: vec![],
+        };
+        let personas = PersonaStore::empty();
+        let src = vec![&g_boss, &g_op];
+        assert_eq!(
+            filter_catalog_groups_with_persona(&src, "", 0, None, &personas).len(),
+            2
+        );
+        let bosses = filter_catalog_groups_with_persona(
+            &src,
+            "",
+            0,
+            Some(PersonaArchetype::BossImposing),
+            &personas,
+        );
+        assert_eq!(bosses.len(), 1);
+        assert_eq!(bosses[0].name, "Patriot");
+    }
+}
+
+#[cfg(test)]
+mod studio_filter_tests {
+    use super::*;
+
+    #[test]
+    fn test_filter_catalog_groups_rarity_and_search() {
+        let g1 = CatalogGroup { group_id: "g1".into(), series: "arknights".into(), name: "Ceobe".into(), rarity: 6, is_custom: false, any_baked: true, search_text: "ceobe honey biscuit 6".into(), variants: vec![] };
+        let g2 = CatalogGroup { group_id: "g2".into(), series: "arknights".into(), name: "Fang".into(), rarity: 3, is_custom: false, any_baked: true, search_text: "fang 3".into(), variants: vec![] };
+        let src = vec![&g1, &g2];
+        assert_eq!(filter_catalog_groups(&src, "", 0).len(), 2);
+        assert_eq!(filter_catalog_groups(&src, "ceobe", 6).len(), 1);
+        assert_eq!(filter_catalog_groups(&src, "", 3).len(), 1);
+        assert_eq!(filter_catalog_groups(&src, "ceobe", 3).len(), 0);
+    }
 }

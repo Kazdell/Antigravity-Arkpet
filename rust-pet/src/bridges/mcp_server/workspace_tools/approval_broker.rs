@@ -119,6 +119,36 @@ impl ApprovalBroker {
         }
     }
 
+    /// M1 (`L5-02`): Ownership-checked approval status lookup to prevent cross-session IDOR.
+    pub(crate) fn get_status_for_session(&self, approval_id: &str, session_id: &str) -> Value {
+        let now = now_epoch_f64();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dedup = self.dedup_index.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_locked(&mut entries, &mut dedup, now);
+        match entries.get(approval_id) {
+            Some(e) => {
+                let caller = session_id.trim();
+                if !e.session_id.is_empty() && e.session_id != caller {
+                    return json!({
+                        "ok": false,
+                        "code": "ACCESS_DENIED",
+                        "error": "Approval belongs to another session"
+                    });
+                }
+                json!({
+                    "ok": true,
+                    "approvalId": e.id,
+                    "tool": e.tool,
+                    "target": e.target,
+                    "status": e.decision.as_str(),
+                    "expiresInSecs": (e.expires_at - now).max(0.0).round() as u64,
+                })
+            }
+            None => json!({ "ok": false, "code": "NOT_FOUND", "error": format!("Approval ID not found: {approval_id}") }),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn get_status(&self, approval_id: &str) -> Value {
         let now = now_epoch_f64();
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -253,7 +283,8 @@ impl ApprovalBroker {
         let id_bg = approval_id.clone();
         let tool_bg = tool.to_string();
         let target_bg = canonical_target.to_string();
-        let _ = std::thread::Builder::new()
+        // L5-03: Handle spawn failure by immediately cleaning up pending entry so no slot leaks.
+        let spawn_res = std::thread::Builder::new()
             .name(format!("ApprWait-{id_bg}"))
             .stack_size(256 * 1024)
             .spawn(move || {
@@ -299,6 +330,19 @@ impl ApprovalBroker {
                     }
                 }
             });
+        if spawn_res.is_err() {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dedup = self.dedup_index.lock().unwrap_or_else(|e| e.into_inner());
+            entries.remove(&approval_id);
+            if dedup.get(&dedup_key).is_some_and(|v| v == &approval_id) {
+                dedup.remove(&dedup_key);
+            }
+            return json!({
+                "ok": false,
+                "code": "APPROVAL_SPAWN_FAILED",
+                "error": "Failed to spawn approval watcher thread",
+            });
+        }
 
         json!({
             "ok": false,

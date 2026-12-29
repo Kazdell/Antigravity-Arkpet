@@ -346,29 +346,6 @@ pub fn release_all_inputs() {
     }
 }
 
-#[cfg(test)]
-mod release_tests {
-    use super::*;
-
-    #[test]
-    fn release_inputs_empty_when_nothing_held() {
-        assert!(build_release_inputs(&[]).is_empty());
-    }
-
-    #[test]
-    fn release_inputs_only_emits_held_keys_and_buttons() {
-        let only_ctrl = build_release_inputs(&[VK_CONTROL]);
-        assert_eq!(only_ctrl.len(), 1);
-        assert_eq!(only_ctrl[0].r#type, INPUT_KEYBOARD);
-        assert_eq!(unsafe { only_ctrl[0].Anonymous.ki.wVk }, VK_CONTROL);
-
-        let right_btn = build_release_inputs(&[VK_RBUTTON]);
-        assert_eq!(right_btn.len(), 1);
-        assert_eq!(right_btn[0].r#type, INPUT_MOUSE);
-        assert_eq!(unsafe { right_btn[0].Anonymous.mi.dwFlags }, MOUSEEVENTF_RIGHTUP);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TakeoverSignal {
     None,
@@ -504,5 +481,28 @@ mod tests {
         assert_eq!(parse_vk("f12"), Some((0x7B, false)));
         assert_eq!(parse_vk("v"), Some((b'V' as u16, false)));
         assert_eq!(parse_vk("unknown_key"), None);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn release_inputs_empty_when_nothing_held() {
+        assert!(build_release_inputs(&[]).is_empty());
+    }
+
+    #[test]
+    fn release_inputs_only_emits_held_keys_and_buttons() {
+        let only_ctrl = build_release_inputs(&[VK_CONTROL]);
+        assert_eq!(only_ctrl.len(), 1);
+        assert_eq!(only_ctrl[0].r#type, INPUT_KEYBOARD);
+        assert_eq!(unsafe { only_ctrl[0].Anonymous.ki.wVk }, VK_CONTROL);
+
+        let right_btn = build_release_inputs(&[VK_RBUTTON]);
+        assert_eq!(right_btn.len(), 1);
+        assert_eq!(right_btn[0].r#type, INPUT_MOUSE);
+        assert_eq!(unsafe { right_btn[0].Anonymous.mi.dwFlags }, MOUSEEVENTF_RIGHTUP);
     }
 }

@@ -183,6 +183,10 @@ unsafe fn cleanup_app_state(hwnd: HWND, state: &mut AppState) {
 }
 
 fn main() {
+    let early_args: Vec<String> = std::env::args().collect();
+    if let Some(code) = platform::sys::memory::try_run_elevated_flush_cli(&early_args) {
+        std::process::exit(code);
+    }
     enable_per_monitor_dpi();
     let rig_data = find_rig_data_root();
     let app_root = find_app_root(&rig_data);
@@ -215,7 +219,7 @@ fn main() {
         return;
     }
 
-    let _instance_guard = if args.iter().any(|a| a == "--allow-multi") {
+    let _instance_guard = if args.iter().any(|a| a == "--allow-multi" || a == "--dump-studio-tabs") {
         None
     } else {
         match SingleInstanceGuard::acquire("Local\\AntigravityDesktopPetInstance") {
@@ -336,6 +340,10 @@ fn main() {
         PANIC_TRAY_HWND.store(hwnd as isize, Ordering::SeqCst);
 
         let now = Instant::now();
+        let ram_history = Arc::new(std::sync::Mutex::new(crate::core::sys_health::RamHistoryRing::new()));
+        let ram_worker = Arc::new(crate::platform::sys::ram_worker::RamSnapshotWorker::start(
+            crate::platform::sys::ram_worker::DEFAULT_RAM_INTERVAL_MS,
+        ));
         let mut state = Box::new(AppState {
             hwnd,
             rig_data: rig_data.clone(),
@@ -381,6 +389,8 @@ fn main() {
                 Arc::clone(&affinity),
                 Arc::clone(&personas),
                 Arc::clone(&desktop_ctl),
+                Arc::clone(&ram_worker),
+                Arc::clone(&ram_history),
             ),
             studio_ui_rx,
             tray_nid: nid,
@@ -448,8 +458,22 @@ fn main() {
             static_vis_bounds: (0, 0),
             wave_rt: crate::app::render_loop::wave_runtime::WaveRuntime::new(&rt_dir),
             last_topology_key: String::new(),
+            sys_ram: ram_worker.latest().ram.clone(),
+            ram_worker,
+            ram_history,
+            last_sys_seq: 0,
+            last_ram_interval_ms: crate::platform::sys::ram_worker::DEFAULT_RAM_INTERVAL_MS,
+            cached_power_info: crate::platform::sys::ram_worker::read_system_power_status(),
+            sys_top_procs: Vec::new(),
+            sys_health_mon: crate::core::sys_health::SysHealthMonitor::new(),
+            app_boot_t: now,
+            ram_flush_rx: None,
+            ram_flush_busy: false,
+            was_studio_visible: false,
+            ws_trim_gate: crate::platform::sys::memory::WorkingSetTrimGate::new(0),
         });
 
+        state.sync_ui_theme_surfaces();
         state.poll_antigravity_sync();
         state.refresh_tray_badge(true);
         state.companions.sync_desired(
@@ -460,26 +484,90 @@ fn main() {
         );
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut AppState as isize);
         if let Some(idx) = args.iter().position(|a| a == "--dump-studio-tabs") {
+            use crate::core::settings::CatppuccinFlavor;
             let dir_str = args.get(idx + 1).map(|s| s.as_str()).unwrap_or("scratch/ui_dump");
-            let out_dir = PathBuf::from(dir_str);
-            for tab in ["catalog", "companions", "quota", "assistant", "mcp", "workspaces", "settings"] {
-                if let Err(e) = state.studio_win.dump_tab_png(
-                    tab,
-                    &state.settings,
+            let base_dir = PathBuf::from(dir_str);
+            for (tag, flavor) in [("mocha", CatppuccinFlavor::Mocha), ("latte", CatppuccinFlavor::Latte)] {
+                let out_dir = base_dir.join(tag);
+                let mut st_full = state.settings.clone();
+                st_full.ui_theme = flavor;
+                st_full.dev_mode = Some(true);
+                st_full.sidebar_collapsed = false;
+                for tab in ["catalog", "companions", "quota", "assistant", "mcp", "workspaces", "system", "settings"] {
+                    if let Err(e) = state.studio_win.dump_tab_png_sized(
+                        tab,
+                        &st_full,
+                        &state.metrics,
+                        state.antigravity_open,
+                        state.user_visible,
+                        (1200, 760),
+                        &out_dir.join(format!("studio_{tab}.png")),
+                    ) {
+                        crate::core::record_diagnostic("dump_ui", &format!("{tag}/studio_{tab}: {e}"));
+                    }
+                }
+                let mut st_compact = st_full.clone();
+                st_compact.sidebar_collapsed = true;
+                for tab in ["catalog", "system", "settings"] {
+                    if let Err(e) = state.studio_win.dump_tab_png_sized(
+                        tab,
+                        &st_compact,
+                        &state.metrics,
+                        state.antigravity_open,
+                        state.user_visible,
+                        (960, 620),
+                        &out_dir.join(format!("studio_{tab}_960x620.png")),
+                    ) {
+                        crate::core::record_diagnostic("dump_ui", &format!("{tag}/studio_{tab}_960x620: {e}"));
+                    }
+                }
+                let mut st_comp = st_full.clone();
+                st_comp.dev_mode = Some(false);
+                if let Err(e) = state.studio_win.dump_tab_png_sized(
+                    "catalog",
+                    &st_comp,
                     &state.metrics,
                     state.antigravity_open,
                     state.user_visible,
-                    &out_dir.join(format!("studio_{tab}.png")),
+                    (1200, 760),
+                    &out_dir.join("studio_catalog_companion_only.png"),
                 ) {
-                    crate::core::record_diagnostic("dump_ui", &format!("studio_{tab}: {e}"));
+                    crate::core::record_diagnostic("dump_ui", &format!("{tag}/studio_catalog_companion_only: {e}"));
                 }
-            }
-            let snap = state.build_tray_snapshot();
-            if let Err(e) = state.tray_menu.dump_snapshot_png(snap, &out_dir.join("tray_menu.png")) {
-                crate::core::record_diagnostic("dump_ui", &format!("tray_menu: {e}"));
-            }
-            if let Err(e) = state.approval_card.dump_sample_png(&out_dir.join("approval_card.png"), &state.settings.language) {
-                crate::core::record_diagnostic("dump_ui", &format!("approval_card: {e}"));
+                let mut snap = state.build_tray_snapshot();
+                snap.ui_theme = flavor;
+                snap.dev_mode = false;
+                if let Err(e) = state.tray_menu.dump_snapshot_png(snap.clone(), &out_dir.join("tray_menu.png")) {
+                    crate::core::record_diagnostic("dump_ui", &format!("{tag}/tray_menu: {e}"));
+                }
+                snap.dev_mode = true;
+                if let Err(e) = state.tray_menu.dump_snapshot_png(snap, &out_dir.join("tray_menu_dev.png")) {
+                    crate::core::record_diagnostic("dump_ui", &format!("{tag}/tray_menu_dev: {e}"));
+                }
+                if let Err(e) = state.approval_card.dump_sample_png(
+                    &out_dir.join("approval_card.png"),
+                    &state.settings.language,
+                    flavor,
+                    state.settings.ui_accent,
+                ) {
+                    crate::core::record_diagnostic("dump_ui", &format!("{tag}/approval_card: {e}"));
+                }
+                if let Err(e) = state.hover_dock.dump_sample_png(
+                    &out_dir.join("hover_dock.png"),
+                    flavor,
+                    state.settings.ui_accent,
+                    &state.settings.language,
+                ) {
+                    crate::core::record_diagnostic("dump_ui", &format!("{tag}/hover_dock: {e}"));
+                }
+                if let Err(e) = state.quick_chat.dump_sample_png(
+                    &out_dir.join("quick_chat.png"),
+                    flavor,
+                    state.settings.ui_accent,
+                    &state.settings.language,
+                ) {
+                    crate::core::record_diagnostic("dump_ui", &format!("{tag}/quick_chat: {e}"));
+                }
             }
             mark_boot_guard_clean_exit();
             cleanup_app_state(hwnd, &mut state);

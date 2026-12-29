@@ -147,7 +147,7 @@ fn request_agy_approval(
         "source": "mcp",
         "forcePrompt": true,
         "createdAt": now * 1000.0,
-        "expiresAt": (now + 115.0) * 1000.0,
+        "expiresAt": (now + 120.0) * 1000.0,
     });
     if state
         .cmd_tx
@@ -187,7 +187,7 @@ fn tool_agy_ask(state: &McpState, args: &Map<String, Value>) -> (Value, String) 
     );
     if acquired.is_err() {
         return (
-            json!({ "ok": false, "error": "BUSY: max 5 concurrent agy_ask requests active" }),
+            json!({ "ok": false, "error": format!("BUSY: max {MAX_AGY_ASK_INFLIGHT} concurrent agy_ask requests active") }),
             String::new(),
         );
     }
@@ -310,9 +310,11 @@ fn tool_bridge_post_task(state: &McpState, args: &Map<String, Value>) -> (Value,
                 message: format!("Bridge task for {to}: {title}"),
                 kind: "alert".to_string(),
             });
-            state.push_sse_event(
+            let target_sess = super::workspace_tools::safety::active_session_id_opt();
+            state.push_sse_event_targeted(
                 "notifications/bridge_updated",
                 json!({ "action": "post_task", "to": to, "title": title }),
+                target_sess.as_deref(),
             );
             (json!({ "ok": true, "task": task }), to.to_string())
         }
@@ -408,7 +410,18 @@ fn tool_bridge_swarm_state(state: &McpState, args: &Map<String, Value>) -> (Valu
     }
 }
 
+#[cfg(test)]
 pub(super) fn execute_bridge_tool(state: &McpState, name: &str, args: &Map<String, Value>) -> Value {
+    let (res, target, verdict) = execute_bridge_tool_raw(state, name, args);
+    state.record_tool_log(name, &target, verdict);
+    res
+}
+
+pub(super) fn execute_bridge_tool_raw(
+    state: &McpState,
+    name: &str,
+    args: &Map<String, Value>,
+) -> (Value, String, &'static str) {
     let (res, target) = match name {
         "agy_list_conversations" => (tool_agy_list_conversations(state), String::new()),
         "agy_ask" => tool_agy_ask(state, args),
@@ -432,8 +445,7 @@ pub(super) fn execute_bridge_tool(state: &McpState, name: &str, args: &Map<Strin
     } else {
         "error"
     };
-    state.record_tool_log(name, &target, verdict);
-    res
+    (res, target, verdict)
 }
 
 #[cfg(test)]

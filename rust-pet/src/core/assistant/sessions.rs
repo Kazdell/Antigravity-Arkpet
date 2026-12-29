@@ -108,6 +108,17 @@ impl SessionStore {
         };
         self.flush_snapshot(snapshot);
     }
+
+    pub(super) fn clear_all(&self) -> usize {
+        let cleared = {
+            let mut g = lock_mutex(&self.sessions);
+            let n = g.len();
+            g.clear();
+            n
+        };
+        self.flush_snapshot(HashMap::new());
+        cleared
+    }
 }
 
 #[cfg(test)]

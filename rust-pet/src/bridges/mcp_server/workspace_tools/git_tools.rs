@@ -42,15 +42,16 @@ fn is_safe_git_rev(rev: &str) -> bool {
         })
 }
 
-fn push_secret_pathspecs(args: &mut Vec<String>, rel_file: Option<&str>) {
+pub(in crate::bridges::mcp_server) fn push_secret_pathspecs(args: &mut Vec<String>, rel_file: Option<&str>) {
     args.push("--".to_string());
     if let Some(f) = rel_file {
         args.push(f.to_string());
     } else {
         args.push(".".to_string());
-        for pat in SECRET_EXCLUDES {
-            args.push((*pat).to_string());
-        }
+    }
+    // L5-20: Always append SECRET_EXCLUDES even when caller passes a specific rel_file/glob.
+    for pat in SECRET_EXCLUDES {
+        args.push((*pat).to_string());
     }
 }
 
@@ -120,6 +121,28 @@ fn build_git_args(
     Ok(args)
 }
 
+/// L5-20: Case-insensitive `strip_prefix` helper on Windows (handles `D:\` vs `d:\` or mixed casing).
+pub(in crate::bridges::mcp_server) fn strip_prefix_normalized(path: &Path, base: &Path) -> Option<String> {
+    if let Ok(rel) = path.strip_prefix(base) {
+        return Some(rel.to_string_lossy().replace('\\', "/"));
+    }
+    #[cfg(windows)]
+    {
+        let norm_p = path.to_string_lossy().replace('\\', "/");
+        let norm_b = base.to_string_lossy().replace('\\', "/");
+        let base_trimmed = norm_b.trim_end_matches('/');
+        let p_low = norm_p.to_ascii_lowercase();
+        let b_low = base_trimmed.to_ascii_lowercase();
+        if p_low == b_low {
+            return Some(String::new());
+        }
+        if p_low.starts_with(&b_low) && norm_p.as_bytes().get(base_trimmed.len()) == Some(&b'/') {
+            return Some(norm_p[base_trimmed.len() + 1..].to_string());
+        }
+    }
+    None
+}
+
 fn resolve_git_rel_file(
     repo_dir: &Path,
     roots: &[PathBuf],
@@ -135,10 +158,8 @@ fn resolve_git_rel_file(
         return Err(("ACCESS_DENIED: file outside active workspace".to_string(), "denied"));
     }
     ensure_path_and_parent_safe(&resolved).map_err(|e| (e, "denied"))?;
-    let rel = resolved
-        .strip_prefix(repo_dir)
-        .map_err(|_| ("file must be inside repository path".to_string(), "denied"))?;
-    Ok(rel.to_string_lossy().replace('\\', "/"))
+    strip_prefix_normalized(&resolved, repo_dir)
+        .ok_or_else(|| ("file must be inside repository path".to_string(), "denied"))
 }
 
 fn finish_git_pipe(pipe: Option<BoundedPipe>) -> (String, bool) {

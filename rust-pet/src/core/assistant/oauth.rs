@@ -7,7 +7,96 @@ use super::{
     OAUTH_ACCESS_TTL_SEC, OAUTH_CODE_TTL_SEC, OAUTH_REFRESH_GRACE_SECS,
 };
 
-const DEFAULT_OAUTH_SCOPE: &str = "pet:read pet:write";
+pub const FULL_MCP_OAUTH_SCOPE: &str = "pet:read pet:write ws:read ws:write desktop:read desktop:write bridge:read bridge:write agy:read agy:write";
+const DEFAULT_OAUTH_SCOPE: &str = FULL_MCP_OAUTH_SCOPE;
+pub const CURRENT_AUTH_EPOCH: u64 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshTokenLookup {
+    Valid(String),
+    StaleEpoch,
+    NotFound,
+}
+
+/// M1 (`L3-02`): Strict RFC 3986 / RFC 8252 OAuth 2.1 `redirect_uri` allowlist (pure Rust, 0 crates).
+/// - Rejects control chars, whitespace, backslashes, userinfo (`@`), fragments (`#`), and invalid ports.
+/// - Allows loopback ephemeral ports (`127.0.0.1`, `[::1]`, `localhost`) over `http` or `https`.
+/// - Allows exact `https` origins of supported AI clients without broad wildcard suffixes.
+pub fn is_allowed_oauth_redirect_uri(uri: &str) -> bool {
+    let raw = uri.trim();
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw.contains('#')
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Some((scheme_raw, after_scheme)) = raw.split_once("://") else {
+        return false;
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    let authority = after_scheme.split(['/', '?']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port_opt): (String, Option<&str>) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ip_part, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (format!("[{}]", ip_part.to_ascii_lowercase()), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        (h.to_ascii_lowercase(), Some(p))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(p_str) = port_opt {
+        if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(port) = p_str.parse::<u16>() else {
+            return false;
+        };
+        if port == 0 {
+            return false;
+        }
+    }
+    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return true;
+    }
+    if scheme != "https" {
+        return false;
+    }
+    matches!(
+        host.as_str(),
+        "gemini.google.com"
+            | "accounts.google.com"
+            | "oauth2.googleapis.com"
+            | "claude.ai"
+            | "chatgpt.com"
+            | "chat.openai.com"
+    )
+}
+
+fn token_has_current_epoch(entry: &Value) -> bool {
+    entry.get("authEpoch").and_then(|v| v.as_u64()) == Some(CURRENT_AUTH_EPOCH)
+}
 
 fn normalize_oauth_scope(scope: &str) -> &str {
     let trimmed = scope.trim();
@@ -32,7 +121,7 @@ fn token_in_grace(entry: &Value, now: f64) -> bool {
 
 fn token_client_matches(entry: &Value, client_id: &str) -> bool {
     let stored_cid = token_str_field(entry, "clientId");
-    stored_cid.is_empty() || client_id.is_empty() || stored_cid == client_id
+    !stored_cid.is_empty() && !client_id.is_empty() && stored_cid == client_id
 }
 
 fn format_oauth_token_response(access: &str, refresh: &str, expires_in: i64, scope: &str) -> Value {
@@ -46,9 +135,11 @@ fn format_oauth_token_response(access: &str, refresh: &str, expires_in: i64, sco
 }
 
 fn parse_scope_vec(entry: &Value) -> Vec<String> {
-    let raw = token_str_field(entry, "scope");
-    let eff = if raw.is_empty() { DEFAULT_OAUTH_SCOPE } else { raw };
-    eff.split_whitespace().map(str::to_string).collect()
+    let raw = token_str_field(entry, "scope").trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.split_whitespace().map(str::to_string).collect()
 }
 
 fn new_oauth_access_token() -> String {
@@ -75,6 +166,7 @@ fn build_auth_code_record(
         "code_challenge": code_challenge,
         "code_challenge_method": code_challenge_method,
         "resource": resource,
+        "authEpoch": CURRENT_AUTH_EPOCH,
         "expiresAt": now + OAUTH_CODE_TTL_SEC,
     })
 }
@@ -85,6 +177,7 @@ fn build_token_record(client_id: &str, access_tok: &str, refresh_tok: &str, scop
         "refreshToken": refresh_tok,
         "clientId": client_id,
         "scope": scope,
+        "authEpoch": CURRENT_AUTH_EPOCH,
         "createdAt": now,
         "expiresAt": now + OAUTH_ACCESS_TTL_SEC,
     })
@@ -132,6 +225,7 @@ fn rotate_token_entry(entry: &mut Value, old_refresh: String, new_access: &str, 
     entry["refreshToken"] = Value::String(new_refresh.to_string());
     entry["expiresAt"] = json!(now + OAUTH_ACCESS_TTL_SEC);
     entry["updatedAt"] = json!(now);
+    entry["authEpoch"] = json!(CURRENT_AUTH_EPOCH);
     format_oauth_token_response(new_access, new_refresh, OAUTH_ACCESS_TTL_SEC as i64, &scope)
 }
 
@@ -216,10 +310,13 @@ impl AssistantStore {
             let mcp = guard.mcp_obj();
             let master = mcp.get("token").and_then(|v| v.as_str()).unwrap_or("");
             if constant_time_eq_str(cand, master) {
-                return Some(vec!["pet:read".into(), "pet:write".into()]);
+                return Some(FULL_MCP_OAUTH_SCOPE.split_whitespace().map(str::to_string).collect());
             }
             if let Some(tokens) = mcp.get("oauthTokens").and_then(|v| v.as_array()) {
                 for t in tokens {
+                    if !token_has_current_epoch(t) {
+                        continue;
+                    }
                     let current_ok = token_is_active(t, now)
                         && constant_time_eq_str(cand, token_str_field(t, "accessToken"));
                     let grace_ok = token_in_grace(t, now)
@@ -241,20 +338,33 @@ impl AssistantStore {
         None
     }
 
-    pub fn find_refresh_token_client_id(&self, refresh_token: &str) -> Option<String> {
+    pub fn lookup_refresh_token_client(&self, refresh_token: &str) -> RefreshTokenLookup {
         let ref_tok = refresh_token.trim();
-        if ref_tok.is_empty() { return None; }
+        if ref_tok.is_empty() { return RefreshTokenLookup::NotFound; }
         let now = now_epoch_f64();
         let guard = self.lock_inner();
-        let tokens = guard.mcp_obj().get("oauthTokens").and_then(|v| v.as_array())?;
+        let Some(tokens) = guard.mcp_obj().get("oauthTokens").and_then(|v| v.as_array()) else {
+            return RefreshTokenLookup::NotFound;
+        };
         for t in tokens {
             let cur_match = constant_time_eq_str(ref_tok, token_str_field(t, "refreshToken"));
             let grace_match = token_in_grace(t, now) && constant_time_eq_str(ref_tok, token_str_field(t, "prevRefreshToken"));
             if cur_match || grace_match {
-                return Some(token_str_field(t, "clientId").to_string());
+                if !token_has_current_epoch(t) {
+                    return RefreshTokenLookup::StaleEpoch;
+                }
+                return RefreshTokenLookup::Valid(token_str_field(t, "clientId").to_string());
             }
         }
-        None
+        RefreshTokenLookup::NotFound
+    }
+
+    #[cfg(test)]
+    pub fn find_refresh_token_client_id(&self, refresh_token: &str) -> Option<String> {
+        match self.lookup_refresh_token_client(refresh_token) {
+            RefreshTokenLookup::Valid(cid) => Some(cid),
+            RefreshTokenLookup::StaleEpoch | RefreshTokenLookup::NotFound => None,
+        }
     }
 
     pub fn refresh_access_token(&self, refresh_token: &str, client_id: &str) -> Option<Value> {
@@ -271,7 +381,7 @@ impl AssistantStore {
                 for t in tokens.iter_mut() {
                     let stored_ref = token_str_field(t, "refreshToken").to_string();
                     if constant_time_eq_str(ref_tok, &stored_ref) {
-                        if !token_client_matches(t, client_id) {
+                        if !token_has_current_epoch(t) || !token_client_matches(t, client_id) {
                             return Some((None, false));
                         }
                         let old_acc = token_str_field(t, "accessToken").to_string();
@@ -279,7 +389,7 @@ impl AssistantStore {
                         return Some((Some(rotate_token_entry(t, stored_ref, &new_access, &new_refresh, now)), true));
                     }
                     if token_in_grace(t, now) && constant_time_eq_str(ref_tok, token_str_field(t, "prevRefreshToken")) {
-                        if !token_client_matches(t, client_id) {
+                        if !token_has_current_epoch(t) || !token_client_matches(t, client_id) {
                             return Some((None, false));
                         }
                         return Some((Some(grace_token_response(t, now)), false));
@@ -350,6 +460,66 @@ impl AssistantStore {
         self.lock_inner().mcp_obj().get("oauthTokens").and_then(|v| v.as_array()).map(|arr| {
             arr.iter().filter(|t| token_is_active(t, now)).count()
         }).unwrap_or(0)
+    }
+
+    pub fn full_mcp_oauth_scope() -> &'static str {
+        FULL_MCP_OAUTH_SCOPE
+    }
+
+    /// M4-2: Enforces `CURRENT_AUTH_EPOCH`. When `mcp.authEpoch != CURRENT_AUTH_EPOCH`, wipes
+    /// stale OAuth tokens, auth codes, legacy migration markers, and persisted `<rt_dir>/mcp_sessions.json`
+    /// while preserving valid DCR `oauthClients`. Must be called BEFORE `load_mcp_sessions()`.
+    pub fn ensure_current_auth_epoch(&self) -> usize {
+        if self.lock_inner().mcp_obj().get("authEpoch").and_then(|v| v.as_u64()) == Some(CURRENT_AUTH_EPOCH) {
+            return 0;
+        }
+        let (wiped_count, changed) = self.mutate_and_save(|guard| {
+            if guard.mcp_obj().get("authEpoch").and_then(|v| v.as_u64()) == Some(CURRENT_AUTH_EPOCH) {
+                return ((0usize, false), false);
+            }
+            let mut wiped = guard.auth_codes.len();
+            guard.auth_codes.clear();
+            guard.token_last_used.clear();
+            guard.with_mcp_mut(|mcp| {
+                wiped += mcp.get("oauthTokens").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                mcp.insert("oauthTokens".into(), json!([]));
+                if let Some(Value::Object(old_codes)) = mcp.remove("oauthCodes") {
+                    wiped += old_codes.len();
+                }
+                mcp.remove("scopesMigratedV0814");
+                mcp.remove("mcpSessions");
+                if let Some(clients) = mcp.get_mut("oauthClients").and_then(|v| v.as_object_mut()) {
+                    let before = clients.len();
+                    clients.retain(|cid, rec| {
+                        !cid.trim().is_empty()
+                            && rec
+                                .get("redirect_uris")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|uris| {
+                                    !uris.is_empty()
+                                        && uris.iter().all(|u| {
+                                            u.as_str().is_some_and(is_allowed_oauth_redirect_uri)
+                                        })
+                                })
+                    });
+                    wiped += before.saturating_sub(clients.len());
+                }
+                mcp.insert("authEpoch".into(), json!(CURRENT_AUTH_EPOCH));
+            });
+            ((wiped, true), true)
+        });
+        if !changed {
+            return 0;
+        }
+        let cleared_sess = self.sessions.clear_all();
+        crate::core::record_diagnostic(
+            "mcp",
+            &format!(
+                "WARN: authEpoch bumped to {}; wiped {} stale OAuth/client records and {} persisted sessions",
+                CURRENT_AUTH_EPOCH, wiped_count, cleared_sess
+            ),
+        );
+        wiped_count + cleared_sess
     }
 }
 

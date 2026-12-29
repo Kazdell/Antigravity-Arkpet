@@ -9,8 +9,7 @@ use crate::app::{list_all_cached_models, AppState};
 use crate::core::settings::patch_settings_atomic;
 use crate::engine::catalog::load_catalog;
 use crate::platform::sys::{
-    is_windows_startup_pointing_here, open_or_focus_gemini_app, set_windows_startup,
-    wake_or_focus_antigravity,
+    open_or_focus_gemini_app, set_windows_startup, wake_or_focus_antigravity,
 };
 use crate::ui::hover_dock::HoverDockCmd;
 use crate::ui::studio::StudioAction;
@@ -38,7 +37,6 @@ impl AppState {
             TrayAction::OpenStudio => self.open_native_studio(),
             TrayAction::QuickChat => self.open_quick_chat(None),
             TrayAction::ToggleFocusTimer => self.toggle_focus_timer(25),
-            TrayAction::ThrowProp => self.hover_dock.request_throw_prop(),
             TrayAction::OpenIde => {
                 let _ = wake_or_focus_antigravity();
             }
@@ -53,42 +51,6 @@ impl AppState {
             TrayAction::ToggleCurrentFavorite => self.toggle_current_favorite(),
             TrayAction::RandomModel => self.switch_random_model(),
             TrayAction::SelectPet(pid, lbl) => self.switch_pet_by_id(&pid, &lbl, true),
-            TrayAction::SetPetAction(act_opt) => {
-                match act_opt {
-                    Some(ref clip) if self.pinned_action.as_deref() == Some(clip.as_str()) => {
-                        self.pinned_action = None;
-                        self.phys.clear_oneshot();
-                    }
-                    Some(clip) => {
-                        self.phys.clear_oneshot();
-                        if clip != "move" {
-                            self.phys.pause_walk();
-                        }
-                        self.pinned_action = Some(clip);
-                    }
-                    None => {
-                        self.pinned_action = None;
-                        self.phys.clear_oneshot();
-                    }
-                }
-            }
-            TrayAction::AddRandomCompanion => self.add_companion_pet(None),
-            TrayAction::GatherCompanions => self.gather_companions_and_encounter(),
-            TrayAction::ShuffleSwarmModels => self.shuffle_swarm_and_save(),
-            TrayAction::ClearCompanions => self.clear_companion_pets(),
-            TrayAction::RemoveCompanion(pid) => self.remove_companion_pet(&pid),
-            TrayAction::ToggleRoam => {
-                self.settings.free_roam = !self.settings.free_roam;
-                self.patch_setting("freeRoam", Value::from(self.settings.free_roam));
-            }
-            TrayAction::TogglePhysics => {
-                self.settings.window_physics = !self.settings.window_physics;
-                self.patch_setting("windowPhysics", Value::from(self.settings.window_physics));
-            }
-            TrayAction::ToggleBubble => {
-                self.settings.show_bubble = !self.settings.show_bubble;
-                self.patch_setting("showBubble", Value::from(self.settings.show_bubble));
-            }
             TrayAction::ToggleGhost => {
                 self.settings.ghost_mode = !self.settings.ghost_mode;
                 self.patch_setting("ghostMode", Value::from(self.settings.ghost_mode));
@@ -109,23 +71,7 @@ impl AppState {
                 }
                 self.patch_setting("autoHideFullscreen", Value::from(self.settings.auto_hide_fullscreen));
             }
-            TrayAction::ToggleCaptureExclude => {
-                self.settings.capture_exclude_pet = !self.settings.capture_exclude_pet;
-                self.sync_desktop_control_settings();
-                self.patch_setting("captureExcludePet", Value::from(self.settings.capture_exclude_pet));
-            }
-            TrayAction::ToggleStartup => {
-                let next = !is_windows_startup_pointing_here();
-                set_windows_startup(next);
-                self.settings.windows_startup = next;
-                self.patch_setting("windowsStartup", Value::from(next));
-            }
             TrayAction::SetSize(sz) => self.apply_size(sz, true),
-            TrayAction::SetHudStyle(st) => {
-                self.settings.desktop_hud_style = st.clone();
-                self.apply_size(self.pet_size, false);
-                self.patch_setting("desktopHudStyle", Value::from(st));
-            }
             TrayAction::SetMeetingDnd(mins) => self.apply_meeting_dnd(mins),
             TrayAction::PauseDesktopControl => {
                 let _ = self.desktop_ctl.pause();
@@ -135,6 +81,26 @@ impl AppState {
             }
             TrayAction::StopDesktopControl => {
                 let _ = self.desktop_ctl.stop();
+            }
+            TrayAction::FlushRam(mode) => {
+                if !self.ram_flush_busy {
+                    self.ram_flush_busy = true;
+                    self.ram_flush_rx =
+                        Some(crate::platform::sys::memory::request_elevated_flush_async(mode));
+                }
+            }
+            TrayAction::ToggleRamAlert => {
+                self.settings.ram_alert_enabled = !self.settings.ram_alert_enabled;
+                self.patch_setting("ramAlertEnabled", Value::from(self.settings.ram_alert_enabled));
+            }
+            TrayAction::ToggleRamAlertMode => {
+                let next = if self.settings.ram_alert_mode.eq_ignore_ascii_case("fixed") {
+                    "percent"
+                } else {
+                    "fixed"
+                };
+                self.settings.ram_alert_mode = next.to_string();
+                self.patch_setting("ramAlertMode", Value::from(next));
             }
             TrayAction::Quit => {
                 self.flush_pet_count();

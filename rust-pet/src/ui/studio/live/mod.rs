@@ -1,13 +1,11 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::time::Instant;
 
 use serde_json::{Map, Value};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 
 use crate::bridges::pet_chat::{load_pet_chat_config, save_pet_chat_config, PetChatProvider};
 use crate::core::affinity::bond_badge_label;
-use crate::core::persona::{render_quote_template_with_user, PersonaArchetype, ReactionParticle};
 use crate::core::settings::{clamp_desktop_size, PetSettings, SnapshotMetrics};
 use crate::platform::sys::{open_folder_in_explorer, pick_folder_dialog, write_clipboard_text};
 
@@ -28,6 +26,11 @@ impl StudioWindow {
         visible.hash(&mut h);
         settings.pet_id.hash(&mut h);
         settings.language.hash(&mut h);
+        settings.ui_theme.hash(&mut h);
+        settings.ui_theme_mode.hash(&mut h);
+        settings.ui_accent.hash(&mut h);
+        settings.sidebar_collapsed.hash(&mut h);
+        settings.dev_mode.hash(&mut h);
         settings.desktop_size.hash(&mut h);
         settings.desktop_hud_style.hash(&mut h);
         settings.pet_approval_mode.hash(&mut h);
@@ -39,6 +42,15 @@ impl StudioWindow {
         settings.swarm_max_companions.hash(&mut h);
         settings.social_frequency.hash(&mut h);
         settings.pet_count.hash(&mut h);
+        settings.ram_alert_enabled.hash(&mut h);
+        settings.ram_alert_mode.hash(&mut h);
+        settings.ram_alert_used_pct.hash(&mut h);
+        settings.ram_alert_standby_pct.hash(&mut h);
+        settings.ram_alert_avail_gb.to_bits().hash(&mut h);
+        settings.ram_alert_standby_gb.to_bits().hash(&mut h);
+        settings.ram_alert_cooldown_min.hash(&mut h);
+        settings.ram_alert_commit_pct.hash(&mut h);
+        settings.ram_whitelist_apps.hash(&mut h);
         [
             settings.show_desktop_quota_ring,
             settings.show_desktop_ctx_ring,
@@ -96,6 +108,25 @@ impl StudioWindow {
         h.finish()
     }
 
+
+    pub(in crate::ui::studio) fn dev_mode_fallback_tab(dev_mode: bool, tab: StudioTab) -> StudioTab {
+        if !dev_mode && matches!(tab, StudioTab::Mcp | StudioTab::Workspaces | StudioTab::Quota) {
+            StudioTab::Catalog
+        } else {
+            tab
+        }
+    }
+
+    pub(in crate::ui::studio) fn move_palette_sel(sel: usize, len: usize, down: bool) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        if down {
+            (sel + 1).min(len - 1)
+        } else {
+            sel.min(len - 1).saturating_sub(1)
+        }
+    }
 
     pub(super) fn dispatch_workspace_cmd(&mut self, cmd: HitCmd) {
         match cmd {
@@ -157,22 +188,6 @@ impl StudioWindow {
             HitCmd::ClearSavedAllowRules(id) => {
                 if self.assistant.clear_saved_allow_rules(&id) {
                     self.set_banner(self.tr("Đã xóa toàn bộ Saved Allow rules.", "Cleared all Saved Allow rules.", "已清空所有永久允许规则。"), true);
-                }
-            }
-            HitCmd::ToggleUrlKey => {
-                let next = !self.assistant.is_url_key_enabled();
-                self.mcp.set_url_key_enabled(next);
-                let msg = if next {
-                    self.tr("Đã bật URL Key (?key=) cho Gemini Web.", "Enabled URL Key (?key=) for Gemini Web.", "已为 Gemini Web 启用 URL Key (?key=)。")
-                } else {
-                    self.tr("Đã tắt URL Key (?key=).", "Disabled URL Key (?key=).", "已关闭 URL Key (?key=)。")
-                };
-                self.set_banner(msg, true);
-            }
-            HitCmd::CopyGeminiMcpUrl => self.handle_copy_gemini_mcp_url(),
-            HitCmd::RotateUrlToken => {
-                if !self.mcp.rotate_url_token().is_empty() {
-                    self.set_banner(self.tr("Đã đổi ?key= URL Token mới!", "Rotated ?key= URL Token!", "已更换新的 ?key= URL Token！"), true);
                 }
             }
             HitCmd::CopyWorkspaceStarterPrompt => self.handle_copy_workspace_starter_prompt(),
@@ -243,13 +258,6 @@ impl StudioWindow {
                 self.invalidate();
                 true
             }
-            HitCmd::PersonaFilter(arch) => {
-                self.persona_filter = arch;
-                self.rebuild_filtered_groups();
-                self.ensure_preview_loaded();
-                self.invalidate();
-                true
-            }
             HitCmd::PickCompanionForSlot(slot_idx) => {
                 self.picking_companion_slot = Some(slot_idx);
                 self.tab = StudioTab::Catalog;
@@ -282,10 +290,6 @@ impl StudioWindow {
                     ),
                     true,
                 );
-                true
-            }
-            HitCmd::TestInspectorReaction => {
-                self.trigger_inspector_reaction();
                 true
             }
             HitCmd::ToggleModelPopover => {
@@ -439,39 +443,6 @@ impl StudioWindow {
             _ => false,
         }
     }
-
-    fn trigger_inspector_reaction(&mut self) {
-        let Some((vid, name, series, rarity)) = self.catalog.as_ref().and_then(|c| {
-            c.by_id
-                .get(&self.selected_variant_id)
-                .map(|v| (v.id.clone(), v.name.clone(), v.series.clone(), v.rarity))
-        }) else {
-            return;
-        };
-        let lang = self.lang_code();
-        let spec = self.personas.resolve(&vid, &name, &series, rarity);
-        let quote = if let Some(hq) = self
-            .personas
-            .hero_quotes(&vid, "tap", lang)
-            .or_else(|| self.personas.hero_quotes(&vid, "greet", lang))
-            .and_then(|list| list.first())
-        {
-            render_quote_template_with_user(hq, &name, spec.register, lang, 1, None, Some(&self.settings.user_title))
-        } else {
-            let user_word = spec.register.effective_user_word(lang, &self.settings.user_title);
-            default_inspector_reaction_quote(spec.archetype, &name, lang, user_word)
-        };
-        self.inspector_reaction_msg =
-            Some((quote, Instant::now() + std::time::Duration::from_secs(3)));
-        let base_x = 120.0;
-        let base_y = 72.0;
-        self.inspector_particles = vec![
-            ReactionParticle::new(base_x - 28.0, base_y, 1.0, spec.particle),
-            ReactionParticle::new(base_x + 26.0, base_y - 10.0, 0.95, spec.particle),
-            ReactionParticle::new(base_x + 4.0, base_y - 24.0, 0.9, spec.particle),
-        ];
-        self.invalidate();
-    }
 }
 
 mod mcp_actions;
@@ -535,42 +506,3 @@ pub(super) fn format_hotkey_combo(
     parts.push(key_name);
     parts.join("+")
 }
-
-fn default_inspector_reaction_quote(arch: PersonaArchetype, name: &str, lang: &str, user_word: &str) -> String {
-    match lang {
-        "en" => match arch {
-            PersonaArchetype::GentleWarm => format!("{name}: Take a breath, I'm right here with you."),
-            PersonaArchetype::CheerfulEnergetic => format!("{name}: Ready for action! Let's go!"),
-            PersonaArchetype::CoolStoic => format!("{name}: Understood. Stay focused."),
-            PersonaArchetype::VeteranMature => format!("{name}: Steady pace wins the day."),
-            PersonaArchetype::FieryHotheaded => format!("{name}: Don't hold back—let's push through!"),
-            PersonaArchetype::ScholarTactician => format!("{name}: Parameters look solid. Proceeding."),
-            PersonaArchetype::ShyReserved => format!("{name}: U-um... I'll do my best!"),
-            PersonaArchetype::BossImposing => format!("{name}: Witness my resolve."),
-            PersonaArchetype::MechanicalUnit => format!("{name}: Systems nominal. Awaiting orders."),
-        },
-        "zh" => match arch {
-            PersonaArchetype::GentleWarm => format!("{name}：别太累了，我会一直陪着你的。"),
-            PersonaArchetype::CheerfulEnergetic => format!("{name}：元气满满！随时准备出发！"),
-            PersonaArchetype::CoolStoic => format!("{name}：明白，保持专注。"),
-            PersonaArchetype::VeteranMature => format!("{name}：稳扎稳打，方能致胜。"),
-            PersonaArchetype::FieryHotheaded => format!("{name}：别犹豫，直接上吧！"),
-            PersonaArchetype::ScholarTactician => format!("{name}：参数正常，按计划推进。"),
-            PersonaArchetype::ShyReserved => format!("{name}：那、那个……我会努力的！"),
-            PersonaArchetype::BossImposing => format!("{name}：见识一下我的威严吧。"),
-            PersonaArchetype::MechanicalUnit => format!("{name}：系统运行正常，等待指令。"),
-        },
-        _ => match arch {
-            PersonaArchetype::GentleWarm => format!("{name}: Đừng quá sức nhé, tôi luôn ở đây cùng {user_word}."),
-            PersonaArchetype::CheerfulEnergetic => format!("{name}: Sẵn sàng hết mình rồi đây!"),
-            PersonaArchetype::CoolStoic => format!("{name}: Đã rõ. Giữ vững tập trung."),
-            PersonaArchetype::VeteranMature => format!("{name}: Cứ bình tĩnh từng bước một."),
-            PersonaArchetype::FieryHotheaded => format!("{name}: Đừng chần chừ nữa, tiến lên thôi!"),
-            PersonaArchetype::ScholarTactician => format!("{name}: Thông số ổn định. Tiếp tục triển khai."),
-            PersonaArchetype::ShyReserved => format!("{name}: Ư-ừm... mình sẽ cố gắng hết sức!"),
-            PersonaArchetype::BossImposing => format!("{name}: Hãy chứng kiến khí thế của ta."),
-            PersonaArchetype::MechanicalUnit => format!("{name}: Hệ thống ổn định. Đang chờ lệnh."),
-        },
-    }
-}
-

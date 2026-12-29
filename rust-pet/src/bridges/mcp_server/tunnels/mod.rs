@@ -14,6 +14,8 @@ pub(crate) mod keep_warm;
 pub(crate) mod net_watch;
 pub(crate) mod reconnect;
 mod watchdog;
+#[cfg(test)]
+pub(super) use self::watchdog::proxy_matches_local_port;
 
 use super::lock_mutex;
 use self::cf::CloudflaredTunnelManager;
@@ -39,6 +41,7 @@ struct TailscaleFunnelManager {
     user_desired_funnel: Arc<AtomicBool>,
     refreshing: Arc<AtomicBool>,
     status_seq: Arc<AtomicU64>,
+    public_probe_ok: Arc<AtomicBool>,
     watchdog: FunnelWatchdog,
 }
 
@@ -57,6 +60,7 @@ impl TailscaleFunnelManager {
             user_desired_funnel: Arc::new(AtomicBool::new(persisted_desired)),
             refreshing: Arc::new(AtomicBool::new(false)),
             status_seq,
+            public_probe_ok: Arc::clone(&public_probe_ok),
             watchdog: FunnelWatchdog::new(public_probe_ok),
         }
     }
@@ -97,6 +101,7 @@ impl TailscaleFunnelManager {
         let op_lock = Arc::clone(&self.funnel_op_lock);
         let desired = Arc::clone(&self.user_desired_funnel);
         let status_seq = Arc::clone(&self.status_seq);
+        let public_probe_ok = Arc::clone(&self.public_probe_ok);
         let heal_state = Arc::new(Mutex::new(WatchdogHealState::default()));
 
         Arc::new(move |port: u16| {
@@ -104,7 +109,7 @@ impl TailscaleFunnelManager {
                 let _rg = lock_mutex(&refresh_lock);
                 refresh_status_with(&inner, &status_seq, Some(store.as_ref()), port, true)
             };
-            let (raw_active, probe_res, logged_in, needs_enable_or_login) = {
+            let (raw_active, probe_res, logged_in, needs_enable_or_login, dns_name) = {
                 let g = lock_mutex(&inner);
                 (
                     g.raw_funnel_active,
@@ -113,17 +118,34 @@ impl TailscaleFunnelManager {
                     g.raw_needs_login
                         || !g.enable_url.is_empty()
                         || g.last_error.contains("NeedsLogin"),
+                    g.last_dns_name.clone(),
                 )
             };
             let local_health_ok = probe_local_health(port);
 
-            let effective_probe = if raw_active { ProbeResult::Active } else { probe_res };
-            let (action, login_recovered) = lock_mutex(&heal_state).decide(
+            let public_broken = raw_active
+                && local_health_ok
+                && !dns_name.is_empty()
+                && !public_probe_ok.load(Ordering::Acquire)
+                && keep_warm::probe_public_health_https(&dns_name).is_err();
+            let effective_probe = if public_broken {
+                ProbeResult::MissingHandler
+            } else if raw_active {
+                ProbeResult::Active
+            } else {
+                probe_res
+            };
+            let (mut action, login_recovered) = lock_mutex(&heal_state).decide(
                 logged_in,
                 needs_enable_or_login,
                 effective_probe,
                 local_health_ok,
             );
+            // When local funnel config says active but public HTTPS fails (e.g. post-sleep zombie edge),
+            // `--bg` alone is a no-op; escalate immediately to `off + --bg`.
+            if public_broken && action == WatchdogAction::HealBgOnly {
+                action = WatchdogAction::HealResetAndBg;
+            }
 
             match action {
                 WatchdogAction::Healthy => WatchdogTickOutcome { ok: true, login_recovered },
@@ -179,6 +201,9 @@ impl TailscaleFunnelManager {
                     let healed = lock_mutex(&inner).raw_funnel_active;
                     if healed {
                         lock_mutex(&heal_state).consecutive_missing_handler = 0;
+                        if !dns_name.is_empty() && keep_warm::probe_public_health_https(&dns_name).is_ok() {
+                            public_probe_ok.store(true, Ordering::Release);
+                        }
                     }
                     WatchdogTickOutcome { ok: healed, login_recovered }
                 }
@@ -267,12 +292,18 @@ impl TailscaleFunnelManager {
         let refresh_lock = Arc::clone(&self.refresh_lock);
         let refreshing = Arc::clone(&self.refreshing);
         let status_seq = Arc::clone(&self.status_seq);
+        struct RefreshFlagGuard(Arc<AtomicBool>);
+        impl Drop for RefreshFlagGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
         if thread::Builder::new()
             .name("TailscaleProbe".into())
             .spawn(move || {
+                let _reset = RefreshFlagGuard(refreshing);
                 let _guard = lock_mutex(&refresh_lock);
                 let _ = refresh_status_with(&inner, &status_seq, Some(store.as_ref()), local_port, true);
-                refreshing.store(false, Ordering::Release);
             })
             .is_err()
         {
@@ -498,6 +529,9 @@ impl PublicTunnelManager {
             self.cloudflared.start(local_port)
         } else {
             self.tailscale.invalidate_cache();
+            if let Some(exe) = find_tailscale_exe() {
+                let _ = run_ts(&exe, &["funnel", "--https=443", "off"]);
+            }
             let res = self.tailscale.start(local_port);
             self.tailscale.wake_watchdog();
             res

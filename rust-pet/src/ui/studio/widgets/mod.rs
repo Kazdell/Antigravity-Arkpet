@@ -1,5 +1,9 @@
+mod anim;
 mod controls;
 mod edit;
+pub(in crate::ui::studio) use popovers::{filter_cmd_entries, CmdPaletteEntry};
+mod popovers;
+pub(in crate::ui::studio) use anim::TIMER_STUDIO_ANIM;
 
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
@@ -15,16 +19,11 @@ use crate::engine::poses::CustomPoseStore;
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{
     blit_rgba_premul_clipped, fill_circle, fill_rr, fill_rr_border,
-    stroke_focus_ring, RectI,
+    stroke_rr, RectI,
 };
 
 use crate::ui::icons::{draw_icon, IconKind};
-use crate::ui::theme::{
-    ACCENT_PRTS, ACCENT_PRTS_HOV, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG,
-    ACCENT_SOFT_HOV, ACCENT_TOP, BG_BTN_HOV, BG_ELEVATED, BG_INSET,
-    BORDER_CONTROL, BORDER_SUBTLE, DANGER_SOFT_BG, INK_MUTED, INK_ON_ACCENT, INK_PRIMARY,
-    INK_SECONDARY, RAD_CARD, RAD_CTRL, STATUS_DANGER,
-};
+use crate::ui::theme::{ThemePalette, RAD_CARD, RAD_CTRL};
 use super::{CatalogArtMode, HitCmd, HitZone, ScrollTarget, ScrollbarHit, StudioWindow, WM_APP_THUMB_READY};
 
 #[derive(Clone, Copy)]
@@ -53,15 +52,16 @@ impl StudioWindow {
         self.tmask.measure(font, text)
     }
 
+    /// Active theme preset + accent palette for this Studio window.
+    pub(in crate::ui::studio) fn palette(&self) -> ThemePalette {
+        ThemePalette::for_theme(self.effective_theme(), self.settings.ui_accent)
+    }
+
     pub(super) fn draw_focus_outline(&mut self, r: RectI, radius: f32) {
         let scale = self.dpi_scale;
+        let ring = self.palette().focus_ring;
         self.with_pm(|pm| {
-            stroke_focus_ring(
-                pm,
-                (r.x as f32, r.y as f32, r.w as f32, r.h as f32),
-                radius,
-                scale,
-            );
+            stroke_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), radius, scale.dpf(1.5), ring);
         });
     }
 
@@ -77,6 +77,7 @@ impl StudioWindow {
             return;
         }
         let sc = self.dpi_scale;
+        let p = self.palette();
         let track = RectI::new(area.x + area.w - sc.dp(10), area.y + sc.dp(4), sc.dp(6), area.h - sc.dp(8));
         let total_h = (view_h + max_scroll).max(1) as f32;
         let thumb_h = ((view_h as f32 / total_h) * track.h as f32).clamp(sc.dpf(28.0).min(track.h as f32), track.h as f32);
@@ -94,15 +95,15 @@ impl StudioWindow {
             || RectI::new(track.x - sc.dp(4), track.y, track.w + sc.dp(8), track.h)
                 .contains(self.hover_pt.0, self.hover_pt.1);
         let thumb_col = if is_drag {
-            ACCENT_TOP
+            p.accent
         } else if hov {
-            ACCENT_SOFT_FG
+            p.accent_soft_fg
         } else {
-            INK_MUTED
+            p.ink_muted
         };
         let srad = sc.dpf(RAD_CTRL);
         self.with_pm(|pm| {
-            fill_rr(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), srad, BG_INSET);
+            fill_rr(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), srad, p.bg_base);
             fill_rr(pm, (track.x as f32, thumb_y, track.w as f32, thumb_h), srad, thumb_col);
         });
         self.scrollbar_tracks.push(ScrollbarHit {
@@ -216,6 +217,36 @@ impl StudioWindow {
         None
     }
 
+    /// Loads a cached transparent chibi model thumbnail strictly under the `|m|` key.
+    /// Stores `None` when not yet baked so `WM_APP_THUMB_READY` evicts it and swaps in the chibi PNG.
+    pub(in crate::ui::studio) fn load_model_thumb_cached(
+        &mut self,
+        v: &CatalogVariant,
+        target: usize,
+    ) -> Option<Arc<[u8]>> {
+        let key = format!("{}|m|{}", v.id, target);
+        if let Some(entry) = self.thumb_cache.get(&key) {
+            return entry.clone();
+        }
+        let chibi_path = self
+            .rig_data
+            .join("ark-models")
+            .join("thumbs_chibi")
+            .join(format!("{}.png", v.safe_key));
+        let loaded = self.load_model_thumb(v, &chibi_path, target);
+        if self.thumb_cache.len() >= 384 {
+            self.thumb_cache.retain(|_, val| val.is_some());
+            if self.thumb_cache.len() >= 384 {
+                let drop_keys: Vec<String> = self.thumb_cache.keys().take(96).cloned().collect();
+                for k in drop_keys {
+                    self.thumb_cache.remove(&k);
+                }
+            }
+        }
+        self.thumb_cache.insert(key, loaded.clone());
+        loaded
+    }
+
     pub(super) fn load_catalog_thumb(&mut self, v: &CatalogVariant, target: usize) -> Option<Arc<[u8]>> {
         let mode_tag = match self.cat_art_mode {
             CatalogArtMode::Model => "m",
@@ -271,9 +302,9 @@ impl StudioWindow {
         let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
         let hf = self.anim.hover_factor(r);
         let sc = self.dpi_scale;
+        let mut hc = self.palette().bg_surface1;
         self.with_pm(|pm| {
             if hov {
-                let mut hc = BG_BTN_HOV;
                 hc[3] = (hc[3] as f32 * hf).round().clamp(0.0, 255.0) as u8;
                 fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), sc.dpf(RAD_CTRL), hc);
             }
@@ -293,35 +324,36 @@ impl StudioWindow {
         let rad_card = self.dpi_scale.dpf(RAD_CARD);
         let rad_ctrl = self.dpi_scale.dpf(RAD_CTRL);
         let hf = if hov { self.anim.hover_factor(r) } else { 0.0 };
-        let mix = super::anim::lerp_rgba;
+        let p = self.palette();
+        let mix = anim::lerp_rgba;
         self.with_pm(|pm| match tone {
             BtnTone::PrimaryCta => {
-                fill_rr(pm, rect_f, rad_card, mix(ACCENT_PRTS, ACCENT_PRTS_HOV, hf));
+                fill_rr(pm, rect_f, rad_card, mix(p.accent, p.accent_hov, hf));
             }
             BtnTone::AccentOutline => {
-                let bg = mix(ACCENT_SOFT_BG, ACCENT_SOFT_HOV, hf);
-                let brd = mix(ACCENT_RING, ACCENT_PRTS_HOV, hf);
+                let bg = mix(p.accent_soft_bg, p.accent_soft_hov, hf);
+                let brd = mix(p.accent_ring, p.accent_hov, hf);
                 fill_rr_border(pm, rect_f, rad_card, bg, brd);
             }
             BtnTone::SoftActive => {
-                fill_rr_border(pm, rect_f, rad_ctrl, mix(ACCENT_SOFT_BG, ACCENT_SOFT_HOV, hf), ACCENT_RING);
+                fill_rr_border(pm, rect_f, rad_ctrl, mix(p.accent_soft_bg, p.accent_soft_hov, hf), p.accent_ring);
             }
             BtnTone::StopAction => {
-                let brd = mix(BORDER_CONTROL, STATUS_DANGER, hf);
-                fill_rr_border(pm, rect_f, rad_ctrl, mix(BG_ELEVATED, DANGER_SOFT_BG, hf), brd);
+                let brd = mix(p.border_control, p.status_danger, hf);
+                fill_rr_border(pm, rect_f, rad_ctrl, mix(p.bg_surface0, p.danger_soft_bg, hf), brd);
             }
             BtnTone::Secondary => {
-                let bg = mix(BG_ELEVATED, BG_BTN_HOV, hf);
-                let brd = mix(BORDER_SUBTLE, BORDER_CONTROL, hf);
+                let bg = mix(p.bg_surface0, p.bg_surface1, hf);
+                let brd = mix(p.border_subtle, p.border_control, hf);
                 fill_rr_border(pm, rect_f, rad_ctrl, bg, brd);
             }
         });
         match tone {
-            BtnTone::PrimaryCta => INK_ON_ACCENT,
-            BtnTone::AccentOutline => ACCENT_SOFT_FG,
-            BtnTone::SoftActive => ACCENT_SOFT_FG,
-            BtnTone::StopAction => if hov { STATUS_DANGER } else { INK_SECONDARY },
-            BtnTone::Secondary => if hov { INK_PRIMARY } else { INK_SECONDARY },
+            BtnTone::PrimaryCta => p.ink_on_accent,
+            BtnTone::AccentOutline => p.accent_soft_fg,
+            BtnTone::SoftActive => p.accent_soft_fg,
+            BtnTone::StopAction => if hov { p.status_danger } else { p.ink_secondary },
+            BtnTone::Secondary => if hov { p.ink_primary } else { p.ink_secondary },
         }
     }
 
@@ -373,7 +405,7 @@ impl StudioWindow {
             text,
             rect.x + sc.dp(14),
             rect.y + ((rect.h - th) / 2).max(0),
-            INK_MUTED,
+            self.palette().ink_muted,
             clip,
         );
     }
@@ -420,7 +452,7 @@ impl StudioWindow {
             &lbl_tr,
             row.x + sc.dp(14),
             row.y + (row.h - lh) / 2,
-            INK_PRIMARY,
+            self.palette().ink_primary,
             clip,
         );
         let hit_r = RectI::new(track_x, row.y + sc.dp(4), track_w, (row.h - sc.dp(8)).max(sc.dp(18)));
@@ -432,11 +464,12 @@ impl StudioWindow {
         let knob_x = track_x as f32 + knob_r + clamped * (track_w as f32 - knob_r * 2.0).max(1.0);
         let knob_y = row.y as f32 + row.h as f32 * 0.5;
         let fill_w = (knob_x - track_x as f32).max(th);
+        let p = self.palette();
         self.with_pm(|pm| {
-            fill_rr(pm, (track_x as f32, ty, track_w as f32, th), th * 0.5, BG_INSET);
-            fill_rr(pm, (track_x as f32, ty, fill_w, th), th * 0.5, ACCENT_PRTS);
-            fill_circle(pm, knob_x, knob_y, knob_r, if hov { ACCENT_PRTS_HOV } else { ACCENT_PRTS });
-            fill_circle(pm, knob_x, knob_y, knob_r * 0.42, INK_ON_ACCENT);
+            fill_rr(pm, (track_x as f32, ty, track_w as f32, th), th * 0.5, p.bg_surface1);
+            fill_rr(pm, (track_x as f32, ty, fill_w, th), th * 0.5, p.accent);
+            fill_circle(pm, knob_x, knob_y, knob_r, if hov { p.accent_hov } else { p.accent });
+            fill_circle(pm, knob_x, knob_y, knob_r * 0.42, p.ink_on_accent);
         });
         self.zone(hit_r, cmd);
         let (vw, vh) = self.measure(self.font_mono, value_txt);
@@ -445,7 +478,7 @@ impl StudioWindow {
             value_txt,
             val_x + (val_w - vw).max(0),
             row.y + (row.h - vh) / 2,
-            INK_SECONDARY,
+            self.palette().ink_secondary,
             clip,
         );
     }
@@ -566,6 +599,7 @@ fn spawn_chibi_worker(
 ) -> mpsc::Sender<(String, String)> {
     let (tx, rx) = mpsc::channel::<(String, String)>();
     std::thread::spawn(move || {
+        let _ = std::fs::create_dir_all(&chibi_dir);
         let mut rgba = Vec::new();
         while let Ok((vid, safe_key)) = rx.recv() {
             let out_path = chibi_dir.join(format!("{safe_key}.png"));

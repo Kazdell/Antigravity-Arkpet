@@ -268,7 +268,7 @@ fn normalize_match_str(s: &str) -> String {
     trimmed.strip_prefix(r"\\?\").unwrap_or(&trimmed).to_string()
 }
 
-fn parse_workspaces(data: &Value) -> Vec<WorkspaceProject> {
+pub(super) fn parse_workspaces(data: &Value) -> Vec<WorkspaceProject> {
     data.get("workspaces")
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -279,8 +279,10 @@ fn parse_workspaces(data: &Value) -> Vec<WorkspaceProject> {
         .unwrap_or_default()
 }
 
-fn write_workspaces(data: &mut Value, list: &[WorkspaceProject]) {
-    let arr = ensure_array_mut(data, "workspaces");
+pub(super) fn write_workspaces(data: &mut Value, list: &[WorkspaceProject]) {
+    let Some(arr) = ensure_array_mut(data, "workspaces") else {
+        return;
+    };
     *arr = list
         .iter()
         .filter_map(|w| serde_json::to_value(w).ok())
@@ -440,19 +442,42 @@ impl AssistantStore {
     }
 
     pub fn remove_workspace_root(&self, id: &str, folder: &str) -> bool {
-        let target_key = normalize_match_str(folder);
+        let raw_key = normalize_match_str(folder);
+        let canon_key = fs::canonicalize(folder.trim())
+            .ok()
+            .map(|p| normalize_match_str(&p.to_string_lossy()));
         self.mutate_and_save(|guard| {
             let mut list = parse_workspaces(&guard.data);
             let Some(ws) = list.iter_mut().find(|w| w.id == id.trim()) else {
                 return (false, false);
             };
             let before = ws.roots.len();
-            ws.roots.retain(|r| normalize_match_str(r) != target_key);
+            ws.roots.retain(|r| {
+                let rk = normalize_match_str(r);
+                rk != raw_key && canon_key.as_deref() != Some(rk.as_str())
+            });
             if ws.roots.len() == before {
                 return (false, false);
             }
             write_workspaces(&mut guard.data, &list);
             (true, true)
+        })
+    }
+
+    pub fn rename_workspace(&self, id: &str, new_name: &str) -> Result<String, String> {
+        let clean = new_name.trim();
+        if clean.is_empty() {
+            return Err("workspace name is required".to_string());
+        }
+        let capped: String = clean.chars().take(80).collect();
+        self.mutate_and_save(|guard| {
+            let mut list = parse_workspaces(&guard.data);
+            let Some(ws) = list.iter_mut().find(|w| w.id == id.trim()) else {
+                return (Err("workspace not found".to_string()), false);
+            };
+            ws.name = capped.clone();
+            write_workspaces(&mut guard.data, &list);
+            (Ok(capped.clone()), true)
         })
     }
 
@@ -566,196 +591,5 @@ impl AssistantStore {
             };
             tool_ok && target_ok && cwd_ok
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("rust_pet_ws_test_{}_{}", name, new_id("t")));
-        let _ = fs::create_dir_all(&p);
-        p
-    }
-
-    #[test]
-    fn test_hard_denied_paths() {
-        assert!(path_is_hard_denied(Path::new(r"\\server\share\secret.txt")));
-        assert!(path_is_hard_denied(Path::new(r"\\?\pipe\mypipe")));
-        assert!(path_is_hard_denied(Path::new(r"\\.\PhysicalDrive0")));
-        assert!(path_is_hard_denied(Path::new(r"C:\project\.env")));
-        assert!(path_is_hard_denied(Path::new(r"C:\project\.env.local")));
-        assert!(!path_is_hard_denied(Path::new(r"C:\project\.env.example")));
-        assert!(path_is_hard_denied(Path::new(r"C:\Users\me\.ssh\id_rsa")));
-        assert!(path_is_hard_denied(Path::new(r"C:\Users\me\.aws\credentials")));
-        assert!(path_is_hard_denied(Path::new(r"C:\Users\me\.gnupg\secring.gpg")));
-        assert!(path_is_hard_denied(Path::new(r"C:\repo\.git\credentials")));
-        assert!(path_is_hard_denied(Path::new(r"C:\Users\me\AppData\Roaming\cfg.json")));
-        assert!(path_is_hard_denied(Path::new(r"D:\rt\assistant.json")));
-        assert!(path_is_hard_denied(Path::new(r"D:\rt\ipc.json")));
-        assert!(path_is_hard_denied(Path::new(r"D:\rt\desktop-pet.pid")));
-        assert!(path_is_hard_denied(Path::new(r"D:\rt\pet-chat.json")));
-        assert!(path_is_hard_denied(Path::new(r"C:\Windows\System32\cmd.exe")));
-        assert!(path_is_hard_denied(Path::new(r"C:\Program Files\App\bin.exe")));
-        assert!(!path_is_hard_denied(Path::new(r"D:\DesktopPet\rust-pet\src\main.rs")));
-    }
-
-    #[test]
-    fn test_resolve_safe_path_verdicts_and_traversal() {
-        let root = temp_dir("resolve");
-        let outside = temp_dir("outside");
-        let roots = vec![root.clone()];
-
-        // New non-existent file inside root
-        let (p_in, v_in) = resolve_safe_path("sub_new/file.txt", &roots).unwrap();
-        assert_eq!(v_in, PathAccessVerdict::InsideWorkspace);
-        assert!(p_in.to_string_lossy().ends_with("file.txt"));
-
-        // Outside root verdict
-        let out_file = outside.join("note.txt");
-        let (_, v_out) = resolve_safe_path(&out_file.to_string_lossy(), &roots).unwrap();
-        assert_eq!(v_out, PathAccessVerdict::OutsideWorkspace);
-
-        // Traversal via ..\ escaping root
-        let (_, v_trav) = resolve_safe_path(r"..\escaped_new.txt", &roots).unwrap();
-        assert_ne!(v_trav, PathAccessVerdict::InsideWorkspace);
-
-        // Traversal inside non-existent tail is rejected
-        assert!(resolve_safe_path(r"nonexistent_dir\..\secret.txt", &roots).is_err());
-
-        // Hard-denied inside workspace root
-        let (_, v_env) = resolve_safe_path(".env", &roots).unwrap();
-        assert_eq!(v_env, PathAccessVerdict::HardDenied);
-        let (_, v_ex) = resolve_safe_path(".env.example", &roots).unwrap();
-        assert_eq!(v_ex, PathAccessVerdict::InsideWorkspace);
-
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&outside);
-    }
-
-    #[test]
-    fn test_workspace_crud_and_saved_allow_rules() {
-        let rt = temp_dir("store");
-        let proj = temp_dir("proj");
-        let extra = temp_dir("extra");
-        let store = AssistantStore::load(&rt);
-
-        let ws = store
-            .create_workspace("MyProject", Some(&proj.to_string_lossy()))
-            .unwrap();
-        assert_eq!(store.active_workspace_id(), ws.id);
-        assert_eq!(store.list_workspaces().len(), 1);
-        assert!(!ws.allow_workspace_write && !ws.allow_workspace_shell);
-
-        assert!(store.update_workspace_flags(&ws.id, Some(true), Some(true)));
-        let ws_enabled = store.active_workspace().unwrap();
-        assert!(ws_enabled.allow_workspace_write && ws_enabled.allow_workspace_shell);
-
-        let ws2 = store
-            .add_workspace_root(&ws.id, &extra.to_string_lossy())
-            .unwrap();
-        assert_eq!(ws2.roots.len(), 2);
-        assert!(store.remove_workspace_root(&ws.id, &extra.to_string_lossy()));
-
-        assert!(store.update_workspace_flags(&ws.id, Some(false), None));
-        let active = store.active_workspace().unwrap();
-        assert!(!active.allow_workspace_write);
-        assert!(active.allow_workspace_shell);
-
-        let rule = store
-            .add_saved_allow_rule(&ws.id, "fs_write", "src/main.rs", &proj.to_string_lossy())
-            .unwrap();
-        assert!(store.matches_saved_allow(&ws.id, "fs_write", "src/main.rs", &proj.to_string_lossy()));
-        assert!(!store.matches_saved_allow(&ws.id, "shell_exec", "src/main.rs", &proj.to_string_lossy()));
-        assert!(store.remove_saved_allow_rule(&ws.id, &rule.id));
-        assert!(!store.matches_saved_allow(&ws.id, "fs_write", "src/main.rs", &proj.to_string_lossy()));
-
-        // Empty target / empty cwd for ws_run_command must be rejected and never wildcard-match
-        assert!(store.add_saved_allow_rule(&ws.id, "fs_write", "", &proj.to_string_lossy()).is_err());
-        assert!(store.add_saved_allow_rule(&ws.id, "ws_run_command", "cargo test", "").is_err());
-        {
-            let mut guard = store.lock_inner();
-            let mut list = parse_workspaces(&guard.data);
-            list[0].saved_allow_rules.push(SavedAllowRule {
-                id: "rule_empty_t".into(),
-                tool: "fs_write".into(),
-                target: "".into(),
-                cwd: "".into(),
-            });
-            list[0].saved_allow_rules.push(SavedAllowRule {
-                id: "rule_empty_cwd".into(),
-                tool: "ws_run_command".into(),
-                target: "cargo test".into(),
-                cwd: "".into(),
-            });
-            write_workspaces(&mut guard.data, &list);
-        }
-        assert!(!store.matches_saved_allow(&ws.id, "fs_write", "src/main.rs", ""));
-        assert!(!store.matches_saved_allow(&ws.id, "ws_run_command", "cargo test", &proj.to_string_lossy()));
-
-        assert!(store.delete_workspace(&ws.id));
-        assert_eq!(store.active_workspace_id(), "");
-        assert!(store.list_workspaces().is_empty());
-
-        let _ = fs::remove_dir_all(&rt);
-        let _ = fs::remove_dir_all(&proj);
-        let _ = fs::remove_dir_all(&extra);
-    }
-
-    #[test]
-    fn test_appdata_local_git_guard_and_folder_rule_tools() {
-        assert!(path_is_hard_denied(Path::new(r"C:\Users\me\AppData\Local\Google\Chrome\User Data\Default\Cookies")));
-        assert!(path_is_hard_denied(Path::new(r"C:\Users\me\AppData\Local")));
-        assert!(path_is_hard_denied(Path::new(r"C:\Users\me\AppData\Local\Packages\x")));
-        assert!(!path_is_hard_denied(Path::new(r"C:\Users\me\AppData\Local\Temp\proj\a.txt")));
-        assert!(!path_is_hard_denied(Path::new(r"C:\Users\me\AppData\Local\Temp")));
-        assert!(!path_is_hard_denied(Path::new(r"C:\Users\me\AppData\LocalLow\x")));
-
-        assert_eq!(path_git_write_guard(Path::new(r"D:\p\.git\hooks\pre-commit")), Some("git_hooks"));
-        assert_eq!(path_git_write_guard(Path::new(r"D:\p\.GIT\hooks")), Some("git_hooks"));
-        assert_eq!(path_git_write_guard(Path::new(r"D:\p\.git\config")), Some("git_config"));
-        assert_eq!(path_git_write_guard(Path::new(r"D:\p\src\main.rs")), None);
-
-        for t in ["ws_read_batch", "ws_write_file", "ws_edit_file", "ws_write_batch", "ws_list_dir"] {
-            assert!(tool_supports_folder_rule(t), "{t}");
-        }
-        assert!(!tool_supports_folder_rule("ws_run_command"));
-    }
-
-    #[test]
-    fn test_saved_allow_folder_prefix_boundary() {
-        let rt = temp_dir("prefix_boundary");
-        let store = AssistantStore::load(&rt);
-        let ws = store.create_workspace("PrefixProj", None).unwrap();
-
-        store
-            .add_saved_allow_rule(&ws.id, "ws_read_file", r"D:\Temp\*", "")
-            .unwrap();
-        store
-            .add_saved_allow_rule(&ws.id, "ws_write_file", r"D:\Temp\*", "")
-            .unwrap();
-
-        assert!(store.matches_saved_allow(&ws.id, "ws_read_file", r"D:\Temp\a.txt", ""));
-        assert!(store.matches_saved_allow(&ws.id, "ws_read_file", r"D:\Temp\sub\b.txt", ""));
-        assert!(!store.matches_saved_allow(&ws.id, "ws_read_file", r"D:\Temp2\a.txt", ""));
-        store
-            .add_saved_allow_rule(&ws.id, "ws_edit_file", r"D:\Temp\*", "")
-            .unwrap();
-        assert!(store.matches_saved_allow(&ws.id, "ws_write_file", r"D:\Temp\a.txt", ""));
-        assert!(store.matches_saved_allow(&ws.id, "ws_edit_file", r"D:\Temp\sub\b.txt", ""));
-        assert!(!store.matches_saved_allow(&ws.id, "ws_write_file", r"D:\Temp2\a.txt", ""));
-        assert!(!store.matches_saved_allow(&ws.id, "ws_run_command", r"D:\Temp\a.txt", r"D:\Temp"));
-
-        assert!(store.disable_active_workspace());
-        assert_eq!(store.active_workspace_id(), "");
-        assert!(store.active_workspace().is_none());
-        assert!(!store.disable_active_workspace());
-        assert!(store.set_active_workspace(&ws.id));
-        assert!(store.active_workspace().is_some());
-        assert!(store.clear_saved_allow_rules(&ws.id));
-        assert!(store.active_workspace().unwrap().saved_allow_rules.is_empty());
-
-        let _ = fs::remove_dir_all(&rt);
     }
 }

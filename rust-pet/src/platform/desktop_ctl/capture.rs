@@ -79,6 +79,13 @@ impl CaptureDib {
                 return Err(DesktopCtlError::new(format!("CreateDIBSection failed: {err}")));
             }
             let prev_obj = SelectObject(mem_dc, bmp as HGDIOBJ);
+            if prev_obj.is_null() || prev_obj == (-1isize) as HGDIOBJ {
+                let err = io::Error::last_os_error();
+                DeleteObject(bmp as _);
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return Err(DesktopCtlError::new(format!("SelectObject failed: {err}")));
+            }
             let _ = byte_len;
             Ok(Self {
                 screen_dc,
@@ -92,7 +99,7 @@ impl CaptureDib {
         }
     }
 
-    fn capture_rect(&mut self, rect: CaptureRect) -> Result<Vec<u8>, DesktopCtlError> {
+    fn capture_rect_bgra(&mut self, rect: CaptureRect) -> Result<Vec<u8>, DesktopCtlError> {
         let ok = unsafe {
             BitBlt(
                 self.mem_dc,
@@ -111,8 +118,13 @@ impl CaptureDib {
         }
         let px_count = (self.width as usize) * (self.height as usize);
         let src = unsafe { std::slice::from_raw_parts(self.bits, px_count * 4) };
-        let mut rgba = vec![0u8; px_count * 4];
-        bgra_desktop_to_rgba(src, &mut rgba);
+        Ok(src.to_vec())
+    }
+
+    fn capture_rect(&mut self, rect: CaptureRect) -> Result<Vec<u8>, DesktopCtlError> {
+        let bgra = self.capture_rect_bgra(rect)?;
+        let mut rgba = vec![0u8; bgra.len()];
+        bgra_desktop_to_rgba(&bgra, &mut rgba);
         Ok(rgba)
     }
 }
@@ -137,6 +149,11 @@ impl Drop for CaptureDib {
 }
 
 /// Converts Windows GDI 32-bpp BGRA (with undefined alpha) to opaque RGBA.
+/// Captures a physical desktop rectangle directly to BGRA via GDI (zero swizzle / encoding).
+pub fn capture_rect_bgra_gdi(rect: CaptureRect) -> Result<Vec<u8>, DesktopCtlError> {
+    CaptureDib::new(rect.width, rect.height)?.capture_rect_bgra(rect)
+}
+
 pub fn bgra_desktop_to_rgba(bgra: &[u8], rgba: &mut [u8]) {
     for (dst, src) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(bgra.as_chunks::<4>().0.iter()) {
         dst[0] = src[2];
@@ -163,16 +180,22 @@ pub fn fit_within_max_size(src_w: u32, src_h: u32, max_size: [u32; 2]) -> (u32, 
 }
 
 /// Fast fixed-point bilinear downscale for RGBA buffers so UI text remains legible at lower resolution.
-pub fn downscale_rgba_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+pub fn downscale_rgba_bilinear<'a>(
+    src: &'a [u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> std::borrow::Cow<'a, [u8]> {
     if src_w == dst_w && src_h == dst_h {
-        return src.to_vec();
+        return std::borrow::Cow::Borrowed(src);
     }
     let sw = src_w.max(1) as usize;
     let sh = src_h.max(1) as usize;
     let dw = dst_w.max(1) as usize;
     let dh = dst_h.max(1) as usize;
     if src.len() < sw * sh * 4 {
-        return vec![0u8; dw * dh * 4];
+        return std::borrow::Cow::Owned(vec![0u8; dw * dh * 4]);
     }
     let mut x0 = Vec::with_capacity(dw);
     let mut x1 = Vec::with_capacity(dw);
@@ -215,7 +238,7 @@ pub fn downscale_rgba_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, d
             dst_row[di + 3] = 255;
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, DesktopCtlError> {
@@ -255,11 +278,76 @@ pub fn encode_rgb_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, D
     Ok(out)
 }
 
-/// Captures a physical monitor and returns  `(png_bytes, img_w, img_h, monitor_info)`.
-pub fn capture_monitor_png(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureOptions {
+    pub roi: Option<CaptureRect>,
+    pub format: ImageFormat,
+    pub jpeg_quality: u8,
+    pub max_size: [u32; 2],
+}
+
+impl Default for CaptureOptions {
+    fn default() -> Self {
+        Self {
+            roi: None,
+            format: ImageFormat::Png,
+            jpeg_quality: super::wic_jpeg::DEFAULT_JPEG_QUALITY,
+            max_size: DEFAULT_MAX_CAPTURE_SIZE,
+        }
+    }
+}
+
+pub struct CaptureOutput {
+    pub bytes: Vec<u8>,
+    pub format: ImageFormat,
+    pub width: u32,
+    pub height: u32,
+    pub monitor: MonitorInfo,
+    pub captured_rect: CaptureRect,
+    pub backend: &'static str,
+    pub unchanged: bool,
+    pub dirty_rect_count: usize,
+}
+
+/// Resolves optional ROI against `monitor_bounds`: `None` captures full monitor; out-of-bounds `Some(roi)` returns `ROI_OUT_OF_BOUNDS`.
+pub fn resolve_capture_rect(
+    roi: Option<CaptureRect>,
+    monitor_bounds: CaptureRect,
+) -> Result<CaptureRect, DesktopCtlError> {
+    match roi {
+        None => Ok(monitor_bounds),
+        Some(r) => super::dxgi_capture::clamp_roi_to_monitor(r, monitor_bounds)
+            .ok_or_else(|| DesktopCtlError::new("ROI_OUT_OF_BOUNDS: requested roi lies outside monitor bounds")),
+    }
+}
+
+/// Captures a monitor or clamped ROI, preferring GPU DXGI Desktop Duplication with automatic GDI fallback.
+pub fn capture_monitor(
     monitor_id: Option<&str>,
-    max_size: Option<[u32; 2]>,
-) -> Result<(Vec<u8>, u32, u32, MonitorInfo), DesktopCtlError> {
+    opts: CaptureOptions,
+) -> Result<CaptureOutput, DesktopCtlError> {
     let _dpi = PhysicalPixels::enter()?;
     let monitors = enum_monitors()?;
     let monitor = select_monitor(&monitors, monitor_id)
@@ -270,17 +358,72 @@ pub fn capture_monitor_png(
                 monitor_id.unwrap_or("<default>")
             ))
         })?;
-    let mut dib = CaptureDib::new(monitor.bounds.width, monitor.bounds.height)?;
-    let raw_rgba = dib.capture_rect(monitor.bounds)?;
-    let limit = max_size.unwrap_or(DEFAULT_MAX_CAPTURE_SIZE);
-    let (out_w, out_h) = fit_within_max_size(monitor.bounds.width, monitor.bounds.height, limit);
-    let scaled = downscale_rgba_bilinear(&raw_rgba, monitor.bounds.width, monitor.bounds.height, out_w, out_h);
-    let png_bytes = encode_rgb_png(&scaled, out_w, out_h)?;
-    Ok((png_bytes, out_w, out_h, monitor))
+    let captured_rect = resolve_capture_rect(opts.roi, monitor.bounds)?;
+    let rel_roi = CaptureRect::new(
+        captured_rect.x.saturating_sub(monitor.bounds.x),
+        captured_rect.y.saturating_sub(monitor.bounds.y),
+        captured_rect.width,
+        captured_rect.height,
+    );
+
+    let (out_w, out_h) = fit_within_max_size(captured_rect.width, captured_rect.height, opts.max_size);
+    let no_scale = out_w == captured_rect.width && out_h == captured_rect.height;
+
+    let (bytes, backend, unchanged, dirty_rect_count) =
+        if let Some(frame) = super::dxgi_capture::try_capture_dxgi_bgra(&monitor, rel_roi, 25) {
+            let bytes = if opts.format == ImageFormat::Jpeg && no_scale {
+                super::wic_jpeg::encode_bgra_jpeg(&frame.bgra, out_w, out_h, opts.jpeg_quality)?
+            } else {
+                let mut rgba = vec![0u8; frame.bgra.len()];
+                bgra_desktop_to_rgba(&frame.bgra, &mut rgba);
+                let scaled = downscale_rgba_bilinear(&rgba, captured_rect.width, captured_rect.height, out_w, out_h);
+                match opts.format {
+                    ImageFormat::Png => encode_rgb_png(&scaled, out_w, out_h)?,
+                    ImageFormat::Jpeg => super::wic_jpeg::encode_rgba_jpeg(&scaled, out_w, out_h, opts.jpeg_quality)?,
+                }
+            };
+            (bytes, "dxgi", frame.unchanged, frame.dirty_rects.len())
+        } else {
+            let mut dib = CaptureDib::new(captured_rect.width, captured_rect.height)?;
+            let bytes = if opts.format == ImageFormat::Jpeg && no_scale {
+                let bgra = dib.capture_rect_bgra(captured_rect)?;
+                super::wic_jpeg::encode_bgra_jpeg(&bgra, out_w, out_h, opts.jpeg_quality)?
+            } else {
+                let rgba = dib.capture_rect(captured_rect)?;
+                let scaled = downscale_rgba_bilinear(&rgba, captured_rect.width, captured_rect.height, out_w, out_h);
+                match opts.format {
+                    ImageFormat::Png => encode_rgb_png(&scaled, out_w, out_h)?,
+                    ImageFormat::Jpeg => super::wic_jpeg::encode_rgba_jpeg(&scaled, out_w, out_h, opts.jpeg_quality)?,
+                }
+            };
+            (bytes, "gdi", false, 0)
+        };
+    Ok(CaptureOutput {
+        bytes,
+        format: opts.format,
+        width: out_w,
+        height: out_h,
+        monitor,
+        captured_rect,
+        backend,
+        unchanged,
+        dirty_rect_count,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_14p1_roi_out_of_bounds_returns_error_and_none_uses_full_monitor() {
+        let mon = CaptureRect::new(0, 0, 1920, 1080);
+        assert_eq!(resolve_capture_rect(None, mon).ok(), Some(mon));
+        let partial = CaptureRect::new(1800, 1000, 400, 400);
+        assert_eq!(resolve_capture_rect(Some(partial), mon).ok(), Some(CaptureRect::new(1800, 1000, 120, 80)));
+        let outside = CaptureRect::new(3000, 2000, 200, 200);
+        let err = resolve_capture_rect(Some(outside), mon).expect_err("out-of-bounds ROI must fail");
+        assert!(err.to_string().contains("ROI_OUT_OF_BOUNDS"));
+    }
+
     use super::*;
 
     #[test]

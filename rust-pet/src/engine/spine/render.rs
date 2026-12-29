@@ -21,6 +21,7 @@ impl SpinePlayer {
         }
     }
 
+    #[cfg(test)]
     pub fn ideal_aspect(&self) -> f32 {
         self.vis_aspect
     }

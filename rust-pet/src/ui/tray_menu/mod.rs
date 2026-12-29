@@ -1,5 +1,7 @@
 mod pages;
 mod render;
+mod system_page;
+mod tray_icon;
 
 use std::sync::mpsc::Sender;
 
@@ -17,13 +19,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-pub use render::render_tray_icon_rgba;
-use render::{with_alpha, TrayFonts, TrayRenderCtx};
+pub use tray_icon::render_tray_icon_rgba;
+use render::{TrayFonts, TrayRenderCtx};
 use crate::platform::gfx::{
     fill_rr, make_role_font, present_layered_surface, stroke_rr, wide_null, window_dpi_scale,
     DibSurface, FontRole, GdiTextMask, RectI,
 };
-use crate::ui::theme::{DpiScale, BG_RAIL, BORDER_INSET, RAD_WINDOW};
+use crate::ui::theme::{with_alpha, CatppuccinFlavor, DpiScale, ThemePalette, UiAccent, RAD_WINDOW};
 
 #[derive(Debug, Clone)]
 pub enum TrayAction {
@@ -31,7 +33,6 @@ pub enum TrayAction {
     OpenStudio,
     QuickChat,
     ToggleFocusTimer,
-    ThrowProp,
     SetMeetingDnd(i32),
     OpenIde,
     OpenGemini,
@@ -39,25 +40,16 @@ pub enum TrayAction {
     ToggleCurrentFavorite,
     RandomModel,
     SelectPet(String, String),
-    SetPetAction(Option<String>),
-    AddRandomCompanion,
-    GatherCompanions,
-    ShuffleSwarmModels,
-    ClearCompanions,
-    RemoveCompanion(String),
-    ToggleRoam,
-    TogglePhysics,
-    ToggleBubble,
     ToggleGhost,
     ToggleTopmost,
     ToggleFullscreenHide,
-    ToggleCaptureExclude,
-    ToggleStartup,
     SetSize(i32),
-    SetHudStyle(String),
     PauseDesktopControl,
     ResumeDesktopControl,
     StopDesktopControl,
+    FlushRam(crate::platform::sys::memory::FlushMode),
+    ToggleRamAlert,
+    ToggleRamAlertMode,
     Quit,
 }
 
@@ -69,16 +61,11 @@ pub struct TrayPetItem {
 }
 
 #[derive(Debug, Clone)]
-pub struct TrayActionItem {
-    pub clip: String,
-    pub label: String,
-    pub duration_sec: f32,
-    pub active: bool,
-}
-
-#[derive(Debug, Clone)]
 pub struct TrayMenuSnapshot {
     pub lang: String,
+    pub dev_mode: bool,
+    pub ui_theme: CatppuccinFlavor,
+    pub ui_accent: UiAccent,
     pub pet_display_name: String,
     pub online: bool,
     pub visible: bool,
@@ -89,34 +76,31 @@ pub struct TrayMenuSnapshot {
     pub all_models_count: usize,
     pub current_is_favorite: bool,
     pub favorites: Vec<TrayPetItem>,
-    pub pinned_action: Option<String>,
-    pub actions: Vec<TrayActionItem>,
-    pub companions: Vec<TrayPetItem>,
-    pub max_companions: usize,
-    pub free_roam: bool,
-    pub window_physics: bool,
-    pub show_bubble: bool,
     pub ghost_mode: bool,
     pub always_on_top: bool,
     pub auto_hide_fullscreen: bool,
-    pub capture_exclude_pet: bool,
-    pub windows_startup: bool,
     pub pet_size: i32,
-    pub hud_style: String,
     pub avatar_rgba: Vec<u8>,
     pub avatar_side: usize,
-    /// "running" | "reviewing" | "paused" while a PRTS-Dive session is live.
+    /// "running" | "reviewing" | "paused" while a Desktop Control session is live.
     pub desktop_ctl_state: Option<String>,
+    pub sys_ram: crate::platform::sys::memory::RamSnapshot,
+    pub sys_top_procs: Vec<crate::platform::sys::cleanup::TopProcessGroup>,
+    pub ram_flush_busy: bool,
+    pub ram_alert_enabled: bool,
+    pub ram_alert_mode: String,
+    pub ram_alert_used_pct: u8,
+    pub ram_alert_avail_gb: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuPage {
     Main,
     MeetingDnd,
-    Favorites,
-    Actions,
-    Companions,
-    Settings,
+    Characters,
+    DevTools,
+    QuickSettings,
+    System,
 }
 
 #[derive(Debug, Clone)]
@@ -131,7 +115,29 @@ pub(super) struct HitZone {
     pub action: HitAction,
 }
 
-const LOGICAL_MENU_W: i32 = 348;
+const LOGICAL_MENU_W: i32 = 338;
+
+pub(super) fn compute_menu_raw_height(page: MenuPage, snap: &TrayMenuSnapshot) -> i32 {
+    match page {
+        MenuPage::Main => {
+            let dnd_h = if snap.dnd_remaining_min.is_some() { 44 } else { 40 };
+            let dev_h = if snap.dev_mode { 32 } else { 0 };
+            let ctl_h = if snap.desktop_ctl_state.is_some() { 74 } else { 0 };
+            100 + dnd_h + 32 + 32 + 6 + 32 + 32 + 32 + dev_h + ctl_h + 48
+        }
+        MenuPage::MeetingDnd => {
+            let rows = if snap.dnd_remaining_min.is_some() { 4 } else { 3 };
+            52 + rows * 32 + 16
+        }
+        MenuPage::Characters => 50 + 72 + (snap.favorites.len().max(1) as i32) * 32 + 12,
+        MenuPage::DevTools => 50 + 58 + 6 + 3 * 32 + 12,
+        MenuPage::QuickSettings => 52 + 3 * 32 + 4 + 8 + 34 + 12,
+        MenuPage::System => {
+            let rows = snap.sys_top_procs.len().clamp(1, 5) as i32;
+            50 + 58 + 36 + 78 + 22 + rows * 22 + 12
+        }
+    }
+}
 
 fn make_tray_fonts(scale: DpiScale) -> TrayFonts {
     TrayFonts {
@@ -164,6 +170,7 @@ struct MenuInner {
     hwnd: HWND,
     action_tx: Sender<TrayAction>,
     snap: Option<TrayMenuSnapshot>,
+    palette: ThemePalette,
     page: MenuPage,
     scroll_y: i32,
     max_scroll: i32,
@@ -193,6 +200,7 @@ impl MenuInner {
             hwnd,
             action_tx,
             snap: None,
+            palette: ThemePalette::for_theme(CatppuccinFlavor::Mocha, UiAccent::Mauve),
             page: MenuPage::Main,
             scroll_y: 0,
             max_scroll: 0,
@@ -200,7 +208,7 @@ impl MenuInner {
             zones: Vec::new(),
             scale,
             win_w: scale.dp(LOGICAL_MENU_W),
-            win_h: scale.dp(420),
+            win_h: scale.dp(360),
             anchor_pt: POINT { x: 0, y: 0 },
             canvas: Vec::new(),
             surf: None,
@@ -228,6 +236,7 @@ impl MenuInner {
             win_w: self.win_w,
             win_h: self.win_h,
             scale: self.scale,
+            palette: self.palette,
             hover_idx: self.hover_idx,
             zones: &mut self.zones,
             tmask: &mut self.tmask,
@@ -258,24 +267,11 @@ impl MenuInner {
         let Some(snap) = &self.snap else {
             return (sc.dp(200), 0);
         };
-        let raw_h = match self.page {
-            MenuPage::Main => {
-                let base = if snap.dnd_remaining_min.is_some() { 598 } else { 594 };
-                sc.dp(base + if snap.desktop_ctl_state.is_some() { 66 } else { 0 })
-            }
-            MenuPage::MeetingDnd => {
-                let rows = if snap.dnd_remaining_min.is_some() { 4 } else { 3 };
-                sc.dp(52 + rows * 32 + 16)
-            }
-            MenuPage::Favorites => sc.dp(50 + 40 + (snap.favorites.len().max(1) as i32) * 32 + 12),
-            MenuPage::Actions => sc.dp(50 + 40 + (snap.actions.len().max(1) as i32) * 32 + 12),
-            MenuPage::Companions => sc.dp(50 + 132 + (snap.companions.len() as i32) * 32 + 12),
-            MenuPage::Settings => sc.dp(50 + 8 * 32 + 92 + 12),
-        };
+        let raw_h = sc.dp(compute_menu_raw_height(self.page, snap));
         let rc = self.work_rect();
         let margin = sc.dp(10);
         let work_cap = (rc.bottom - rc.top - margin * 2).max(sc.dp(160));
-        let max_h = sc.dp(600).min(work_cap);
+        let max_h = sc.dp(640).min(work_cap);
         let clamped = raw_h.clamp(sc.dp(160), max_h);
         (clamped, (raw_h - clamped).max(0))
     }
@@ -299,6 +295,12 @@ impl MenuInner {
         let Some(snap) = self.snap.clone() else {
             return;
         };
+        self.palette = ThemePalette::for_theme(snap.ui_theme, snap.ui_accent);
+        if self.page == MenuPage::DevTools && !snap.dev_mode {
+            self.page = MenuPage::Main;
+            self.scroll_y = 0;
+            self.hover_idx = None;
+        }
         let (target_h, max_scroll) = self.compute_height();
         self.max_scroll = max_scroll;
         self.scroll_y = self.scroll_y.clamp(0, max_scroll);
@@ -311,21 +313,23 @@ impl MenuInner {
         self.canvas.fill(0);
         self.zones.clear();
 
-        if let Some(mut pm) = PixmapMut::from_bytes(&mut self.canvas, self.win_w as u32, self.win_h as u32) {
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(&mut self.canvas, self.win_w as u32, self.win_h as u32)
+        {
             let pad = self.scale.dpf(2.0);
             let rad = self.scale.dpf(RAD_WINDOW);
             let r = (pad, pad, self.win_w as f32 - pad * 2.0, self.win_h as f32 - pad * 2.0);
-            fill_rr(&mut pm, r, rad, with_alpha(BG_RAIL, 250));
-            stroke_rr(&mut pm, r, rad, 1.0, BORDER_INSET);
+            fill_rr(&mut pm, r, rad, with_alpha(self.palette.bg_mantle, 250));
+            stroke_rr(&mut pm, r, rad, 1.0, self.palette.border_subtle);
         }
 
         match self.page {
             MenuPage::Main => self.build_main_zones(&snap),
             MenuPage::MeetingDnd => self.build_meeting_dnd_zones(&snap),
-            MenuPage::Favorites => self.build_favorites_zones(&snap),
-            MenuPage::Actions => self.build_actions_zones(&snap),
-            MenuPage::Companions => self.build_companions_zones(&snap),
-            MenuPage::Settings => self.build_settings_zones(&snap),
+            MenuPage::Characters => self.build_characters_zones(&snap),
+            MenuPage::DevTools => self.build_devtools_zones(&snap),
+            MenuPage::QuickSettings => self.build_quick_settings_zones(&snap),
+            MenuPage::System => self.build_system_zones(&snap),
         }
 
         self.present();
@@ -351,6 +355,11 @@ impl MenuInner {
                 ShowWindow(self.hwnd, SW_HIDE);
             }
         }
+        self.surf = None;
+        self.canvas.clear();
+        self.canvas.shrink_to_fit();
+        self.tmask.clear_cache();
+        self.snap = None;
     }
 }
 
@@ -385,7 +394,7 @@ impl TrayMenuWindow {
                 0,
                 0,
                 LOGICAL_MENU_W,
-                420,
+                360,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 hinst,
@@ -456,7 +465,11 @@ impl TrayMenuWindow {
         }
     }
 
-    pub fn dump_snapshot_png(&self, snap: TrayMenuSnapshot, out_path: &std::path::Path) -> Result<(), String> {
+    pub fn dump_snapshot_png(
+        &self,
+        snap: TrayMenuSnapshot,
+        out_path: &std::path::Path,
+    ) -> Result<(), String> {
         unsafe {
             let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut MenuInner;
             if ptr.is_null() {
@@ -612,6 +625,42 @@ unsafe extern "system" fn tray_wnd_proc(
 mod tests {
     use super::*;
 
+    fn sample_snap(dev_mode: bool, dnd_remaining_min: Option<u32>) -> TrayMenuSnapshot {
+        TrayMenuSnapshot {
+            lang: "vi".into(),
+            dev_mode,
+            ui_theme: CatppuccinFlavor::Mocha,
+            ui_accent: UiAccent::Mauve,
+            pet_display_name: "Amiya".into(),
+            online: true,
+            visible: true,
+            metrics_line: "5H 33% · 200K 0%".into(),
+            hotkey: "Ctrl+Shift+1".into(),
+            focus_active: false,
+            dnd_remaining_min,
+            all_models_count: 12,
+            current_is_favorite: false,
+            favorites: vec![
+                TrayPetItem { id: "a".into(), label: "Amiya".into(), active: true },
+                TrayPetItem { id: "b".into(), label: "Kal'tsit".into(), active: false },
+            ],
+            ghost_mode: false,
+            always_on_top: true,
+            auto_hide_fullscreen: true,
+            pet_size: 152,
+            avatar_rgba: Vec::new(),
+            avatar_side: 0,
+            desktop_ctl_state: None,
+            sys_ram: crate::platform::sys::memory::RamSnapshot::default(),
+            sys_top_procs: Vec::new(),
+            ram_flush_busy: false,
+            ram_alert_enabled: false,
+            ram_alert_mode: "percent".into(),
+            ram_alert_used_pct: 85,
+            ram_alert_avail_gb: 2.0,
+        }
+    }
+
     #[test]
     fn test_render_tray_icon_fallback_and_pet_rgba() {
         let fb = render_tray_icon_rgba(&[], 0, false);
@@ -622,5 +671,33 @@ mod tests {
         let ic = render_tray_icon_rgba(&pet, 64, true);
         assert_eq!(ic.len(), 32 * 32 * 4);
         assert!(ic.as_chunks::<4>().0.iter().any(|px| px[1] > 200 && px[3] > 200));
+    }
+
+    #[test]
+    fn test_main_height_slim_and_dev_mode_gating() {
+        let h_off = compute_menu_raw_height(MenuPage::Main, &sample_snap(false, None));
+        let h_dnd = compute_menu_raw_height(MenuPage::Main, &sample_snap(false, Some(30)));
+        assert!(h_off <= 440, "expected <= 440dp when dev_mode=false, got {h_off}");
+        assert!(h_dnd <= 440, "expected <= 440dp when dev_mode=false with DND, got {h_dnd}");
+
+        let h_dev = compute_menu_raw_height(MenuPage::Main, &sample_snap(true, None));
+        assert_eq!(h_dev - h_off, 32, "dev_mode should add exactly 1 row (32dp)");
+    }
+
+    #[test]
+    fn test_characters_and_devtools_page_navigation() {
+        let daily = pages::main_menu_pages(false);
+        assert!(daily.contains(&MenuPage::Characters));
+        assert!(daily.contains(&MenuPage::System));
+        assert!(daily.contains(&MenuPage::QuickSettings));
+        assert!(!daily.contains(&MenuPage::DevTools));
+
+        let dev = pages::main_menu_pages(true);
+        assert!(dev.contains(&MenuPage::Characters));
+        assert!(dev.contains(&MenuPage::DevTools));
+
+        let snap = sample_snap(true, None);
+        assert!(compute_menu_raw_height(MenuPage::Characters, &snap) > 160);
+        assert!(compute_menu_raw_height(MenuPage::DevTools, &snap) > 160);
     }
 }

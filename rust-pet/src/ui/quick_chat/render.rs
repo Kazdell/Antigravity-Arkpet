@@ -9,12 +9,7 @@ use crate::platform::gfx::{
     stroke_focus_ring, stroke_rr, RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
-use crate::ui::theme::{
-    ACCENT_AMBER, ACCENT_PRTS, ACCENT_RING, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV,
-    BG_BTN, BG_BTN_HOV, BG_CANVAS, BG_CARD, BG_ELEVATED, BG_INSET, BG_SURFACE, BORDER_CONTROL,
-    BORDER_INSET, BORDER_SUBTLE, ERR_BG, ERR_FG, INK_MUTED, INK_ON_ACCENT, INK_PRIMARY,
-    INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, RAD_WINDOW,
-};
+use crate::ui::theme::{CatppuccinFlavor, DpiScale, ThemePalette, UiAccent, RAD_CARD, RAD_CTRL, RAD_WINDOW};
 
 use super::{ChatTargetMode, QuickChatWindow};
 
@@ -77,7 +72,11 @@ impl QuickChatWindow {
         lines
     }
 
-    fn render_chrome_top_buttons(&mut self, pm: &mut PixmapMut<'_>) {
+    fn palette(&self) -> ThemePalette {
+        ThemePalette::for_theme(self.ui_theme, self.ui_accent)
+    }
+
+    fn render_chrome_top_buttons(&mut self, pm: &mut PixmapMut<'_>, p: &ThemePalette) {
         let (win_w, pad, btn, gap, top_y) = (
             self.win_w(),
             self.dp(14),
@@ -106,7 +105,7 @@ impl QuickChatWindow {
                     pm,
                     (r.x as f32, r.y as f32, r.w as f32, r.h as f32),
                     rad,
-                    if is_cls { ERR_BG } else { BG_BTN_HOV },
+                    if is_cls { p.err_bg } else { p.bg_surface1 },
                 );
             }
             draw_icon(
@@ -115,12 +114,12 @@ impl QuickChatWindow {
                 r.x as f32 + r.w as f32 * 0.5,
                 r.y as f32 + r.h as f32 * 0.5,
                 ico_sz,
-                if hov { INK_PRIMARY } else { INK_SECONDARY },
+                if hov { p.ink_primary } else { p.ink_secondary },
             );
         }
     }
 
-    fn render_chrome_mode_tabs(&mut self, pm: &mut PixmapMut<'_>) {
+    fn render_chrome_mode_tabs(&mut self, pm: &mut PixmapMut<'_>, p: &ThemePalette) {
         let (win_w, pad, tab_y, tab_h, gap) = (
             self.win_w(),
             self.dp(14),
@@ -143,20 +142,20 @@ impl QuickChatWindow {
             (self.rects.mode_code, self.mode == ChatTargetMode::AntigravityCode, IconKind::Code),
         ] {
             let bg = if active {
-                BG_CARD
+                p.bg_mantle
             } else if rect.contains(self.hover_pt.0, self.hover_pt.1) {
-                BG_BTN_HOV
+                p.bg_surface1
             } else {
-                BG_BTN
+                p.bg_surface0
             };
-            let br = if active { ACCENT_PRTS } else { BORDER_SUBTLE };
+            let br = if active { p.accent } else { p.border_subtle };
             fill_rr_border(pm, (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32), rad, bg, br);
             if active {
                 fill_rr(
                     pm,
                     (rect.x as f32 + self.dpf(6.0), (rect.y + rect.h - self.dp(2)) as f32, (rect.w - self.dp(12)) as f32, self.dpf(2.0)),
                     0.0,
-                    ACCENT_PRTS,
+                    p.accent,
                 );
             }
             draw_icon(
@@ -165,34 +164,34 @@ impl QuickChatWindow {
                 rect.x as f32 + ico_off_x,
                 rect.y as f32 + rect.h as f32 * 0.5,
                 ico_sz,
-                if active { ACCENT_PRTS } else { INK_SECONDARY },
+                if active { p.accent } else { p.ink_secondary },
             );
         }
     }
 
-    fn render_chrome_shapes(&mut self, pm: &mut PixmapMut<'_>) {
+    fn render_chrome_shapes(&mut self, pm: &mut PixmapMut<'_>, p: &ThemePalette) {
         let (win_w, win_h, pad) = (self.win_w(), self.win_h(), self.dp(14));
-        fill_rr(pm, (0.0, 0.0, win_w as f32, win_h as f32), 0.0, BG_CANVAS);
+        fill_rr(pm, (0.0, 0.0, win_w as f32, win_h as f32), 0.0, p.bg_base);
         stroke_rr(
             pm,
             (0.5, 0.5, win_w as f32 - 1.0, win_h as f32 - 1.0),
             self.dpf(RAD_WINDOW),
             1.0,
-            BORDER_INSET,
+            p.border_subtle,
         );
         fill_circle(
             pm,
             (pad + self.dp(5)) as f32,
             self.dpf(24.0),
             self.dpf(4.0),
-            if self.busy { ACCENT_AMBER } else { OK_FG },
+            if self.busy { p.status_warn } else { p.status_ok },
         );
-        self.render_chrome_top_buttons(pm);
+        self.render_chrome_top_buttons(pm, p);
         let conv_x = self.dp(30);
         let conv_w = (self.rects.copy.x - self.dp(8) - conv_x).max(self.dp(100));
         self.rects.conv = RectI::new(conv_x, self.dp(10), conv_w, self.dp(28));
         let conv_hov = self.rects.conv.contains(self.hover_pt.0, self.hover_pt.1);
-        let conv_brd = if self.conv_open || conv_hov { ACCENT_PRTS } else { BORDER_SUBTLE };
+        let conv_brd = if self.conv_open || conv_hov { p.accent } else { p.border_subtle };
         fill_rr_border(
             pm,
             (
@@ -202,7 +201,7 @@ impl QuickChatWindow {
                 self.rects.conv.h as f32,
             ),
             self.dpf(RAD_CTRL),
-            BG_INSET,
+            p.bg_base,
             conv_brd,
         );
         draw_icon(
@@ -211,7 +210,7 @@ impl QuickChatWindow {
             (self.rects.conv.x + self.rects.conv.w) as f32 - self.dpf(12.0),
             self.rects.conv.y as f32 + self.rects.conv.h as f32 * 0.5,
             self.dpf(11.5),
-            if self.conv_open { ACCENT_PRTS } else { INK_SECONDARY },
+            if self.conv_open { p.accent } else { p.ink_secondary },
         );
         fill_rr(
             pm,
@@ -222,9 +221,9 @@ impl QuickChatWindow {
                 self.dpf(16.0),
             ),
             0.0,
-            ACCENT_PRTS,
+            p.accent,
         );
-        self.render_chrome_mode_tabs(pm);
+        self.render_chrome_mode_tabs(pm, p);
         let feed_y = self.dp(80);
         let feed_h = self.dp(if self.slash_open { 142 } else { 258 });
         self.rects.feed = RectI::new(pad, feed_y, win_w - pad * 2, feed_h);
@@ -237,14 +236,14 @@ impl QuickChatWindow {
                 self.rects.feed.h as f32,
             ),
             self.dpf(RAD_CARD),
-            crate::ui::theme::DpiScale(self.dpf(1.0)),
-            BG_SURFACE,
-            BORDER_SUBTLE,
-            ACCENT_PRTS,
+            DpiScale(self.dpf(1.0)),
+            p.bg_mantle,
+            p.border_subtle,
+            p.accent,
         );
     }
 
-    fn render_composer_chips(&mut self, pm: &mut PixmapMut<'_>, chip_y: i32) {
+    fn render_composer_chips(&mut self, pm: &mut PixmapMut<'_>, p: &ThemePalette, chip_y: i32) {
         let (win_w, pad, chip_h, gap) = (self.win_w(), self.dp(14), self.dp(28), self.dp(5));
         let avail = (win_w - pad * 2 - gap * 5).max(self.dp(200));
         let w1 = avail * 14 / 100;
@@ -274,12 +273,12 @@ impl QuickChatWindow {
             self.rects.chip_extra1,
             self.rects.chip_extra2,
         ] {
-            let bg = if r.contains(self.hover_pt.0, self.hover_pt.1) { BG_BTN_HOV } else { BG_BTN };
-            fill_rr_border(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, bg, BORDER_SUBTLE);
+            let bg = if r.contains(self.hover_pt.0, self.hover_pt.1) { p.bg_surface1 } else { p.bg_surface0 };
+            fill_rr_border(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, bg, p.border_subtle);
         }
     }
 
-    fn render_attach_pills(&mut self, pm: &mut PixmapMut<'_>, py: i32) {
+    fn render_attach_pills(&mut self, pm: &mut PixmapMut<'_>, p: &ThemePalette, py: i32) {
         self.rects.attach_pills.clear();
         let (win_w, pad, pill_w, pill_h, step) = (
             self.win_w(),
@@ -295,13 +294,13 @@ impl QuickChatWindow {
                 break;
             }
             let r = RectI::new(px, py, pill_w, pill_h);
-            fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, ACCENT_SOFT_BG);
+            fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, p.accent_soft_bg);
             self.rects.attach_pills.push(r);
             px += step;
         }
     }
 
-    fn render_skill_popup(&mut self, pm: &mut PixmapMut<'_>, edit_y: i32) {
+    fn render_skill_popup(&mut self, pm: &mut PixmapMut<'_>, p: &ThemePalette, edit_y: i32) {
         self.rects.skill_rows.clear();
         if !self.slash_open || self.filtered_skills.is_empty() {
             return;
@@ -311,27 +310,27 @@ impl QuickChatWindow {
         let pop_h = rows * row_h + self.dp(8);
         let pop_y = edit_y - pop_h - self.dp(6);
         let pop_r = (pad as f32, pop_y as f32, (win_w - pad * 2) as f32, pop_h as f32);
-        fill_rr(pm, pop_r, self.dpf(RAD_CARD), BG_CARD);
-        stroke_rr(pm, pop_r, self.dpf(RAD_CARD), 1.0, ACCENT_RING);
+        fill_rr(pm, pop_r, self.dpf(RAD_CARD), p.bg_mantle);
+        stroke_rr(pm, pop_r, self.dpf(RAD_CARD), 1.0, p.accent_ring);
         let row_rad = self.dpf(RAD_CTRL);
         let row_x = self.dp(18);
         let row_w = win_w - self.dp(36);
         for i in 0..rows as usize {
             let r = RectI::new(row_x, pop_y + self.dp(4) + (i as i32) * row_h, row_w, row_h);
             if i == self.skill_sel {
-                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), row_rad, ACCENT_SOFT_HOV);
+                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), row_rad, p.accent_soft_hov);
             }
             self.rects.skill_rows.push(r);
         }
     }
 
-    fn render_composer_and_popups(&mut self, pm: &mut PixmapMut<'_>) {
+    fn render_composer_and_popups(&mut self, pm: &mut PixmapMut<'_>, p: &ThemePalette) {
         let (win_w, win_h, pad) = (self.win_w(), self.win_h(), self.dp(14));
         let edit_h = self.dp(if self.slash_open { 64 } else { 78 });
         let edit_y = win_h - self.dp(46) - edit_h - self.dp(6);
         let chip_y = (edit_y - self.dp(34)).max(self.rects.feed.y + self.rects.feed.h + self.dp(6));
-        self.render_composer_chips(pm, chip_y);
-        self.render_attach_pills(pm, self.rects.feed.y + self.rects.feed.h + self.dp(6));
+        self.render_composer_chips(pm, p, chip_y);
+        self.render_attach_pills(pm, p, self.rects.feed.y + self.rects.feed.h + self.dp(6));
         let comp_r = (
             pad as f32,
             (edit_y - self.dp(2)) as f32,
@@ -339,13 +338,13 @@ impl QuickChatWindow {
             (edit_h + self.dp(4)) as f32,
         );
         let comp_rad = self.dpf(RAD_CTRL);
-        fill_rr(pm, comp_r, comp_rad, BG_INSET);
+        fill_rr(pm, comp_r, comp_rad, p.bg_base);
         if self.edit_focused {
             stroke_focus_ring(pm, comp_r, comp_rad, self.dpi_scale);
         } else {
-            stroke_rr(pm, comp_r, comp_rad, 1.0, BORDER_CONTROL);
+            stroke_rr(pm, comp_r, comp_rad, 1.0, p.border_control);
         }
-        self.render_skill_popup(pm, edit_y);
+        self.render_skill_popup(pm, p, edit_y);
         let (send_w, send_h) = (self.dp(108), self.dp(30));
         self.rects.send = RectI::new(win_w - pad - send_w, win_h - self.dp(38), send_w, send_h);
         let sr = (
@@ -356,9 +355,9 @@ impl QuickChatWindow {
         );
         let btn_rad = self.dpf(RAD_CTRL);
         if self.busy {
-            fill_rr_border(pm, sr, btn_rad, ERR_BG, ERR_FG);
+            fill_rr_border(pm, sr, btn_rad, p.err_bg, p.err_fg);
         } else {
-            fill_rr(pm, sr, btn_rad, ACCENT_PRTS);
+            fill_rr(pm, sr, btn_rad, p.accent);
         }
     }
 
@@ -374,7 +373,7 @@ impl QuickChatWindow {
         Some(stripped.to_string())
     }
 
-    fn render_header_and_modes_text(&mut self) {
+    fn render_header_and_modes_text(&mut self, p: &ThemePalette) {
         let cs = (self.win_w() as usize, self.win_h() as usize);
         let max_conv_w = (self.rects.conv.w - self.dp(44)).max(self.dp(80));
         let fallback = "Antigravity Quick Chat".to_string();
@@ -390,18 +389,18 @@ impl QuickChatWindow {
         let tab_y = self.rects.mode_pet.y + self.dp(6);
         let ico_pad = self.dp(24);
         for (font, txt, pos, col) in [
-            (self.font_title, conv_label.as_str(), (self.rects.conv.x + self.dp(10), self.rects.conv.y + self.dp(5)), INK_PRIMARY),
+            (self.font_title, conv_label.as_str(), (self.rects.conv.x + self.dp(10), self.rects.conv.y + self.dp(5)), p.ink_primary),
             (
                 self.font_small,
                 "Pet Chat",
                 (self.rects.mode_pet.x + ico_pad, tab_y),
-                if self.mode == ChatTargetMode::PetChat { ACCENT_PRTS } else { INK_SECONDARY },
+                if self.mode == ChatTargetMode::PetChat { p.accent } else { p.ink_secondary },
             ),
             (
                 self.font_small,
                 "Antigravity",
                 (self.rects.mode_code.x + ico_pad, tab_y),
-                if self.mode == ChatTargetMode::AntigravityCode { ACCENT_PRTS } else { INK_SECONDARY },
+                if self.mode == ChatTargetMode::AntigravityCode { p.accent } else { p.ink_secondary },
             ),
         ] {
             self.scratch.draw_text(&mut self.rgba, cs, font, txt, pos, col);
@@ -423,9 +422,9 @@ impl QuickChatWindow {
         }
     }
 
-    fn render_feed_message(&mut self, cs: (usize, usize), fr: RectI, msg: &ChatFeedMsg, fy: &mut i32) {
+    fn render_feed_message(&mut self, cs: (usize, usize), fr: RectI, p: &ThemePalette, msg: &ChatFeedMsg, fy: &mut i32) {
         let is_user = msg.role == "user";
-        let tag_col = if is_user { ACCENT_SOFT_FG } else { OK_FG };
+        let tag_col = if is_user { p.accent_soft_fg } else { p.status_ok };
         let tag_lbl = if is_user {
             self.tr("Bạn", "You", "你")
         } else if self.mode == ChatTargetMode::PetChat {
@@ -438,7 +437,7 @@ impl QuickChatWindow {
         self.draw_feed_line_if_visible(cs, fr, self.font_small, tag_lbl, *fy, tag_col);
         *fy += line_step;
         for line in lines.iter().take(6) {
-            self.draw_feed_line_if_visible(cs, fr, self.font_body, line, *fy, INK_PRIMARY);
+            self.draw_feed_line_if_visible(cs, fr, self.font_body, line, *fy, p.ink_primary);
             *fy += line_step;
         }
         *fy += self.dp(4);
@@ -450,14 +449,14 @@ impl QuickChatWindow {
                     &mut pm,
                     ((fr.x + pad10) as f32, div_y as f32),
                     ((fr.x + fr.w - pad10) as f32, div_y as f32),
-                    BORDER_SUBTLE,
+                    p.border_subtle,
                 );
             }
         }
         *fy += self.dp(6);
     }
 
-    fn render_feed_text(&mut self) {
+    fn render_feed_text(&mut self, p: &ThemePalette) {
         let (cs, fr) = ((self.win_w() as usize, self.win_h() as usize), self.rects.feed);
         let mut fy = fr.y + self.dp(8) - self.feed_scroll;
         let msgs = self.active_messages().to_vec();
@@ -479,28 +478,28 @@ impl QuickChatWindow {
                 let s = self.scratch.truncate(self.font_small, t, fr.w - self.dp(16));
                 let w = self.scratch.measure(self.font_small, &s).0;
                 let x = fr.x + ((fr.w - w) / 2).max(self.dp(8));
-                self.scratch.draw_text(&mut self.rgba, cs, self.font_small, &s, (x, y0 + step * i as i32), INK_MUTED);
+                self.scratch.draw_text(&mut self.rgba, cs, self.font_small, &s, (x, y0 + step * i as i32), p.ink_muted);
             }
             return;
         }
         for msg in msgs.iter().rev().take(8).rev() {
-            self.render_feed_message(cs, fr, msg, &mut fy);
+            self.render_feed_message(cs, fr, p, msg, &mut fy);
         }
     }
 
-    fn render_attach_pill_labels(&mut self, cs: (usize, usize)) {
+    fn render_attach_pill_labels(&mut self, cs: (usize, usize), p: &ThemePalette) {
         let (pad_x, pad_y, pad_w) = (self.dp(4), self.dp(3), self.dp(8));
         for (idx, r) in self.rects.attach_pills.clone().iter().enumerate() {
-            let Some(p) = self.attached_files.get(idx) else {
+            let Some(fp) = self.attached_files.get(idx) else {
                 continue;
             };
-            let name = Path::new(p).file_name().and_then(|s| s.to_str()).unwrap_or(p);
+            let name = Path::new(fp).file_name().and_then(|s| s.to_str()).unwrap_or(fp);
             let lbl = self.scratch.truncate(self.font_small, &format!("{name} ×"), r.w - pad_w);
-            self.scratch.draw_text(&mut self.rgba, cs, self.font_small, &lbl, (r.x + pad_x, r.y + pad_y), ACCENT_SOFT_FG);
+            self.scratch.draw_text(&mut self.rgba, cs, self.font_small, &lbl, (r.x + pad_x, r.y + pad_y), p.accent_soft_fg);
         }
     }
 
-    fn render_skill_row_labels(&mut self, cs: (usize, usize)) {
+    fn render_skill_row_labels(&mut self, cs: (usize, usize), p: &ThemePalette) {
         let (pad_x, pad_y, pad_w) = (self.dp(8), self.dp(6), self.dp(16));
         for (idx, r) in self.rects.skill_rows.clone().iter().enumerate() {
             let Some((name, desc)) = self.filtered_skills.get(idx) else {
@@ -508,11 +507,11 @@ impl QuickChatWindow {
             };
             let text = if desc.is_empty() { format!("/{name}") } else { format!("/{name}  {desc}") };
             let lbl = self.scratch.truncate(self.font_small, &text, r.w - pad_w);
-            self.scratch.draw_text(&mut self.rgba, cs, self.font_small, &lbl, (r.x + pad_x, r.y + pad_y), INK_PRIMARY);
+            self.scratch.draw_text(&mut self.rgba, cs, self.font_small, &lbl, (r.x + pad_x, r.y + pad_y), p.ink_primary);
         }
     }
 
-    fn render_chips_and_footer_text(&mut self) {
+    fn render_chips_and_footer_text(&mut self, p: &ThemePalette) {
         let (win_w, win_h) = (self.win_w(), self.win_h());
         let cs = (win_w as usize, win_h as usize);
         let cy = self.rects.chip_attach.y + self.dp(6);
@@ -534,20 +533,20 @@ impl QuickChatWindow {
         ] {
             let (tw, _) = self.scratch.measure(font, txt);
             let tx = rect.x + ((rect.w - tw) / 2).max(self.dp(4));
-            self.scratch.draw_text(&mut self.rgba, cs, font, txt, (tx, cy), INK_SECONDARY);
+            self.scratch.draw_text(&mut self.rgba, cs, font, txt, (tx, cy), p.ink_secondary);
         }
-        self.render_attach_pill_labels(cs);
+        self.render_attach_pill_labels(cs, p);
         if self.slash_open {
-            self.render_skill_row_labels(cs);
+            self.render_skill_row_labels(cs, p);
         }
         let raw_st = if self.status_text.trim().is_empty() {
-            if self.busy { "PRTS // STREAMING..." } else { "PRTS // READY" }
+            if self.busy { "Streaming..." } else { "Ready" }
         } else {
             self.status_text.as_str()
         };
         let st_lbl = self.scratch.truncate(self.font_small, raw_st, win_w - self.dp(146));
         let (st_x, st_y) = (self.dp(14), win_h - self.dp(30));
-        self.scratch.draw_text(&mut self.rgba, cs, self.font_small, &st_lbl, (st_x, st_y), INK_MUTED);
+        self.scratch.draw_text(&mut self.rgba, cs, self.font_small, &st_lbl, (st_x, st_y), p.ink_muted);
         let send_lbl = if self.busy {
             self.tr("Đang gửi...", "Sending...", "发送中...")
         } else {
@@ -559,7 +558,7 @@ impl QuickChatWindow {
         let (sw, _) = self.scratch.measure(self.font_small, send_lbl);
         let send_off_x = ((self.rects.send.w - sw) / 2).max(self.dp(6));
         let send_off_y = self.dp(7);
-        let send_fg = if self.busy { ERR_FG } else { INK_ON_ACCENT };
+        let send_fg = if self.busy { p.err_fg } else { p.ink_on_accent };
         self.scratch.draw_text(
             &mut self.rgba,
             cs,
@@ -570,7 +569,7 @@ impl QuickChatWindow {
         );
     }
 
-    fn render_conv_dropdown(&mut self) {
+    fn render_conv_dropdown(&mut self, p: &ThemePalette) {
         self.rects.conv_rows.clear();
         if !self.conv_open {
             return;
@@ -592,17 +591,17 @@ impl QuickChatWindow {
             let rf = (pop.x as f32, pop.y as f32, pop.w as f32, pop.h as f32);
             let rad_card = self.dpi_scale.dpf(RAD_CARD);
             fill_rr_shadow(&mut pm, rf, rad_card, 96);
-            fill_rr_border(&mut pm, rf, rad_card, BG_ELEVATED, ACCENT_RING);
+            fill_rr_border(&mut pm, rf, rad_card, p.bg_surface0, p.accent_ring);
             for (i, (id, _)) in entries.iter().enumerate() {
                 let r = RectI::new(pop.x + pad, pop.y + pad + i as i32 * item_h, pop.w - pad * 2, item_h);
                 let sel = *id == self.selected_conv_id;
                 if sel || r.contains(self.hover_pt.0, self.hover_pt.1) {
-                    let bg = if sel { ACCENT_SOFT_BG } else { BG_BTN_HOV };
+                    let bg = if sel { p.accent_soft_bg } else { p.bg_surface1 };
                     fill_rr(&mut pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), self.dpi_scale.dpf(RAD_CTRL), bg);
                 }
                 if sel {
                     let sc = self.dpi_scale;
-                    fill_rr(&mut pm, (r.x as f32, (r.y + sc.dp(4)) as f32, sc.dpf(2.0), (r.h - sc.dp(8)) as f32), 0.0, ACCENT_PRTS);
+                    fill_rr(&mut pm, (r.x as f32, (r.y + sc.dp(4)) as f32, sc.dpf(2.0), (r.h - sc.dp(8)) as f32), 0.0, p.accent);
                 }
             }
         }
@@ -610,14 +609,15 @@ impl QuickChatWindow {
             let r = RectI::new(pop.x + pad, pop.y + pad + i as i32 * item_h, pop.w - pad * 2, item_h);
             let sel = id == self.selected_conv_id;
             let txt = self.scratch.truncate(self.font_small, &label, r.w - self.dp(20));
-            let fg = if sel { INK_PRIMARY } else { INK_SECONDARY };
+            let fg = if sel { p.ink_primary } else { p.ink_secondary };
             let (tx, ty) = (r.x + self.dp(10), r.y + self.dp(5));
             self.scratch.draw_text(&mut self.rgba, cs, self.font_small, &txt, (tx, ty), fg);
             self.rects.conv_rows.push((r, id));
         }
     }
 
-    pub(super) fn render_canvas(&mut self) {
+    fn render_rgba_frame(&mut self) {
+        let p = self.palette();
         let (win_w, win_h) = (self.win_w(), self.win_h());
         let expected_len = (win_w * win_h * 4) as usize;
         if self.rgba.len() != expected_len {
@@ -626,15 +626,74 @@ impl QuickChatWindow {
         self.rgba.fill(0);
         let mut buf = std::mem::take(&mut self.rgba);
         if let Some(mut pm) = PixmapMut::from_bytes(&mut buf, win_w as u32, win_h as u32) {
-            self.render_chrome_shapes(&mut pm);
-            self.render_composer_and_popups(&mut pm);
+            self.render_chrome_shapes(&mut pm, &p);
+            self.render_composer_and_popups(&mut pm, &p);
         }
         self.rgba = buf;
-        self.render_header_and_modes_text();
-        self.render_feed_text();
-        self.render_chips_and_footer_text();
-        self.render_conv_dropdown();
+        self.render_header_and_modes_text(&p);
+        self.render_feed_text(&p);
+        self.render_chips_and_footer_text(&p);
+        self.render_conv_dropdown(&p);
+    }
+
+    pub(super) fn render_canvas(&mut self) {
+        self.render_rgba_frame();
+        let (win_w, win_h) = (self.win_w(), self.win_h());
+        if self.surface.w != win_w || self.surface.h != win_h {
+            self.surface = crate::platform::gfx::DibSurface::new(win_w, win_h);
+        }
         self.surface.present_rgba(&self.rgba);
+    }
+
+    /// Renders a sample Quick Chat conversation off-screen to a PNG file for visual QA.
+    pub fn dump_sample_png(
+        &mut self,
+        out_path: &Path,
+        flavor: CatppuccinFlavor,
+        accent: UiAccent,
+        lang: &str,
+    ) -> Result<(), String> {
+        let saved = (
+            self.ui_theme, self.ui_accent, std::mem::take(&mut self.lang),
+            self.mode, std::mem::take(&mut self.status_text), self.busy, self.feed_scroll,
+            self.conv_open, self.slash_open, self.edit_focused, self.hover_pt,
+            std::mem::take(&mut self.pet_messages), std::mem::take(&mut self.attached_files),
+            std::mem::take(&mut self.rgba),
+        );
+        self.ui_theme = flavor;
+        self.ui_accent = accent;
+        self.lang = lang.to_string();
+        self.mode = ChatTargetMode::PetChat;
+        self.status_text = "Ready".to_string();
+        self.busy = false;
+        self.feed_scroll = 0;
+        self.conv_open = false;
+        self.slash_open = false;
+        self.edit_focused = true;
+        self.hover_pt = (-1, -1);
+        self.pet_messages = vec![
+            ChatFeedMsg { role: "user".into(), text: "Tóm tắt tiến độ UI-4 giúp mình nhé.".into(), ts: 0.0 },
+            ChatFeedMsg { role: "assistant".into(), text: "Hover Dock và Quick Chat đã chuyển sang Catppuccin 4-flavor.".into(), ts: 0.0 },
+        ];
+        self.render_rgba_frame();
+        let (w, h) = (self.win_w() as u32, self.win_h() as u32);
+        let res = (|| {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+                }
+            }
+            let png = crate::platform::desktop_ctl::capture::encode_rgba_png(&self.rgba, w, h)
+                .map_err(|e| format!("encode_rgba_png failed: {e}"))?;
+            std::fs::write(out_path, png).map_err(|e| format!("write failed: {e}"))
+        })();
+        (
+            self.ui_theme, self.ui_accent, self.lang,
+            self.mode, self.status_text, self.busy, self.feed_scroll,
+            self.conv_open, self.slash_open, self.edit_focused, self.hover_pt,
+            self.pet_messages, self.attached_files, self.rgba,
+        ) = saved;
+        res
     }
 }
 

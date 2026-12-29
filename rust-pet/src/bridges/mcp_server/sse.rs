@@ -121,17 +121,18 @@ pub(super) fn spawn_mcp_sse_stream(
     origin_hdr: String,
     extra_origins: Vec<String>,
     protocol_version: Option<&'static str>,
-) {
+) -> bool {
     let chunked = req.version_minor() >= 1;
     let resume_from = parse_last_event_id(&super::http_transport::get_header(&req, "Last-Event-ID"));
     let Some(mut w) = req.into_stream() else {
-        return;
+        return false;
     };
     let _ = w.set_nodelay(true);
     enable_tcp_keepalive(&w);
     let _ = w.set_write_timeout(Some(Duration::from_secs(10)));
     let allowed_origin = resolve_allowed_origin(&origin_hdr, &extra_origins);
-    let _ = thread::Builder::new()
+    let err_stream = w.try_clone().ok();
+    let spawned = thread::Builder::new()
         .name("PetMcpSse".into())
         .stack_size(512 * 1024)
         .spawn(move || {
@@ -142,7 +143,8 @@ pub(super) fn spawn_mcp_sse_stream(
                  Cache-Control: no-cache, no-store\r\n\
                  X-Accel-Buffering: no\r\n\
                  X-Content-Type-Options: nosniff\r\n\
-                 Access-Control-Expose-Headers: WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version\r\n",
+                 X-ArkPet-Auth-Epoch: 2\r\n\
+                 Access-Control-Expose-Headers: WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version, X-ArkPet-Auth-Epoch, X-ArkPet-Reconnect, X-ArkPet-Min-Protocol\r\n",
             );
             if chunked {
                 hdrs.push_str("Transfer-Encoding: chunked\r\n");
@@ -185,15 +187,18 @@ pub(super) fn spawn_mcp_sse_stream(
                 {
                     break;
                 }
-                let pending: Vec<super::SseEventEntry> = lock_mutex(&state.sse_events)
-                    .iter()
-                    .filter(|e| {
-                        e.seq > last_seq
-                            && sse_event_matches_session(e.target_session.as_deref(), &session_id)
-                    })
-                    .cloned()
-                    .collect();
-                let cur_head = state.sse_event_seq.load(Ordering::Acquire);
+                let (pending, cur_head): (Vec<super::SseEventEntry>, u64) = {
+                    let q = lock_mutex(&state.sse_events);
+                    let items = q
+                        .iter()
+                        .filter(|e| {
+                            e.seq > last_seq
+                                && sse_event_matches_session(e.target_session.as_deref(), &session_id)
+                        })
+                        .cloned()
+                        .collect();
+                    (items, state.sse_event_seq.load(Ordering::Acquire))
+                };
                 let mut failed = false;
                 for entry in pending {
                     last_seq = entry.seq;
@@ -221,6 +226,13 @@ pub(super) fn spawn_mcp_sse_stream(
                 let _ = w.flush();
             }
         });
+    if spawned.is_err() {
+        if let Some(mut ew) = err_stream {
+            super::http_transport::send_plain_error(&mut ew, 503, "Failed to start SSE stream");
+        }
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]

@@ -38,7 +38,6 @@ mod hud_sync;
 mod social;
 pub mod wave_runtime;
 
-#[allow(unused_imports)]
 pub(crate) use cadence::{can_skip_dirty_frame, FrameDirtyKey};
 use cadence::{
     cached_antigravity_running, compute_effective_alpha, desired_frame_timer_ms_power,
@@ -472,69 +471,6 @@ impl AppState {
         }
     }
 
-    fn update_hover_dock(
-        &mut self,
-        now: Instant,
-        alt_down: bool,
-        hover_translucent: bool,
-        is_grabbed: bool,
-        foot_off: i32,
-    ) {
-        let can_dock = self.settings.show_hover_dock
-            && !hover_translucent
-            && !is_grabbed
-            && !self.dragging
-            && !self.tray_menu.is_open()
-            && (!self.settings.ghost_mode || alt_down);
-        if !can_dock {
-            self.hover_dwell_start = None;
-            self.hover_leave_start = None;
-            self.hover_dock.hide();
-            return;
-        }
-        let mut pt = POINT { x: 0, y: 0 };
-        unsafe { GetCursorPos(&mut pt) };
-        let wx = self.phys.x.round() as i32;
-        let wy = self.phys.y.round() as i32;
-        let pet_left = wx + (self.win_w - self.pet_size) / 2;
-        let pet_right = pet_left + self.pet_size;
-        let pet_top = wy + foot_off - self.pet_h;
-        let pet_bot = wy + foot_off;
-        let on_pet = pt.x >= pet_left && pt.x <= pet_right && pt.y >= pet_top && pt.y <= pet_bot;
-        let on_dock = self.hover_dock.is_visible() && self.hover_dock.contains_cursor(pt);
-
-        if on_pet || on_dock {
-            self.hover_leave_start = None;
-            let should_show = self.hover_dock.is_visible()
-                || (on_pet
-                    && ((self.settings.ghost_mode && alt_down)
-                        || now
-                            .duration_since(*self.hover_dwell_start.get_or_insert(now))
-                            .as_millis()
-                            >= 320));
-            if should_show {
-                self.hover_dock.set_language(&self.settings.language);
-                self.hover_dock.show_at(
-                    wx + self.win_w / 2,
-                    pet_top,
-                    pet_bot,
-                    &self.scr,
-                    self.settings.ghost_mode,
-                    !self.settings.favorite_pets.is_empty(),
-                );
-            }
-        } else {
-            self.hover_dwell_start = None;
-            if self.hover_dock.is_visible() {
-                let leave_start = *self.hover_leave_start.get_or_insert(now);
-                if now.duration_since(leave_start).as_millis() >= 220 {
-                    self.hover_dock.hide();
-                    self.hover_leave_start = None;
-                }
-            }
-        }
-    }
-
     pub(crate) fn render_and_present(&mut self) {
         self.sync_meeting_dnd();
         if self.is_meeting_dnd() || self.is_power_paused() || !self.user_visible || self.hidden_by_fullscreen {
@@ -733,39 +669,6 @@ impl AppState {
         self.static_render_sig = Some(curr_key.hud_sig);
         set_last_dirty_key(Some(curr_key));
         self.sync_timer_cadence();
-    }
-
-    fn draw_hud_and_bubble(
-        &mut self,
-        csize: (u32, u32),
-        cx: f32,
-        head_y: f32,
-        foot_off: i32,
-        ghost_alt_ring: bool,
-        bubble: Option<&str>,
-    ) {
-        let show_metrics = self.metrics_visible() && self.settings.desktop_hud_style != "off";
-        let scale = window_dpi_scale(self.hwnd);
-        let ctx = HudRenderCtx {
-            csize,
-            cx,
-            head_y,
-            foot_off,
-            pet_size: self.pet_size,
-            standing_on_bar: self.phys.standing_bar.is_some(),
-            show_metrics,
-            scale,
-            ghost_alt_ring,
-            bubble,
-            metrics: &self.metrics,
-            settings: &self.settings,
-            desktop_badge: {
-                use crate::core::desktop_control::SessionState as S;
-                let s = self.desktop_ctl.status();
-                matches!(s.state, S::Running | S::Reviewing | S::Paused).then_some((s.state, s.actions_done))
-            },
-        };
-        self.hud.draw_hud_cached(&mut self.canvas_rgba, &ctx);
     }
 }
 

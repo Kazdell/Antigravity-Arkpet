@@ -8,6 +8,7 @@ pub mod i18n;
 pub mod persona;
 pub mod settings;
 pub mod spine_import;
+pub mod sys_health;
 pub mod telemetry;
 pub mod thumb_io;
 

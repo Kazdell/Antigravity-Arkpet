@@ -1,30 +1,125 @@
-use super::*;
-use crate::ui::theme::DpiScale;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::engine::catalog::{CatalogGroup, CatalogVariant};
+use crate::platform::gfx::{
+    fill_ambient_glow, fill_rr, fill_rr_border, fill_rr_shadow, RectI,
+};
+use crate::ui::icons::{draw_icon, IconKind};
+use crate::ui::particles::draw_reaction_particles;
+use crate::ui::theme::{RAD_CARD, RAD_CTRL};
+
+use super::super::widgets::BtnTone;
+use super::super::{HitCmd, StudioWindow};
+
+/// Alpha multiplier for flanking outfit thumbnails (0.62 * 255 ≈ 158).
+const FLANK_OPACITY_NUM: u32 = 158;
+
+pub(in crate::ui::studio) const PREVIEW_MOTION_CLIPS: [(&str, &str); 8] = [
+    ("idle", "Idle"),
+    ("move", "Move"),
+    ("sit", "Sit"),
+    ("sleep", "Sleep"),
+    ("interact", "Interact"),
+    ("special", "Special"),
+    ("grab", "Grab"),
+    ("fall", "Fall"),
+];
+
+pub(in crate::ui::studio) fn cycle_outfit_index(total: usize, current: usize, forward: bool) -> usize {
+    if total <= 1 {
+        return 0;
+    }
+    let idx = current % total;
+    if forward {
+        (idx + 1) % total
+    } else {
+        (idx + total - 1) % total
+    }
+}
+
+/// Returns `(prev_idx, next_idx)` for flanking outfits in the In-Stage Outfit Carousel.
+/// Avoids duplicating the single other outfit when `total == 2`.
+fn flanking_outfit_indices(total: usize, active: usize) -> (Option<usize>, Option<usize>) {
+    if total <= 1 { return (None, None); }
+    let idx = active % total;
+    if total == 2 {
+        return if idx == 0 { (None, Some(1)) } else { (Some(0), None) };
+    }
+    (Some((idx + total - 1) % total), Some((idx + 1) % total))
+}
+
+fn scale_premul_opacity(src: &[u8], num: u32) -> Vec<u8> {
+    src.iter().map(|&b| ((b as u32 * num + 127) / 255) as u8).collect()
+}
 
 impl StudioWindow {
-    pub(in crate::ui::studio) fn preview_box_rect(insp: RectI, sc: DpiScale) -> (RectI, i32) {
-        let preview_box_h = ((insp.w - sc.dp(24)).min((insp.h as f32 * 0.38) as i32)).clamp(sc.dp(160), sc.dp(300));
-        (RectI::new(insp.x + sc.dp(12), insp.y + sc.dp(12), insp.w - sc.dp(24), preview_box_h), preview_box_h)
+    /// Computes an alpha-weighted horizontal shift so characters with asymmetric trailing scarves, tails,
+    /// or weapons visually center in the preview stage without clipping either visible edge.
+    fn compute_visual_center_shift_x(
+        rgba: &[u8],
+        w: usize,
+        h: usize,
+        box_w: i32,
+        pad: i32,
+    ) -> Option<i32> {
+        if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+            return None;
+        }
+        let step = if w < 4 || h < 4 { 1 } else { 2 };
+        let mut vis_min_x = w as i32;
+        let mut vis_max_x = -1i32;
+        let mut sum_alpha: u64 = 0;
+        let mut sum_x_alpha: u64 = 0;
+        let mut y = 0;
+        while y < h {
+            let row = y * w * 4;
+            let mut x = 0;
+            while x < w {
+                let a = rgba[row + x * 4 + 3];
+                if a >= 16 {
+                    let xi = x as i32;
+                    if xi < vis_min_x {
+                        vis_min_x = xi;
+                    }
+                    if xi > vis_max_x {
+                        vis_max_x = xi;
+                    }
+                    let au = a as u64;
+                    sum_alpha += au;
+                    sum_x_alpha += (x as u64) * au;
+                }
+                x += step;
+            }
+            y += step;
+        }
+        if sum_alpha == 0 {
+            return None;
+        }
+        let sample_bias = if step == 2 { 0.5 } else { 0.0 };
+        let mass_cx = (((sum_x_alpha as f64) / (sum_alpha as f64)) + sample_bias).round() as i32;
+        let vis_max_x = (vis_max_x + (step - 1) as i32).min(w as i32 - 1);
+        let base_off = (box_w - w as i32) / 2;
+        let desired_dx = (box_w / 2) - (base_off + mass_cx);
+        let min_dx = pad - (base_off + vis_min_x);
+        let max_dx = (box_w - pad - 1) - (base_off + vis_max_x);
+        let dx = if min_dx <= max_dx {
+            desired_dx.clamp(min_dx, max_dx)
+        } else {
+            0
+        };
+        Some(dx)
     }
-
     pub(in crate::ui::studio) fn draw_preview_box_only(&mut self, insp: RectI) -> RectI {
         let sc = self.dpi_scale;
+        let p = self.palette();
         let (box_r, preview_box_h) = Self::preview_box_rect(insp, sc);
         self.with_pm(|pm| {
             let rc = sc.dpf(RAD_CTRL);
             let br = (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32);
-            fill_rr_border(pm, br, rc, BG_INSET, BORDER_SUBTLE);
-            fill_ambient_glow(
-                pm,
-                (box_r.x as f32 + box_r.w as f32 * 0.5, box_r.y as f32 + preview_box_h as f32 * 0.52),
-                (preview_box_h as f32 * 0.95).max(sc.dpf(175.0)),
-                (br.0 + 1.0, br.1 + 1.0, br.2 - 2.0, br.3 - 2.0),
-                rc,
-                ACCENT_RGB,
-                22,
-            );
-            fill_dot_matrix(pm, br, sc.dpf(14.0), 1.0, PRTS_DOT_MATRIX);
-            stroke_prts_brackets(pm, (br.0 + sc.dpf(3.0), br.1 + sc.dpf(3.0), br.2 - sc.dpf(6.0), br.3 - sc.dpf(6.0)), sc.dpf(12.0), 1.5, PRTS_CYAN_RING);
+            fill_rr(pm, br, rc, p.bg_base);
+            let ctr = (box_r.x as f32 + box_r.w as f32 * 0.5, box_r.y as f32 + preview_box_h as f32 * 0.48);
+            fill_ambient_glow(pm, ctr, (preview_box_h as f32 * 0.85).max(sc.dpf(150.0)), br, rc, p.accent_rgb, 18);
         });
         self.render_inspector_preview_content(insp, preview_box_h, false);
         box_r
@@ -32,35 +127,18 @@ impl StudioWindow {
 
     pub(in crate::ui::studio) fn draw_catalog_inspector(&mut self, insp: RectI) {
         let sc = self.dpi_scale;
+        let p = self.palette();
         let (box_r, preview_box_h) = Self::preview_box_rect(insp, sc);
         self.with_pm(|pm| {
-            draw_prts_panel(
-                pm,
-                (insp.x as f32, insp.y as f32, insp.w as f32, insp.h as f32),
-                sc.dpf(RAD_CARD),
-                sc,
-                BG_SURFACE,
-                BORDER_SUBTLE,
-                ACCENT_PRTS,
-            );
+            let ir = (insp.x as f32, insp.y as f32, insp.w as f32, insp.h as f32);
+            fill_rr_border(pm, ir, sc.dpf(RAD_CARD), p.bg_base, p.border_subtle);
             let br = (box_r.x as f32, box_r.y as f32, box_r.w as f32, box_r.h as f32);
-            fill_rr_border(pm, br, sc.dpf(RAD_CTRL), BG_INSET, BORDER_SUBTLE);
-            fill_ambient_glow(
-                pm,
-                (box_r.x as f32 + box_r.w as f32 * 0.5, box_r.y as f32 + preview_box_h as f32 * 0.52),
-                (preview_box_h as f32 * 0.95).max(sc.dpf(175.0)),
-                (br.0 + 1.0, br.1 + 1.0, br.2 - 2.0, br.3 - 2.0),
-                sc.dpf(RAD_CTRL),
-                ACCENT_RGB,
-                22,
-            );
-            fill_dot_matrix(pm, br, sc.dpf(14.0), 1.0, PRTS_DOT_MATRIX);
-            stroke_prts_brackets(pm, (br.0 + sc.dpf(3.0), br.1 + sc.dpf(3.0), br.2 - sc.dpf(6.0), br.3 - sc.dpf(6.0)), sc.dpf(12.0), 1.5, PRTS_CYAN_RING);
+            let ctr = (box_r.x as f32 + box_r.w as f32 * 0.5, box_r.y as f32 + preview_box_h as f32 * 0.48);
+            fill_ambient_glow(pm, ctr, (preview_box_h as f32 * 0.85).max(sc.dpf(150.0)), br, sc.dpf(RAD_CTRL), p.accent_rgb, 18);
         });
-
-        let title_y = self.draw_inspector_preview(insp, preview_box_h);
-        if self.filtered_groups.get(self.selected_group_idx).is_some() {
-            self.draw_inspector_variants(insp, title_y);
+        self.render_inspector_preview_content(insp, preview_box_h, true);
+        if let Some(g) = self.filtered_groups.get(self.selected_group_idx).cloned() {
+            self.draw_stage_footer(insp, box_r, &g);
         }
     }
 
@@ -99,98 +177,265 @@ impl StudioWindow {
         true
     }
 
-    pub(in crate::ui::studio) fn draw_preview_wip_notice(&mut self, insp: RectI, preview_box_h: i32, active_clip: &str) {
-        let clip_name = match active_clip {
-            "grab" => "Grab",
-            "fall" => "Fall",
-            _ => active_clip,
-        };
+    pub(in crate::ui::studio) fn preview_available_clips(&self) -> Vec<(&'static str, &'static str)> {
+        if let Some(pl) = self.preview_player.as_ref() {
+            let found: Vec<(&'static str, &'static str)> = PREVIEW_MOTION_CLIPS
+                .iter()
+                .copied()
+                .filter(|(k, _)| pl.has_clip(k))
+                .collect();
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        vec![("idle", "Idle"), ("move", "Move"), ("interact", "Interact")]
+    }
+
+    fn draw_stage_flank(&mut self, variant: &Arc<CatalogVariant>, thumb_r: RectI, stage_clip: RectI, register_zones: bool) -> bool {
         let sc = self.dpi_scale;
-        let badge = self.tr("ĐANG PHÁT TRIỂN", "IN DEVELOPMENT", "开发中");
-        let (bw, bh) = self.measure(self.font_badge, badge);
-        let pill_w = bw + sc.dp(22);
-        let pill_h = sc.dp(22);
-        let pill_x = insp.x + (insp.w - pill_w) / 2;
-        let mid_y = insp.y + sc.dp(12) + preview_box_h / 2;
+        let p = self.palette();
+        let hit_r = RectI::new(thumb_r.x, thumb_r.y, thumb_r.w, thumb_r.h + sc.dp(18));
+        let hov = register_zones && !self.suppress_flank_hover && hit_r.contains(self.hover_pt.0, self.hover_pt.1);
+        if hov {
+            let rr = (thumb_r.x as f32, thumb_r.y as f32, thumb_r.w as f32, thumb_r.h as f32);
+            self.with_pm(|pm| fill_rr_border(pm, rr, sc.dpf(RAD_CTRL), p.accent_soft_bg, p.accent_ring));
+        }
+        let side = thumb_r.w.min(thumb_r.h).max(16) as usize;
+        let thumb = self
+            .load_model_thumb_cached(variant, side)
+            .or_else(|| self.load_catalog_thumb(variant, side));
+        if let Some(thumb) = thumb {
+            let faded = scale_premul_opacity(&thumb, FLANK_OPACITY_NUM);
+            let tx = thumb_r.x + (thumb_r.w - side as i32) / 2;
+            let ty = thumb_r.y + (thumb_r.h - side as i32) / 2;
+            self.blit_rgba_clipped(&faded, side, side, tx, ty, stage_clip);
+        } else {
+            let fb = self.truncate(self.font_badge, &variant.skin_label, thumb_r.w - sc.dp(6));
+            let (fw, fh) = self.measure(self.font_badge, &fb);
+            self.draw_text_clipped(self.font_badge, &fb, thumb_r.x + (thumb_r.w - fw) / 2, thumb_r.y + (thumb_r.h - fh) / 2, p.ink_muted, stage_clip);
+        }
+        let lbl = self.truncate(self.font_badge, &variant.skin_label, thumb_r.w + sc.dp(8));
+        let (lw, _) = self.measure(self.font_badge, &lbl);
+        let lcol = if hov { p.accent_soft_fg } else { p.ink_muted };
+        self.draw_text_clipped(self.font_badge, &lbl, thumb_r.x + (thumb_r.w - lw) / 2, thumb_r.y + thumb_r.h + sc.dp(2), lcol, stage_clip);
+        if register_zones {
+            self.zone(hit_r, HitCmd::EquipOutfit(variant.id.clone()));
+        }
+        hov
+    }
+
+    fn draw_stage_pagination(&mut self, box_r: RectI, variants: &[Arc<CatalogVariant>], active_idx: usize, register_zones: bool) {
+        if variants.len() <= 1 { return; }
+        let sc = self.dpi_scale;
+        let p = self.palette();
+        let (dot_d, active_w, gap) = (sc.dp(6), sc.dp(14), sc.dp(5));
+        let max_dots = variants.len().min(8);
+        let total_w = (max_dots as i32 - 1) * (dot_d + gap) + active_w;
+        let mut dx = box_r.x + box_r.w - total_w - sc.dp(10);
+        let dy = box_r.y + sc.dp(11);
+        for (i, v) in variants.iter().take(max_dots).enumerate() {
+            let is_act = i == active_idx;
+            let dw = if is_act { active_w } else { dot_d };
+            let col = if is_act { p.accent } else { p.border_control };
+            self.with_pm(|pm| fill_rr(pm, (dx as f32, dy as f32, dw as f32, dot_d as f32), dot_d as f32 * 0.5, col));
+            if register_zones {
+                let hit = RectI::new(dx - sc.dp(2), dy - sc.dp(4), dw + sc.dp(4), dot_d + sc.dp(8));
+                self.zone(hit, HitCmd::EquipOutfit(v.id.clone()));
+            }
+            dx += dw + gap;
+        }
+    }
+
+    fn draw_detached_motion_panel(&mut self, insp: RectI, motion_y: i32) -> RectI {
+        let sc = self.dpi_scale;
+        let p = self.palette();
+        let clips = self.preview_available_clips();
+        let max_cols = 4usize;
+        let rows = clips.len().div_ceil(max_cols).clamp(1, 2) as i32;
+        let pad = sc.dp(4);
+        let gap = sc.dp(4);
+        let btn_h = sc.dp(24);
+        let panel_h = pad * 2 + rows * btn_h + (rows - 1) * gap;
+        let panel_r = RectI::new(insp.x + sc.dp(12), motion_y, (insp.w - sc.dp(24)).max(sc.dp(120)), panel_h);
         self.with_pm(|pm| {
             fill_rr_border(
                 pm,
-                (pill_x as f32, (mid_y - sc.dp(34)) as f32, pill_w as f32, pill_h as f32),
+                (panel_r.x as f32, panel_r.y as f32, panel_r.w as f32, panel_r.h as f32),
                 sc.dpf(RAD_CTRL),
-                BG_INSET,
-                BORDER_SUBTLE,
+                p.bg_mantle,
+                p.border_subtle,
             );
         });
-        self.draw_text(self.font_badge, badge, pill_x + sc.dp(11), mid_y - sc.dp(34) + (pill_h - bh) / 2, INK_MUTED);
-        let title = match self.lang_code() {
-            "en" => format!("{clip_name} animation in development"),
-            "zh" => format!("{clip_name} 动作开发中"),
-            _ => format!("Động tác {clip_name} đang phát triển"),
-        };
-        let (tw, _) = self.measure(self.font_h2, &title);
-        self.draw_text(self.font_h2, &title, insp.x + (insp.w - tw) / 2, mid_y - sc.dp(2), INK_SECONDARY);
-        let sub_raw = self.tr(
-            "Trang phục này chưa có dữ liệu động tác.",
-            "No motion data for this outfit yet.",
-            "该皮肤暂无此动作数据。",
-        );
-        let sub = self.truncate(self.font_small, sub_raw, insp.w - sc.dp(40));
-        let (sw, _) = self.measure(self.font_small, &sub);
-        self.draw_text(self.font_small, &sub, insp.x + (insp.w - sw) / 2, mid_y + sc.dp(22), INK_MUTED);
+        let inner_w = (panel_r.w - pad * 2).max(sc.dp(80));
+        for row_idx in 0..rows as usize {
+            let start = row_idx * max_cols;
+            let end = (start + max_cols).min(clips.len());
+            let row_slice = &clips[start..end];
+            let cols = row_slice.len().max(1) as i32;
+            let seg_w = ((inner_w - gap * (cols - 1)) / cols).max(sc.dp(28));
+            let ry = panel_r.y + pad + row_idx as i32 * (btn_h + gap);
+            for (ci, (ck, lbl)) in row_slice.iter().enumerate() {
+                let rx = panel_r.x + pad + ci as i32 * (seg_w + gap);
+                let sr = RectI::new(rx, ry, seg_w, btn_h);
+                let active = self.preview_clip == *ck;
+                let hov = sr.contains(self.hover_pt.0, self.hover_pt.1);
+                if active || hov {
+                    let bg = if active { p.accent_soft_bg } else { p.bg_surface0 };
+                    self.with_pm(|pm| {
+                        fill_rr(pm, (sr.x as f32, sr.y as f32, sr.w as f32, sr.h as f32), sc.dpf(RAD_CTRL - 2.0), bg);
+                    });
+                }
+                let fg = if active { p.accent_soft_fg } else { p.ink_secondary };
+                let tr_lbl = self.truncate(self.font_badge, lbl, sr.w - sc.dp(6));
+                let (tw, th) = self.measure(self.font_badge, &tr_lbl);
+                self.draw_text_clipped(self.font_badge, &tr_lbl, sr.x + (sr.w - tw) / 2, sr.y + (sr.h - th) / 2, fg, sr);
+                self.zone(sr, HitCmd::PreviewClip(ck));
+            }
+        }
+        panel_r
     }
 
-    pub(in crate::ui::studio) fn render_inspector_preview_content(&mut self, insp: RectI, preview_box_h: i32, register_zones: bool) {
+    pub(in crate::ui::studio) fn render_inspector_preview_content(
+        &mut self,
+        insp: RectI,
+        preview_box_h: i32,
+        register_zones: bool,
+    ) {
         let sc = self.dpi_scale;
-        let active_clip = self.preview_clip;
+        let p = self.palette();
         let box_r = RectI::new(insp.x + sc.dp(12), insp.y + sc.dp(12), insp.w - sc.dp(24), preview_box_h);
-        let side = (preview_box_h - sc.dp(16)).max(sc.dp(140)) as usize;
-        let max_pw = (box_r.w - sc.dp(8)).max(side as i32) as usize;
-        let pw = self.preview_player.as_mut().map_or(side, |p| {
-            let asp = if self.preview_zoom { p.ideal_aspect() } else { p.clip_aspect(active_clip) };
-            ((side as f32) * asp)
-                .round()
-                .clamp(side as f32, max_pw as f32) as usize
-        });
-        let clip_ready = self.preview_player.as_ref().is_some_and(|p| p.has_clip(active_clip));
-        if self.step_preview_frame(active_clip, pw, side) {
-            let tmp_rgba = std::mem::take(&mut self.preview_rgba);
-            let px = box_r.x + (box_r.w - pw as i32) / 2;
-            let py = box_r.y + (box_r.h - side as i32) / 2;
-            self.blit_rgba_clipped(&tmp_rgba, pw, side, px, py, box_r);
-            self.preview_rgba = tmp_rgba;
+        let group = self.filtered_groups.get(self.selected_group_idx).cloned();
+        let variants = group.as_ref().map(|g| g.variants.clone()).unwrap_or_default();
+        let active_idx = variants
+            .iter()
+            .position(|v| v.id == self.selected_variant_id)
+            .unwrap_or(0);
 
-            let flip_lbl = self.tr("Đảo", "Flip", "翻转");
-            let zoom_lbl = if self.preview_zoom { "1.5x" } else { "1x" };
-            let zoom_w = (self.measure(self.font_badge, zoom_lbl).0 + sc.dp(16)).max(sc.dp(38));
-            let flip_w = (self.measure(self.font_badge, flip_lbl).0 + sc.dp(16)).max(sc.dp(44));
-            let btn_h = sc.dp(22);
-            let b_zoom = RectI::new(box_r.x + box_r.w - zoom_w - sc.dp(8), box_r.y + sc.dp(7), zoom_w, btn_h);
-            let b_flip = RectI::new(b_zoom.x - flip_w - sc.dp(5), box_r.y + sc.dp(7), flip_w, btn_h);
-            if let Some(g) = self.filtered_groups.get(self.selected_group_idx).cloned() {
-                let tag = if is_boss_series(&g.series) {
-                    "BOSS // ARCHIVE".to_string()
-                } else {
-                    format!("OP-{}★ // ARCHIVE", g.rarity)
-                };
-                let tcol = rarity_accent_color(&g.series, g.rarity);
-                let tag_clip = RectI::new(box_r.x + sc.dp(8), box_r.y + sc.dp(6), (b_flip.x - box_r.x - sc.dp(14)).max(40), sc.dp(24));
-                self.draw_text_clipped(self.font_badge, &tag, box_r.x + sc.dp(10), box_r.y + sc.dp(10), tcol, tag_clip);
+        let caption_y = box_r.y + box_r.h - sc.dp(22);
+        let carousel_top = box_r.y + sc.dp(30);
+        let carousel_bot = caption_y - sc.dp(6);
+        let carousel_h = (carousel_bot - carousel_top).max(sc.dp(92));
+
+        let (left_idx, right_idx) = flanking_outfit_indices(variants.len(), active_idx);
+        let flank_side = ((carousel_h as f32 * 0.50) as i32)
+            .min(((box_r.w - sc.dp(24)) / 4).max(sc.dp(44)))
+            .clamp(sc.dp(44), sc.dp(78));
+        let flank_y = carousel_top + ((carousel_h - flank_side - sc.dp(16)) / 2).max(0);
+        let mut next_hover: Option<usize> = None;
+        if let Some(li) = left_idx {
+            if let Some(lv) = variants.get(li) {
+                let lr = RectI::new(box_r.x + sc.dp(6), flank_y, flank_side, flank_side);
+                if self.draw_stage_flank(lv, lr, box_r, register_zones) {
+                    next_hover = Some(li);
+                }
             }
-            let flip_tone = if self.preview_flip { BtnTone::SoftActive } else { BtnTone::Secondary };
-            let zoom_tone = if self.preview_zoom { BtnTone::SoftActive } else { BtnTone::Secondary };
-            self.draw_pill_btn(&b_flip, flip_lbl, flip_tone, None);
-            self.draw_pill_btn(&b_zoom, zoom_lbl, zoom_tone, None);
-            if register_zones {
-                self.zone(b_flip, HitCmd::TogglePreviewFlip);
-                self.zone(b_zoom, HitCmd::TogglePreviewZoom);
-            }
-        } else if self.preview_player.is_some() && !clip_ready {
-            self.draw_preview_wip_notice(insp, preview_box_h, active_clip);
-        } else {
-            let lbl = self.tr("Chưa tải cache xem trước", "Preview cache not loaded", "未加载预览缓存");
-            let (lw, _) = self.measure(self.font_small, lbl);
-            self.draw_text(self.font_small, lbl, insp.x + (insp.w - lw) / 2, insp.y + preview_box_h / 2, INK_MUTED);
         }
+        if let Some(ri) = right_idx {
+            if let Some(rv) = variants.get(ri) {
+                let rr = RectI::new(box_r.x + box_r.w - flank_side - sc.dp(6), flank_y, flank_side, flank_side);
+                if self.draw_stage_flank(rv, rr, box_r, register_zones) {
+                    next_hover = Some(ri);
+                }
+            }
+        }
+        if register_zones {
+            self.hover_outfit_idx = next_hover;
+        }
+
+        let hover_idx = self.hover_outfit_idx.filter(|&i| i < variants.len());
+        let displayed_idx = hover_idx.unwrap_or(active_idx);
+        let displayed = variants.get(displayed_idx).cloned();
+        if let Some(ref dv) = displayed {
+            if self.preview_key != dv.id {
+                self.ensure_preview_loaded_for(&dv.id);
+            }
+        }
+
+        let active_clip = if self
+            .preview_player
+            .as_ref()
+            .is_some_and(|pl| !pl.has_clip(self.preview_clip))
+        {
+            "idle"
+        } else {
+            self.preview_clip
+        };
+        let side = carousel_h.min((box_r.w - sc.dp(28)).max(sc.dp(96))).max(sc.dp(96)) as usize;
+        let max_pw = (box_r.w - sc.dp(12)).max(side as i32) as usize;
+        let pw = self.preview_player.as_mut().map_or(side, |pl| {
+            let asp = pl.clip_aspect(active_clip);
+            ((side as f32) * asp).round().clamp(side as f32, max_pw as f32) as usize
+        });
+        let px = box_r.x + (box_r.w - pw as i32) / 2;
+        let py = carousel_top + (carousel_h - side as i32) / 2;
+        if self.step_preview_frame(active_clip, pw, side) {
+            let dx = if let Some((ref ck, cc, cw, ch, cflip, czoom, cdx)) = self.preview_center_cache {
+                if ck == &self.preview_key
+                    && cc == active_clip
+                    && cw == pw
+                    && ch == side
+                    && cflip == self.preview_flip
+                    && czoom == self.preview_zoom
+                {
+                    cdx
+                } else if let Some(d) = Self::compute_visual_center_shift_x(&self.preview_rgba, pw, side, box_r.w, sc.dp(8)) {
+                    self.preview_center_cache = Some((self.preview_key.clone(), active_clip, pw, side, self.preview_flip, self.preview_zoom, d));
+                    d
+                } else {
+                    0
+                }
+            } else if let Some(d) = Self::compute_visual_center_shift_x(&self.preview_rgba, pw, side, box_r.w, sc.dp(8)) {
+                self.preview_center_cache = Some((self.preview_key.clone(), active_clip, pw, side, self.preview_flip, self.preview_zoom, d));
+                d
+            } else {
+                0
+            };
+            let tmp_rgba = std::mem::take(&mut self.preview_rgba);
+            self.blit_rgba_clipped(&tmp_rgba, pw, side, px + dx, py, box_r);
+            self.preview_rgba = tmp_rgba;
+        } else if let Some(ref dv) = displayed {
+            let fb_side = side.min(sc.dp(160) as usize);
+            if let Some(thumb) = self.load_catalog_thumb(dv, fb_side) {
+                let tx = box_r.x + (box_r.w - fb_side as i32) / 2;
+                let ty = carousel_top + (carousel_h - fb_side as i32) / 2;
+                self.blit_rgba_clipped(&thumb, fb_side, fb_side, tx, ty, box_r);
+            } else {
+                let lbl = self.tr("Chưa tải cache xem trước", "Preview cache not loaded", "未加载预览缓存");
+                let (lw, _) = self.measure(self.font_small, lbl);
+                self.draw_text(self.font_small, lbl, box_r.x + (box_r.w - lw) / 2, py + side as i32 / 2, p.ink_muted);
+            }
+        }
+
+        if let Some(hi) = hover_idx {
+            if let Some(hv) = variants.get(hi) {
+                let pill_txt = match self.lang_code() {
+                    "en" => format!("Previewing: {}", hv.skin_label),
+                    "zh" => format!("预览中：{}", hv.skin_label),
+                    _ => format!("Đang xem thử: {}", hv.skin_label),
+                };
+                let max_pw = box_r.w - sc.dp(40);
+                let txt = self.truncate(self.font_badge, &pill_txt, max_pw - sc.dp(20));
+                let (tw, th) = self.measure(self.font_badge, &txt);
+                let pw = (tw + sc.dp(18)).min(max_pw);
+                let ph = sc.dp(22);
+                let px = box_r.x + (box_r.w - pw) / 2;
+                let py = box_r.y + sc.dp(6);
+                self.with_pm(|pm| {
+                    fill_rr_border(pm, (px as f32, py as f32, pw as f32, ph as f32), sc.dpf(RAD_CTRL), p.accent_soft_bg, p.accent_ring);
+                });
+                self.draw_text_clipped(self.font_badge, &txt, px + sc.dp(9), py + (ph - th) / 2, p.accent_soft_fg, box_r);
+            }
+        }
+
+        self.draw_stage_pagination(box_r, &variants, active_idx, register_zones);
+
+        if let Some(ref dv) = displayed {
+            let cap = self.truncate(self.font_small, &dv.skin_label, box_r.w - sc.dp(24));
+            let (cw, _) = self.measure(self.font_small, &cap);
+            let ccol = if hover_idx.is_some() { p.accent_soft_fg } else { p.ink_primary };
+            self.draw_text_clipped(self.font_small, &cap, box_r.x + (box_r.w - cw) / 2, caption_y, ccol, box_r);
+        }
+
         if !self.inspector_particles.is_empty() {
             draw_reaction_particles(
                 &mut self.canvas,
@@ -202,215 +447,193 @@ impl StudioWindow {
             if Instant::now() < until {
                 let b_w = (insp.w - sc.dp(36)).min(self.measure(self.font_small, &msg).0 + sc.dp(22));
                 let bx = insp.x + (insp.w - b_w) / 2;
-                let by = insp.y + sc.dp(44);
+                let by = box_r.y + sc.dp(34);
                 let br = RectI::new(bx, by, b_w, sc.dp(26));
                 self.with_pm(|pm| {
                     fill_rr_shadow(pm, (br.x as f32, br.y as f32, br.w as f32, br.h as f32), sc.dpf(RAD_CTRL), 85);
-                    fill_rr_border(pm, (br.x as f32, br.y as f32, br.w as f32, br.h as f32), sc.dpf(RAD_CTRL), BG_CARD, ACCENT_RING);
+                    fill_rr_border(pm, (br.x as f32, br.y as f32, br.w as f32, br.h as f32), sc.dpf(RAD_CTRL), p.bg_surface0, p.accent_ring);
                 });
                 let m_tr = self.truncate(self.font_small, &msg, b_w - sc.dp(16));
-                self.draw_text_clipped(self.font_small, &m_tr, br.x + sc.dp(8), br.y + sc.dp(5), INK_PRIMARY, br);
+                self.draw_text_clipped(self.font_small, &m_tr, br.x + sc.dp(8), br.y + sc.dp(5), p.ink_primary, br);
             }
         }
     }
 
-    pub(in crate::ui::studio) fn draw_inspector_preview(&mut self, insp: RectI, preview_box_h: i32) -> i32 {
+    fn draw_stage_footer(&mut self, insp: RectI, box_r: RectI, g: &CatalogGroup) {
         let sc = self.dpi_scale;
-        self.render_inspector_preview_content(insp, preview_box_h, true);
-        let row1 = [("interact", "Interact"), ("move", "Move"), ("idle", "Relax"), ("sit", "Sit")];
-        let row2 = [("sleep", "Sleep"), ("special", "Special"), ("grab", "Grab"), ("fall", "Fall")];
-        let seg_y = insp.y + sc.dp(12) + preview_box_h + sc.dp(8);
-        let row_h = sc.dp(25);
-        let seg_h = row_h * 2 + sc.dp(9);
-        let seg_w = insp.w - sc.dp(24);
-        self.with_pm(|pm| fill_rr_border(pm, ((insp.x + sc.dp(12)) as f32, seg_y as f32, seg_w as f32, seg_h as f32), sc.dpf(RAD_CTRL), BG_INSET, BORDER_SUBTLE));
-        self.draw_preview_clip_row(&row1, insp.x + sc.dp(15), seg_y + sc.dp(3), insp.w - sc.dp(30), row_h, false);
-        self.draw_preview_clip_row(&row2, insp.x + sc.dp(15), seg_y + sc.dp(5) + row_h, insp.w - sc.dp(30), row_h, true);
-        seg_y + seg_h + sc.dp(10)
-    }
+        let p = self.palette();
+        let pad_x = sc.dp(14);
+        let inner_w = (insp.w - pad_x * 2).max(sc.dp(100));
+        let motion_r = self.draw_detached_motion_panel(insp, box_r.y + box_r.h + sc.dp(8));
+        let info_y = motion_r.y + motion_r.h + sc.dp(10);
 
-    pub(in crate::ui::studio) fn clip_row_label(&self, cl: &str, max_w: i32, show_wip_suffix: bool, clip_ready: bool) -> String {
-        if !show_wip_suffix || clip_ready {
-            return cl.to_string();
-        }
-        let full = match self.lang_code() {
-            "en" => format!("{cl} · In Dev"),
-            "zh" => format!("{cl} · 开发中"),
-            _ => format!("{cl} · Đang phát triển"),
-        };
-        if self.measure(self.font_badge, &full).0 <= max_w {
-            return full;
-        }
-        let short = match self.lang_code() {
-            "en" => format!("{cl} (WIP)"),
-            "zh" => format!("{cl} (开发中)"),
-            _ => format!("{cl} (Đang PT)"),
-        };
-        if self.measure(self.font_badge, &short).0 <= max_w {
-            short
-        } else {
-            cl.to_string()
-        }
-    }
+        let nm = self.truncate(self.font_h1, &g.name, inner_w);
+        self.draw_text(self.font_h1, &nm, insp.x + pad_x, info_y, p.ink_primary);
 
-    pub(in crate::ui::studio) fn draw_preview_clip_row(
-        &mut self,
-        clips: &[(&'static str, &'static str)],
-        x0: i32,
-        y: i32,
-        avail_w: i32,
-        h: i32,
-        show_wip_suffix: bool,
-    ) {
-        let sc = self.dpi_scale;
-        let count = clips.len().max(1) as i32;
-        let pw = avail_w / count;
-        let has_player = self.preview_player.is_some();
-        for (i, (ck, cl)) in clips.iter().enumerate() {
-            let pr = RectI::new(x0 + i as i32 * pw, y, pw - sc.dp(2), h);
-            let active = self.preview_clip == *ck;
-            let hov = pr.contains(self.hover_pt.0, self.hover_pt.1);
-            let clip_ready = !has_player || self.preview_player.as_ref().is_some_and(|p| p.has_clip(ck));
-            if active || hov {
-                let bg = match (active, clip_ready) {
-                    (true, true) => ACCENT_SOFT_BG,
-                    (true, false) => BG_CARD_SEL,
-                    (false, _) => BG_BTN_HOV,
-                };
-                self.with_pm(|pm| fill_rr(pm, (pr.x as f32, pr.y as f32, pr.w as f32, pr.h as f32), sc.dpf(RAD_CTRL), bg));
-            }
-            let lbl = self.clip_row_label(cl, pr.w - 8, show_wip_suffix, clip_ready);
-            let fg = match (active, clip_ready) {
-                (true, true) => ACCENT_SOFT_FG,
-                (true, false) => WARN_FG,
-                (false, true) => INK_SECONDARY,
-                (false, false) => INK_MUTED,
-            };
-            let (tw, th) = self.measure(self.font_badge, &lbl);
-            self.draw_text(self.font_badge, &lbl, pr.x + (pr.w - tw) / 2, pr.y + (pr.h - th) / 2, fg);
-            self.zone(pr, HitCmd::PreviewClip(ck));
-        }
-    }
-
-    pub(in crate::ui::studio) fn draw_variant_row(
-        &mut self,
-        vr: RectI,
-        list_clip: RectI,
-        id: &str,
-        skin_label: &str,
-        is_baked: bool,
-    ) {
-        let sel = id == self.selected_variant_id;
-        let hov = vr.contains(self.hover_pt.0, self.hover_pt.1);
-        let draw_y = vr.y.max(list_clip.y);
-        let draw_h = (vr.y + vr.h).min(list_clip.y + list_clip.h) - draw_y;
-        if draw_h <= 4 {
-            return;
-        }
-        let sc = self.dpi_scale;
-        self.with_pm(|pm| {
-            let bg = if sel { ACCENT_SOFT_BG } else if hov { BG_CARD_HOV } else { BG_CARD };
-            fill_rr(pm, (vr.x as f32, draw_y as f32, vr.w as f32, draw_h as f32), sc.dpf(RAD_CTRL), bg);
-            if sel && vr.y >= list_clip.y && vr.y + vr.h <= list_clip.y + list_clip.h {
-                stroke_rr(pm, (vr.x as f32 + 0.5, vr.y as f32 + 0.5, vr.w as f32 - 1.0, vr.h as f32 - 1.0), sc.dpf(RAD_CTRL), 1.0, ACCENT_PRTS);
-            }
-        });
-        let badge_txt = if is_baked {
-            self.tr("Sẵn sàng", "Ready", "就绪")
-        } else {
-            self.tr("Chưa tải", "Not baked", "未加载")
-        };
-        let sc = self.dpi_scale;
-        let (bw, bh) = self.measure(self.font_badge, badge_txt);
-        let lbl = self.truncate(self.font_small, skin_label, vr.w - bw - sc.dp(34));
-        let (_, lh) = self.measure(self.font_small, &lbl);
-        self.draw_text_clipped(self.font_small, &lbl, vr.x + sc.dp(12), vr.y + (vr.h - lh) / 2, if sel { INK_PRIMARY } else { INK_SECONDARY }, list_clip);
-        self.draw_text_clipped(self.font_badge, badge_txt, vr.x + vr.w - bw - sc.dp(10), vr.y + (vr.h - bh) / 2, if is_baked { OK_FG } else { INK_MUTED }, list_clip);
-        self.zone(RectI::new(vr.x, draw_y, vr.w, draw_h), HitCmd::SelectVariant(id.to_string()));
-    }
-
-    pub(in crate::ui::studio) fn draw_inspector_variants(&mut self, insp: RectI, title_y: i32) {
-        let Some(g) = self.filtered_groups.get(self.selected_group_idx).cloned() else {
-            return;
-        };
-        let sc = self.dpi_scale;
-        let nm = self.truncate(self.font_h1, &g.name, insp.w - sc.dp(28));
-        self.draw_text(self.font_h1, &nm, insp.x + sc.dp(14), title_y, INK_PRIMARY);
-        let unit = self.tr("trang phục", "outfits", "套皮肤");
-        let star_str = format_rarity_badge(&g.series, g.rarity);
-        let sub = format!("{star_str} · {} · {} {unit}", g.series, g.variants.len());
-        self.draw_text(self.font_small, &sub, insp.x + sc.dp(14), title_y + sc.dp(25), INK_SECONDARY);
-
-        let react_lbl = self.tr("Thử biểu cảm", "Test Reaction", "测试表情");
-        let react_w = self.measure(self.font_badge, react_lbl).0 + sc.dp(20);
-        let react_r = RectI::new(insp.x + sc.dp(14), title_y + sc.dp(48), react_w, sc.dp(24));
-        self.draw_pill_btn(&react_r, react_lbl, BtnTone::Secondary, None);
-        self.zone(react_r, HitCmd::TestInspectorReaction);
-
-        self.draw_text(self.font_badge, self.tr("TRANG PHỤC / DẠNG", "OUTFITS / FORMS", "皮肤 / 形态"), insp.x + sc.dp(14), title_y + sc.dp(79), INK_MUTED);
-
-        let list_y0 = title_y + sc.dp(99);
-        let footer_top = insp.y + insp.h - sc.dp(100);
-        let list_h = (footer_top - list_y0 - sc.dp(8)).max(sc.dp(38));
-        let list_clip = RectI::new(insp.x + sc.dp(12), list_y0, insp.w - sc.dp(24), list_h);
-        let row_h = sc.dp(32);
-        let row_step = sc.dp(36);
-        let max_sk = ((g.variants.len() as i32 * row_step) - list_h).max(0);
-        self.skin_max_scroll = max_sk;
-        self.skin_scroll = self.skin_scroll.clamp(0, max_sk);
-        let item_w = if max_sk > 0 { insp.w - sc.dp(40) } else { insp.w - sc.dp(28) };
-
-        for (vi, v) in g.variants.iter().enumerate() {
-            let vy = list_y0 + vi as i32 * row_step - self.skin_scroll;
-            if vy + row_h <= list_clip.y || vy >= list_clip.y + list_clip.h {
-                continue;
-            }
-            self.draw_variant_row(RectI::new(insp.x + sc.dp(14), vy, item_w, row_h), list_clip, &v.id, &v.skin_label, v.is_baked);
-        }
-        self.draw_scrollbar(ScrollTarget::CatalogSkins, list_clip, self.skin_scroll, max_sk, list_clip.h);
+        let r_badge = super::format_rarity_badge(&g.series, g.rarity);
+        let r_col = super::rarity_accent_color(&p, &g.series, g.rarity);
+        let (rb_w, _) = self.measure(self.font_small, &r_badge);
+        self.draw_text(self.font_small, &r_badge, insp.x + pad_x, info_y + sc.dp(25), r_col);
+        let sub_raw = format!(" · {}", g.series);
+        let sub = self.truncate(self.font_small, &sub_raw, (inner_w - rb_w).max(sc.dp(20)));
+        self.draw_text(self.font_small, &sub, insp.x + pad_x + rb_w, info_y + sc.dp(25), p.ink_secondary);
 
         let cur_id = self.selected_variant_id.clone();
-        let hint_raw = self.tr(
-            "Enter: Chọn · Space: Động tác · Chuột phải: Menu",
-            "Enter: Select · Space: Pose · Right-click: Menu",
-            "Enter: 选用 · Space: 动作 · 右键: 菜单",
-        );
-        let hint = self.truncate(self.font_badge, hint_raw, insp.w - sc.dp(28));
-        self.draw_text(self.font_badge, &hint, insp.x + sc.dp(14), insp.y + insp.h - sc.dp(95), INK_MUTED);
+        let cur_name = g
+            .variants
+            .iter()
+            .find(|v| v.id == cur_id)
+            .map(|v| v.name.clone())
+            .unwrap_or_else(|| g.name.clone());
         let is_main = cur_id == self.settings.pet_id;
-        let main_btn = RectI::new(insp.x + sc.dp(14), insp.y + insp.h - sc.dp(76), insp.w - sc.dp(28), sc.dp(34));
-        let comp_btn = RectI::new(insp.x + sc.dp(14), insp.y + insp.h - sc.dp(36), insp.w - sc.dp(28), sc.dp(28));
-        let cur_name = g.variants.iter().find(|v| v.id == cur_id).map(|v| v.name.clone()).unwrap_or_else(|| g.name.clone());
+        let in_squad = self.settings.companion_pets.iter().any(|c| c == &cur_id);
+
+        let gap = sc.dp(8);
+        let btn_h = sc.dp(34);
+        let btn_y = insp.y + insp.h - btn_h - sc.dp(14);
+        let main_w = ((inner_w - gap) as f32 * 0.56).round() as i32;
+        let comp_w = inner_w - gap - main_w;
+        let main_btn = RectI::new(insp.x + pad_x, btn_y, main_w, btn_h);
+        let comp_btn = RectI::new(main_btn.x + main_w + gap, btn_y, comp_w, btn_h);
+
         let main_lbl = if is_main {
             self.tr("Đang là Pet chính", "Active Main Pet", "当前主宠")
         } else {
-            self.tr("Chọn làm Pet chính", "Set as Main Pet", "设为主宠")
+            self.tr("Đặt làm Pet chính", "Set as Main Pet", "设为主宠")
         };
-        let comp_max = self.settings.swarm_max_companions.clamp(1, 5);
-        let comp_cnt = self.settings.companion_pets.len();
-        let comp_lbl = match self.lang_code() {
-            "en" => format!("+ Add Companion ({comp_cnt}/{comp_max})"),
-            "zh" => format!("+ 添加副宠 ({comp_cnt}/{comp_max})"),
-            _ => format!("+ Thả làm Pet phụ ({comp_cnt}/{comp_max})"),
+        let comp_lbl = if in_squad {
+            self.tr("Trong đội ✓", "In Squad ✓", "已在队伍 ✓")
+        } else {
+            self.tr("+ Đội hình", "+ Squad", "+ 队伍")
         };
+
         if is_main {
-            let mb = main_btn;
             self.with_pm(|pm| {
-                fill_rr_border(pm, (mb.x as f32, mb.y as f32, mb.w as f32, mb.h as f32), sc.dpf(RAD_CTRL), BG_ELEVATED, BORDER_CONTROL);
-                draw_icon(pm, IconKind::Check, mb.x as f32 + sc.dpf(20.0), mb.y as f32 + mb.h as f32 * 0.5, sc.dpf(13.0), OK_FG);
+                fill_rr_border(
+                    pm,
+                    (main_btn.x as f32, main_btn.y as f32, main_btn.w as f32, main_btn.h as f32),
+                    sc.dpf(RAD_CTRL),
+                    p.bg_surface0,
+                    p.border_control,
+                );
+                draw_icon(
+                    pm,
+                    IconKind::Check,
+                    main_btn.x as f32 + sc.dpf(14.0),
+                    main_btn.y as f32 + main_btn.h as f32 * 0.5,
+                    sc.dpf(12.0),
+                    p.status_ok,
+                );
             });
-            let (mw, mh) = self.measure(self.font_small, main_lbl);
-            self.draw_text_clipped(self.font_small, main_lbl, mb.x + (mb.w - mw) / 2 + sc.dp(8), mb.y + (mb.h - mh) / 2, OK_FG, mb);
+            let txt = self.truncate(self.font_badge, main_lbl, main_btn.w - sc.dp(30));
+            let (mw, mh) = self.measure(self.font_badge, &txt);
+            self.draw_text_clipped(
+                self.font_badge,
+                &txt,
+                main_btn.x + (main_btn.w - mw) / 2 + sc.dp(6),
+                main_btn.y + (main_btn.h - mh) / 2,
+                p.status_ok,
+                main_btn,
+            );
         } else {
             self.draw_pill_btn(&main_btn, main_lbl, BtnTone::PrimaryCta, None);
         }
-        self.draw_pill_btn(
-            &comp_btn,
-            &comp_lbl,
-            BtnTone::Secondary,
-            None,
-        );
+        let comp_tone = if in_squad { BtnTone::SoftActive } else { BtnTone::Secondary };
+        self.draw_pill_btn(&comp_btn, comp_lbl, comp_tone, None);
         self.zone(main_btn, HitCmd::ApplyAsMain(cur_id.clone(), cur_name));
         self.zone(comp_btn, HitCmd::AddAsCompanion(cur_id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::DpiScale;
+
+    #[test]
+    fn flanking_outfit_indices_wrap_around() {
+        assert_eq!(flanking_outfit_indices(0, 0), (None, None));
+        assert_eq!(flanking_outfit_indices(1, 0), (None, None));
+        assert_eq!(flanking_outfit_indices(2, 0), (None, Some(1)));
+        assert_eq!(flanking_outfit_indices(2, 1), (Some(0), None));
+        assert_eq!(flanking_outfit_indices(3, 0), (Some(2), Some(1)));
+        assert_eq!(flanking_outfit_indices(3, 1), (Some(0), Some(2)));
+        assert_eq!(flanking_outfit_indices(3, 2), (Some(1), Some(0)));
+        assert_eq!(flanking_outfit_indices(5, 0), (Some(4), Some(1)));
+        assert_eq!(flanking_outfit_indices(5, 2), (Some(1), Some(3)));
+        assert_eq!(flanking_outfit_indices(5, 4), (Some(3), Some(0)));
+    }
+
+    #[test]
+    fn preview_box_rect_scales_with_dpi() {
+        let insp_1x = RectI::new(800, 50, 332, 620);
+        let (r1, h1) = StudioWindow::preview_box_rect(insp_1x, DpiScale(1.0));
+        assert_eq!(r1.x, 812);
+        assert_eq!(r1.y, 62);
+        assert_eq!(r1.w, 308);
+        assert_eq!(h1, 374);
+        assert_eq!(r1.h, h1);
+
+        let insp_125 = RectI::new(1000, 62, 415, 775);
+        let (r2, h2) = StudioWindow::preview_box_rect(insp_125, DpiScale(1.25));
+        assert_eq!(r2.x, 1015);
+        assert_eq!(r2.y, 77);
+        assert_eq!(r2.w, 385);
+        assert_eq!(h2, 468);
+        assert_eq!(r2.h, h2);
+
+        let insp_narrow = RectI::new(600, 50, 288, 520);
+        let (r3, h3) = StudioWindow::preview_box_rect(insp_narrow, DpiScale(1.0));
+        assert_eq!(r3.w, 264);
+        assert_eq!(h3, 328);
+    }
+
+    #[test]
+    fn cycle_outfit_index_wraps() {
+        assert_eq!(cycle_outfit_index(0, 0, true), 0);
+        assert_eq!(cycle_outfit_index(1, 0, true), 0);
+        assert_eq!(cycle_outfit_index(3, 0, true), 1);
+        assert_eq!(cycle_outfit_index(3, 2, true), 0);
+        assert_eq!(cycle_outfit_index(3, 0, false), 2);
+        assert_eq!(cycle_outfit_index(3, 1, false), 0);
+    }
+
+    #[test]
+    fn visual_center_shift_x_is_zero_for_symmetric_sprite() {
+        let (w, h) = (100usize, 100usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 20..80 {
+            for x in 30..70 {
+                let i = (y * w + x) * 4;
+                rgba[i + 3] = 255;
+            }
+        }
+        assert_eq!(StudioWindow::compute_visual_center_shift_x(&rgba, w, h, 200, 8), Some(0));
+    }
+
+    #[test]
+    fn visual_center_shift_x_centers_heavy_body_without_clipping_left_scarf() {
+        let (w, h) = (120usize, 100usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        // Heavy torso on the right side (x in 70..108, y in 20..80)
+        for y in 20..80 {
+            for x in 70..108 {
+                let i = (y * w + x) * 4;
+                rgba[i + 3] = 255;
+            }
+        }
+        // Thin trailing scarf on the left side (x in 6..50, y in 48..52)
+        for y in 48..52 {
+            for x in 6..50 {
+                let i = (y * w + x) * 4;
+                rgba[i + 3] = 255;
+            }
+        }
+        let box_w = 180;
+        let pad = 8;
+        let base_off = (box_w - w as i32) / 2;
+        let dx = StudioWindow::compute_visual_center_shift_x(&rgba, w, h, box_w, pad).expect("non-empty sprite");
+        assert!(dx < 0, "expected leftward shift to center heavy right body, got {dx}");
+        assert!(base_off + 6 + dx >= pad, "left scarf clipped: {}", base_off + 6 + dx);
     }
 }

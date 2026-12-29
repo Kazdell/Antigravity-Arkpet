@@ -14,8 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::AppState;
 use crate::platform::gfx::wide_null;
-use crate::platform::sys::is_windows_startup_pointing_here;
-use crate::ui::tray_menu::{render_tray_icon_rgba, TrayActionItem, TrayMenuSnapshot, TrayPetItem};
+use crate::ui::tray_menu::{render_tray_icon_rgba, TrayMenuSnapshot, TrayPetItem};
 
 pub(crate) fn create_hicon_from_rgba(rgba: &[u8], w: i32, h: i32) -> HICON {
     if rgba.len() < (w * h * 4) as usize {
@@ -196,7 +195,7 @@ impl AppState {
             static CAT_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let p = std::sync::Arc::as_ptr(&self.catalog) as usize;
             if CAT_PTR.swap(p, std::sync::atomic::Ordering::Relaxed) != p {
-                let mut pets: Vec<&crate::engine::catalog::CatalogVariant> = self.catalog.by_id.values().collect();
+                let mut pets: Vec<&crate::engine::catalog::CatalogVariant> = self.catalog.by_id.values().map(AsRef::as_ref).collect();
                 pets.sort_by(|a, b| a.id.cmp(&b.id));
                 self.mcp.set_pet_catalog(serde_json::Value::Array(
                     pets.iter()
@@ -338,27 +337,6 @@ impl AppState {
             .iter()
             .map(|pid| map_item(pid, false))
             .collect();
-        let actions = self
-            .player
-            .available_actions()
-            .into_iter()
-            .map(|(clip, raw, duration_sec)| {
-                let active = self.pinned_action.as_deref() == Some(clip.as_str());
-                let label = format_tray_action_label(&self.settings.language, &clip, &raw);
-                TrayActionItem {
-                    clip,
-                    label,
-                    duration_sec,
-                    active,
-                }
-            })
-            .collect();
-        let companions = self
-            .settings
-            .companion_pets
-            .iter()
-            .map(|pid| map_item(pid, true))
-            .collect();
 
         let mut avatar_rgba = Vec::new();
         let avatar_side = self.current_square_avatar(&mut avatar_rgba);
@@ -375,6 +353,11 @@ impl AppState {
 
         TrayMenuSnapshot {
             lang: self.settings.language.clone(),
+            dev_mode: self.settings.is_dev_mode(),
+            ui_theme: self
+                .settings
+                .resolved_theme(crate::platform::gfx::backdrop::BackdropKind::is_windows_dark_mode()),
+            ui_accent: self.settings.ui_accent,
             pet_display_name: self.resolve_pet_display(&self.settings.pet_id),
             online: self.antigravity_open,
             visible: self.user_visible && !self.hidden_by_fullscreen,
@@ -392,24 +375,10 @@ impl AppState {
             all_models_count: self.all_models.len(),
             current_is_favorite,
             favorites,
-            pinned_action: self.pinned_action.clone(),
-            actions,
-            companions,
-            max_companions: self
-                .settings
-                .swarm_max_companions
-                .clamp(1, crate::core::constants::MAX_COMPANIONS as i32)
-                as usize,
-            free_roam: self.settings.free_roam,
-            window_physics: self.settings.window_physics,
-            show_bubble: self.settings.show_bubble,
             ghost_mode: self.settings.ghost_mode,
             always_on_top: self.settings.always_on_top,
             auto_hide_fullscreen: self.settings.auto_hide_fullscreen,
-            capture_exclude_pet: self.settings.capture_exclude_pet,
-            windows_startup: is_windows_startup_pointing_here(),
             pet_size: self.pet_size,
-            hud_style: self.settings.desktop_hud_style.clone(),
             avatar_rgba,
             avatar_side,
             desktop_ctl_state: {
@@ -421,32 +390,19 @@ impl AppState {
                     _ => None,
                 }
             },
+            sys_ram: self.sys_ram.clone(),
+            sys_top_procs: self.sys_top_procs.clone(),
+            ram_flush_busy: self.ram_flush_busy,
+            ram_alert_enabled: self.settings.ram_alert_enabled,
+            ram_alert_mode: self.settings.ram_alert_mode.clone(),
+            ram_alert_used_pct: self.settings.ram_alert_used_pct,
+            ram_alert_avail_gb: self.settings.ram_alert_avail_gb,
         }
     }
 
     pub(crate) fn show_context_menu(&mut self) {
         let snap = self.build_tray_snapshot();
         self.tray_menu.open_at_cursor(snap);
-    }
-}
-
-fn format_tray_action_label(lang: &str, clip_id: &str, raw_name: &str) -> String {
-    let lc = crate::core::i18n::I18nStore::normalize_lang(lang);
-    let prefix = match clip_id {
-        "idle" => crate::core::i18n::tr(lc, "Thư giãn", "Idle / Relax", "休闲待机"),
-        "move" => crate::core::i18n::tr(lc, "Đi dạo", "Move / Walk", "走动"),
-        "sit" => crate::core::i18n::tr(lc, "Ngồi nghỉ", "Sit", "坐下休息"),
-        "sleep" => crate::core::i18n::tr(lc, "Ngủ", "Sleep", "睡觉"),
-        "interact" => crate::core::i18n::tr(lc, "Tương tác", "Interact", "互动"),
-        "special" => crate::core::i18n::tr(lc, "Đặc biệt", "Special", "特殊动作"),
-        "grab" => crate::core::i18n::tr(lc, "Nhấc lên", "Grab", "拎起"),
-        "fall" => crate::core::i18n::tr(lc, "Rơi xuống", "Fall", "下落"),
-        _ => return raw_name.to_string(),
-    };
-    if raw_name.eq_ignore_ascii_case(clip_id) {
-        prefix.to_string()
-    } else {
-        format!("{prefix} · {raw_name}")
     }
 }
 

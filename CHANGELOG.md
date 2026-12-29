@@ -6,6 +6,14 @@ Mọi thay đổi đáng chú ý của dự án được ghi nhận theo phiên 
 
 ## [Unreleased]
 
+## [0.8.13] — 2026-12-29
+
+### Cải tiến
+- **Đại tu giao diện & trải nghiệm:** Làm mới Pet Studio, menu khay hệ thống và các cửa sổ phụ theo hệ màu Catppuccin sáng/tối, thêm sidebar thu gọn, bố cục chọn nhân vật kèm xem thử trang phục trực tiếp và hỗ trợ kính mờ Mica ổn định hơn.
+- **Chuẩn hóa MCP & bảo mật phiên:** Nâng cấp giao thức kết nối MCP, tách bạch quyền truy cập và ràng buộc phiên theo chủ thể, gỡ bỏ hoàn toàn các cơ chế xác thực cũ và tăng cường an toàn kết nối công khai cùng tác vụ nền.
+- **Reflex Engine & Kill-Switch:** Bổ sung vòng điều khiển tự động theo vùng ảnh đa màn hình, tự chặn khi có Anti-Cheat và hỗ trợ dừng khẩn cấp.
+- **Dọn dẹp & nâng cao khả năng bảo trì:** Tái cấu trúc các module lớn, loại bỏ mã thừa/cấu hình cũ, xử lý các điểm có nguy cơ lỗi và tinh gọn mã nguồn theo chuẩn dự án.
+
 ## [0.8.10] — 2026-12-28
 
 ### Cải tiến

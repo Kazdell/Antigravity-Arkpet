@@ -5,8 +5,6 @@ extern "C" {
     pub(super) fn sp38_asset_load(atlas_path: *const c_char, skel_path: *const c_char, scale: c_float) -> *mut c_void;
     pub(super) fn sp38_create_from_asset(asset_handle: *mut c_void, pma: c_int) -> *mut c_void;
     pub(super) fn sp38_asset_release(asset_handle: *mut c_void);
-    #[allow(dead_code)]
-    pub(super) fn sp38_create(atlas_path: *const c_char, skel_path: *const c_char, scale: c_float, pma: c_int) -> *mut c_void;
     pub(super) fn sp38_destroy(handle: *mut c_void);
     pub(super) fn sp38_anim_count(handle: *mut c_void) -> c_int;
     pub(super) fn sp38_anim_name(handle: *mut c_void, idx: c_int) -> *const c_char;

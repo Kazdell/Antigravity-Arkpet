@@ -166,6 +166,19 @@ pub(crate) struct AppState {
     pub(crate) static_vis_bounds: (usize, usize),
     pub(crate) wave_rt: crate::app::render_loop::wave_runtime::WaveRuntime,
     pub(crate) last_topology_key: String,
+    pub(crate) ram_worker: Arc<crate::platform::sys::ram_worker::RamSnapshotWorker>,
+    pub(crate) ram_history: Arc<std::sync::Mutex<crate::core::sys_health::RamHistoryRing>>,
+    pub(crate) last_sys_seq: u64,
+    pub(crate) last_ram_interval_ms: u64,
+    pub(crate) cached_power_info: crate::platform::sys::ram_worker::SystemPowerInfo,
+    pub(crate) sys_ram: crate::platform::sys::memory::RamSnapshot,
+    pub(crate) sys_top_procs: Vec<crate::platform::sys::cleanup::TopProcessGroup>,
+    pub(crate) sys_health_mon: crate::core::sys_health::SysHealthMonitor,
+    pub(crate) app_boot_t: Instant,
+    pub(crate) ram_flush_rx: Option<mpsc::Receiver<crate::platform::sys::memory::FlushReport>>,
+    pub(crate) ram_flush_busy: bool,
+    pub(crate) was_studio_visible: bool,
+    pub(crate) ws_trim_gate: crate::platform::sys::memory::WorkingSetTrimGate,
 }
 
 impl AppState {

@@ -1,6 +1,6 @@
 [package]
 name = "rust-pet"
-version = "0.8.10"
+version = "0.8.13"
 edition = "2021"
 description = "Antigravity ArkPet — Windows desktop pet and IDE companion powered by Spine 3.8 (inspired by isHarryh/Ark-Pets)"
 
@@ -24,7 +24,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Networking_WinHttp",
+    "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_System_ProcessStatus",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_DataExchange",
@@ -32,6 +34,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -42,7 +45,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows = { version = "0.58", features = ["Media_Control", "Foundation", "Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com", "Win32_Graphics_DirectWrite", "implement"] }
+windows = { version = "0.58", features = ["Media_Control", "Foundation", "Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_System_Variant", "implement"] }
 windows-core = "0.58"
 taffy = "0.16.1"
 boa_engine = "0.20"

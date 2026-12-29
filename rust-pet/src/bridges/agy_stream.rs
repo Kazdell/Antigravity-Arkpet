@@ -87,11 +87,11 @@ pub fn cap_reply_utf8(s: &str, max_bytes: usize) -> (String, bool) {
     (s[..end].to_string(), true)
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum AgyStreamEvent {
     Chunk(String),
     Tool(String),
+    #[allow(dead_code)]
     Status(String),
     Done(bool, String),
 }

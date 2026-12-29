@@ -165,10 +165,12 @@ pub fn execute_semantic_ctx(
             gemini_handoff(p, prompt, *auto_paste, *auto_enter)
         }
         SemanticAction::ClickUi { query, role, exact, must_be_enabled, button, count, timeout_ms } => {
-            click_ui(p, ctx, query, role.as_deref(), *exact, *must_be_enabled, *button, *count, *timeout_ms)
+            let target = UiQuery { query, role: role.as_deref(), exact: *exact, only_enabled: *must_be_enabled };
+            click_ui(p, ctx, &target, *button, *count, *timeout_ms)
         }
         SemanticAction::WaitUi { query, role, exact, must_be_enabled, gone, timeout_ms } => {
-            wait_ui(p, ctx, query, role.as_deref(), *exact, *must_be_enabled, *gone, *timeout_ms)
+            let target = UiQuery { query, role: role.as_deref(), exact: *exact, only_enabled: *must_be_enabled };
+            wait_ui(p, ctx, &target, *gone, *timeout_ms)
         }
         SemanticAction::FillUi {
             query,
@@ -182,21 +184,25 @@ pub fn execute_semantic_ctx(
             submit_exact,
             wait_submit_gone_ms,
             timeout_ms,
-        } => fill_ui(
-            p,
-            ctx,
-            query,
-            role.as_deref(),
-            *exact,
-            text,
-            *clear,
-            *press_enter,
-            submit_query.as_deref(),
-            submit_role.as_deref(),
-            *submit_exact,
-            *wait_submit_gone_ms,
-            *timeout_ms,
-        ),
+        } => {
+            let field = UiQuery { query, role: role.as_deref(), exact: *exact, only_enabled: true };
+            let submit = submit_query.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|q| UiQuery {
+                query: q,
+                role: submit_role.as_deref(),
+                exact: *submit_exact,
+                only_enabled: true,
+            });
+            let args = FillUiArgs {
+                field,
+                text,
+                clear: *clear,
+                press_enter: *press_enter,
+                submit,
+                wait_submit_gone_ms: *wait_submit_gone_ms,
+                timeout_ms: *timeout_ms,
+            };
+            fill_ui(p, ctx, &args)
+        }
     }
 }
 
@@ -277,101 +283,83 @@ fn poll_gone_ui(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn click_ui(
     p: &mut dyn SemanticPlatform,
     ctx: &SemanticCtx<'_>,
-    query: &str,
-    role: Option<&str>,
-    exact: bool,
-    must_be_enabled: bool,
+    target: &UiQuery<'_>,
     button: MouseBtn,
     count: u8,
     timeout_ms: u64,
 ) -> Result<String, ControlError> {
     let hwnd = target_hwnd(p, ctx)?;
-    let target = UiQuery { query, role, exact, only_enabled: must_be_enabled };
-    let el = poll_find_ui(p, ctx, hwnd, &target, timeout_ms)?;
+    let el = poll_find_ui(p, ctx, hwnd, target, timeout_ms)?;
     p.click_norm(ctx.bounds, el.center_x, el.center_y, button, count)
         .map_err(backend_err)?;
     Ok(format!("clicked {} \"{}\" ({:.3},{:.3})", el.role, el.name, el.center_x, el.center_y))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn wait_ui(
     p: &mut dyn SemanticPlatform,
     ctx: &SemanticCtx<'_>,
-    query: &str,
-    role: Option<&str>,
-    exact: bool,
-    must_be_enabled: bool,
+    target: &UiQuery<'_>,
     gone: bool,
     timeout_ms: u64,
 ) -> Result<String, ControlError> {
     let hwnd = target_hwnd(p, ctx)?;
-    let target = UiQuery { query, role, exact, only_enabled: must_be_enabled };
     if gone {
-        poll_gone_ui(p, ctx, hwnd, &target, timeout_ms)?;
-        Ok(format!("gone \"{query}\""))
+        poll_gone_ui(p, ctx, hwnd, target, timeout_ms)?;
+        Ok(format!("gone \"{}\"", target.query))
     } else {
-        let el = poll_find_ui(p, ctx, hwnd, &target, timeout_ms)?;
+        let el = poll_find_ui(p, ctx, hwnd, target, timeout_ms)?;
         Ok(format!("found {} \"{}\" ({:.3},{:.3})", el.role, el.name, el.center_x, el.center_y))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct FillUiArgs<'a> {
+    field: UiQuery<'a>,
+    text: &'a str,
+    clear: bool,
+    press_enter: bool,
+    submit: Option<UiQuery<'a>>,
+    wait_submit_gone_ms: u64,
+    timeout_ms: u64,
+}
+
 fn fill_ui(
     p: &mut dyn SemanticPlatform,
     ctx: &SemanticCtx<'_>,
-    query: &str,
-    role: Option<&str>,
-    exact: bool,
-    text: &str,
-    clear: bool,
-    press_enter: bool,
-    submit_query: Option<&str>,
-    submit_role: Option<&str>,
-    submit_exact: bool,
-    wait_submit_gone_ms: u64,
-    timeout_ms: u64,
+    args: &FillUiArgs<'_>,
 ) -> Result<String, ControlError> {
     let hwnd = target_hwnd(p, ctx)?;
-    let field_target = UiQuery { query, role, exact, only_enabled: true };
-    let field = poll_find_ui(p, ctx, hwnd, &field_target, timeout_ms)?;
+    let field = poll_find_ui(p, ctx, hwnd, &args.field, args.timeout_ms)?;
     p.click_norm(ctx.bounds, field.center_x, field.center_y, MouseBtn::Left, 1)
         .map_err(backend_err)?;
     p.sleep_poll(30);
-    if clear {
+    if args.clear {
         p.key_chord(&["ctrl", "a"]).map_err(backend_err)?;
     }
-    if !p.write_clipboard(text) {
+    if !p.write_clipboard(args.text) {
         return Err(backend_err("clipboard write failed"));
     }
     p.key_chord(&["ctrl", "v"]).map_err(backend_err)?;
-    if press_enter {
+    if args.press_enter {
         p.key_chord(&["enter"]).map_err(backend_err)?;
     }
-    let mut summary = format!("filled {} ({} chars)", field.role, text.chars().count());
-    if let Some(sub_q) = submit_query.map(str::trim).filter(|s| !s.is_empty()) {
+    let mut summary = format!("filled {} ({} chars)", field.role, args.text.chars().count());
+    if let Some(sub_target) = &args.submit {
         p.sleep_poll(40);
-        let sub_target = UiQuery {
-            query: sub_q,
-            role: submit_role,
-            exact: submit_exact,
-            only_enabled: true,
-        };
-        let sub = poll_find_ui(p, ctx, hwnd, &sub_target, timeout_ms)?;
+        let sub = poll_find_ui(p, ctx, hwnd, sub_target, args.timeout_ms)?;
         p.click_norm(ctx.bounds, sub.center_x, sub.center_y, MouseBtn::Left, 1)
             .map_err(backend_err)?;
         summary.push_str(&format!(", clicked \"{}\"", sub.name));
-        if wait_submit_gone_ms > 0 {
+        if args.wait_submit_gone_ms > 0 {
             let gone_target = UiQuery {
-                query: sub_q,
-                role: submit_role,
-                exact: submit_exact,
+                query: sub_target.query,
+                role: sub_target.role,
+                exact: sub_target.exact,
                 only_enabled: false,
             };
-            poll_gone_ui(p, ctx, hwnd, &gone_target, wait_submit_gone_ms)?;
+            poll_gone_ui(p, ctx, hwnd, &gone_target, args.wait_submit_gone_ms)?;
             summary.push_str(" (closed)");
         }
     }

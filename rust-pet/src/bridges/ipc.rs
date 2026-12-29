@@ -47,8 +47,6 @@ pub enum IpcEvent {
 
 pub struct LocalIpcHandle {
     pub port: u16,
-    #[allow(dead_code)]
-    pub token: String,
     rt_dir: PathBuf,
     pid: u32,
     stop_flag: Arc<AtomicBool>,
@@ -473,7 +471,6 @@ pub fn start_ipc_server(
     Ok((
         LocalIpcHandle {
             port,
-            token,
             rt_dir,
             pid,
             stop_flag,

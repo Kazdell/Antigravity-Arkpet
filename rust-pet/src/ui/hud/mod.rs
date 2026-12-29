@@ -10,15 +10,14 @@ use crate::platform::gfx::{
     arc, blit_rgba_premul, circle, ellipse, fill_circle, fill_rr_border, make_role_font,
     to_wide, FontRole, GdiTextMask, KAPPA,
 };
-use crate::ui::theme::{
-    DpiScale, ACCENT_TOP, BG_CARD, BG_RAIL, BORDER_INSET, DANGER_BAR, FOCUS_RING, INK_MUTED,
-    INK_PRIMARY, INK_SECONDARY, OK_BAR, RARITY_LOW, WARN_FG,
-};
+use crate::ui::theme::{CatppuccinFlavor, DpiScale, ThemePalette, UiAccent};
 
 fn compute_hud_cache_fp(ctx: &HudRenderCtx<'_>, pomodoro_ring: Option<(f32, bool)>) -> u64 {
     let mut h = DefaultHasher::new();
     ctx.scale.0.to_bits().hash(&mut h);
     ctx.ghost_alt_ring.hash(&mut h);
+    ctx.settings.ui_theme.hash(&mut h);
+    ctx.settings.ui_accent.hash(&mut h);
     ctx.settings.desktop_hud_style.hash(&mut h);
     ctx.show_metrics.hash(&mut h);
     ctx.settings.show_desktop_quota_ring.hash(&mut h);
@@ -79,6 +78,7 @@ pub struct HudRenderer {
     cached_rgba: Vec<u8>,
     cached_has_pixels: bool,
     pomodoro_ring: Option<(f32, bool)>,
+    palette: ThemePalette,
 }
 
 impl Default for HudRenderer {
@@ -110,17 +110,13 @@ impl HudRenderer {
             cached_rgba: Vec::new(),
             cached_has_pixels: false,
             pomodoro_ring: None,
+            palette: ThemePalette::for_theme(CatppuccinFlavor::Mocha, UiAccent::Mauve),
         }
     }
 
     /// Updates pure-data Pomodoro ring snapshot `(ratio 0.0..=1.0, is_focus)`.
     pub fn set_pomodoro_ring(&mut self, ring: Option<(f32, bool)>) {
         self.pomodoro_ring = ring.map(|(r, f)| (r.clamp(0.0, 1.0), f));
-    }
-
-    #[allow(dead_code)]
-    pub fn pomodoro_ring(&self) -> Option<(f32, bool)> {
-        self.pomodoro_ring
     }
 
     fn free_fonts(&mut self) {
@@ -156,6 +152,7 @@ impl HudRenderer {
 
     pub fn draw_hud_cached(&mut self, canvas_rgba: &mut [u8], ctx: &HudRenderCtx<'_>) {
         self.ensure_fonts(ctx.scale);
+        self.palette = ThemePalette::for_theme(ctx.settings.ui_theme, ctx.settings.ui_accent);
         let (cw, ch) = ctx.csize;
         let fp = compute_hud_cache_fp(ctx, self.pomodoro_ring);
 
@@ -208,7 +205,8 @@ impl HudRenderer {
             if let Some((ratio, is_focus)) = self.pomodoro_ring {
                 let r = ctx.scale.dpf(18.0);
                 let lx = (ctx.cx - (ctx.pet_size as f32) * 0.42).clamp(r + 6.0, (cw as f32 - r - 6.0).max(r + 6.0));
-                self.draw_pomodoro_ring(buf, (cw, ch), (lx, mid_y), r, ratio, is_focus, ctx.scale);
+                let mut surf = rings::RingSurface { rgba: buf, size: (cw, ch), scale: ctx.scale };
+                self.draw_pomodoro_ring(&mut surf, (lx, mid_y), r, ratio, is_focus);
             }
             return;
         }
@@ -216,7 +214,8 @@ impl HudRenderer {
             if let Some(txt) = ctx.bubble {
                 self.draw_speech_bubble(buf, (cw, ch), txt, (ctx.cx, ctx.head_y - 2.0), ctx.scale);
             }
-            self.draw_bottom_rings(buf, (cw, ch), ctx.metrics, ctx.settings, self.pomodoro_ring, (ctx.foot_off + ctx.scale.dp(36)) as f32, ctx.scale);
+            let mut surf = rings::RingSurface { rgba: buf, size: (cw, ch), scale: ctx.scale };
+            self.draw_bottom_rings(&mut surf, ctx.metrics, ctx.settings, self.pomodoro_ring, (ctx.foot_off + ctx.scale.dp(36)) as f32);
             return;
         }
         let bubble_lines = ctx
@@ -254,7 +253,8 @@ impl HudRenderer {
             let r = ctx.scale.dpf(18.0);
             let rx = (ctx.cx + (ctx.pet_size as f32) * 0.40).clamp(r + 6.0, (cw as f32 - r - 6.0).max(r + 6.0));
             let ry = (ctx.head_y + (ctx.foot_off as f32 - ctx.head_y) * 0.35).clamp(r + 6.0, (ch as f32 - r - 6.0).max(r + 6.0));
-            self.draw_pomodoro_ring(buf, (cw, ch), (rx, ry), r, ratio, is_focus, ctx.scale);
+            let mut surf = rings::RingSurface { rgba: buf, size: (cw, ch), scale: ctx.scale };
+            self.draw_pomodoro_ring(&mut surf, (rx, ry), r, ratio, is_focus);
         }
     }
 
@@ -275,8 +275,9 @@ impl HudRenderer {
         let ry = (rx * 0.28).max(7.0);
         let cy = (foot_off - 2) as f32;
         if let Some(path) = ellipse(cx, cy, rx, ry) {
+            let p = self.palette;
             let mut glow = Paint::default();
-            glow.set_color(Color::from_rgba8(ACCENT_TOP[0], ACCENT_TOP[1], ACCENT_TOP[2], 95));
+            glow.set_color(Color::from_rgba8(p.accent[0], p.accent[1], p.accent[2], 95));
             glow.anti_alias = true;
             let st_glow = Stroke {
                 width: scale.dpf(3.2),
@@ -285,7 +286,7 @@ impl HudRenderer {
             pm.stroke_path(&path, &glow, &st_glow, Transform::identity(), None);
 
             let mut ring = Paint::default();
-            ring.set_color(Color::from_rgba8(FOCUS_RING[0], FOCUS_RING[1], FOCUS_RING[2], 225));
+            ring.set_color(Color::from_rgba8(p.focus_ring[0], p.focus_ring[1], p.focus_ring[2], 225));
             ring.anti_alias = true;
             let st_ring = Stroke {
                 width: scale.dpf(1.5),
@@ -359,13 +360,14 @@ impl HudRenderer {
         let bx = ((w as f32) - bw) * 0.5;
         let by = top_y.clamp(2.0, (h as f32) - bh - 4.0);
 
+        let p = ThemePalette::for_theme(settings.ui_theme, settings.ui_accent);
         if let Some(mut pm) = PixmapMut::from_bytes(rgba, w, h) {
             fill_rr_border(
                 &mut pm,
                 (bx, by, bw, bh),
                 scale.dpf(9.0),
-                [BG_CARD[0], BG_CARD[1], BG_CARD[2], 216],
-                BORDER_INSET,
+                [p.bg_mantle[0], p.bg_mantle[1], p.bg_mantle[2], 216],
+                p.border_subtle,
             );
         }
         let tx = (bx + (bw - tw as f32) * 0.5).round() as i32;
@@ -376,7 +378,7 @@ impl HudRenderer {
             self.font_mono_sm,
             &line,
             (tx, ty),
-            INK_PRIMARY,
+            p.ink_primary,
         );
     }
 

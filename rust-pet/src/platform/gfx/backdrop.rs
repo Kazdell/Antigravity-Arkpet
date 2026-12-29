@@ -18,11 +18,9 @@ const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
 const DWMWCP_ROUND: u32 = 2;
 const DWMSBT_MAINWINDOW: u32 = 2; // Mica
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackdropKind {
     Mica,
-    MicaAlt,
     OpaqueObsidian,
 }
 
@@ -64,43 +62,60 @@ fn current_windows_build() -> u32 {
     }
 }
 
-fn is_windows_transparency_enabled() -> bool {
+fn reg_dword_hkcu(subkey: &str, value_name: &str) -> Option<u32> {
     unsafe {
-        let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-        let val_name = wide_null("EnableTransparency");
-        let mut data: u32 = 1;
+        let sub = wide_null(subkey);
+        let val = wide_null(value_name);
+        let mut data: u32 = 0;
         let mut cb: u32 = std::mem::size_of::<u32>() as u32;
         let status = RegGetValueW(
             HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            val_name.as_ptr(),
+            sub.as_ptr(),
+            val.as_ptr(),
             RRF_RT_REG_DWORD,
             std::ptr::null_mut(),
             &mut data as *mut u32 as *mut _,
             &mut cb,
         );
-        if status == 0 {
-            data != 0
-        } else {
-            true
-        }
+        (status == 0).then_some(data)
     }
 }
 
-/// Applies dark mode, rounded corners, and Windows 11 Mica backdrop to `StudioWindow`.
+const PERSONALIZE_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+impl BackdropKind {
+    /// Returns `true` when Windows is currently configured for Dark app mode (`AppsUseLightTheme == 0`).
+    pub fn is_windows_dark_mode() -> bool {
+        reg_dword_hkcu(PERSONALIZE_SUBKEY, "AppsUseLightTheme")
+            .map(|v| v == 0)
+            .unwrap_or(true)
+    }
+}
+
+fn is_windows_transparency_enabled() -> bool {
+    reg_dword_hkcu(PERSONALIZE_SUBKEY, "EnableTransparency")
+        .map(|v| v != 0)
+        .unwrap_or(true)
+}
+
+unsafe fn set_immersive_dark_mode(hwnd: HWND, is_dark: bool) {
+    let dark_mode: u32 = is_dark as u32;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark_mode as *const u32 as *const _,
+        std::mem::size_of::<u32>() as u32,
+    );
+}
+
+/// Applies dark/light mode, rounded corners, and Windows 11 Mica backdrop to `StudioWindow`.
 /// Falls back cleanly to `BackdropKind::OpaqueObsidian` on Windows 10, disabled transparency, or DWM error.
-pub fn apply_studio_backdrop(hwnd: HWND) -> BackdropKind {
+pub fn apply_studio_backdrop(hwnd: HWND, is_dark: bool) -> BackdropKind {
     if hwnd.is_null() {
         return BackdropKind::OpaqueObsidian;
     }
     unsafe {
-        let dark_mode: u32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_mode as *const u32 as *const _,
-            std::mem::size_of::<u32>() as u32,
-        );
+        set_immersive_dark_mode(hwnd, is_dark);
         let round_pref: u32 = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -118,6 +133,15 @@ pub fn apply_studio_backdrop(hwnd: HWND) -> BackdropKind {
                 cyBottomHeight: 0,
             };
             let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             return BackdropKind::OpaqueObsidian;
         }
 
@@ -144,6 +168,15 @@ pub fn apply_studio_backdrop(hwnd: HWND) -> BackdropKind {
                 cyBottomHeight: 0,
             };
             let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             return BackdropKind::OpaqueObsidian;
         }
 
@@ -157,6 +190,25 @@ pub fn apply_studio_backdrop(hwnd: HWND) -> BackdropKind {
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
         BackdropKind::Mica
+    }
+}
+
+/// Re-applies the immersive dark/light title-bar attribute and forces a frame redraw (live theme switch).
+pub(crate) fn apply_window_theme(hwnd: HWND, is_dark: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        set_immersive_dark_mode(hwnd, is_dark);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -174,6 +226,11 @@ mod tests {
 
     #[test]
     fn test_apply_studio_backdrop_null_hwnd_falls_back_to_obsidian() {
-        assert_eq!(apply_studio_backdrop(std::ptr::null_mut()), BackdropKind::OpaqueObsidian);
+        assert_eq!(apply_studio_backdrop(std::ptr::null_mut(), true), BackdropKind::OpaqueObsidian);
+    }
+
+    #[test]
+    fn test_apply_window_theme_null_hwnd_is_noop() {
+        apply_window_theme(std::ptr::null_mut(), false);
     }
 }

@@ -2,11 +2,11 @@
 
 pub(super) mod approval_broker;
 mod cmd_tools;
-mod fs_extra;
-mod git_tools;
+pub(super) mod fs_extra;
+pub(super) mod git_tools;
 mod jobs;
-mod output_filter;
-mod patch_tool;
+pub(super) mod output_filter;
+pub(super) mod patch_tool;
 mod read_tools;
 pub(super) mod safety;
 mod search_rg;
@@ -432,8 +432,30 @@ pub(super) fn workspace_tools_schema() -> Value {
     ])
 }
 
+#[cfg(test)]
 pub(super) fn execute_workspace_tool(state: &McpState, name: &str, args: &Map<String, Value>) -> Value {
-    let (res, target, verdict) = match name {
+    let (res, target, verdict) = execute_workspace_tool_raw(state, name, args);
+    state.record_tool_log(name, &target, verdict);
+    res
+}
+
+pub(super) fn execute_workspace_tool_raw(
+    state: &McpState,
+    name: &str,
+    args: &Map<String, Value>,
+) -> (Value, String, &'static str) {
+    let sid = safety::active_session_id_opt().unwrap_or_default();
+    execute_workspace_tool_raw_with_session(state, name, args, &sid)
+}
+
+pub(super) fn execute_workspace_tool_raw_with_session(
+    state: &McpState,
+    name: &str,
+    args: &Map<String, Value>,
+    session_id: &str,
+) -> (Value, String, &'static str) {
+    let _session_guard = safety::SessionScopeGuard::enter(session_id);
+    match name {
         "ws_project_info" => {
             let r = read_tools::tool_ws_project_info(state);
             let v = if r.get("ok") == Some(&Value::Bool(true)) { "auto" } else { "error" };
@@ -459,8 +481,8 @@ pub(super) fn execute_workspace_tool(state: &McpState, name: &str, args: &Map<St
         "ws_job_cancel" => jobs::tool_ws_job_cancel(state, args),
         "ws_job_list" => jobs::tool_ws_job_list(state),
         "ws_approval_status" => {
-            let id = args.get("id").or_else(|| args.get("approvalId")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            let v = state.approval_broker.get_status(id);
+            let id = args.get("approvalId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let v = state.approval_broker.get_status_for_session(id, session_id);
             let st = if v.get("ok") == Some(&Value::Bool(true)) { "auto" } else { "error" };
             (v, id.to_string(), st)
         }
@@ -469,9 +491,7 @@ pub(super) fn execute_workspace_tool(state: &McpState, name: &str, args: &Map<St
             String::new(),
             "error",
         ),
-    };
-    state.record_tool_log(name, &target, verdict);
-    res
+    }
 }
 
 #[cfg(test)]
@@ -643,7 +663,7 @@ mod tests {
 
         // Wait via Condvar-backed poll_job (deterministic, no sleep) so adopted job finishes naturally.
         let polled = mgr
-            .poll_job(&job_id, 5, None, 100, 4096)
+            .poll_job(&job_id, None, 5, None, 100, 4096)
             .expect("poll adopted job");
         assert_eq!(polled["status"], "exited", "got: {polled}");
         assert!(

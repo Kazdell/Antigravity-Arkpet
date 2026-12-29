@@ -23,7 +23,9 @@ pub fn runtime_dir(rig_data: &Path) -> PathBuf {
 pub fn load_settings(rt_dir: &Path) -> PetSettings {
     let path = rt_dir.join("settings.json");
     let Ok(txt) = std::fs::read_to_string(&path) else {
-        return PetSettings::default();
+        let mut st = PetSettings::default();
+        resolve_dev_mode(rt_dir, &mut st);
+        return st;
     };
     let mut st: PetSettings = match serde_json::from_str(&txt) {
         Ok(s) => s,
@@ -42,7 +44,20 @@ pub fn load_settings(rt_dir: &Path) -> PetSettings {
         }
     };
     st.user_title = super::normalize_user_title(&st.user_title);
+    resolve_dev_mode(rt_dir, &mut st);
     st
+}
+
+/// Legacy migration: unset `devMode` becomes true when assistant.json shows MCP/workspace use (in memory only).
+fn resolve_dev_mode(rt_dir: &Path, st: &mut PetSettings) {
+    if st.dev_mode.is_some() {
+        return;
+    }
+    let a = read_json_value(&rt_dir.join("assistant.json"));
+    let has_workspaces = a.get("workspaces").and_then(Value::as_array).is_some_and(|w| !w.is_empty());
+    let mcp_on = a.get("mcpEnabled").and_then(Value::as_bool) == Some(true);
+    let has_token = a.get("mcpToken").and_then(Value::as_str).is_some_and(|t| !t.is_empty());
+    st.dev_mode = Some(has_workspaces || mcp_on || has_token);
 }
 
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
@@ -78,6 +93,58 @@ mod storage_tests {
         std::fs::write(dir.join("settings.json"), "{\"userTitle\":\"a\\u0007b\"}").unwrap();
         let st = load_settings(&dir);
         assert!(!st.user_title.chars().any(|c| c.is_control()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rust_pet_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn legacy_ui_theme_values_map_to_catppuccin() {
+        let dir = fresh_dir("theme_legacy");
+        std::fs::write(dir.join("settings.json"), "{\"uiTheme\":\"Dark\"}").unwrap();
+        assert_eq!(load_settings(&dir).ui_theme, super::super::CatppuccinFlavor::Mocha);
+        std::fs::write(dir.join("settings.json"), "{\"uiTheme\":\"Light\"}").unwrap();
+        assert_eq!(load_settings(&dir).ui_theme, super::super::CatppuccinFlavor::Latte);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dev_mode_inferred_from_assistant_json() {
+        let dir = fresh_dir("dev_infer");
+        assert_eq!(load_settings(&dir).dev_mode, Some(false));
+        std::fs::write(dir.join("assistant.json"), "{\"mcpEnabled\":true}").unwrap();
+        assert_eq!(load_settings(&dir).dev_mode, Some(true));
+        std::fs::write(dir.join("assistant.json"), "{\"workspaces\":[{\"id\":1}]}").unwrap();
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+        assert!(load_settings(&dir).is_dev_mode());
+        std::fs::write(dir.join("assistant.json"), "{\"mcpToken\":\"\",\"workspaces\":[]}").unwrap();
+        assert_eq!(load_settings(&dir).dev_mode, Some(false));
+        std::fs::write(dir.join("assistant.json"), "{\"mcpToken\":\"abc\"}").unwrap();
+        assert_eq!(load_settings(&dir).dev_mode, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_dev_mode_false_is_kept_and_new_fields_roundtrip() {
+        let dir = fresh_dir("dev_explicit");
+        std::fs::write(dir.join("assistant.json"), "{\"mcpEnabled\":true}").unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            "{\"devMode\":false,\"uiTheme\":\"Frappe\",\"uiAccent\":\"Peach\",\"sidebarCollapsed\":true}",
+        )
+        .unwrap();
+        let st = load_settings(&dir);
+        assert_eq!(st.dev_mode, Some(false));
+        let back: PetSettings = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert_eq!(back.ui_theme, super::super::CatppuccinFlavor::Frappe);
+        assert_eq!(back.ui_accent, super::super::UiAccent::Peach);
+        assert!(back.sidebar_collapsed);
+        assert_eq!(back.dev_mode, Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

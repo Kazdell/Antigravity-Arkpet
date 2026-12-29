@@ -3,23 +3,14 @@ use windows_sys::Win32::Graphics::Gdi::HFONT;
 
 use super::{HitAction, HitZone, MenuPage, TrayAction, TrayMenuSnapshot};
 use crate::platform::gfx::{
-    blend_premul_pixel, draw_line, fill_circle, fill_rr, fill_rr_border, stroke_rr, GdiTextMask, RectI,
+    blend_premul_pixel, draw_line, fill_circle, fill_rr, fill_rr_border, stroke_rr, GdiTextMask,
+    RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
-use crate::ui::theme::{
-    DpiScale, ACCENT_PRTS, ACCENT_PRTS_HOV, ACCENT_SOFT_BG, ACCENT_SOFT_FG, ACCENT_SOFT_HOV,
-    ACCENT_TOP, AVATAR_RING_BG, BG_BTN, BG_BTN_HOV, BG_CARD, BG_CARD_SEL, BG_INSET,
-    BORDER_CONTROL, BORDER_SUBTLE, ERR_BG, FOCUS_RING, HAIRLINE, HOVER_ROW_BG, INK_MUTED,
-    INK_ON_ACCENT, INK_PRIMARY, INK_SECONDARY, OK_FG, RAD_CARD, RAD_CTRL, RARITY_BOSS,
-    SEMANTIC_DANGER, STATUS_OFFLINE_DOT, TOGGLE_ON_BG, WARN_FG,
-};
+use crate::ui::theme::{with_alpha, DpiScale, ThemePalette, RAD_CARD, RAD_CTRL};
 
 pub(super) const fn rgb(c: [u8; 4]) -> [u8; 3] {
     [c[0], c[1], c[2]]
-}
-
-pub(super) const fn with_alpha(c: [u8; 4], a: u8) -> [u8; 4] {
-    [c[0], c[1], c[2], a]
 }
 
 pub(super) struct TrayFonts {
@@ -35,6 +26,7 @@ pub(super) struct TrayRenderCtx<'a> {
     pub win_w: i32,
     pub win_h: i32,
     pub scale: DpiScale,
+    pub palette: ThemePalette,
     pub hover_idx: Option<usize>,
     pub zones: &'a mut Vec<HitZone>,
     pub tmask: &'a mut GdiTextMask,
@@ -60,22 +52,35 @@ impl<'a> TrayRenderCtx<'a> {
         let zidx = self.zones.len();
         let hovered = self.hover_idx == Some(zidx);
         let sc = self.scale;
+        let p = self.palette;
         let pad = sc.dpf(10.0);
         let hdr_h = sc.dpf(34.0);
         let rad = sc.dpf(RAD_CTRL);
-        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
-            let bg = if hovered { with_alpha(BG_BTN_HOV, 245) } else { with_alpha(BG_CARD, 245) };
-            fill_rr_border(&mut pm, (pad, pad, self.win_w as f32 - pad * 2.0, hdr_h), rad, bg, BORDER_SUBTLE);
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+        {
+            let bg = if hovered {
+                with_alpha(p.bg_surface1, 245)
+            } else {
+                with_alpha(p.bg_surface0, 245)
+            };
+            fill_rr_border(
+                &mut pm,
+                (pad, pad, self.win_w as f32 - pad * 2.0, hdr_h),
+                rad,
+                bg,
+                p.border_subtle,
+            );
             draw_icon(
                 &mut pm,
                 IconKind::Back,
                 sc.dpf(24.0),
                 sc.dpf(27.0),
                 sc.dpf(14.5),
-                with_alpha(ACCENT_SOFT_FG, 240),
+                with_alpha(p.accent_soft_fg, 240),
             );
         }
-        self.draw_text(self.fonts.title, title, (sc.dp(40), sc.dp(18)), INK_PRIMARY);
+        self.draw_text(self.fonts.title, title, (sc.dp(40), sc.dp(18)), p.ink_primary);
         self.zones.push(HitZone {
             rect: RectI::new(sc.dp(10), sc.dp(10), self.win_w - sc.dp(20), sc.dp(34)),
             action: HitAction::GoPage(MenuPage::Main),
@@ -89,6 +94,7 @@ impl<'a> TrayRenderCtx<'a> {
         is_accent: bool,
         hovered: bool,
         scale: DpiScale,
+        p: ThemePalette,
     ) {
         let r = (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32);
         let ix = (rect.x + scale.dp(14)) as f32;
@@ -96,13 +102,22 @@ impl<'a> TrayRenderCtx<'a> {
         let rad = scale.dpf(RAD_CTRL);
         let icon_sz = scale.dpf(14.5);
         if is_accent {
-            fill_rr(pm, r, rad, if hovered { ACCENT_PRTS_HOV } else { ACCENT_PRTS });
-            draw_icon(pm, icon, ix, iy, icon_sz, with_alpha(INK_ON_ACCENT, 245));
+            fill_rr(pm, r, rad, if hovered { p.accent_hov } else { p.accent });
+            draw_icon(pm, icon, ix, iy, icon_sz, with_alpha(p.ink_on_accent, 245));
             return;
         }
-        let bg = if hovered { with_alpha(BG_BTN_HOV, 250) } else { with_alpha(BG_BTN, 245) };
-        fill_rr_border(pm, r, rad, bg, if hovered { BORDER_CONTROL } else { BORDER_SUBTLE });
-        draw_icon(pm, icon, ix, iy, icon_sz, with_alpha(ACCENT_SOFT_FG, 240));
+        let bg = if hovered {
+            with_alpha(p.bg_surface1, 250)
+        } else {
+            with_alpha(p.bg_surface0, 245)
+        };
+        let border = if hovered {
+            p.border_control
+        } else {
+            p.border_subtle
+        };
+        fill_rr_border(pm, r, rad, bg, border);
+        draw_icon(pm, icon, ix, iy, icon_sz, with_alpha(p.accent_soft_fg, 240));
     }
 
     pub fn draw_header_pill(
@@ -116,12 +131,24 @@ impl<'a> TrayRenderCtx<'a> {
         let zidx = self.zones.len();
         let hovered = self.hover_idx == Some(zidx);
         let scale = self.scale;
-        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
-            Self::draw_header_pill_bg(&mut pm, rect, icon, is_accent, hovered, scale);
+        let p = self.palette;
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+        {
+            Self::draw_header_pill_bg(&mut pm, rect, icon, is_accent, hovered, scale, p);
         }
         let txt = self.tmask.truncate(self.fonts.sub, label, rect.w - self.dp(28));
-        let txt_col = if is_accent { INK_ON_ACCENT } else { with_alpha(INK_PRIMARY, 245) };
-        self.draw_text(self.fonts.sub, &txt, (rect.x + self.dp(25), rect.y + self.dp(7)), txt_col);
+        let txt_col = if is_accent {
+            p.ink_on_accent
+        } else {
+            with_alpha(p.ink_primary, 245)
+        };
+        self.draw_text(
+            self.fonts.sub,
+            &txt,
+            (rect.x + self.dp(25), rect.y + self.dp(7)),
+            txt_col,
+        );
         self.zones.push(HitZone { rect, action });
     }
 
@@ -129,19 +156,31 @@ impl<'a> TrayRenderCtx<'a> {
         let zidx = self.zones.len();
         let hovered = self.hover_idx == Some(zidx);
         let sc = self.scale;
+        let p = self.palette;
         let h = sc.dp(34);
         let x0 = sc.dp(10);
         let w = self.win_w - sc.dp(20);
         let rad = sc.dpf(RAD_CTRL);
-        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
-            let bg = if hovered { ACCENT_SOFT_HOV } else { ACCENT_SOFT_BG };
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+        {
+            let bg = if hovered {
+                p.accent_soft_hov
+            } else {
+                p.accent_soft_bg
+            };
             let r = (x0 as f32, y as f32, w as f32, h as f32);
-            fill_rr_border(&mut pm, r, rad, bg, BORDER_SUBTLE);
+            fill_rr_border(&mut pm, r, rad, bg, p.border_subtle);
             fill_rr(
                 &mut pm,
-                (x0 as f32 + sc.dpf(2.0), y as f32 + sc.dpf(7.0), sc.dpf(3.0), sc.dpf(20.0)),
+                (
+                    x0 as f32 + sc.dpf(2.0),
+                    y as f32 + sc.dpf(7.0),
+                    sc.dpf(3.0),
+                    sc.dpf(20.0),
+                ),
                 sc.dpf(1.5),
-                WARN_FG,
+                p.status_warn,
             );
             draw_icon(
                 &mut pm,
@@ -149,18 +188,18 @@ impl<'a> TrayRenderCtx<'a> {
                 sc.dpf(24.0),
                 (y + h / 2) as f32,
                 sc.dpf(14.5),
-                WARN_FG,
+                p.status_warn,
             );
         }
         let (rw, _) = self.tmask.measure(self.fonts.badge, resume_lbl);
         let max_lw = w - sc.dp(46) - rw - sc.dp(12);
         let txt = self.tmask.truncate(self.fonts.item, status_lbl, max_lw);
-        self.draw_text(self.fonts.item, &txt, (sc.dp(39), y + sc.dp(9)), INK_PRIMARY);
+        self.draw_text(self.fonts.item, &txt, (sc.dp(39), y + sc.dp(9)), p.ink_primary);
         self.draw_text(
             self.fonts.badge,
             resume_lbl,
             (self.win_w - sc.dp(18) - rw, y + sc.dp(10)),
-            OK_FG,
+            p.status_ok,
         );
         self.zones.push(HitZone {
             rect: RectI::new(x0, y, w, h),
@@ -170,6 +209,7 @@ impl<'a> TrayRenderCtx<'a> {
 
     pub fn draw_dnd_off_row(&mut self, y: i32, label: &str, pills: [(&str, i32); 3]) {
         let sc = self.scale;
+        let p = self.palette;
         let row_h = sc.dp(30);
         let pill_w = sc.dp(40);
         let pill_h = sc.dp(28);
@@ -178,17 +218,18 @@ impl<'a> TrayRenderCtx<'a> {
         let pills_total_w = pill_w * 3 + gap * 2;
         let pills_x0 = right_edge - pills_total_w;
 
-        // Left clickable zone opens MenuPage::MeetingDnd
         let left_zidx = self.zones.len();
         let left_hovered = self.hover_idx == Some(left_zidx);
         let left_w = (pills_x0 - sc.dp(14)).max(sc.dp(80));
-        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+        {
             if left_hovered {
                 fill_rr(
                     &mut pm,
                     (sc.dpf(10.0), y as f32, left_w as f32, row_h as f32),
                     sc.dpf(RAD_CTRL),
-                    HOVER_ROW_BG,
+                    p.hover_row_bg,
                 );
             }
             draw_icon(
@@ -197,30 +238,48 @@ impl<'a> TrayRenderCtx<'a> {
                 sc.dpf(24.0),
                 (y + row_h / 2) as f32,
                 sc.dpf(14.5),
-                with_alpha(INK_SECONDARY, 240),
+                with_alpha(p.ink_secondary, 240),
             );
         }
         let txt = self.tmask.truncate(self.fonts.item, label, left_w - sc.dp(34));
-        let col = if left_hovered { INK_PRIMARY } else { with_alpha(INK_SECONDARY, 245) };
+        let col = if left_hovered {
+            p.ink_primary
+        } else {
+            with_alpha(p.ink_secondary, 245)
+        };
         self.draw_text(self.fonts.item, &txt, (sc.dp(39), y + sc.dp(7)), col);
         self.zones.push(HitZone {
             rect: RectI::new(sc.dp(10), y, left_w, row_h),
             action: HitAction::GoPage(MenuPage::MeetingDnd),
         });
 
-        // 3 inline quick-action pills (>= 28dp hit target, >= 6dp gap)
         let pill_y = y + sc.dp(1);
         for (i, (plabel, mins)) in pills.iter().enumerate() {
             let px = pills_x0 + i as i32 * (pill_w + gap);
             let zidx = self.zones.len();
             let hovered = self.hover_idx == Some(zidx);
-            if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
-                let bg = if hovered { BG_BTN_HOV } else { BG_BTN };
+            if let Some(mut pm) =
+                PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+            {
+                let bg = if hovered {
+                    p.bg_surface1
+                } else {
+                    p.bg_surface0
+                };
+                let border = if hovered {
+                    p.border_control
+                } else {
+                    p.border_subtle
+                };
                 let r = (px as f32, pill_y as f32, pill_w as f32, pill_h as f32);
-                fill_rr_border(&mut pm, r, sc.dpf(RAD_CTRL), bg, if hovered { BORDER_CONTROL } else { BORDER_SUBTLE });
+                fill_rr_border(&mut pm, r, sc.dpf(RAD_CTRL), bg, border);
             }
             let (tw, _) = self.tmask.measure(self.fonts.mono, plabel);
-            let pcol = if hovered { ACCENT_SOFT_FG } else { INK_SECONDARY };
+            let pcol = if hovered {
+                p.accent_soft_fg
+            } else {
+                p.ink_secondary
+            };
             self.draw_text(
                 self.fonts.mono,
                 plabel,
@@ -238,13 +297,18 @@ impl<'a> TrayRenderCtx<'a> {
         if right_txt.is_empty() {
             return;
         }
+        let p = self.palette;
         let (font, ty) = if right_txt == "›" {
             (self.fonts.title, y + self.dp(4))
         } else {
             (self.fonts.mono, y + self.dp(7))
         };
         let (rw, _) = self.tmask.measure(font, right_txt);
-        let rcol = if right_txt == "ON" { OK_FG } else { with_alpha(INK_MUTED, 230) };
+        let rcol = if right_txt == "ON" {
+            p.status_ok
+        } else {
+            with_alpha(p.ink_muted, 230)
+        };
         self.draw_text(font, right_txt, (self.win_w - self.dp(20) - rw, ty), rcol);
     }
 
@@ -260,14 +324,22 @@ impl<'a> TrayRenderCtx<'a> {
         let zidx = self.zones.len();
         let hovered = self.hover_idx == Some(zidx);
         let sc = self.scale;
+        let p = self.palette;
         let row_h = sc.dp(30);
-        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+        {
             if hovered {
                 fill_rr(
                     &mut pm,
-                    (sc.dpf(10.0), y as f32, self.win_w as f32 - sc.dpf(20.0), row_h as f32),
+                    (
+                        sc.dpf(10.0),
+                        y as f32,
+                        self.win_w as f32 - sc.dpf(20.0),
+                        row_h as f32,
+                    ),
                     sc.dpf(RAD_CTRL),
-                    HOVER_ROW_BG,
+                    p.hover_row_bg,
                 );
             }
             draw_icon(
@@ -285,7 +357,11 @@ impl<'a> TrayRenderCtx<'a> {
             self.win_w - sc.dp(110)
         };
         let txt = self.tmask.truncate(self.fonts.item, label, max_lw);
-        let col = if hovered { INK_PRIMARY } else { with_alpha(INK_PRIMARY, 240) };
+        let col = if hovered {
+            p.ink_primary
+        } else {
+            with_alpha(p.ink_primary, 240)
+        };
         self.draw_text(self.fonts.item, &txt, (sc.dp(39), y + sc.dp(7)), col);
         self.draw_right_badge(y, right_txt);
         self.zones.push(HitZone {
@@ -305,13 +381,25 @@ impl<'a> TrayRenderCtx<'a> {
         let zidx = self.zones.len();
         let hovered = self.hover_idx == Some(zidx);
         let sc = self.scale;
+        let p = self.palette;
         let row_h = sc.dp(30);
-        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+        {
             if hovered || active {
-                let col = if active { ACCENT_SOFT_BG } else { HOVER_ROW_BG };
+                let col = if active {
+                    p.accent_soft_bg
+                } else {
+                    p.hover_row_bg
+                };
                 fill_rr(
                     &mut pm,
-                    (sc.dpf(10.0), y as f32, self.win_w as f32 - sc.dpf(20.0), row_h as f32),
+                    (
+                        sc.dpf(10.0),
+                        y as f32,
+                        self.win_w as f32 - sc.dpf(20.0),
+                        row_h as f32,
+                    ),
                     sc.dpf(RAD_CTRL),
                     col,
                 );
@@ -321,17 +409,30 @@ impl<'a> TrayRenderCtx<'a> {
                     &mut pm,
                     (sc.dpf(12.0), y as f32 + sc.dpf(7.0), sc.dpf(3.0), sc.dpf(16.0)),
                     sc.dpf(1.5),
-                    ACCENT_TOP,
+                    p.accent,
                 );
             }
         }
         let txt = self.tmask.truncate(self.fonts.item, label, self.win_w - sc.dp(96));
-        let col = if active { INK_PRIMARY } else { with_alpha(INK_SECONDARY, 240) };
+        let col = if active {
+            p.ink_primary
+        } else {
+            with_alpha(p.ink_secondary, 240)
+        };
         self.draw_text(self.fonts.item, &txt, (sc.dp(34), y + sc.dp(7)), col);
         if !badge.is_empty() {
             let (bw, _) = self.tmask.measure(self.fonts.badge, badge);
-            let bcol = if active { OK_FG } else { with_alpha(INK_MUTED, 230) };
-            self.draw_text(self.fonts.badge, badge, (self.win_w - sc.dp(20) - bw, y + sc.dp(9)), bcol);
+            let bcol = if active {
+                p.status_ok
+            } else {
+                with_alpha(p.ink_muted, 230)
+            };
+            self.draw_text(
+                self.fonts.badge,
+                badge,
+                (self.win_w - sc.dp(20) - bw, y + sc.dp(9)),
+                bcol,
+            );
         }
         self.zones.push(HitZone {
             rect: RectI::new(sc.dp(10), y, self.win_w - sc.dp(20), row_h),
@@ -343,25 +444,52 @@ impl<'a> TrayRenderCtx<'a> {
         let zidx = self.zones.len();
         let hovered = self.hover_idx == Some(zidx);
         let sc = self.scale;
+        let p = self.palette;
         let row_h = sc.dp(30);
-        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+        {
             if hovered {
                 fill_rr(
                     &mut pm,
-                    (sc.dpf(10.0), y as f32, self.win_w as f32 - sc.dpf(20.0), row_h as f32),
+                    (
+                        sc.dpf(10.0),
+                        y as f32,
+                        self.win_w as f32 - sc.dpf(20.0),
+                        row_h as f32,
+                    ),
                     sc.dpf(RAD_CTRL),
-                    HOVER_ROW_BG,
+                    p.hover_row_bg,
                 );
             }
             let sw_x = self.win_w as f32 - sc.dpf(50.0);
             let sw_y = (y + sc.dp(7)) as f32;
-            let track_col = if on { TOGGLE_ON_BG } else { with_alpha(BG_CARD_SEL, 240) };
-            fill_rr(&mut pm, (sw_x, sw_y, sc.dpf(32.0), sc.dpf(16.0)), sc.dpf(8.0), track_col);
-            let knob_cx = if on { sw_x + sc.dpf(24.0) } else { sw_x + sc.dpf(8.0) };
-            fill_circle(&mut pm, knob_cx, sw_y + sc.dpf(8.0), sc.dpf(5.5), if on { INK_ON_ACCENT } else { INK_SECONDARY });
+            let track_col = if on {
+                p.toggle_on_bg
+            } else {
+                with_alpha(p.bg_surface1, 240)
+            };
+            fill_rr(
+                &mut pm,
+                (sw_x, sw_y, sc.dpf(32.0), sc.dpf(16.0)),
+                sc.dpf(8.0),
+                track_col,
+            );
+            let knob_cx = if on {
+                sw_x + sc.dpf(24.0)
+            } else {
+                sw_x + sc.dpf(8.0)
+            };
+            let knob_col = if on { p.ink_on_accent } else { p.ink_secondary };
+            fill_circle(&mut pm, knob_cx, sw_y + sc.dpf(8.0), sc.dpf(5.5), knob_col);
         }
         let txt = self.tmask.truncate(self.fonts.item, label, self.win_w - sc.dp(76));
-        self.draw_text(self.fonts.item, &txt, (sc.dp(18), y + sc.dp(7)), with_alpha(INK_PRIMARY, 245));
+        self.draw_text(
+            self.fonts.item,
+            &txt,
+            (sc.dp(18), y + sc.dp(7)),
+            with_alpha(p.ink_primary, 245),
+        );
         self.zones.push(HitZone {
             rect: RectI::new(sc.dp(10), y, self.win_w - sc.dp(20), row_h),
             action,
@@ -372,13 +500,16 @@ impl<'a> TrayRenderCtx<'a> {
         let zidx = self.zones.len();
         let hovered = self.hover_idx == Some(zidx);
         let sc = self.scale;
-        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
+        let p = self.palette;
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+        {
             let col = if active {
-                ACCENT_SOFT_HOV
+                p.accent_soft_hov
             } else if hovered {
-                with_alpha(BG_BTN_HOV, 240)
+                with_alpha(p.bg_surface1, 240)
             } else {
-                with_alpha(BG_CARD, 240)
+                with_alpha(p.bg_surface0, 240)
             };
             fill_rr(
                 &mut pm,
@@ -388,8 +519,17 @@ impl<'a> TrayRenderCtx<'a> {
             );
         }
         let (tw, _) = self.tmask.measure(self.fonts.sub, label);
-        let col = if active { ACCENT_SOFT_FG } else { with_alpha(INK_MUTED, 240) };
-        self.draw_text(self.fonts.sub, label, (rect.x + (rect.w - tw) / 2, rect.y + sc.dp(6)), col);
+        let col = if active {
+            p.accent_soft_fg
+        } else {
+            with_alpha(p.ink_muted, 240)
+        };
+        self.draw_text(
+            self.fonts.sub,
+            label,
+            (rect.x + (rect.w - tw) / 2, rect.y + sc.dp(6)),
+            col,
+        );
         self.zones.push(HitZone { rect, action });
     }
 
@@ -397,14 +537,22 @@ impl<'a> TrayRenderCtx<'a> {
         let zidx = self.zones.len();
         let hovered = self.hover_idx == Some(zidx);
         let sc = self.scale;
+        let p = self.palette;
         let row_h = sc.dp(30);
-        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+        {
             if hovered {
                 fill_rr(
                     &mut pm,
-                    (sc.dpf(10.0), y as f32, self.win_w as f32 - sc.dpf(20.0), row_h as f32),
+                    (
+                        sc.dpf(10.0),
+                        y as f32,
+                        self.win_w as f32 - sc.dpf(20.0),
+                        row_h as f32,
+                    ),
                     sc.dpf(RAD_CTRL),
-                    with_alpha(ERR_BG, 150),
+                    with_alpha(p.err_bg, 150),
                 );
             }
             draw_icon(
@@ -413,14 +561,14 @@ impl<'a> TrayRenderCtx<'a> {
                 sc.dpf(24.0),
                 (y + row_h / 2) as f32,
                 sc.dpf(14.5),
-                with_alpha(RARITY_BOSS, 240),
+                with_alpha(p.rarity_boss, 240),
             );
         }
         self.draw_text(
             self.fonts.item,
             label,
             (sc.dp(39), y + sc.dp(7)),
-            with_alpha(SEMANTIC_DANGER, 245),
+            with_alpha(p.status_danger, 245),
         );
         self.zones.push(HitZone {
             rect: RectI::new(sc.dp(10), y, self.win_w - sc.dp(20), row_h),
@@ -433,6 +581,7 @@ impl<'a> TrayRenderCtx<'a> {
             return;
         }
         let sc = self.scale;
+        let p = self.palette;
         let track_y = sc.dpf(50.0);
         let track_h = (self.win_h as f32 - sc.dpf(60.0)).max(sc.dpf(32.0));
         let total = (track_h + max_scroll as f32).max(1.0);
@@ -442,21 +591,31 @@ impl<'a> TrayRenderCtx<'a> {
         let bar_w = sc.dpf(4.0);
         let bar_rad = sc.dpf(2.0);
         let bar_x = (self.win_w - sc.dp(8)) as f32;
-        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
-            fill_rr(&mut pm, (bar_x, track_y, bar_w, track_h), bar_rad, BG_INSET);
-            fill_rr(&mut pm, (bar_x, thumb_y, bar_w, thumb_h), bar_rad, with_alpha(INK_MUTED, 140));
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+        {
+            fill_rr(&mut pm, (bar_x, track_y, bar_w, track_h), bar_rad, p.bg_crust);
+            fill_rr(
+                &mut pm,
+                (bar_x, thumb_y, bar_w, thumb_h),
+                bar_rad,
+                with_alpha(p.ink_muted, 140),
+            );
         }
     }
 
     pub fn draw_separator(&mut self, y: i32) {
         let sc = self.scale;
-        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
+        let p = self.palette;
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+        {
             draw_line(
                 &mut pm,
                 (sc.dpf(16.0), y as f32),
                 ((self.win_w - sc.dp(16)) as f32, y as f32),
                 1.0,
-                HAIRLINE,
+                p.border_subtle,
             );
         }
     }
@@ -484,7 +643,13 @@ impl<'a> TrayRenderCtx<'a> {
         }
     }
 
-    fn try_blit_avatar_crop(&mut self, dx: i32, dy: i32, box_sz: i32, snap: &TrayMenuSnapshot) -> bool {
+    fn try_blit_avatar_crop(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        box_sz: i32,
+        snap: &TrayMenuSnapshot,
+    ) -> bool {
         let s = snap.avatar_side;
         if s == 0 || snap.avatar_rgba.len() < s * s * 4 {
             return false;
@@ -501,100 +666,50 @@ impl<'a> TrayRenderCtx<'a> {
                 continue;
             }
             let sy = ((crop_y0 + (py as f32 + 0.5) / dst_s as f32 * crop_s) as usize).min(s - 1);
-            self.blit_avatar_row((dx + pad, ty, dst_s), &snap.avatar_rgba, (s, sy), (crop_x0, crop_s));
+            self.blit_avatar_row(
+                (dx + pad, ty, dst_s),
+                &snap.avatar_rgba,
+                (s, sy),
+                (crop_x0, crop_s),
+            );
         }
         true
     }
 
     pub fn blit_avatar_badge(&mut self, dx: i32, dy: i32, box_sz: i32, snap: &TrayMenuSnapshot) {
         let sc = self.scale;
+        let p = self.palette;
         let rad = sc.dpf(RAD_CARD - 1.0);
-        if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
-            fill_rr(&mut pm, (dx as f32, dy as f32, box_sz as f32, box_sz as f32), rad, BG_INSET);
-            stroke_rr(&mut pm, (dx as f32, dy as f32, box_sz as f32, box_sz as f32), rad, 1.0, BORDER_SUBTLE);
+        if let Some(mut pm) =
+            PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+        {
+            fill_rr(
+                &mut pm,
+                (dx as f32, dy as f32, box_sz as f32, box_sz as f32),
+                rad,
+                p.bg_crust,
+            );
+            stroke_rr(
+                &mut pm,
+                (dx as f32, dy as f32, box_sz as f32, box_sz as f32),
+                rad,
+                1.0,
+                p.border_subtle,
+            );
         }
         if !self.try_blit_avatar_crop(dx, dy, box_sz, snap) {
-            if let Some(mut pm) = PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32) {
+            if let Some(mut pm) =
+                PixmapMut::from_bytes(self.canvas, self.win_w as u32, self.win_h as u32)
+            {
                 draw_icon(
                     &mut pm,
                     IconKind::Paw,
                     dx as f32 + box_sz as f32 * 0.5,
                     dy as f32 + box_sz as f32 * 0.5,
                     sc.dpf(15.0),
-                    with_alpha(ACCENT_SOFT_FG, 240),
+                    with_alpha(p.accent_soft_fg, 240),
                 );
             }
         }
     }
-}
-
-fn blit_tray_avatar_row(
-    rgba: &mut [u8],
-    py: usize,
-    avatar_rgba: &[u8],
-    s: usize,
-    sy: usize,
-    cx0: f32,
-    crop_s: f32,
-) -> bool {
-    let pad = 3usize;
-    let dst = 32 - pad * 2;
-    let mut has_px = false;
-    for px in 0..dst {
-        let sx = ((cx0 + (px as f32 + 0.5) / dst as f32 * crop_s) as usize).min(s - 1);
-        let si = (sy * s + sx) * 4;
-        if avatar_rgba[si + 3] > 12 {
-            has_px = true;
-        }
-        let di = ((py + pad) * 32 + (px + pad)) * 4;
-        blend_premul_pixel(&mut rgba[di..di + 4], &avatar_rgba[si..si + 4]);
-    }
-    has_px
-}
-
-fn blit_tray_avatar(rgba: &mut [u8], avatar_rgba: &[u8], avatar_side: usize) -> bool {
-    if avatar_side == 0 || avatar_rgba.len() < avatar_side * avatar_side * 4 {
-        return false;
-    }
-    let dst = 26usize;
-    let crop_s = (avatar_side as f32 * 0.70).max(16.0);
-    let cx0 = ((avatar_side as f32) - crop_s) * 0.5;
-    let cy0 = (avatar_side as f32) * 0.05;
-    let mut has_pet_px = false;
-    for py in 0..dst {
-        let sy = ((cy0 + (py as f32 + 0.5) / dst as f32 * crop_s) as usize).min(avatar_side - 1);
-        if blit_tray_avatar_row(rgba, py, avatar_rgba, avatar_side, sy, cx0, crop_s) {
-            has_pet_px = true;
-        }
-    }
-    has_pet_px
-}
-
-/// Renders a crisp 32x32 premultiplied RGBA icon for Windows System Tray & App Window.
-/// Uses the active pet avatar inside a dark squircle badge with accent rim + live status dot,
-/// or falls back cleanly to the paw vector emblem.
-pub fn render_tray_icon_rgba(avatar_rgba: &[u8], avatar_side: usize, online: bool) -> Vec<u8> {
-    let side = 32u32;
-    let mut rgba = vec![0u8; (side * side * 4) as usize];
-    if let Some(mut pm) = PixmapMut::from_bytes(&mut rgba, side, side) {
-        let rim = if online {
-            with_alpha(FOCUS_RING, 210)
-        } else {
-            with_alpha(STATUS_OFFLINE_DOT, 210)
-        };
-        fill_rr(&mut pm, (1.0, 1.0, 30.0, 30.0), 8.0, BG_CARD);
-        stroke_rr(&mut pm, (1.0, 1.0, 30.0, 30.0), 8.0, 1.6, rim);
-    }
-
-    let has_pet_px = blit_tray_avatar(&mut rgba, avatar_rgba, avatar_side);
-
-    if let Some(mut pm) = PixmapMut::from_bytes(&mut rgba, side, side) {
-        if !has_pet_px {
-            draw_icon(&mut pm, IconKind::Paw, 16.0, 16.0, 15.0, with_alpha(ACCENT_TOP, 240));
-        }
-        fill_circle(&mut pm, 25.5, 25.5, 4.6, AVATAR_RING_BG);
-        let c = if online { OK_FG } else { INK_MUTED };
-        fill_circle(&mut pm, 25.5, 25.5, 3.2, c);
-    }
-    rgba
 }

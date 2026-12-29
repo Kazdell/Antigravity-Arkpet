@@ -43,7 +43,6 @@ pub struct LayoutMemoryStore {
     pub layouts: BTreeMap<String, SavedPetLayout>,
 }
 
-#[allow(dead_code)]
 impl LayoutMemoryStore {
     pub fn load(rt_dir: &Path) -> Self {
         let path = rt_dir.join("layouts.json");

@@ -183,122 +183,51 @@ pub fn draw_line(pm: &mut PixmapMut, p1: (f32, f32), p2: (f32, f32), width: f32,
 
 
 pub fn stroke_focus_ring(pm: &mut PixmapMut, rect: (f32, f32, f32, f32), radius: f32, scale: DpiScale) {
-    stroke_rr(pm, rect, radius, scale.dpf(1.5), FOCUS_RING);
+    let focus = ThemePalette::for_theme(CatppuccinFlavor::Mocha, UiAccent::Mauve).focus_ring;
+    stroke_rr(pm, rect, radius, scale.dpf(1.5), focus);
 }
 
-fn build_dot_matrix_path(rect: (f32, f32, f32, f32), step: f32, dot_r: f32) -> Option<Path> {
-    let (rx, ry, rw, rh) = rect;
-    if rw < step || rh < step || step < 4.0 {
-        return None;
-    }
-    let mut pb = PathBuilder::new();
-    let pad = step * 0.6;
-    let mut y = ry + pad;
-    while y < ry + rh - dot_r {
-        let mut x = rx + pad;
-        while x < rx + rw - dot_r {
-            if let Some(r) = tiny_skia::Rect::from_xywh(x - dot_r, y - dot_r, dot_r * 2.0, dot_r * 2.0) {
-                pb.push_rect(r);
-            }
-            x += step;
-        }
-        y += step;
-    }
-    pb.finish()
-}
-
-/// Subtle tactical dot-matrix texture inside stage canvases.
-pub fn fill_dot_matrix(
-    pm: &mut PixmapMut,
-    rect: (f32, f32, f32, f32),
-    step: f32,
-    dot_r: f32,
-    col: [u8; 4],
-) {
-    if let Some(path) = build_dot_matrix_path(rect, step, dot_r) {
-        fill_path_solid(pm, &path, col, false);
-    }
-}
-
-fn build_prts_bracket_path(rect: (f32, f32, f32, f32), arm: f32) -> Option<Path> {
-    let (x, y, w, h) = rect;
-    if w < arm * 2.0 || h < arm * 2.0 {
-        return None;
-    }
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + arm, y);
-    pb.line_to(x, y);
-    pb.line_to(x, y + arm);
-    pb.move_to(x + w - arm, y + h);
-    pb.line_to(x + w, y + h);
-    pb.line_to(x + w, y + h - arm);
-    pb.finish()
-}
-
-/// Crisp PRTS corner brackets (top-left & bottom-right L-ticks).
-pub fn stroke_prts_brackets(
-    pm: &mut PixmapMut,
-    rect: (f32, f32, f32, f32),
-    arm: f32,
-    width: f32,
-    col: [u8; 4],
-) {
-    if let Some(path) = build_prts_bracket_path(rect, arm) {
-        stroke_path_solid(pm, &path, width, LineCap::Square, col);
+fn snapped_divider_rect(p1: (f32, f32), p2: (f32, f32)) -> Option<tiny_skia::Rect> {
+    let dx = (p2.0 - p1.0).abs();
+    let dy = (p2.1 - p1.1).abs();
+    if dy <= 1.0 && dx > 0.0 {
+        tiny_skia::Rect::from_xywh(p1.0.min(p2.0).round(), p1.1.round(), dx.round().max(1.0), 1.0)
+    } else if dx <= 1.0 && dy > 0.0 {
+        tiny_skia::Rect::from_xywh(p1.0.round(), p1.1.min(p2.1).round(), 1.0, dy.round().max(1.0))
+    } else {
+        None
     }
 }
 
 /// Pixel-snapped 1px divider (horizontal or vertical) to prevent subpixel anti-aliasing blur.
 pub fn draw_divider_1px(pm: &mut PixmapMut, p1: (f32, f32), p2: (f32, f32), col: [u8; 4]) {
-    let paint = solid_paint(col, false);
-    let dx = (p2.0 - p1.0).abs();
-    let dy = (p2.1 - p1.1).abs();
-    if dy <= 1.0 && dx > 0.0 {
-        let rx = p1.0.min(p2.0).round();
-        let rw = dx.round().max(1.0);
-        let ry = p1.1.round();
-        if let Some(r) = tiny_skia::Rect::from_xywh(rx, ry, rw, 1.0) {
-            pm.fill_rect(r, &paint, Transform::identity(), None);
-        }
-    } else if dx <= 1.0 && dy > 0.0 {
-        let rx = p1.0.round();
-        let ry = p1.1.min(p2.1).round();
-        let rh = dy.round().max(1.0);
-        if let Some(r) = tiny_skia::Rect::from_xywh(rx, ry, 1.0, rh) {
-            pm.fill_rect(r, &paint, Transform::identity(), None);
-        }
+    if let Some(r) = snapped_divider_rect(p1, p2) {
+        let paint = solid_paint(col, false);
+        pm.fill_rect(r, &paint, Transform::identity(), None);
     } else {
         draw_line(pm, p1, p2, 1.0, col);
     }
 }
 
-fn build_prts_accent_rect(rect: (f32, f32, f32, f32), scale: DpiScale) -> Option<tiny_skia::Rect> {
-    let bar_h = scale.dpf(18.0).min((rect.3 - scale.dpf(16.0)).max(6.0));
-    if bar_h <= 4.0 {
-        return None;
-    }
-    tiny_skia::Rect::from_xywh(
-        rect.0.round(),
-        (rect.1 + scale.dpf(11.0)).round(),
-        scale.dpf(2.0).round().max(2.0),
-        bar_h.round(),
-    )
-}
-
-/// Flat PRTS surface panel: 1px subtle border + crisp left tactical accent bar (no card-in-card).
+/// Flat surface panel: rounded fill + 1px border (no accent stripe, no card-in-card).
+/// `scale` and `accent_bar` are kept only for caller compatibility.
 pub fn draw_prts_panel(
     pm: &mut PixmapMut,
     rect: (f32, f32, f32, f32),
     rad: f32,
-    scale: DpiScale,
+    _scale: DpiScale,
     bg: [u8; 4],
     border: [u8; 4],
-    accent_bar: [u8; 4],
+    _accent_bar: [u8; 4],
 ) {
     fill_rr_border(pm, rect, rad, bg, border);
-    if let Some(r) = build_prts_accent_rect(rect, scale) {
-        let bar_paint = solid_paint(accent_bar, false);
-        pm.fill_rect(r, &bar_paint, Transform::identity(), None);
+}
+
+fn dashed_stroke(width: f32, dash: f32, gap: f32) -> Stroke {
+    Stroke {
+        width,
+        dash: tiny_skia::StrokeDash::new(vec![dash.max(2.0), gap.max(2.0)], 0.0),
+        ..Default::default()
     }
 }
 
@@ -313,16 +242,8 @@ pub fn stroke_rr_dashed(
     gap: f32,
 ) {
     if let Some(p) = rrect(rect.0, rect.1, rect.2, rect.3, r) {
-        let paint = Paint {
-            shader: tiny_skia::Shader::SolidColor(Color::from_rgba8(col[0], col[1], col[2], col[3])),
-            anti_alias: true,
-            ..Default::default()
-        };
-        let st = Stroke {
-            width,
-            dash: tiny_skia::StrokeDash::new(vec![dash.max(2.0), gap.max(2.0)], 0.0),
-            ..Default::default()
-        };
+        let paint = solid_paint(col, true);
+        let st = dashed_stroke(width, dash, gap);
         pm.stroke_path(&p, &paint, &st, Transform::identity(), None);
     }
 }

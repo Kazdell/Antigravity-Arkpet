@@ -11,7 +11,7 @@ use crate::platform::sys::{
 };
 
 use super::super::{
-    HitCmd, StudioAction, StudioWindow,
+    HitCmd, StudioAction, StudioTab, StudioWindow,
     TIMER_PREVIEW,
 };
 
@@ -129,10 +129,17 @@ impl StudioWindow {
                 self.canvas.shrink_to_fit();
                 self.surf = DibSurface::empty();
                 self.thumb_cache.clear();
+                self.thumb_cache.shrink_to_fit();
+                self.filtered_groups.clear();
+                self.filtered_groups.shrink_to_fit();
+                self.sys_tab.clear_transient_on_close();
             }
             HitCmd::Minimize => unsafe { ShowWindow(self.hwnd, SW_MINIMIZE); },
             HitCmd::ToggleMaximize => self.toggle_maximize(),
             HitCmd::Tab(t) => {
+                if self.sys_tab.editing_field.is_some() {
+                    self.commit_sys_numeric_edit();
+                }
                 let prev_y = self.sidebar_tab_y(self.tab);
                 self.anim.set_tab_target(prev_y);
                 self.tab = t;
@@ -143,6 +150,11 @@ impl StudioWindow {
                 self.conv_popover_open = false;
                 self.model_popover_open = false;
                 self.last_assist_fp = 0;
+                self.sys_tab.confirm_kill_exe = None;
+                if t == StudioTab::System {
+                    self.sys_tab.sync_from_worker();
+                    self.sys_tab.request_refresh(true);
+                }
                 self.sync_user_title_edit();
                 self.sync_child_edits();
                 self.invalidate();
@@ -155,7 +167,6 @@ impl StudioWindow {
                 self.apply_user_title(crate::core::constants::DEFAULT_USER_TITLE.to_string(), false);
             }
             HitCmd::ToggleVisible => { let _ = self.action_tx.send(StudioAction::ToggleVisible); }
-            HitCmd::QuickChat => { let _ = self.action_tx.send(StudioAction::OpenQuickChat); }
             HitCmd::Lang(lc) => {
                 self.settings.language = lc.clone();
                 let _ = self.action_tx.send(StudioAction::SetLanguage(lc));
@@ -180,9 +191,6 @@ impl StudioWindow {
                 self.sync_child_edits();
                 self.invalidate();
             }
-            HitCmd::CatArtMode(am) => { self.cat_art_mode = am; self.invalidate(); }
-            HitCmd::TogglePreviewFlip => { self.preview_flip = !self.preview_flip; self.invalidate(); }
-            HitCmd::TogglePreviewZoom => { self.preview_zoom = !self.preview_zoom; self.invalidate(); }
             HitCmd::SelectGroup(idx) => {
                 self.keyboard_card_focus = false;
                 self.ctx_menu = None;
@@ -191,11 +199,6 @@ impl StudioWindow {
             HitCmd::ToggleFav(pid) => {
                 self.ctx_menu = None;
                 let _ = self.action_tx.send(StudioAction::ToggleFavorite(pid));
-            }
-            HitCmd::SelectVariant(vid) => {
-                self.selected_variant_id = vid;
-                self.ensure_preview_loaded();
-                self.invalidate();
             }
             HitCmd::PreviewClip(ck) => { self.preview_clip = ck; self.invalidate(); }
             HitCmd::ApplyAsMain(pid, name) => {
@@ -258,7 +261,7 @@ impl StudioWindow {
                             y: 0.28,
                             w: 0.36,
                             h: 0.36,
-                            label: "PRTS-Dive // OVERLAY TEST".into(),
+                            label: "DESKTOP CONTROL · OVERLAY TEST".into(),
                         },
                         crate::core::desktop_control::OverlayShape::Circle {
                             x: 0.50,
@@ -276,9 +279,9 @@ impl StudioWindow {
                     ctl.show_preview_overlay(bounds, &shapes, 2800);
                     self.set_banner(
                         self.tr(
-                            "Đang hiển thị PRTS Overlay trên màn hình (tự ẩn sau 2.8s)!",
-                            "Showing PRTS Overlay on screen (auto-hides in 2.8s)!",
-                            "已在屏幕上显示 PRTS 叠加层（2.8 秒后自动隐藏）！",
+                            "Đang hiển thị Desktop Overlay trên màn hình (tự ẩn sau 2.8s)!",
+                            "Showing Desktop Overlay on screen (auto-hides in 2.8s)!",
+                            "已在屏幕上显示桌面叠加层（2.8 秒后自动隐藏）！",
                         ),
                         true,
                     );
@@ -338,9 +341,6 @@ impl StudioWindow {
             | HitCmd::ToggleWorkspaceShell(_, _)
             | HitCmd::RemoveSavedAllowRule(_, _)
             | HitCmd::ClearSavedAllowRules(_)
-            | HitCmd::ToggleUrlKey
-            | HitCmd::CopyGeminiMcpUrl
-            | HitCmd::RotateUrlToken
             | HitCmd::CopyWorkspaceStarterPrompt) => self.dispatch_workspace_cmd(c),
             HitCmd::AddRandCompanion => { let _ = self.action_tx.send(StudioAction::AddCompanion(None)); }
             HitCmd::ClearCompanions => { let _ = self.action_tx.send(StudioAction::ClearCompanions); }
@@ -453,6 +453,174 @@ impl StudioWindow {
                 let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(patch));
                 self.invalidate();
             }
+            HitCmd::ToggleSidebar => {
+                if self.win_w <= self.os_dpi_scale.dp(1000) && !self.settings.sidebar_collapsed {
+                    self.sidebar_auto_collapsed = !self.sidebar_auto_collapsed;
+                } else {
+                    let next = !self.settings.sidebar_collapsed;
+                    self.settings.sidebar_collapsed = next;
+                    self.sidebar_auto_collapsed = false;
+                    self.patch_setting("sidebarCollapsed", Value::from(next));
+                }
+                self.anim.set_sidebar_expanded(!self.is_sidebar_collapsed());
+                self.ensure_anim_timer();
+                self.sync_child_edits();
+                self.invalidate();
+            }
+            HitCmd::ToggleDevMode => {
+                let next = !self.settings.is_dev_mode();
+                self.settings.dev_mode = Some(next);
+                self.patch_setting("devMode", Value::from(next));
+                self.anim.set_dev_reveal(next);
+                self.ensure_anim_timer();
+                let fallback = Self::dev_mode_fallback_tab(next, self.tab);
+                if fallback != self.tab {
+                    self.tab = fallback;
+                    self.sync_child_edits();
+                }
+                self.invalidate();
+            }
+            HitCmd::ToggleThemeDropdown => {
+                self.theme_dropdown_open = !self.theme_dropdown_open;
+                if self.theme_dropdown_open {
+                    self.cmd_palette_open = false;
+                }
+                self.invalidate();
+            }
+            HitCmd::SetThemeMode(mode) => {
+                self.settings.ui_theme_mode = Some(mode);
+                if let Ok(v) = serde_json::to_value(mode) {
+                    self.patch_setting("uiThemeMode", v);
+                }
+                let resolved = self.settings.resolved_theme(self.os_dark_mode);
+                self.settings.ui_theme = resolved;
+                if let Ok(v) = serde_json::to_value(resolved) {
+                    self.patch_setting("uiTheme", v);
+                }
+                self.refresh_theme_resources();
+                self.invalidate();
+            }
+            HitCmd::SetThemeFlavor(flavor) => {
+                self.settings.ui_theme = flavor;
+                if let Ok(v) = serde_json::to_value(flavor) {
+                    self.patch_setting("uiTheme", v);
+                }
+                if flavor.is_dark() {
+                    self.settings.ui_dark_theme = Some(flavor);
+                    if let Ok(v) = serde_json::to_value(flavor) {
+                        self.patch_setting("uiDarkTheme", v);
+                    }
+                } else {
+                    self.settings.ui_light_theme = Some(flavor);
+                    if let Ok(v) = serde_json::to_value(flavor) {
+                        self.patch_setting("uiLightTheme", v);
+                    }
+                }
+                self.refresh_theme_resources();
+                self.invalidate();
+            }
+            HitCmd::StartRenameWorkspace(id) => {
+                if let Some(ws) = self.assistant.list_workspaces().into_iter().find(|w| w.id == id) {
+                    self.ws_rename_buf = ws.name;
+                    self.ws_renaming_id = Some(id);
+                    self.invalidate();
+                }
+            }
+            HitCmd::CommitRenameWorkspace => {
+                if let Some(id) = self.ws_renaming_id.take() {
+                    let name = self.ws_rename_buf.trim().to_string();
+                    self.ws_rename_buf.clear();
+                    if !name.is_empty() {
+                        match self.assistant.rename_workspace(&id, &name) {
+                            Ok(_) => self.set_banner(
+                                self.tr("Đã đổi tên Project!", "Project renamed!", "项目已重命名！"),
+                                true,
+                            ),
+                            Err(e) => self.set_banner(e, false),
+                        }
+                    }
+                    self.invalidate();
+                }
+            }
+            HitCmd::CancelRenameWorkspace => {
+                self.ws_renaming_id = None;
+                self.ws_rename_buf.clear();
+                self.invalidate();
+            }
+            HitCmd::AddQuickWorkspaceRule(id, kind) => {
+                let mut added = 0usize;
+                if let Some(ws) = self.assistant.list_workspaces().into_iter().find(|w| w.id == id) {
+                    match kind {
+                        "git" => {
+                            let exists = ws.saved_allow_rules.iter().any(|r| {
+                                r.tool.eq_ignore_ascii_case("ws_git_inspect") && r.target == "*"
+                            });
+                            if !exists && self.assistant.add_saved_allow_rule(&id, "ws_git_inspect", "*", "").is_ok() {
+                                added += 1;
+                            }
+                        }
+                        "read_roots" => {
+                            for root in &ws.roots {
+                                let tgt = format!("{}\\*", root.trim_end_matches(['\\', '/']));
+                                let exists = ws.saved_allow_rules.iter().any(|r| {
+                                    r.tool.eq_ignore_ascii_case("ws_read_file") && r.target.eq_ignore_ascii_case(&tgt)
+                                });
+                                if !exists && self.assistant.add_saved_allow_rule(&id, "ws_read_file", &tgt, "").is_ok() {
+                                    added += 1;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let msg = if added > 0 {
+                    match self.lang_code() {
+                        "en" => format!("Added {added} quick allow rule(s)."),
+                        "zh" => format!("已添加 {added} 条快捷允许规则。"),
+                        _ => format!("Đã thêm {added} rule cho phép nhanh."),
+                    }
+                } else {
+                    self.tr("Rule đã tồn tại hoặc chưa có thư mục.", "Rule already exists or no root folders.", "规则已存在或暂无目录。").to_string()
+                };
+                self.set_banner(msg, added > 0);
+            }
+            HitCmd::SetThemeAccent(accent) => {
+                self.settings.ui_accent = accent;
+                if let Ok(v) = serde_json::to_value(accent) {
+                    self.patch_setting("uiAccent", v);
+                }
+                self.refresh_theme_resources();
+                self.invalidate();
+            }
+            HitCmd::ToggleCmdPalette => {
+                self.cmd_palette_open = !self.cmd_palette_open;
+                self.cmd_palette_query.clear();
+                self.cmd_palette_sel = 0;
+                if self.cmd_palette_open {
+                    self.theme_dropdown_open = false;
+                    self.conv_popover_open = false;
+                    self.model_popover_open = false;
+                }
+                self.invalidate();
+            }
+            HitCmd::ExecCmdPalette(i) => {
+                let entries = self.cmd_palette_entries();
+                if let Some(entry) = entries.get(i) {
+                    let action = entry.action.clone();
+                    self.cmd_palette_open = false;
+                    self.cmd_palette_query.clear();
+                    self.cmd_palette_sel = 0;
+                    self.dispatch_cmd(action);
+                }
+            }
+            HitCmd::JumpToSystemTab => self.dispatch_cmd(HitCmd::Tab(StudioTab::System)),
+            HitCmd::EquipOutfit(id) => {
+                self.selected_variant_id = id;
+                self.hover_outfit_idx = None;
+                self.ensure_preview_loaded();
+                self.invalidate();
+            }
+            HitCmd::Noop => {}
             HitCmd::AdjustPetOpacity(delta) => {
                 let v = (self.settings.pet_opacity as i32 + delta).clamp(35, 100) as u8;
                 self.settings.pet_opacity = v;
@@ -501,6 +669,7 @@ impl StudioWindow {
             HitCmd::PastePetChatKey => self.handle_paste_pet_chat_key(),
             HitCmd::ClearPetChatKey => self.handle_clear_pet_chat_key(),
             HitCmd::TogglePetChatNotes => self.handle_toggle_pet_chat_notes(),
+            HitCmd::System(cmd) => self.handle_sys_cmd(cmd),
             other => {
                 self.dispatch_extended_cmd(other);
             }
