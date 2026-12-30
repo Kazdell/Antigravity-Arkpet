@@ -18,7 +18,22 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde::Deserialize;
+
+/// P3-02: Typed hook-state.json payload replacing generic `serde_json::Value`.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct HookState {
+    #[serde(rename = "updatedAt", default)]
+    updated_at: i64,
+    #[serde(rename = "conversationId", default)]
+    conversation_id: String,
+    #[serde(rename = "modelName", default)]
+    model_name: String,
+    #[serde(default)]
+    cwd: String,
+    #[serde(rename = "lastLatencyMs", default)]
+    last_latency_ms: Option<f64>,
+}
 
 use super::settings::{
     ActiveAgentInfo, ConversationItem, PetSettings, QuotaBucketInfo, SnapshotMetrics, UsageModelStat,
@@ -142,6 +157,11 @@ pub struct TelemetryCollector {
     rt_dir: PathBuf,
     pricing: PricingCatalog,
     cache: TranscriptCache,
+    /// P3-01: Cached `brain_dir` mtime + discovered `(conv_id, transcript_path, last_mtime)`.
+    brain_dir_mtime: Option<i64>,
+    cached_dirs: Vec<(String, PathBuf, i64)>,
+    /// P3-02: Cached `hook-state.json` keyed by `(mtime_ms, len)`.
+    hook_cache: Option<(i64, u64, HookState)>,
 }
 
 impl TelemetryCollector {
@@ -155,37 +175,80 @@ impl TelemetryCollector {
             rt_dir: rt_dir.to_path_buf(),
             pricing: PricingCatalog::load(app_root),
             cache: TranscriptCache::default(),
+            brain_dir_mtime: None,
+            cached_dirs: Vec::new(),
+            hook_cache: None,
         }
     }
 
-    fn scan(&mut self, pinned: &str, now: i64) -> Vec<ParsedTranscript> {
-        let mut out = Vec::new();
-        let Ok(rd) = std::fs::read_dir(&self.brain_dir) else { return out };
+    fn refresh_brain_dir_entries(&mut self) {
+        let dir_mtime = std::fs::metadata(&self.brain_dir)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64);
+        if dir_mtime.is_some() && dir_mtime == self.brain_dir_mtime {
+            return;
+        }
+        self.brain_dir_mtime = dir_mtime;
+        self.cached_dirs.clear();
+        let Ok(rd) = std::fs::read_dir(&self.brain_dir) else { return };
         for ent in rd.flatten() {
             let Ok(name) = ent.file_name().into_string() else { continue };
             let path = ent.path().join(".system_generated").join("logs").join("transcript.jsonl");
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            self.cached_dirs.push((name, path, i64::MAX));
+        }
+    }
+
+    fn scan(&mut self, pinned: &str, now: i64) -> Vec<Arc<ParsedTranscript>> {
+        self.refresh_brain_dir_entries();
+        let mut out = Vec::with_capacity(self.cached_dirs.len().min(32));
+        for (name, path, last_mtime) in &mut self.cached_dirs {
+            // Skip known-stale dirs unless pinned (P3-01).
+            if *last_mtime != i64::MAX && now - *last_mtime > MAX_SCAN_AGE_MS && name != pinned {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&*path) else {
+                *last_mtime = 0;
+                continue;
+            };
             let mtime = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
+            *last_mtime = mtime;
             if now - mtime > MAX_SCAN_AGE_MS && name != pinned {
                 continue;
             }
-            if let Some(p) = self.cache.load(&name, &path) {
+            if let Some(p) = self.cache.load_arc(name, path) {
                 out.push(p);
             }
         }
         out
     }
 
-    fn read_fresh_hook(&self, now: i64) -> Option<Value> {
-        let raw = std::fs::read_to_string(self.rt_dir.join("hook-state.json")).ok()?;
-        let v: Value = serde_json::from_str(&raw).ok()?;
-        let upd = v.get("updatedAt").and_then(|x| x.as_i64())?;
-        (now - upd <= HOOK_FRESH_MS).then_some(v)
+    fn read_fresh_hook(&mut self, now: i64) -> Option<HookState> {
+        let path = self.rt_dir.join("hook-state.json");
+        let meta = std::fs::metadata(&path).ok()?;
+        let len = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if let Some((cm, cl, ref cached)) = self.hook_cache {
+            if cm == mtime && cl == len {
+                return (now - cached.updated_at <= HOOK_FRESH_MS).then(|| cached.clone());
+            }
+        }
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let state: HookState = serde_json::from_str(&raw).ok()?;
+        let fresh = now - state.updated_at <= HOOK_FRESH_MS;
+        self.hook_cache = Some((mtime, len, state.clone()));
+        fresh.then_some(state)
     }
 
     /// Returns `(metrics, clear_stale_pin)`.
@@ -197,7 +260,8 @@ impl TelemetryCollector {
         quota: Option<&QuotaSnapshot>,
     ) -> (SnapshotMetrics, bool) {
         let all = self.scan(&prefs.pinned_conv_id, now);
-        let mut user_convs: Vec<&ParsedTranscript> = all.iter().filter(|p| p.is_user_conv).collect();
+        let mut user_convs: Vec<&ParsedTranscript> =
+            all.iter().map(|p| p.as_ref()).filter(|p| p.is_user_conv).collect();
         if user_convs.iter().any(|p| p.has_req_tag) {
             user_convs.retain(|p| p.has_req_tag || !p.title.starts_with("TASK:"));
         }
@@ -209,7 +273,7 @@ impl TelemetryCollector {
         let mut active: Option<&ParsedTranscript> = None;
         if !prefs.pinned_conv_id.is_empty() {
             if let Some(p) = all.iter().find(|p| p.conv_id == prefs.pinned_conv_id) {
-                active = Some(p);
+                active = Some(p.as_ref());
                 is_pinned = true;
             } else {
                 let tr = self.brain_dir.join(&prefs.pinned_conv_id).join(".system_generated").join("logs").join("transcript.jsonl");
@@ -217,7 +281,7 @@ impl TelemetryCollector {
             }
         }
         if active.is_none() {
-            let hook_id = hook.as_ref().and_then(|h| h.get("conversationId")).and_then(|x| x.as_str()).unwrap_or("");
+            let hook_id = hook.as_ref().map(|h| h.conversation_id.as_str()).unwrap_or("");
             active = user_convs
                 .iter()
                 .find(|p| !hook_id.is_empty() && p.conv_id == hook_id)
@@ -232,7 +296,7 @@ impl TelemetryCollector {
             self.fill_context(&mut m, a, hook.as_ref(), now);
         }
         if let Some(h) = &hook {
-            m.cwd = h.get("cwd").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            m.cwd = h.cwd.clone();
         }
         if let Some(q) = quota {
             fill_quota(&mut m, q, prefs, now);
@@ -243,7 +307,7 @@ impl TelemetryCollector {
     fn fill_history(
         &self,
         m: &mut SnapshotMetrics,
-        all: &[ParsedTranscript],
+        all: &[Arc<ParsedTranscript>],
         user_convs: &[&ParsedTranscript],
         active: Option<&ParsedTranscript>,
         is_pinned: bool,
@@ -266,6 +330,7 @@ impl TelemetryCollector {
         let active_id = active.map(|a| a.conv_id.as_str()).unwrap_or("");
         let mut others: Vec<&ParsedTranscript> = all
             .iter()
+            .map(|p| p.as_ref())
             .filter(|p| p.conv_id != active_id && now - p.mtime_ms <= AGENT_FRESH_MS)
             .collect();
         others.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
@@ -282,11 +347,15 @@ impl TelemetryCollector {
         }
     }
 
-    fn fill_usage(&self, m: &mut SnapshotMetrics, all: &[ParsedTranscript], active: Option<&ParsedTranscript>, now: i64, day_start: i64) {
+    fn fill_usage(&self, m: &mut SnapshotMetrics, all: &[Arc<ParsedTranscript>], active: Option<&ParsedTranscript>, now: i64, day_start: i64) {
         let (mut today, mut week, mut session) = (UsageAcc::default(), UsageAcc::default(), UsageAcc::default());
+        let week_cutoff = now - WEEK_MS;
         for p in all {
+            if p.mtime_ms < week_cutoff {
+                continue;
+            }
             for r in p.responses.iter().chain(p.checkpoint_usage.iter()) {
-                if r.ts_ms >= now - WEEK_MS {
+                if r.ts_ms >= week_cutoff {
                     week.add(&self.pricing, r);
                     if r.ts_ms >= day_start {
                         today.add(&self.pricing, r);
@@ -304,16 +373,14 @@ impl TelemetryCollector {
         m.usage_week = week.finish();
     }
 
-    fn fill_context(&self, m: &mut SnapshotMetrics, a: &ParsedTranscript, hook: Option<&Value>, now: i64) {
+    fn fill_context(&self, m: &mut SnapshotMetrics, a: &ParsedTranscript, hook: Option<&HookState>, now: i64) {
         let last = a.last_resp();
-        let hook_matches = hook.and_then(|h| h.get("conversationId")).and_then(|x| x.as_str()) == Some(a.conv_id.as_str());
+        let hook_matches = hook.is_some_and(|h| h.conversation_id == a.conv_id);
         let model_name = last
             .map(|r| r.model.clone())
             .or_else(|| {
-                hook.filter(|_| hook_matches)
-                    .and_then(|h| h.get("modelName"))
-                    .and_then(|x| x.as_str())
-                    .map(str::to_string)
+                hook.filter(|h| hook_matches && !h.model_name.is_empty())
+                    .map(|h| h.model_name.clone())
             })
             .unwrap_or_else(|| "unknown".into());
         let info = self.pricing.model_info(&model_name);
@@ -397,7 +464,7 @@ impl TelemetryCollector {
             }
         }
         if let Some(h) = hook.filter(|_| hook_matches) {
-            if let Some(ms) = h.get("lastLatencyMs").and_then(|x| x.as_f64()).filter(|v| *v > 50.0) {
+            if let Some(ms) = h.last_latency_ms.filter(|v| *v > 50.0) {
                 m.speed_ttft_sec = (ms / 1000.0) as f32;
             }
         }

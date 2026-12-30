@@ -132,7 +132,7 @@ pub(super) fn tool_list_pets(state: &McpState, args: &Map<String, Value>) -> Val
         return json!({ "ok": false, "error": "rarity must be 1..=6" });
     }
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(30).clamp(1, 100) as usize;
-    let catalog = lock_mutex(&state.pet_catalog).clone();
+    let catalog = std::sync::Arc::clone(&*lock_mutex(&state.pet_catalog));
     let all = catalog.as_array().map(Vec::as_slice).unwrap_or_default();
     let text_of = |p: &Value, k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
     let matched: Vec<&Value> = all

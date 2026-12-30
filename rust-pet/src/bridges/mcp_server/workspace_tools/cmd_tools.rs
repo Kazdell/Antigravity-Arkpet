@@ -109,7 +109,7 @@ pub(super) fn run_powershell_bounded(
                 "stdout": stdout,
                 "stderr": stderr,
             }),
-            "error",
+            "timeout",
         );
     }
 
@@ -124,7 +124,7 @@ pub(super) fn run_powershell_bounded(
             "stdout": stdout,
             "stderr": stderr,
         }),
-        if ok { auth_verdict } else { "error" },
+        if ok { auth_verdict } else { "exit_nonzero" },
     )
 }
 

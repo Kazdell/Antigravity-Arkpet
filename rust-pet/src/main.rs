@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use app::tray_bridge::{add_tray_icon, load_app_icon};
 use app::{
-    list_all_cached_models, AppState, McpApprovalPrompter, OverlayAdapter, TIMER_FRAME, TIMER_SYNC,
+    list_all_cached_models, spawn_cached_models_scan, AppState, McpApprovalPrompter, OverlayAdapter, TIMER_FRAME, TIMER_SYNC,
 };
 use app_runtime::{
     create_pet_window, mark_boot_guard_clean_exit, set_boot_guard, WM_IPC_EVENT, WM_MCP_CMD,
@@ -103,11 +103,10 @@ fn relay_channel<T: Send + 'static>(hwnd_raw: isize, msg_id: u32) -> (mpsc::Send
 
 fn load_initial_player(
     cache_root: &Path,
-    all_models: &[String],
     settings: &PetSettings,
     args: &[String],
     poses: &CustomPoseStore,
-) -> PetPlayer {
+) -> (PetPlayer, Vec<String>, Option<mpsc::Receiver<Vec<String>>>) {
     let mut initial_key = settings
         .pet_id
         .strip_prefix("ark:")
@@ -118,16 +117,22 @@ fn load_initial_player(
             initial_key = pair[1].clone();
         }
     }
-    SpinePlayer::load(cache_root, &initial_key, poses)
-        .or_else(|_| SpinePlayer::load(cache_root, DEFAULT_PET_KEY, poses))
-        .or_else(|_| {
-            all_models
-                .first()
-                .ok_or_else(|| "No cached Spine models found".to_string())
-                .and_then(|k| SpinePlayer::load(cache_root, k, poses))
-        })
+    if let Ok(sp) = SpinePlayer::load(cache_root, &initial_key, poses) {
+        let rx = spawn_cached_models_scan(cache_root.to_path_buf());
+        return (PetPlayer::Spine(Box::new(sp)), vec![initial_key], Some(rx));
+    }
+    if let Ok(sp) = SpinePlayer::load(cache_root, DEFAULT_PET_KEY, poses) {
+        let rx = spawn_cached_models_scan(cache_root.to_path_buf());
+        return (PetPlayer::Spine(Box::new(sp)), vec![DEFAULT_PET_KEY.to_string()], Some(rx));
+    }
+    let all_models = list_all_cached_models(cache_root);
+    let player = all_models
+        .first()
+        .ok_or_else(|| "No cached Spine models found".to_string())
+        .and_then(|k| SpinePlayer::load(cache_root, k, poses))
         .map(|sp| PetPlayer::Spine(Box::new(sp)))
-        .unwrap_or(PetPlayer::None)
+        .unwrap_or(PetPlayer::None);
+    (player, all_models, None)
 }
 
 fn handle_cli_early_exit(args: &[String], rt_dir: &Path) -> bool {
@@ -219,7 +224,13 @@ fn main() {
         return;
     }
 
-    let _instance_guard = if args.iter().any(|a| a == "--allow-multi" || a == "--dump-studio-tabs") {
+    let handoff = platform::sys::elevation::parse_handoff_args(&args);
+    if let Some(old_pid) = handoff.wait_pid {
+        if !platform::sys::elevation::wait_for_pid_exit(old_pid, 5_000) {
+            crate::core::record_diagnostic("elevation", &format!("wait_for_pid_exit timed out after 5000ms for pid={old_pid}"));
+        }
+    }
+    let instance_guard = if args.iter().any(|a| a == "--allow-multi" || a == "--dump-studio-tabs") {
         None
     } else {
         match SingleInstanceGuard::acquire("Local\\AntigravityDesktopPetInstance") {
@@ -230,13 +241,16 @@ fn main() {
                 } else {
                     "show"
                 };
-                for attempt in 0..15 {
+                // P5-01: Progressive backoff (10 -> 20 -> 40 -> 80ms, total deadline >= 1.5s).
+                const BACKOFF_MS: [u64; 22] = [
+                    10, 20, 40, 80, 80, 80, 80, 80, 80, 80, 80,
+                    80, 80, 80, 80, 80, 80, 80, 80, 80, 80, 80,
+                ];
+                for &delay_ms in &BACKOFF_MS {
                     if try_send_existing_instance(&rt_dir, init_cmd) {
                         break;
                     }
-                    if attempt < 14 {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 }
                 return;
             }
@@ -247,27 +261,40 @@ fn main() {
         }
     };
 
-    let boot_guard = crate::core::diagnostics::BootGuard::record_startup(&rt_dir);
+    let boot_guard = if handoff.mode != platform::sys::elevation::HandoffMode::None {
+        crate::core::diagnostics::BootGuard::record_handoff_startup(&rt_dir)
+    } else {
+        crate::core::diagnostics::BootGuard::record_startup(&rt_dir)
+    };
     let safe_mode = boot_guard.is_safe_mode();
     if safe_mode {
         crate::core::record_diagnostic("boot_guard", "Safe-Mode activated after rapid crashes");
     }
     set_boot_guard(boot_guard);
     let mut settings = load_settings(&rt_dir);
+    if settings.dev_admin_enabled
+        && !platform::sys::elevation::is_elevated()
+        && handoff.mode == platform::sys::elevation::HandoffMode::None
+        && !safe_mode
+    {
+        match platform::sys::elevation::relaunch_elevated(&[]) {
+            Ok(()) => {
+                mark_boot_guard_clean_exit();
+                drop(instance_guard);
+                return;
+            }
+            Err(e) => {
+                crate::core::record_diagnostic("elevation", &format!("auto-elevate on launch skipped: {e}"));
+            }
+        }
+    }
     if safe_mode {
         settings.companion_pets.clear();
     }
-    sync_windows_startup_on_launch(settings.windows_startup);
-    let poses = Arc::new(CustomPoseStore::load(&poses_path));
-    let personas = Arc::new(PersonaStore::load(&rig_data));
-    let affinity = Arc::new(AffinityStore::load(&rig_data));
-    let i18n = I18nStore::load(&app_root);
-    let hud = HudRenderer::new();
+    if let Err(e) = sync_windows_startup_on_launch(settings.windows_startup, settings.dev_admin_enabled, &rt_dir) {
+        crate::core::record_diagnostic("elevation", &e);
+    }
     let assistant = Arc::new(AssistantStore::load(&rt_dir));
-    let catalog = Arc::new(load_catalog(&rig_data, &app_root, &settings.language));
-    let all_models = list_all_cached_models(&cache_root);
-    let active_player = load_initial_player(&cache_root, &all_models, &settings, &args, &poses);
-
     let (pet_size, pet_h, win_w, win_h) =
         AppState::compute_layout(settings.desktop_size, &settings.desktop_hud_style);
     let scr = query_screen_metrics(1200, 600, settings.multi_monitor);
@@ -313,6 +340,17 @@ fn main() {
                 (None, mpsc::channel().1)
             }
         };
+
+        // Load heavy disk/Spine assets while MCP listener & Tailscale warmup run in parallel.
+        let poses = Arc::new(CustomPoseStore::load(&poses_path));
+        let personas = Arc::new(PersonaStore::load(&rig_data));
+        let affinity = Arc::new(AffinityStore::load(&rig_data));
+        let i18n = I18nStore::load(&app_root);
+        let hud = HudRenderer::new();
+        let catalog = Arc::new(load_catalog(&rig_data, &app_root, &settings.language));
+        let (active_player, all_models, cached_models_rx) =
+            load_initial_player(&cache_root, &settings, &args, &poses);
+
         let init_online = is_antigravity_running();
         let (agy_tx, agy_rx) = mpsc::channel::<AgyStreamEvent>();
         let (pet_chat_tx, pet_chat_rx) = mpsc::channel::<PetChatEvent>();
@@ -363,6 +401,7 @@ fn main() {
             mcp_rx,
             desktop_ctl: Arc::clone(&desktop_ctl),
             prts_overlay,
+            instance_guard,
             ipc,
             ipc_rx,
             quick_chat: QuickChatWindow::new(hinst, hwnd),
@@ -400,6 +439,7 @@ fn main() {
             last_mcp_status_fp: 0,
             catalog,
             all_models,
+            cached_models_rx,
             pinned_action: None,
             settings,
             metrics: init_metrics,

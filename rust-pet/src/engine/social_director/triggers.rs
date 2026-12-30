@@ -259,10 +259,7 @@ impl SocialDirector {
         if let Some((ia, ib, ic)) = self.find_lore_circle_triplet(actors, affinity) {
             let circle_lead = Self::pair_key(&actors[ia].actor_id, &actors[ib].actor_id);
             if self.recent_squad_pair.as_ref() != Some(&circle_lead) {
-                let a = actors[ia].clone();
-                let b = actors[ib].clone();
-                let c = actors[ic].clone();
-                self.start_circle_encounter(&a, &b, &c, affinity, lang);
+                self.start_circle_encounter(&actors[ia], &actors[ib], &actors[ic], affinity, lang);
                 return true;
             }
         }
@@ -357,13 +354,11 @@ impl SocialDirector {
         let Some(ib) = Self::find_eligible_actor_idx(actors, id_b, affinity, &[ia]) else {
             return false;
         };
-        let a = actors[ia].clone();
-        let b = actors[ib].clone();
-        let key = Self::pair_key(&a.actor_id, &b.actor_id);
+        let key = Self::pair_key(&actors[ia].actor_id, &actors[ib].actor_id);
         self.pair_cooldowns.remove(&key);
         self.spontaneous_cooldown = 0.0;
         self.recent_squad_pair = Some(key);
-        self.start_encounter(&a, &b, affinity, lang);
+        self.start_encounter(&actors[ia], &actors[ib], affinity, lang);
         true
     }
 
@@ -383,14 +378,11 @@ impl SocialDirector {
         let Some(ic) = Self::find_eligible_actor_idx(actors, ids[2], affinity, &[ia, ib]) else {
             return false;
         };
-        let a = actors[ia].clone();
-        let b = actors[ib].clone();
-        let c = actors[ic].clone();
-        self.pair_cooldowns.remove(&Self::pair_key(&a.actor_id, &b.actor_id));
-        self.pair_cooldowns.remove(&Self::pair_key(&a.actor_id, &c.actor_id));
-        self.pair_cooldowns.remove(&Self::pair_key(&b.actor_id, &c.actor_id));
+        self.pair_cooldowns.remove(&Self::pair_key(&actors[ia].actor_id, &actors[ib].actor_id));
+        self.pair_cooldowns.remove(&Self::pair_key(&actors[ia].actor_id, &actors[ic].actor_id));
+        self.pair_cooldowns.remove(&Self::pair_key(&actors[ib].actor_id, &actors[ic].actor_id));
         self.active = None;
-        self.start_circle_encounter(&a, &b, &c, affinity, lang);
+        self.start_circle_encounter(&actors[ia], &actors[ib], &actors[ic], affinity, lang);
         true
     }
 
@@ -407,8 +399,9 @@ impl SocialDirector {
                 let dx = (a.center_x - b.center_x).abs();
                 let dy = (a.foot_y - b.foot_y).abs();
                 if dx <= 95.0 && dy <= 48.0 {
-                    let key = Self::pair_key(&a.actor_id, &b.actor_id);
-                    if self.pair_cooldowns.contains_key(&key) {
+                    if !self.pair_cooldowns.is_empty()
+                        && self.pair_cooldowns.contains_key(&Self::pair_key(&a.actor_id, &b.actor_id))
+                    {
                         continue;
                     }
                     if best.is_none_or(|(_, _, d)| dx < d) {
@@ -431,53 +424,69 @@ impl SocialDirector {
         actors: &[SocialActorSnapshot],
         affinity: &AffinityStore,
     ) -> Option<(usize, usize, usize)> {
-        if actors.len() < 3 {
+        let elig: Vec<usize> = actors
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, a)| Self::is_eligible(a).then_some(idx))
+            .collect();
+        let m = elig.len();
+        if m < 3 {
             return None;
         }
-        let mut best: Option<(usize, usize, usize, usize)> = None;
-        for i in 0..actors.len() {
-            if !Self::is_eligible(&actors[i]) {
-                continue;
+        // Precompute transient per-tick pair tables (O(m^2)) so triplet scan does 0 string allocs
+        // and 0 repeated affinity/cooldown lookups inside the k loop.
+        let has_cds = !self.pair_cooldowns.is_empty();
+        let mut same_floor = vec![false; m * m];
+        let mut on_cd = vec![false; m * m];
+        let mut has_bond = vec![false; m * m];
+        for a in 0..m {
+            let ia = elig[a];
+            for b in (a + 1)..m {
+                let ib = elig[b];
+                let sf = Self::same_floor_monitor(&actors[ia], &actors[ib]);
+                same_floor[a * m + b] = sf;
+                if has_cds && sf {
+                    let cd = self.pair_cooldowns.contains_key(&Self::pair_key(&actors[ia].actor_id, &actors[ib].actor_id));
+                    on_cd[a * m + b] = cd;
+                }
+                if !on_cd[a * m + b] {
+                    has_bond[a * m + b] = affinity.find_pair(&actors[ia].pet_id, &actors[ib].pet_id).is_some();
+                }
             }
-            for j in (i + 1)..actors.len() {
-                if !Self::is_eligible(&actors[j])
-                    || !Self::same_floor_monitor(&actors[i], &actors[j])
-                {
+        }
+        let mut best: Option<(usize, usize, usize, usize)> = None;
+        for a in 0..m {
+            for b in (a + 1)..m {
+                let ab = a * m + b;
+                if !same_floor[ab] || on_cd[ab] {
                     continue;
                 }
-                let ij = affinity.find_pair(&actors[i].pet_id, &actors[j].pet_id).is_some();
-                let key_ij = Self::pair_key(&actors[i].actor_id, &actors[j].actor_id);
-                if self.pair_cooldowns.contains_key(&key_ij) {
-                    continue;
-                }
-                for k in (j + 1)..actors.len() {
-                    if !Self::is_eligible(&actors[k])
-                        || !Self::same_floor_monitor(&actors[i], &actors[k])
-                    {
+                let ij = has_bond[ab];
+                for c in (b + 1)..m {
+                    let ac = a * m + c;
+                    let bc = b * m + c;
+                    if !same_floor[ac] || on_cd[ac] || on_cd[bc] {
                         continue;
                     }
-                    let key_ik = Self::pair_key(&actors[i].actor_id, &actors[k].actor_id);
-                    let key_jk = Self::pair_key(&actors[j].actor_id, &actors[k].actor_id);
-                    if self.pair_cooldowns.contains_key(&key_ik)
-                        || self.pair_cooldowns.contains_key(&key_jk)
-                    {
-                        continue;
-                    }
-                    let ik = affinity.find_pair(&actors[i].pet_id, &actors[k].pet_id).is_some();
-                    let jk = affinity.find_pair(&actors[j].pet_id, &actors[k].pet_id).is_some();
+                    let ik = has_bond[ac];
+                    let jk = has_bond[bc];
                     let bond_count = usize::from(ij) + usize::from(ik) + usize::from(jk);
                     if bond_count < 2 {
                         continue;
                     }
+                    let (ia, ib, ic) = (elig[a], elig[b], elig[c]);
                     let (a_idx, b_idx, c_idx) = if ij {
-                        (i, j, k)
+                        (ia, ib, ic)
                     } else if ik {
-                        (i, k, j)
+                        (ia, ic, ib)
                     } else {
-                        (j, k, i)
+                        (ib, ic, ia)
                     };
-                    if best.is_none_or(|(_, _, _, bc)| bond_count > bc) {
+                    if best.is_none_or(|(_, _, _, best_bc)| bond_count > best_bc) {
                         best = Some((a_idx, b_idx, c_idx, bond_count));
+                        if bond_count == 3 {
+                            return Some((a_idx, b_idx, c_idx));
+                        }
                     }
                 }
             }
@@ -503,8 +512,9 @@ impl SocialDirector {
                 if affinity.find_pair(&a.pet_id, &b.pet_id).is_none() {
                     continue;
                 }
-                let key = Self::pair_key(&a.actor_id, &b.actor_id);
-                if self.pair_cooldowns.contains_key(&key) {
+                if !self.pair_cooldowns.is_empty()
+                    && self.pair_cooldowns.contains_key(&Self::pair_key(&a.actor_id, &b.actor_id))
+                {
                     continue;
                 }
                 cands.push((i, j, (a.center_x - b.center_x).abs()));
@@ -539,8 +549,9 @@ impl SocialDirector {
                 let dx = (a.center_x - b.center_x).abs();
                 let dy = (a.foot_y - b.foot_y).abs();
                 if dx < 140.0 && dy < 40.0 {
-                    let key = Self::pair_key(&a.actor_id, &b.actor_id);
-                    if self.pair_cooldowns.contains_key(&key) {
+                    if !self.pair_cooldowns.is_empty()
+                        && self.pair_cooldowns.contains_key(&Self::pair_key(&a.actor_id, &b.actor_id))
+                    {
                         continue;
                     }
                     if best.is_none_or(|(_, _, d)| dx < d) {

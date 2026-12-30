@@ -39,6 +39,8 @@ struct State {
     hidden_for_capture: bool,
     /// Bumped on every `show` so the window thread re-arms the TTL timer.
     epoch: u64,
+    /// P4-05: Monotonic revision bumped on any visual state change so unchanged WM_SYNC is O(1).
+    render_rev: u64,
     ui_theme: CatppuccinFlavor,
     ui_accent: UiAccent,
 }
@@ -65,6 +67,7 @@ impl AnnotationOverlayHandle {
                 ttl_ms: DEFAULT_TTL_MS,
                 hidden_for_capture: false,
                 epoch: 0,
+                render_rev: 1,
                 ui_theme: CatppuccinFlavor::Mocha,
                 ui_accent: UiAccent::Mauve,
             }),
@@ -88,15 +91,26 @@ impl AnnotationOverlayHandle {
             st.graphics = graphics;
             st.ttl_ms = if ttl_ms == 0 { DEFAULT_TTL_MS } else { ttl_ms };
             st.epoch = st.epoch.wrapping_add(1);
+            st.render_rev = st.render_rev.wrapping_add(1);
         }
         self.notify();
     }
 
     pub fn clear(&self) {
-        if let Ok(mut st) = self.shared.state.lock() {
-            st.graphics.clear();
+        let changed = if let Ok(mut st) = self.shared.state.lock() {
+            if st.graphics.is_empty() {
+                false
+            } else {
+                st.graphics.clear();
+                st.render_rev = st.render_rev.wrapping_add(1);
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.notify();
         }
-        self.notify();
     }
 
     /// Shows or clears the persistent PRTS Desktop Interact corner frame + status banner.
@@ -106,6 +120,7 @@ impl AnnotationOverlayHandle {
                 false
             } else {
                 st.session_banner = banner;
+                st.render_rev = st.render_rev.wrapping_add(1);
                 true
             }
         } else {
@@ -125,6 +140,7 @@ impl AnnotationOverlayHandle {
             } else {
                 st.props = props;
                 st.props_bounds = next_bounds;
+                st.render_rev = st.render_rev.wrapping_add(1);
                 true
             }
         } else {
@@ -137,10 +153,20 @@ impl AnnotationOverlayHandle {
 
     /// Temporarily hides the overlay (e.g. around a screenshot) without dropping its graphics.
     pub fn set_hidden_for_capture(&self, hidden: bool) {
-        if let Ok(mut st) = self.shared.state.lock() {
-            st.hidden_for_capture = hidden;
+        let changed = if let Ok(mut st) = self.shared.state.lock() {
+            if st.hidden_for_capture == hidden {
+                false
+            } else {
+                st.hidden_for_capture = hidden;
+                st.render_rev = st.render_rev.wrapping_add(1);
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.notify();
         }
-        self.notify();
     }
 
     pub fn set_theme(&self, flavor: CatppuccinFlavor, accent: UiAccent) {
@@ -150,6 +176,7 @@ impl AnnotationOverlayHandle {
             } else {
                 st.ui_theme = flavor;
                 st.ui_accent = accent;
+                st.render_rev = st.render_rev.wrapping_add(1);
                 true
             }
         } else {
@@ -190,6 +217,7 @@ struct WinCtx {
     shared: Arc<Shared>,
     canvas: Option<Canvas>,
     armed_epoch: u64,
+    last_rendered_rev: u64,
 }
 
 fn window_thread(shared: Arc<Shared>, ready: mpsc::Sender<()>) {
@@ -205,6 +233,7 @@ fn window_thread(shared: Arc<Shared>, ready: mpsc::Sender<()>) {
             shared: Arc::clone(&shared),
             canvas: None,
             armed_epoch: 0,
+            last_rendered_rev: 0,
         }));
         let title = wide_null("Pet PRTS Overlay");
         let hwnd = CreateWindowExW(
@@ -245,21 +274,28 @@ fn window_thread(shared: Arc<Shared>, ready: mpsc::Sender<()>) {
 }
 
 unsafe fn sync_window(hwnd: HWND, ctx: &mut WinCtx) {
-    let (gfx_bounds, graphics, session_banner, props, props_bounds, ttl, hidden, epoch, ui_theme, ui_accent) = match ctx.shared.state.lock() {
-        Ok(st) => (
-            st.bounds,
-            st.graphics.clone(),
-            st.session_banner.clone(),
-            st.props.clone(),
-            st.props_bounds,
-            st.ttl_ms,
-            st.hidden_for_capture,
-            st.epoch,
-            st.ui_theme,
-            st.ui_accent,
-        ),
+    let (gfx_bounds, graphics, session_banner, props, props_bounds, ttl, hidden, epoch, ui_theme, ui_accent, rev) = match ctx.shared.state.lock() {
+        Ok(st) => {
+            if st.render_rev == ctx.last_rendered_rev {
+                return;
+            }
+            (
+                st.bounds,
+                st.graphics.clone(),
+                st.session_banner.clone(),
+                st.props.clone(),
+                st.props_bounds,
+                st.ttl_ms,
+                st.hidden_for_capture,
+                st.epoch,
+                st.ui_theme,
+                st.ui_accent,
+                st.render_rev,
+            )
+        }
         Err(_) => return,
     };
+    ctx.last_rendered_rev = rev;
     let has_gfx = !graphics.is_empty() && gfx_bounds.width > 0 && gfx_bounds.height > 0;
     let active_bounds = if has_gfx {
         gfx_bounds
@@ -345,6 +381,7 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
             let c = &mut *ctx;
             if let Ok(mut st) = c.shared.state.lock() {
                 st.graphics.clear();
+                st.render_rev = st.render_rev.wrapping_add(1);
             }
             sync_window(hwnd, c);
             0

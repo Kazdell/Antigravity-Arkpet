@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use crate::core::assistant::AssistantStore;
 
 mod cf;
+pub(crate) mod heal_policy;
 pub(crate) mod keep_warm;
+pub(crate) mod net_context;
 pub(crate) mod net_watch;
 pub(crate) mod reconnect;
 mod watchdog;
@@ -22,8 +24,9 @@ use self::cf::CloudflaredTunnelManager;
 use self::watchdog::find_tailscale_exe;
 use self::watchdog::{
     cached_exe_nonblocking, extract_enable_funnel_url, mcp_url_for_origin, probe_local_health,
-    refresh_status_with, run_ts, FunnelWatchdog, ProbeResult, TailscaleState, WatchdogAction,
-    WatchdogHealState, WatchdogTickFn, WatchdogTickOutcome,
+    query_tailscale_backend, refresh_status_with, run_ts, BackendProbe, FunnelWatchdog,
+    ProbeResult, TailscaleState, WatchdogAction, WatchdogHealState, WatchdogTickFn,
+    WatchdogTickOutcome,
 };
 
 fn with_ok_true(mut st: Value) -> Value {
@@ -345,6 +348,12 @@ impl TailscaleFunnelManager {
     }
 
     fn is_active_fast(&self, local_port: u16) -> bool {
+        if self.user_desired_funnel.load(Ordering::Acquire) {
+            let g = lock_mutex(&self.inner);
+            if !g.last_dns_name.is_empty() {
+                return true;
+            }
+        }
         {
             let g = lock_mutex(&self.inner);
             if g.cache_port == local_port && g.cache_ts.is_some_and(|ts| ts.elapsed() < Duration::from_secs(30)) {
@@ -359,10 +368,6 @@ impl TailscaleFunnelManager {
         }
         let st = self.status_nonblocking(local_port);
         matches!(st.get("state").and_then(|v| v.as_str()), Some("starting" | "running"))
-    }
-
-    fn status(&self, local_port: u16, force: bool) -> Value {
-        self.status_with_mode(local_port, force, true)
     }
 
     fn status_with_mode(&self, local_port: u16, force: bool, apply_anti_flap: bool) -> Value {
@@ -386,15 +391,40 @@ impl TailscaleFunnelManager {
         )
     }
 
+    fn bounce_and_start(&self, local_port: u16) -> Value {
+        let _op_guard = lock_mutex(&self.funnel_op_lock);
+        if let Some(exe) = find_tailscale_exe() {
+            let _ = run_ts(&exe, &["funnel", "--https=443", "off"]);
+        }
+        self.invalidate_cache();
+        self.start_locked(local_port)
+    }
+
     fn start(&self, local_port: u16) -> Value {
         let _op_guard = lock_mutex(&self.funnel_op_lock);
+        self.start_locked(local_port)
+    }
+
+    fn start_locked(&self, local_port: u16) -> Value {
         let Some(exe) = find_tailscale_exe() else {
             return json!({ "ok": false, "error": "Tailscale is not installed." });
         };
-        let st_pre = self.status(local_port, true);
-        if !st_pre.get("loggedIn").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let err = st_pre.get("error").and_then(|v| v.as_str()).unwrap_or("Tailscale not logged in");
-            return json!({ "ok": false, "error": err });
+        match query_tailscale_backend(&exe) {
+            BackendProbe::CliTimeout => {
+                return json!({ "ok": false, "error": "Tailscale CLI timed out while checking login state." });
+            }
+            BackendProbe::NotLoggedIn { backend_state, .. } => {
+                let bs = if backend_state.is_empty() { "Stopped" } else { backend_state.as_str() };
+                return json!({
+                    "ok": false,
+                    "error": format!("Tailscale not connected ({bs}). Open Tailscale and Sign in.")
+                });
+            }
+            BackendProbe::Running { dns_name } => {
+                if !dns_name.is_empty() {
+                    lock_mutex(&self.inner).last_dns_name = dns_name;
+                }
+            }
         }
         self.set_desired_persisted(true);
         {
@@ -529,11 +559,18 @@ impl PublicTunnelManager {
             self.cloudflared.start(local_port)
         } else {
             self.tailscale.invalidate_cache();
-            if let Some(exe) = find_tailscale_exe() {
-                let _ = run_ts(&exe, &["funnel", "--https=443", "off"]);
+            // Zero-downtime hot re-apply first; only bounce `funnel off` if public edge stays unhealthy.
+            let hot_res = self.tailscale.start(local_port);
+            if hot_res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                let dns = hot_res.get("dnsName").and_then(|v| v.as_str()).unwrap_or("");
+                if dns.is_empty() || keep_warm::probe_public_health_https(dns).is_ok() {
+                    return hot_res;
+                }
             }
-            let res = self.tailscale.start(local_port);
-            self.tailscale.wake_watchdog();
+            let res = self.tailscale.bounce_and_start(local_port);
+            if res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                self.tailscale.wake_watchdog();
+            }
             res
         }
     }
@@ -544,7 +581,11 @@ impl PublicTunnelManager {
         if port_fell_back {
             self.tailscale.sync_port_async_if_desired(local_port);
         }
-        self.tailscale.spawn_async_refresh(local_port);
+        if self.tailscale.user_desired_funnel.load(Ordering::Acquire) {
+            self.tailscale.wake_watchdog();
+        } else {
+            self.tailscale.spawn_async_refresh(local_port);
+        }
     }
 
     pub(super) fn status(&self, local_port: u16) -> Value {

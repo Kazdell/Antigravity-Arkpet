@@ -2,6 +2,8 @@
 //! Keeps Win32 memory, process, and registry polling completely off the UI thread
 //! via a double-buffered Arc<SysSnapshot> swapped under a sub-microsecond lock.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -175,8 +177,128 @@ fn collect_snapshot(
     }
 }
 
+const RAM_HISTORY_CAP: usize = 120;
+
+/// Compact RAM history sample stored inside `RevisionedRamHistory` (keeps `platform` acyclic wrt `core`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RamHistorySample {
+    pub load_pct: u8,
+    pub standby_pct: u8,
+    pub commit_pct: u8,
+    pub avail_mb: u32,
+    pub in_use_mb: u64,
+    pub total_mb: u64,
+}
+
+impl RamHistorySample {
+    #[inline]
+    pub fn from_snapshot(snap: &RamSnapshot) -> Self {
+        let sb_mb = snap.standby_mb.unwrap_or(snap.system_cache_mb);
+        let standby_pct = if snap.total_mb > 0 {
+            ((sb_mb as f64 / snap.total_mb as f64) * 100.0).round().clamp(0.0, 100.0) as u8
+        } else {
+            0
+        };
+        let commit_pct = if snap.commit_limit_mb > 0 {
+            ((snap.commit_used_mb as f64 / snap.commit_limit_mb as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8
+        } else {
+            0
+        };
+        Self {
+            load_pct: snap.load_pct,
+            standby_pct,
+            commit_pct,
+            avail_mb: snap.avail_mb.min(u32::MAX as u64) as u32,
+            in_use_mb: snap.in_use_mb,
+            total_mb: snap.total_mb,
+        }
+    }
+}
+
+struct HistoryInner {
+    rev: u64,
+    samples: VecDeque<RamHistorySample>,
+    published: Arc<[RamHistorySample]>,
+}
+
+/// SP-2: Revisioned RAM history with a single atomic revision check (`history_rev`)
+/// and end-of-tick batch publish as `Arc<[RamHistorySample]>` so UI/HUD skip cloning when unchanged.
+pub struct RevisionedRamHistory {
+    history_rev: AtomicU64,
+    inner: Mutex<HistoryInner>,
+}
+
+impl Default for RevisionedRamHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RevisionedRamHistory {
+    pub fn new() -> Self {
+        Self {
+            history_rev: AtomicU64::new(0),
+            inner: Mutex::new(HistoryInner {
+                rev: 0,
+                samples: VecDeque::with_capacity(RAM_HISTORY_CAP),
+                published: Arc::from([]),
+            }),
+        }
+    }
+
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.history_rev.load(Ordering::Acquire)
+    }
+
+    /// Pushes a snapshot and batch-publishes the updated `Arc<[RamHistorySample]>` once per tick.
+    pub fn push_snapshot(&self, snap: &RamSnapshot) -> u64 {
+        if snap.total_mb == 0 {
+            return self.revision();
+        }
+        self.push_sample(RamHistorySample::from_snapshot(snap))
+    }
+
+    pub fn push_sample(&self, sample: RamHistorySample) -> u64 {
+        if let Ok(mut g) = self.inner.lock() {
+            if g.samples.len() >= RAM_HISTORY_CAP {
+                g.samples.pop_front();
+            }
+            g.samples.push_back(sample);
+            g.published = g.samples.iter().copied().collect::<Vec<_>>().into();
+            g.rev = g.rev.saturating_add(1);
+            let next_rev = g.rev;
+            self.history_rev.store(next_rev, Ordering::Release);
+            return next_rev;
+        }
+        self.revision()
+    }
+
+    /// Single atomic load fast-path: returns `None` without locking when `last_rev` is current;
+    /// when changed, reads `(rev, published)` consistently under the same `HistoryInner` lock.
+    pub fn snapshot_if_changed(&self, last_rev: u64) -> Option<(u64, Arc<[RamHistorySample]>)> {
+        if self.history_rev.load(Ordering::Acquire) == last_rev {
+            return None;
+        }
+        let g = self.inner.lock().ok()?;
+        (g.rev != last_rev).then(|| (g.rev, Arc::clone(&g.published)))
+    }
+
+    #[allow(dead_code)] // SP-2 helper for direct snapshot reads.
+    pub fn latest(&self) -> (u64, Arc<[RamHistorySample]>) {
+        self.inner
+            .lock()
+            .map(|g| (g.rev, Arc::clone(&g.published)))
+            .unwrap_or_else(|_| (0, Arc::from([])))
+    }
+}
+
 pub struct RamSnapshotWorker {
     latest: Arc<Mutex<Arc<SysSnapshot>>>,
+    #[allow(dead_code)] // W0 SP-2; accessed via history() in W1.
+    history: Arc<RevisionedRamHistory>,
     ctl: Arc<(Mutex<WorkerCtl>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
@@ -184,17 +306,20 @@ pub struct RamSnapshotWorker {
 impl RamSnapshotWorker {
     pub fn start(initial_interval_ms: u64) -> Self {
         let latest = Arc::new(Mutex::new(Arc::new(SysSnapshot::default())));
+        let history = Arc::new(RevisionedRamHistory::new());
         let ctl = Arc::new((Mutex::new(WorkerCtl::new(initial_interval_ms)), Condvar::new()));
 
         let slot = Arc::clone(&latest);
+        let hist_bg = Arc::clone(&history);
         let ctl_bg = Arc::clone(&ctl);
         let handle = thread::Builder::new()
             .name("ram-snapshot-worker".into())
-            .spawn(move || worker_loop(slot, ctl_bg))
+            .spawn(move || worker_loop(slot, hist_bg, ctl_bg))
             .ok();
 
         Self {
             latest,
+            history,
             ctl,
             thread: handle,
         }
@@ -206,6 +331,12 @@ impl RamSnapshotWorker {
             .lock()
             .map(|g| Arc::clone(&g))
             .unwrap_or_else(|_| Arc::new(SysSnapshot::default()))
+    }
+
+    /// Returns the shared `RevisionedRamHistory` updated at the end of each worker tick.
+    #[allow(dead_code)] // W0 SP-2; consumed by tab_system/hud_sync in W1.
+    pub fn history(&self) -> Arc<RevisionedRamHistory> {
+        Arc::clone(&self.history)
     }
 
     pub fn request_refresh(&self, include_startup: bool) {
@@ -251,6 +382,7 @@ impl Drop for RamSnapshotWorker {
 
 fn worker_loop(
     slot: Arc<Mutex<Arc<SysSnapshot>>>,
+    history: Arc<RevisionedRamHistory>,
     ctl_pair: Arc<(Mutex<WorkerCtl>, Condvar)>,
 ) {
     let mut seq = 0u64;
@@ -280,6 +412,7 @@ fn worker_loop(
             cached_startup = Arc::clone(&snap.startup_entries);
             last_startup_t = Some(Instant::now());
         }
+        history.push_snapshot(&snap.ram);
         publish_snapshot(&slot, snap);
 
         let (lock, cvar) = &*ctl_pair;
@@ -405,5 +538,43 @@ mod tests {
         assert_eq!(recommended_poll_interval_ms(true, None, false, false, false), 5_000);
         // 5. AC power normal -> 5s
         assert_eq!(recommended_poll_interval_ms(false, Some(15), false, false, false), 5_000);
+    }
+
+    #[test]
+    fn sp2_revisioned_ram_history_skips_unchanged_and_publishes_arc() {
+        let hist = RevisionedRamHistory::new();
+        assert_eq!(hist.revision(), 0);
+        assert!(hist.snapshot_if_changed(0).is_none());
+
+        // Zero total_mb snapshot is ignored without bumping revision.
+        assert_eq!(hist.push_snapshot(&RamSnapshot::default()), 0);
+        assert!(hist.snapshot_if_changed(0).is_none());
+
+        let mut snap = RamSnapshot {
+            total_mb: 16_384,
+            in_use_mb: 8_192,
+            load_pct: 50,
+            ..RamSnapshot::default()
+        };
+        let rev1 = hist.push_snapshot(&snap);
+        assert_eq!(rev1, 1);
+
+        let (r, samples1) = hist.snapshot_if_changed(0).expect("rev 1 must publish");
+        assert_eq!(r, 1);
+        assert_eq!(samples1.len(), 1);
+        assert_eq!(samples1[0].load_pct, 50);
+
+        // Same revision returns None without cloning Vec.
+        assert!(hist.snapshot_if_changed(1).is_none());
+
+        // Second tick publishes new Arc<[RamSample]> with rev=2.
+        snap.load_pct = 62;
+        let rev2 = hist.push_snapshot(&snap);
+        assert_eq!(rev2, 2);
+        let (r2, samples2) = hist.snapshot_if_changed(1).expect("rev 2 must publish");
+        assert_eq!(r2, 2);
+        assert_eq!(samples2.len(), 2);
+        assert_eq!(samples2[1].load_pct, 62);
+        assert!(!Arc::ptr_eq(&samples1, &samples2));
     }
 }

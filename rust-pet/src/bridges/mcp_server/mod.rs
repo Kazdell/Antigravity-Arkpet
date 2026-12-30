@@ -21,6 +21,7 @@ mod tools;
 mod tunnels;
 mod workspace_tools;
 
+pub use http_router::sessions::{format_relative_age, McpSessionSnapshot, McpSessionStatus};
 pub use lifecycle::{active_jobs, request_cancel_job, McpServerHandle};
 use http_transport::HttpRequest;
 use rate_limit::ToolRateLimiter;
@@ -29,7 +30,7 @@ use tunnels::PublicTunnelManager;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
 
 use serde_json::{json, Value};
@@ -119,18 +120,101 @@ pub(super) fn monotonic_origin() -> std::time::Instant {
     std::time::Instant::now()
 }
 
+/// Metadata tracked per active MCP session for Studio Session Manager (v0.8.15).
+pub(super) struct SessionMeta {
+    pub(super) session_handle: u64,
+    pub(super) client_label: String,
+    pub(super) created_at: f64,
+    pub(super) last_seen: f64,
+    pub(super) call_count: u64,
+    pub(super) last_tool: String,
+    pub(super) via_funnel: bool,
+    pub(super) live_sse_count: usize,
+}
+
+/// P1-07: Consolidated session security state under a single `RwLock` (replaces 4 sequential mutexes).
+pub(super) struct SessionSecurityState {
+    pub(super) active_sessions: HashMap<String, f64>,
+    pub(super) session_epochs: HashMap<String, u64>,
+    pub(super) revoked_sessions: HashMap<String, f64>,
+    pub(super) session_principals: HashMap<String, String>,
+    pub(super) next_session_handle: u64,
+    pub(super) session_meta: HashMap<String, SessionMeta>,
+}
+
+impl SessionSecurityState {
+    pub(super) fn new(
+        active_sessions: HashMap<String, f64>,
+        session_epochs: HashMap<String, u64>,
+    ) -> Self {
+        let mut next_handle = 1u64;
+        let mut session_meta = HashMap::with_capacity(active_sessions.len());
+        for (sid, &exp) in &active_sessions {
+            let approx_ts = (exp - crate::core::assistant::MCP_SESSION_TTL_SEC).max(0.0);
+            session_meta.insert(
+                sid.clone(),
+                SessionMeta {
+                    session_handle: next_handle,
+                    client_label: http_router::sessions::FALLBACK_CLIENT_LABEL.to_string(),
+                    created_at: approx_ts,
+                    last_seen: approx_ts,
+                    call_count: 0,
+                    last_tool: String::new(),
+                    via_funnel: false,
+                    live_sse_count: 0,
+                },
+            );
+            next_handle = next_handle.saturating_add(1);
+        }
+        Self {
+            active_sessions,
+            session_epochs,
+            revoked_sessions: HashMap::with_capacity(crate::core::assistant::MAX_REVOKED_SESSIONS),
+            session_principals: HashMap::new(),
+            next_session_handle: next_handle,
+            session_meta,
+        }
+    }
+
+    pub(super) fn ensure_meta_entry(&mut self, sid: &str, now: f64) {
+        if self.session_meta.contains_key(sid) {
+            return;
+        }
+        let handle = self.next_session_handle.max(1);
+        self.next_session_handle = handle.saturating_add(1);
+        self.session_meta.insert(
+            sid.to_string(),
+            SessionMeta {
+                session_handle: handle,
+                client_label: http_router::sessions::FALLBACK_CLIENT_LABEL.to_string(),
+                created_at: now,
+                last_seen: now,
+                call_count: 0,
+                last_tool: String::new(),
+                via_funnel: false,
+                live_sse_count: 0,
+            },
+        );
+    }
+}
+
+pub(super) fn read_rwlock<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn write_rwlock<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(super) struct McpState {
     pub(super) store: Arc<AssistantStore>,
     pub(super) cmd_tx: mpsc::Sender<McpPetCommand>,
     pub(super) pet_status: Mutex<Value>,
-    /// Compact `[{id,name,series,rarity}]` list pushed by the app; read by `list_pets`.
-    pub(super) pet_catalog: Mutex<Value>,
+    /// Compact `[{id,name,series,rarity}]` list pushed by the app; read by `list_pets` (O(1) Arc clone).
+    pub(super) pet_catalog: Mutex<Arc<Value>>,
     tunnel: PublicTunnelManager,
     csrf_nonces: Mutex<HashMap<String, f64>>,
-    active_sessions: Mutex<HashMap<String, f64>>,
-    session_epochs: Mutex<HashMap<String, u64>>,
-    revoked_sessions: Mutex<VecDeque<(String, f64)>>,
-    session_principals: Mutex<HashMap<String, String>>,
+    pub(super) session_security: RwLock<SessionSecurityState>,
     auth_fail_state: Mutex<HashMap<String, (u32, f64)>>,
     register_timestamps: Mutex<VecDeque<f64>>,
     authorize_timestamps: Mutex<VecDeque<f64>>,
@@ -140,6 +224,7 @@ pub(super) struct McpState {
     sse_streams: AtomicUsize,
     sse_wake_lock: Mutex<()>,
     sse_wake_cv: Condvar,
+    pub(super) connectivity_signal: tunnels::net_watch::ConnectivitySignal,
     sse_events: Mutex<VecDeque<SseEventEntry>>,
     sse_event_seq: AtomicU64,
     desktop_ctl: Mutex<Option<Arc<crate::core::desktop_control::DesktopController>>>,
@@ -188,6 +273,8 @@ fn normalize_activity_status(verdict: &str) -> &'static str {
         "approval_required" => "approval_required",
         "denied" | "blocked" => "denied",
         "rate_limited" => "rate_limited",
+        "timeout" | "timed_out" => "timeout",
+        "exit_nonzero" | "non_zero" => "exit_nonzero",
         _ => "error",
     }
 }
@@ -301,6 +388,10 @@ impl McpState {
         g.iter().skip(skip).cloned().collect()
     }
 
+    pub(super) fn wake_keep_warm(&self) {
+        self.connectivity_signal.wake_only();
+    }
+
     pub(super) fn note_mcp_activity(&self) {
         let now = now_epoch_f64().max(0.0) as u64;
         self.last_activity_secs.store(now, Ordering::Release);
@@ -311,7 +402,8 @@ impl McpState {
     pub(super) fn warm_remaining_secs(&self) -> u64 {
         let now_mono = self.started_at.elapsed().as_secs().saturating_add(1);
         let last_mono = self.last_activity_mono_secs.load(Ordering::Acquire);
-        tunnels::keep_warm::warm_remaining_secs(last_mono, now_mono, tunnels::keep_warm::MCP_WARM_WINDOW_SECS)
+        let window_secs = self.store.warm_window_mins().saturating_mul(60);
+        tunnels::keep_warm::warm_remaining_secs(last_mono, now_mono, window_secs)
     }
 
     /// M1 (`L5-01`): Stable non-reversible principal key derived from caller credential.
@@ -336,6 +428,11 @@ impl McpState {
                 raw = v.trim().to_string();
             }
         }
+        if !raw.is_empty() {
+            if let Some(stable) = self.store.resolve_bearer_principal(&raw) {
+                return stable;
+            }
+        }
         let digest = Sha256::digest(raw.as_bytes());
         format!("{:x}", digest)[..16].to_string()
     }
@@ -346,47 +443,43 @@ impl McpState {
         if sid.is_empty() || principal_id.is_empty() {
             return true;
         }
-        let mut g = lock_mutex(&self.session_principals);
-        if let Some(owner) = g.get(sid) {
-            return owner == principal_id;
-        }
-        if g.len() >= 1024 {
-            drop(g);
-            let now = now_epoch_f64();
-            let active_keys: std::collections::HashSet<String> = {
-                let act = lock_mutex(&self.active_sessions);
-                act.iter()
-                    .filter(|(_, exp)| **exp > now)
-                    .map(|(k, _)| k.clone())
-                    .collect()
-            };
-            g = lock_mutex(&self.session_principals);
-            if let Some(owner) = g.get(sid) {
+        {
+            let sec = read_rwlock(&self.session_security);
+            if let Some(owner) = sec.session_principals.get(sid) {
                 return owner == principal_id;
             }
-            if g.len() >= 1024 {
-                g.retain(|k, _| active_keys.contains(k));
-            }
         }
-        g.insert(sid.to_string(), principal_id.to_string());
+        let mut sec = write_rwlock(&self.session_security);
+        if let Some(owner) = sec.session_principals.get(sid) {
+            return owner == principal_id;
+        }
+        if sec.session_principals.len() >= 1024 {
+            let now = now_epoch_f64();
+            let SessionSecurityState {
+                ref active_sessions,
+                ref mut session_principals,
+                ..
+            } = *sec;
+            session_principals.retain(|k, _| active_sessions.get(k).is_some_and(|exp| *exp > now));
+        }
+        sec.session_principals.insert(sid.to_string(), principal_id.to_string());
         true
     }
 
     /// Read-only check verifying `principal_id` owns an already-bound session without binding.
+    /// Allows unbound sessions (e.g., restored from disk after restart before first POST/GET)
+    /// while still rejecting mismatched bound principals (`403`).
     pub(super) fn verify_existing_session_principal(&self, session_id: &str, principal_id: &str) -> bool {
         let sid = session_id.trim();
         if sid.is_empty() || principal_id.is_empty() {
             return false;
         }
-        lock_mutex(&self.session_principals)
-            .get(sid)
-            .is_some_and(|owner| owner == principal_id)
-    }
-
-    pub(super) fn unbind_session_principal(&self, session_id: &str) {
-        let sid = session_id.trim();
-        if !sid.is_empty() {
-            lock_mutex(&self.session_principals).remove(sid);
+        let now = now_epoch_f64();
+        let sec = read_rwlock(&self.session_security);
+        match sec.session_principals.get(sid) {
+            Some(owner) => owner == principal_id,
+            None => sec.active_sessions.contains_key(sid)
+                || !sec.revoked_sessions.get(sid).is_some_and(|&exp| exp > now),
         }
     }
 
@@ -585,12 +678,9 @@ impl McpState {
             store,
             cmd_tx,
             pet_status: Mutex::new(json!({ "petId": "amiya" })),
-            pet_catalog: Mutex::new(json!([])),
+            pet_catalog: Mutex::new(Arc::new(json!([]))),
             csrf_nonces: Mutex::new(HashMap::new()),
-            active_sessions: Mutex::new(HashMap::new()),
-            session_epochs: Mutex::new(HashMap::new()),
-            revoked_sessions: Mutex::new(VecDeque::with_capacity(512)),
-            session_principals: Mutex::new(HashMap::new()),
+            session_security: RwLock::new(SessionSecurityState::new(HashMap::new(), HashMap::new())),
             auth_fail_state: Mutex::new(HashMap::new()),
             register_timestamps: Mutex::new(VecDeque::new()),
             authorize_timestamps: Mutex::new(VecDeque::new()),
@@ -600,6 +690,7 @@ impl McpState {
             sse_streams: AtomicUsize::new(0),
             sse_wake_lock: Mutex::new(()),
             sse_wake_cv: Condvar::new(),
+            connectivity_signal: tunnels::net_watch::ConnectivitySignal::new(),
             sse_events: Mutex::new(VecDeque::new()),
             sse_event_seq: AtomicU64::new(0),
             desktop_ctl: Mutex::new(None),
@@ -650,27 +741,32 @@ pub(super) const SESSION_DISK_REFRESH_THROTTLE_SECS: f64 = 300.0;
 /// Never resurrects a session that was deleted via `DELETE /mcp`.
 pub(super) fn touch_session_if_active_at(state: &McpState, sid: &str, now: f64) -> bool {
     let new_exp = now + crate::core::assistant::MCP_SESSION_TTL_SEC;
-    let (alive, expired, should_persist) = {
-        let mut active_sessions = lock_mutex(&state.active_sessions);
-        match active_sessions.get_mut(sid) {
-            None => (false, false, false),
+    let (alive, should_persist) = {
+        let mut sec_guard = write_rwlock(&state.session_security);
+        let sec = &mut *sec_guard;
+        match sec.active_sessions.get_mut(sid) {
+            None => (false, false),
             Some(exp) if *exp <= now => {
-                active_sessions.remove(sid);
-                (false, true, false)
+                sec.active_sessions.remove(sid);
+                sec.session_epochs.remove(sid);
+                sec.session_principals.remove(sid);
+                sec.session_meta.remove(sid);
+                (false, false)
             }
             Some(exp) => {
-                if new_exp - *exp > SESSION_DISK_REFRESH_THROTTLE_SECS {
+                let persist = if new_exp - *exp > SESSION_DISK_REFRESH_THROTTLE_SECS {
                     *exp = new_exp;
-                    (true, false, true)
+                    true
                 } else {
-                    (true, false, false)
+                    false
+                };
+                if let Some(meta) = sec.session_meta.get_mut(sid) {
+                    meta.last_seen = meta.last_seen.max(now);
                 }
+                (true, persist)
             }
         }
     };
-    if expired {
-        lock_mutex(&state.session_epochs).remove(sid);
-    }
     if should_persist {
         state.store.record_mcp_session(sid);
     }
@@ -682,4 +778,3 @@ pub(super) fn touch_session_if_active(state: &McpState, sid: &str) -> bool {
 }
 
 // ---------- Public Handle ----------
-

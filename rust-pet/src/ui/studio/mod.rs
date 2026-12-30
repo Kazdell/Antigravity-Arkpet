@@ -28,8 +28,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, InvalidateRect, UpdateWindow, HBRUSH, HFONT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, IsIconic, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    ShowWindow, GWLP_USERDATA, SW_RESTORE, SW_SHOW, WM_APP, WM_SETFONT,
+    DestroyWindow, IsIconic, KillTimer, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, SW_RESTORE, SW_SHOW, WM_APP, WM_SETFONT,
 };
 
 use crate::bridges::mcp_server::McpServerHandle;
@@ -72,7 +72,7 @@ pub enum StudioAction {
     #[allow(dead_code)]
     OpenQuickChat,
     ApplySettingsPatch(Map<String, Value>), SetSize(i32), SetLanguage(String),
-    SetWindowsStartup(bool), CatalogReloaded, StopDesktopControl, SetPinnedConversation(String), ForceReconnectMcp,
+    SetWindowsStartup(bool), ToggleDevAdmin(bool), CatalogReloaded, StopDesktopControl, SetPinnedConversation(String), ForceReconnectMcp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +99,7 @@ pub(in crate::ui::studio) enum HitCmd {
     PinNote(String), DelNote(String), DoneRem(String), DelRem(String),
     CopyBridgeTask(String), CloseBridgeTask(String), ClearDoneBridgeTasks, ToggleMcp,
     CopyMcpToken, CopyMcpUrl, CopyMcpConfig, RotateMcpToken, RevokeMcpOauth,
-    SelectTunnelProvider(&'static str), ToggleTunnel, ForceReconnectMcp, CopyMcpDiagnostics, TestMcp, OpenExternalUrl(String),
+    SelectTunnelProvider(&'static str), ToggleTunnel, ToggleWarmAlwaysOn, ForceReconnectMcp, CopyMcpDiagnostics, TestMcp, OpenExternalUrl(String),
     CreateWorkspace, SelectWorkspace(String), ActivateWorkspace(String), DisableWorkspace,
     DeleteWorkspace(String), AddWorkspaceRoot(String), RemoveWorkspaceRoot(String, String),
     OpenWorkspaceFolder(String), ToggleWorkspaceWrite(String, bool), ToggleWorkspaceShell(String, bool),
@@ -137,6 +137,10 @@ pub(in crate::ui::studio) enum HitCmd {
     AdjustTaskbarYOffset(i32),
     AdjustCompanionScale(i32),
     CancelMcpJob(String),
+    SetMcpLogSubTab(bool),
+    RefreshMcpSessions,
+    PruneDeadMcpSessions,
+    RevokeMcpSession(u64),
     SetMouseMode(&'static str),
     SetPetOpacity(u8),
     ToggleSwarmFocus,
@@ -209,6 +213,7 @@ pub struct StudioWindow {
     pub(super) bridge_max_scroll: i32,
     pub(super) mcp_log_scroll: i32,
     pub(super) mcp_log_max_scroll: i32,
+    pub(in crate::ui::studio) mcp_sessions_ui: tab_mcp::sessions::McpSessionsUiState,
     pub(super) ws_scroll: i32,
     pub(super) ws_max_scroll: i32,
     pub(super) ws_list_scroll: i32,
@@ -219,6 +224,8 @@ pub struct StudioWindow {
     pub(super) checking_pet_chat_models: bool,
     pet_chat_models_rx: Option<ModelsCheckRx>,
     pub(super) quota_scroll: i32,
+    pub(super) metrics_rev: u64,
+    pub(self) quota_vm: widgets::view_model::RevisionedViewModel<std::rc::Rc<tab_quota::vm::QuotaViewModel>>,
     pub(super) quota_max_scroll: i32,
     pub(super) set_scroll: i32,
     pub(super) set_max_scroll: i32,
@@ -348,7 +355,7 @@ impl StudioWindow {
             catalog: Some(catalog), filtered_groups: Vec::new(), selected_group_idx: 0, selected_variant_id: String::new(),
             preview_clip: "idle", preview_flip: false, preview_zoom: false, preview_key: String::new(),
             preview_player: None, preview_rgba: Vec::new(), preview_zoom_buf: Vec::new(), preview_center_cache: None, last_preview_t: Instant::now(), poses,
-            thumb_cache: HashMap::new(), pending_chibi: HashSet::new(), chibi_tx: None, grid_scroll: 0, grid_max_scroll: 0, assist_scroll: 0, assist_max_scroll: 0, bridge_scroll: 0, bridge_max_scroll: 0, mcp_log_scroll: 0, mcp_log_max_scroll: 0, ws_scroll: 0, ws_max_scroll: 0, ws_list_scroll: 0, ws_list_max_scroll: 0, selected_ws_id: String::new(), ws_renaming_id: None, ws_rename_buf: String::new(), checking_pet_chat_models: false, pet_chat_models_rx: None, quota_scroll: 0, quota_max_scroll: 0, set_scroll: 0, set_max_scroll: 0, settings_filter: SettingsFilter::default(), chem_scroll: 0, chem_max_scroll: 0, assist_tick: 0, last_assist_fp: 0,
+            thumb_cache: HashMap::new(), pending_chibi: HashSet::new(), chibi_tx: None, grid_scroll: 0, grid_max_scroll: 0, assist_scroll: 0, assist_max_scroll: 0, bridge_scroll: 0, bridge_max_scroll: 0, mcp_log_scroll: 0, mcp_log_max_scroll: 0, mcp_sessions_ui: tab_mcp::sessions::McpSessionsUiState::default(), ws_scroll: 0, ws_max_scroll: 0, ws_list_scroll: 0, ws_list_max_scroll: 0, selected_ws_id: String::new(), ws_renaming_id: None, ws_rename_buf: String::new(), checking_pet_chat_models: false, pet_chat_models_rx: None, quota_scroll: 0, metrics_rev: 1, quota_vm: widgets::view_model::RevisionedViewModel::default(), quota_max_scroll: 0, set_scroll: 0, set_max_scroll: 0, settings_filter: SettingsFilter::default(), chem_scroll: 0, chem_max_scroll: 0, assist_tick: 0, last_assist_fp: 0,
             settings: PetSettings::default(), metrics: SnapshotMetrics::default(), antigravity_open: false, pet_visible: true, banner_msg: None,
             focused_edit: None, keyboard_card_focus: false, persona_filter: None, picking_companion_slot: None, ctx_menu: None,
             model_popover_open: false, conv_popover_open: false, conv_popover_rect: RectI::default(), model_popover_rect: RectI::default(), hotkey_capture_active: false, flash_card_until: None,
@@ -387,6 +394,26 @@ impl StudioWindow {
     pub(super) fn invalidate(&mut self) {
         self.full_dirty = true;
         if !self.hwnd.is_null() { unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 0) }; }
+    }
+
+    /// P4-02: Partial dirty-rect invalidation (+4px border/shadow padding) avoiding full-window repaints.
+    pub(super) fn invalidate_rect(&mut self, r: RectI) {
+        self.full_dirty = true;
+        if self.hwnd.is_null() {
+            return;
+        }
+        if r.w <= 0 || r.h <= 0 {
+            unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 0) };
+            return;
+        }
+        let pad = self.dpi_scale.dp(4).max(4);
+        let wr = windows_sys::Win32::Foundation::RECT {
+            left: (r.x - pad).max(0),
+            top: (r.y - pad).max(0),
+            right: (r.x + r.w + pad).min(self.win_w.max(1)),
+            bottom: (r.y + r.h + pad).min(self.win_h.max(1)),
+        };
+        unsafe { InvalidateRect(self.hwnd, &wr, 0) };
     }
 
     pub(super) fn tr(&self, vi: &'static str, en: &'static str, zh: &'static str) -> &'static str {
@@ -530,6 +557,7 @@ impl StudioWindow {
             _ => StudioTab::Catalog,
         };
         self.sync_child_edits();
+        self.sync_preview_timer();
         self.invalidate();
     }
 
@@ -550,6 +578,7 @@ impl StudioWindow {
         self.sidebar_auto_collapsed = self.win_w <= self.dpi_scale.dp(1000);
         self.settings = settings.clone();
         self.metrics = metrics.clone();
+        self.metrics_rev = self.metrics_rev.wrapping_add(1);
         self.antigravity_open = online;
         self.pet_visible = visible;
         self.rebuild_filtered_groups();
@@ -576,6 +605,7 @@ impl StudioWindow {
         self.ensure_window();
         self.settings = settings.clone();
         self.metrics = metrics.clone();
+        self.metrics_rev = self.metrics_rev.wrapping_add(1);
         self.antigravity_open = online;
         self.pet_visible = visible;
         self.rebuild_filtered_groups();
@@ -597,7 +627,24 @@ impl StudioWindow {
             SetForegroundWindow(self.hwnd);
             InvalidateRect(self.hwnd, std::ptr::null(), 0);
             UpdateWindow(self.hwnd);
-            SetTimer(self.hwnd, TIMER_PREVIEW, 30, None);
+        }
+        self.sync_preview_timer();
+    }
+
+    /// P4-01 + SP-5: Run 33Hz TIMER_PREVIEW only while Studio is visible on the Catalog tab.
+    pub(super) fn sync_preview_timer(&self) {
+        let act = crate::platform::sys::activity::app_activity();
+        act.set_studio_open(self.visible);
+        act.set_active_tab(self.tab as u8);
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            if self.visible && self.tab == StudioTab::Catalog {
+                SetTimer(self.hwnd, TIMER_PREVIEW, 30, None);
+            } else {
+                KillTimer(self.hwnd, TIMER_PREVIEW);
+            }
         }
     }
 
@@ -608,6 +655,7 @@ impl StudioWindow {
         let fp = Self::compute_live_fingerprint(settings, metrics, online, visible);
         self.settings = settings.clone();
         self.metrics = metrics.clone();
+        self.metrics_rev = self.metrics_rev.wrapping_add(1);
         self.antigravity_open = online;
         self.pet_visible = visible;
         self.sync_user_title_edit();
@@ -619,7 +667,12 @@ impl StudioWindow {
             if self.cat_filter == CatFilter::Favorites {
                 self.rebuild_filtered_groups();
             }
-            self.invalidate();
+            if theme_changed {
+                self.invalidate();
+            } else {
+                let content = self.layouts().shell.content;
+                self.invalidate_rect(content);
+            }
         }
     }
 

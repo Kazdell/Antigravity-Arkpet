@@ -174,7 +174,7 @@ impl StudioWindow {
         let (_, th) = self.measure(self.font_h1, title);
         self.draw_text(self.font_h1, title, tx, hdr_y + (hdr_h - th) / 2, p.ink_primary);
         let (tw, _) = self.measure(self.font_h1, title);
-        let left_end = tx + tw + s.dp(12);
+        let left_end = self.draw_admin_header_badge(tx + tw + s.dp(10), hdr_y, hdr_h, p);
 
         // Window controls (right edge)
         let (min_r, max_r, cls_r) = (shell.btn_min, shell.btn_max, shell.btn_close);

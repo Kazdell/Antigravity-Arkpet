@@ -139,7 +139,7 @@ const CATALOG: &[MethodDoc] = &[
     MethodDoc {
         ns: "ws",
         name: "runCommand",
-        sig: "runCommand(a:{command:string,cwd?:string,output_mode?:\"head_tail\"|\"tail\"|\"grep\",pattern?:string}): {exitCode:number,stdout:string,stderr:string};",
+        sig: "runCommand(a:{command:string,cwd?:string,timeout_secs?:number,auto_background?:boolean,output_mode?:\"head_tail\"|\"tail\"|\"grep\",pattern?:string}): {exitCode:number,stdout:string,stderr:string};",
         keywords: "shell powershell cmd cargo test build clippy run command",
         scope: ScopeRule::WriteOr("ws:write"),
     },

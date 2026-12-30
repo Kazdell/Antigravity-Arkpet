@@ -69,12 +69,12 @@ use super::*;
         };
 
         assert_eq!(call("list_pets", json!({}), &read)["total"], 0);
-        *lock_mutex(&state.pet_catalog) = json!([
+        *lock_mutex(&state.pet_catalog) = Arc::new(json!([
             { "id": "amiya", "name": "Amiya", "series": "Arknights", "rarity": 5 },
             { "id": "texas", "name": "Texas", "series": "Arknights", "rarity": 5 },
             { "id": "castle3", "name": "Castle-3", "series": "Arknights", "rarity": 1 },
             { "id": "other", "name": "Other", "series": "Misc", "rarity": 6 }
-        ]);
+        ]));
         assert_eq!(call("list_pets", json!({ "query": "ARK" }), &read)["total"], 3);
         assert_eq!(call("list_pets", json!({ "query": "ark", "rarity": 5, "limit": 1 }), &read)["count"], 1);
         assert_eq!(call("list_pets", json!({ "rarity": 7 }), &read)["ok"], false);
@@ -216,7 +216,7 @@ use super::*;
 
         let (st_stale, resp_stale, _) = handle_post_mcp_body(
             &state,
-            "pet_stale_session",
+            "bad/stale",
             &json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }),
             &scopes,
         );
@@ -224,6 +224,15 @@ use super::*;
         let err_json = resp_stale.unwrap();
         assert_eq!(err_json["error"]["code"], -32001);
         assert_eq!(err_json["id"], 3);
+
+        // Valid-format evicted session rehydrates cleanly under Option B.
+        let (st_rehyd, _, _) = handle_post_mcp_body(
+            &state,
+            "pet_stale_session",
+            &json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }),
+            &scopes,
+        );
+        assert_eq!(st_rehyd, 200);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -237,17 +246,24 @@ use super::*;
         let state = McpState::new_for_test(store, tx);
         let scopes = vec!["pet:read".to_string(), "ws:read".to_string()];
 
-        // Any unknown session ID returns 404 (no stateless rehydration).
-        for sid in ["bad\r\nid", "pet_unknown_1"] {
-            let (st, _, out_sid) = handle_post_mcp_body(
-                &state,
-                sid,
-                &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
-                &scopes,
-            );
-            assert_eq!(st, 404);
-            assert!(out_sid.is_none());
-        }
+        // Malformed session ID returns 404; valid-format evicted ID rehydrates to 200 (Option B).
+        let (st_bad, _, out_bad) = handle_post_mcp_body(
+            &state,
+            "bad\r\nid",
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+            &scopes,
+        );
+        assert_eq!(st_bad, 404);
+        assert!(out_bad.is_none());
+
+        let (st_ok, _, out_ok) = handle_post_mcp_body(
+            &state,
+            "pet_unknown_0001",
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+            &scopes,
+        );
+        assert_eq!(st_ok, 200);
+        assert!(out_ok.is_none());
 
         // Batch array is always rejected with 400 / -32600.
         let (st_batch, resp_batch, sid_batch) = handle_post_mcp_body(
@@ -331,7 +347,7 @@ use super::*;
             &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
             &scopes,
         );
-        assert_eq!(st_stale_notif, 404);
+        assert_eq!(st_stale_notif, 202);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

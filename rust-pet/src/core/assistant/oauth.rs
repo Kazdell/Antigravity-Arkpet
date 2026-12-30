@@ -85,9 +85,15 @@ pub fn is_allowed_oauth_redirect_uri(uri: &str) -> bool {
     }
     matches!(
         host.as_str(),
-        "gemini.google.com"
+        "oauth-redirect.googleusercontent.com"
+            | "oauth-redirect-sandbox.googleusercontent.com"
+            | "oauth-redirect-test.googleusercontent.com"
+            | "oauth-redirect.google.com"
+            | "gemini.google.com"
+            | "aistudio.google.com"
             | "accounts.google.com"
             | "oauth2.googleapis.com"
+            | "vertexaisearch.cloud.google.com"
             | "claude.ai"
             | "chatgpt.com"
             | "chat.openai.com"
@@ -338,6 +344,39 @@ impl AssistantStore {
         None
     }
 
+    /// Resolves a valid Bearer token to a stable principal identifier that survives OAuth token rotation.
+    pub fn resolve_bearer_principal(&self, candidate: &str) -> Option<String> {
+        let cand = candidate.trim();
+        if cand.is_empty() {
+            return None;
+        }
+        let now = now_epoch_f64();
+        let guard = self.lock_inner();
+        let mcp = guard.mcp_obj();
+        let master = mcp.get("token").and_then(|v| v.as_str()).unwrap_or("");
+        if constant_time_eq_str(cand, master) {
+            return Some("master".to_string());
+        }
+        let tokens = mcp.get("oauthTokens").and_then(|v| v.as_array())?;
+        for t in tokens {
+            if !token_has_current_epoch(t) {
+                continue;
+            }
+            let current_ok = token_is_active(t, now)
+                && constant_time_eq_str(cand, token_str_field(t, "accessToken"));
+            let grace_ok = token_in_grace(t, now)
+                && constant_time_eq_str(cand, token_str_field(t, "prevAccessToken"));
+            if current_ok || grace_ok {
+                let client_id = token_str_field(t, "clientId").trim();
+                if !client_id.is_empty() {
+                    return Some(format!("oauth:{client_id}"));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
     pub fn lookup_refresh_token_client(&self, refresh_token: &str) -> RefreshTokenLookup {
         let ref_tok = refresh_token.trim();
         if ref_tok.is_empty() { return RefreshTokenLookup::NotFound; }
@@ -531,7 +570,7 @@ mod tests {
     #[test]
     fn test_m17_caps_and_lru_eviction_uses_ram_last_used() {
         assert_eq!(MAX_OAUTH_TOKENS, 256);
-        assert_eq!(MAX_MCP_SESSIONS, 512);
+        assert_eq!(MAX_MCP_SESSIONS, 2048);
 
         let mut tokens = vec![
             build_token_record("c_new", "at_new", "rt_new", "pet:read", 100.0),

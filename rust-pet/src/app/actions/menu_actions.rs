@@ -9,7 +9,7 @@ use crate::app::{list_all_cached_models, AppState};
 use crate::core::settings::patch_settings_atomic;
 use crate::engine::catalog::load_catalog;
 use crate::platform::sys::{
-    open_or_focus_gemini_app, set_windows_startup, wake_or_focus_antigravity,
+    open_or_focus_gemini_app, wake_or_focus_antigravity,
 };
 use crate::ui::hover_dock::HoverDockCmd;
 use crate::ui::studio::StudioAction;
@@ -102,6 +102,11 @@ impl AppState {
                 self.settings.ram_alert_mode = next.to_string();
                 self.patch_setting("ramAlertMode", Value::from(next));
             }
+            TrayAction::DropAdmin => {
+                if self.perform_privilege_hotswitch(false) {
+                    return true;
+                }
+            }
             TrayAction::Quit => {
                 self.flush_pet_count();
                 self.tray_menu.close();
@@ -157,9 +162,18 @@ impl AppState {
                         .sync_snapshot(&self.metrics, &self.settings, &self.settings.language);
                 }
                 StudioAction::SetWindowsStartup(en) => {
-                    set_windows_startup(en);
                     self.settings.windows_startup = en;
                     self.patch_setting("windowsStartup", Value::from(en));
+                    if let Err(e) = crate::platform::sys::apply_windows_startup_setting(
+                        en,
+                        self.settings.dev_admin_enabled,
+                        &self.rt_dir,
+                    ) {
+                        crate::core::record_diagnostic("elevation", &e);
+                    }
+                }
+                StudioAction::ToggleDevAdmin(en) => {
+                    let _ = self.perform_privilege_hotswitch(en);
                 }
                 StudioAction::ForceReconnectMcp => {
                     // Already triggered non-blocking from StudioWindow::handle_force_reconnect_mcp;
@@ -181,6 +195,46 @@ impl AppState {
             if self.tray_menu.is_open() {
                 let snap = self.build_tray_snapshot();
                 self.tray_menu.refresh_if_open(snap);
+            }
+        }
+    }
+
+    /// Wave 16D (SP-2 rev 1.3): Lossless Elevate <-> De-elevate hot-switch.
+    /// Spawns child first (child blocks on `--wait-pid <old_pid>` before acquiring mutex),
+    /// tearing down MCP/IPC/mutex ONLY after spawn succeeds so UAC cancel is 100% lossless.
+    pub(crate) fn perform_privilege_hotswitch(&mut self, elevate: bool) -> bool {
+        use crate::platform::sys::elevation::{is_elevated, relaunch_deelevated, relaunch_elevated};
+        if elevate == is_elevated() {
+            return false;
+        }
+        self.assistant.flush_mcp_sessions();
+        self.flush_pet_count();
+        let res = if elevate {
+            relaunch_elevated(&[])
+        } else {
+            relaunch_deelevated(&[])
+        };
+        match res {
+            Ok(()) => {
+                self.settings.dev_admin_enabled = elevate;
+                self.patch_setting("devAdminEnabled", Value::from(elevate));
+                if let Err(e) = crate::platform::sys::apply_windows_startup_setting(
+                    self.settings.windows_startup,
+                    elevate,
+                    &self.rt_dir,
+                ) {
+                    crate::core::record_diagnostic("elevation", &e);
+                }
+                self.mcp.shutdown_listener_preserve_tunnel();
+                let _ = self.ipc.take();
+                let _ = self.instance_guard.take();
+                self.tray_menu.close();
+                unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
+                true
+            }
+            Err(e) => {
+                crate::core::record_diagnostic("elevation", &format!("hot-switch(elevate={elevate}) failed: {e}"));
+                false
             }
         }
     }

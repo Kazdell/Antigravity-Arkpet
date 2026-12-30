@@ -15,8 +15,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const DEFAULT_PORT = 37918;
-const IPC_TIMEOUT_MS = 150;
-const INIT_TIMEOUT_MS = 1500;
+const IPC_TIMEOUT_MS = 600;
+const INIT_TIMEOUT_MS = 4000;
 const CALL_TIMEOUT_MS = 35_000;
 const MAX_HEADER_BYTES = 8 * 1024;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -197,6 +197,7 @@ function postJsonRpc(port, token, payload, sessionId, timeoutMs, protocolVersion
     Host: `127.0.0.1:${port}`,
     'Content-Type': 'application/json; charset=utf-8',
     Accept: 'application/json',
+    Connection: 'close',
     'Content-Length': Buffer.byteLength(body, 'utf8'),
   };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -207,6 +208,7 @@ function postJsonRpc(port, token, payload, sessionId, timeoutMs, protocolVersion
 
   return new Promise((resolveDone, rejectDone) => {
     let settled = false;
+    let requestFlushed = false;
     const finishOk = (val) => {
       if (settled) return;
       settled = true;
@@ -215,10 +217,13 @@ function postJsonRpc(port, token, payload, sessionId, timeoutMs, protocolVersion
     const finishErr = (err) => {
       if (settled) return;
       settled = true;
+      if (err && typeof err === 'object') {
+        err.beforeSend = !requestFlushed;
+      }
       rejectDone(err);
     };
     const req = httpRequest(
-      { host: '127.0.0.1', port, path: '/mcp', method: 'POST', headers },
+      { host: '127.0.0.1', port, path: '/mcp', method: 'POST', headers, agent: false },
       (res) => {
         const chunks = [];
         let total = 0;
@@ -258,6 +263,9 @@ function postJsonRpc(port, token, payload, sessionId, timeoutMs, protocolVersion
         });
       },
     );
+    req.on('finish', () => {
+      requestFlushed = true;
+    });
     req.setTimeout(timeoutMs, () => {
       req.destroy(Object.assign(new Error('TIMEOUT'), { code: 'ETIMEDOUT' }));
     });
@@ -325,27 +333,22 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
           : { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'antigravity-mcp-bridge', version: '1.0.0' } },
       };
       const res = await postJsonRpc(cfg.port, cfg.token, initPayload, '', timeoutMs, '');
-      if (res.status === 200) {
-        if (res.sessionId) upstreamSessionId = res.sessionId;
+      if (res.status === 200 && res.sessionId) {
+        upstreamSessionId = res.sessionId;
         negotiatedProtocol = negotiateVersion(res.json?.result?.protocolVersion || negotiatedProtocol);
-        if (upstreamSessionId) {
-          postJsonRpc(
-            cfg.port,
-            cfg.token,
-            { jsonrpc: '2.0', method: 'notifications/initialized' },
-            upstreamSessionId,
-            500,
-            negotiatedProtocol,
-          ).catch(() => {});
-        }
+        postJsonRpc(
+          cfg.port,
+          cfg.token,
+          { jsonrpc: '2.0', method: 'notifications/initialized' },
+          upstreamSessionId,
+          500,
+          negotiatedProtocol,
+        ).catch(() => {});
         return true;
       }
-      if (res.status === 401) {
-        const err = new Error('UNAUTHORIZED');
-        err.status = 401;
-        throw err;
-      }
-      return false;
+      const err = new Error(res.status === 401 ? 'UNAUTHORIZED' : `INIT_FAILED_${res.status}`);
+      err.status = res.status;
+      throw err;
     })();
     try {
       return await initInflight;
@@ -360,11 +363,14 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
     if (!cfg.hasConfig || !cfg.token) {
       return { error: 'CONFIG_MISSING', cfg };
     }
-    if (cfg.running === false || !cfg.enabled) {
+    if (!cfg.enabled) {
       return { error: 'MCP_DISABLED', cfg };
     }
 
     const doSend = async (activeCfg) => {
+      if (activeCfg.running === false) {
+        throw Object.assign(new Error('LISTENER_STARTING'), { code: 'ECONNREFUSED', beforeSend: true });
+      }
       if (lazyInit && !upstreamSessionId && payload?.method !== 'initialize') {
         await ensureUpstreamSession(activeCfg, INIT_TIMEOUT_MS);
       }
@@ -372,13 +378,14 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
     };
 
     try {
+      const usedSessionId = upstreamSessionId;
       let res = await doSend(cfg);
       if (res.sessionId) upstreamSessionId = res.sessionId;
 
       const wantsReconnect = res.status === 404
         || ((res.status === 401 || res.status === 400) && res.reconnectHeader === 'reinitialize');
       if (wantsReconnect && allowRetry && payload?.method !== 'initialize') {
-        upstreamSessionId = '';
+        if (upstreamSessionId === usedSessionId) upstreamSessionId = '';
         if (res.status === 401) {
           cache.invalidate();
           cfg = await resolveRuntimeConfig(env, cache);
@@ -394,25 +401,31 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
         cache.invalidate();
         const refreshed = await resolveRuntimeConfig(env, cache);
         if (!refreshed.token) return { error: 'CONFIG_MISSING', cfg: refreshed };
-        upstreamSessionId = '';
+        if (upstreamSessionId === usedSessionId) upstreamSessionId = '';
         res = await doSend(refreshed);
         if (res.sessionId) upstreamSessionId = res.sessionId;
         return { res, cfg: refreshed };
       }
 
-      if (res.status === 503 && allowRetry) {
+      const isReadOnlySearch = payload?.method === 'tools/call' && payload?.params?.name === 'mcp_search';
+      const isTransientStatus = res.status === 503
+        || ((res.status === 502 || res.status === 504) && (payload?.method !== 'tools/call' || isReadOnlySearch));
+      if (isTransientStatus && allowRetry) {
         const busyBackoffs = [250, 600];
         for (const fallbackMs of busyBackoffs) {
           const waitMs = res.retryAfterMs > 0 ? res.retryAfterMs : fallbackMs;
           await new Promise((r) => setTimeout(r, waitMs));
           res = await doSend(cfg);
           if (res.sessionId) upstreamSessionId = res.sessionId;
-          if (res.status !== 503) break;
+          const stillTransient = res.status === 503
+            || ((res.status === 502 || res.status === 504) && (payload?.method !== 'tools/call' || isReadOnlySearch));
+          if (!stillTransient) break;
         }
       }
 
       return { res, cfg };
     } catch (err) {
+      upstreamSessionId = '';
       if (allowRetry) {
         if (err?.status === 401) {
           cache.invalidate();
@@ -422,16 +435,17 @@ export function createBridgeHandler({ env = process.env, notify = () => {} } = {
           return forwardWithRetry(payload, timeoutMs, { allowRetry: false, lazyInit });
         }
         const errCode = String(err?.code || err?.cause?.code || '').toUpperCase();
-        const isNonIdempotentToolCall = payload?.method === 'tools/call';
+        const isNonIdempotentToolCall = payload?.method === 'tools/call'
+          && payload?.params?.name !== 'mcp_search';
         const retryable = !err?.status && err?.message !== 'RESPONSE_TOO_LARGE' && (
           isNonIdempotentToolCall
-            ? errCode === 'ECONNREFUSED'
+            ? (errCode === 'ECONNREFUSED' || err?.beforeSend === true)
             : (!errCode
               || ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNABORTED', 'UND_ERR_CONNECT_TIMEOUT', 'FETCH_ERROR']
                 .includes(errCode))
         );
         if (retryable) {
-          const backoffs = [150, 400, 800];
+          const backoffs = [150, 350, 700, 1200, 2000];
           let lastErr = err;
           for (const delayMs of backoffs) {
             cache.invalidate();

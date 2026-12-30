@@ -293,6 +293,20 @@ impl AppState {
     }
 
     pub(super) fn poll_sys_health(&mut self, now: Instant) {
+        if let Some(rx) = self.cached_models_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(models) => {
+                    if !models.is_empty() {
+                        self.all_models = models;
+                    }
+                    self.cached_models_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.cached_models_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = self.ram_flush_rx.as_ref() {
             match rx.try_recv() {
                 Ok(rep) => {

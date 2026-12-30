@@ -20,6 +20,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub(super) const TS_CMD_TIMEOUT_SECS: u64 = 8;
 pub(super) const ANTI_FLAP_FAILURE_THRESHOLD: u32 = 3;
+pub(super) const WATCHDOG_FAST_RETRY_SECS: u64 = 5;
 pub(super) const WATCHDOG_BASE_INTERVAL_SECS: u64 = 30;
 pub(super) const WATCHDOG_HEALTHY_RELAXED_SECS: u64 = 120;
 pub(super) const WATCHDOG_RECOVERY_RESET_SECS: u64 = 15;
@@ -270,16 +271,19 @@ pub(super) fn apply_probe_outcome(
     prev_active && *consecutive_failures < ANTI_FLAP_FAILURE_THRESHOLD
 }
 
-/// Progressive watchdog backoff: 30s -> 60s -> cap 120s;
-/// resets to 30s on success, or 15s immediately when `loggedIn` recovers `false -> true`.
+/// Progressive watchdog backoff: 5s -> 10s -> 20s -> 40s -> 80s -> cap 120s
+/// on failures from boot/wake/healthy; resets to 30s on success, or 15s immediately
+/// when `loggedIn` recovers `false -> true`.
 pub(super) fn next_backoff_secs(current_secs: u64, outcome: WatchdogTickOutcome) -> u64 {
     if outcome.ok {
         WATCHDOG_BASE_INTERVAL_SECS
     } else if outcome.login_recovered {
         WATCHDOG_RECOVERY_RESET_SECS
+    } else if current_secs == 0 {
+        WATCHDOG_FAST_RETRY_SECS
     } else {
         current_secs
-            .max(WATCHDOG_BASE_INTERVAL_SECS)
+            .max(WATCHDOG_FAST_RETRY_SECS)
             .saturating_mul(2)
             .min(WATCHDOG_MAX_BACKOFF_SECS)
     }
@@ -341,29 +345,42 @@ impl FunnelWatchdog {
             .name("TailscaleWatchdog".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                let mut interval = WATCHDOG_BASE_INTERVAL_SECS;
+                let mut interval = 0u64;
                 let mut sleep_secs = WATCHDOG_BASE_INTERVAL_SECS;
+                let mut last_ok = true;
                 while !stop.load(Ordering::SeqCst) {
-                    if !wreq.swap(false, Ordering::AcqRel) {
+                    let mut woke_by_signal = wreq.swap(false, Ordering::AcqRel);
+                    if !woke_by_signal {
                         let guard = lock_mutex(&wlock);
-                        if !stop.load(Ordering::SeqCst) && !wreq.swap(false, Ordering::AcqRel) {
-                            let _ = wcv.wait_timeout(guard, Duration::from_secs(sleep_secs));
-                            wreq.store(false, Ordering::Release);
+                        if !stop.load(Ordering::SeqCst) {
+                            woke_by_signal = wreq.swap(false, Ordering::AcqRel);
+                            if !woke_by_signal {
+                                let _ = wcv.wait_timeout(guard, Duration::from_secs(sleep_secs));
+                                woke_by_signal = wreq.swap(false, Ordering::AcqRel);
+                            }
                         }
                     }
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
                     if !user_desired.load(Ordering::Acquire) {
-                        interval = WATCHDOG_BASE_INTERVAL_SECS;
+                        interval = 0;
                         sleep_secs = WATCHDOG_BASE_INTERVAL_SECS;
+                        last_ok = true;
                         continue;
                     }
                     let cur_port = aport.load(Ordering::Relaxed);
                     if cur_port == 0 {
                         continue;
                     }
+                    if woke_by_signal {
+                        interval = 0;
+                    }
                     let outcome = tick_fn(cur_port);
+                    if last_ok && !outcome.ok {
+                        interval = 0;
+                    }
+                    last_ok = outcome.ok;
                     interval = next_backoff_secs(interval, outcome);
                     sleep_secs = effective_watchdog_interval_secs(
                         interval,

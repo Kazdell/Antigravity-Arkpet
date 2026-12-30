@@ -635,7 +635,7 @@ mod tests {
             None,
         );
         assert_eq!(res["ok"], false);
-        assert_eq!(verdict, "error");
+        assert_eq!(verdict, "timeout");
         assert!(res["error"].as_str().unwrap_or("").contains("timed out"));
     }
 

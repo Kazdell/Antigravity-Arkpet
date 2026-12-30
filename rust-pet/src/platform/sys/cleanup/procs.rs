@@ -3,10 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -14,7 +11,7 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, TerminateProcess, PROCESS_TERMINATE,
 };
 
-use crate::platform::sys::{wide_to_string_lossy, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use crate::platform::sys::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 const PROCESS_VM_READ: u32 = 0x0010;
 const MIB: u64 = 1024 * 1024;
@@ -73,15 +70,42 @@ pub(crate) fn is_wsl_exe(exe_lower: &str) -> bool {
     exe_lower == "vmmemwsl.exe" || exe_lower == "vmmem" || exe_lower == "vmmemwsl"
 }
 
+static DENIED_VM_READ: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
+    std::sync::OnceLock::new();
+
+fn is_vm_read_denied(pid: u32) -> bool {
+    DENIED_VM_READ
+        .get()
+        .and_then(|m| m.lock().ok())
+        .is_some_and(|s| s.contains(&pid))
+}
+
+fn mark_vm_read_denied(pid: u32) {
+    let m = DENIED_VM_READ.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut s) = m.lock() {
+        if s.len() >= 512 {
+            s.clear();
+        }
+        s.insert(pid);
+    }
+}
+
 fn query_process_mem_bytes(pid: u32) -> Option<(u64, u64)> {
-    if pid == 0 {
+    if pid == 0 || pid == 4 {
         return None;
     }
     unsafe {
-        let mut h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
-        if h.is_null() {
-            h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        }
+        let h = if is_vm_read_denied(pid) {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        } else {
+            let full = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
+            if full.is_null() {
+                mark_vm_read_denied(pid);
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            } else {
+                full
+            }
+        };
         if h.is_null() {
             return None;
         }
@@ -196,27 +220,11 @@ pub(crate) fn group_process_tree(
 /// Scans running processes, groups by parent-child process tree, and detects vmmemWSL.
 /// Strictly read-only (never terminates or modifies any process).
 pub fn scan_top_process_groups(limit: usize) -> ProcessScanResult {
-    let mut raw: Vec<(u32, u32, String, u64, u64)> = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return ProcessScanResult::default();
-        }
-        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut pe) != 0 {
-            loop {
-                let exe = wide_to_string_lossy(&pe.szExeFile);
-                if !exe.trim().is_empty() {
-                    let (ws, priv_b) = query_process_mem_bytes(pe.th32ProcessID).unwrap_or((0, 0));
-                    raw.push((pe.th32ProcessID, pe.th32ParentProcessID, exe, ws, priv_b));
-                }
-                if Process32NextW(snap, &mut pe) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
+    let snap = crate::platform::sys::proc_cache::global_process_cache().snapshot();
+    let mut raw: Vec<(u32, u32, String, u64, u64)> = Vec::with_capacity(snap.len());
+    for entry in snap.iter() {
+        let (ws, priv_b) = query_process_mem_bytes(entry.pid).unwrap_or((0, 0));
+        raw.push((entry.pid, entry.parent_pid, entry.exe().to_string(), ws, priv_b));
     }
     group_process_tree(&raw, limit)
 }
@@ -256,6 +264,9 @@ pub fn terminate_user_process_group(exe_name: &str, pids: &[u32]) -> Result<usiz
             }
             CloseHandle(h);
         }
+    }
+    if killed > 0 {
+        crate::platform::sys::proc_cache::global_process_cache().invalidate();
     }
     Ok(killed)
 }

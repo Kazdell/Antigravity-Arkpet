@@ -480,6 +480,7 @@ impl StudioWindow {
                 this.tmask.clear_cache();
                 this.hwnd = std::ptr::null_mut();
                 this.visible = false;
+                crate::platform::sys::activity::app_activity().set_studio_open(false);
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

@@ -16,7 +16,7 @@ use super::super::http_router::handle_post_mcp_body;
 use super::super::lifecycle::McpServerHandle;
 use super::super::oauth::epoch::AUTH_EPOCH_VALUE;
 use super::super::tools::execute_leaf_tool_with_session;
-use super::super::{is_pure_loopback_request, lock_mutex, McpState};
+use super::super::{is_pure_loopback_request, McpState};
 
 fn alloc_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
@@ -412,7 +412,21 @@ fn test_m4_stale_session_returns_404_never_400_and_no_stateless_rehydrate() {
     let (srv, _store, dir, tok) = start_live("stale_404");
     let port = srv.bound_port();
 
-    // 1. Unknown session ID -> 404 + reconnect headers.
+    // 1. Valid-format evicted session ID with valid epoch=2 token rehydrates seamlessly (Option B).
+    let (st_ok, _, _) = http_send(
+        port,
+        "POST",
+        "/mcp",
+        &[
+            ("Authorization", &format!("Bearer {tok}")),
+            ("Content-Type", "application/json"),
+            ("Mcp-Session-Id", "pet_evicted_valid_01"),
+        ],
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+    );
+    assert_eq!(st_ok, 200);
+
+    // 2. Malformed session ID -> 404 + reconnect headers.
     let (st, hdrs, _) = http_send(
         port,
         "POST",
@@ -420,7 +434,7 @@ fn test_m4_stale_session_returns_404_never_400_and_no_stateless_rehydrate() {
         &[
             ("Authorization", &format!("Bearer {tok}")),
             ("Content-Type", "application/json"),
-            ("Mcp-Session-Id", "pet_unknown_stale"),
+            ("Mcp-Session-Id", "bad/sid"),
         ],
         r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
     );
@@ -428,10 +442,13 @@ fn test_m4_stale_session_returns_404_never_400_and_no_stateless_rehydrate() {
     assert!(head_has(&hdrs, "x-arkpet-reconnect: reinitialize"));
     assert!(head_has(&hdrs, "x-arkpet-auth-epoch: 2"));
 
-    // 2. Active session with stale epoch in session_epochs -> 404.
+    // 3. Active session with stale epoch in session_epochs -> 404.
     let exp = now_epoch_f64() + MCP_SESSION_TTL_SEC;
-    lock_mutex(&srv.state.active_sessions).insert("pet_old_epoch_sid".into(), exp);
-    lock_mutex(&srv.state.session_epochs).insert("pet_old_epoch_sid".into(), 1);
+    {
+        let mut sec = super::super::write_rwlock(&srv.state.session_security);
+        sec.active_sessions.insert("pet_old_epoch_sid".into(), exp);
+        sec.session_epochs.insert("pet_old_epoch_sid".into(), 1);
+    }
     let (st2, hdrs2, _) = http_send(
         port,
         "POST",
@@ -446,6 +463,66 @@ fn test_m4_stale_session_returns_404_never_400_and_no_stateless_rehydrate() {
     assert_eq!(st2, 404);
     assert!(head_has(&hdrs2, "x-arkpet-reconnect: reinitialize"));
     assert!(head_has(&hdrs2, "x-arkpet-auth-epoch: 2"));
+
+    // 4. Explicitly deleted session (DELETE /mcp) -> 404 + reconnect headers.
+    let (st_del, _, _) = http_send(
+        port,
+        "DELETE",
+        "/mcp",
+        &[
+            ("Authorization", &format!("Bearer {tok}")),
+            ("Mcp-Session-Id", "pet_evicted_valid_01"),
+        ],
+        "",
+    );
+    assert_eq!(st_del, 204);
+    let (st3, hdrs3, _) = http_send(
+        port,
+        "POST",
+        "/mcp",
+        &[
+            ("Authorization", &format!("Bearer {tok}")),
+            ("Content-Type", "application/json"),
+            ("Mcp-Session-Id", "pet_evicted_valid_01"),
+        ],
+        r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
+    );
+    assert_eq!(st3, 404);
+    assert!(head_has(&hdrs3, "x-arkpet-reconnect: reinitialize"));
+    assert!(head_has(&hdrs3, "x-arkpet-auth-epoch: 2"));
+
+    srv.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_funnel_request_forces_connection_close_to_avoid_502_race() {
+    let (srv, _store, dir, tok) = start_live("funnel_close");
+    let port = srv.bound_port();
+    let send_raw = |funnel: bool| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let extra = if funnel { "Tailscale-Funnel-Request: ?1\r\n" } else { "" };
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\n{extra}Content-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).expect("write request");
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).expect("read response");
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+
+    let funnel_resp = send_raw(true);
+    let funnel_head = funnel_resp.split_once("\r\n\r\n").map(|(h, _)| h).unwrap_or(&funnel_resp);
+    assert!(funnel_head.starts_with("HTTP/1.1 200"));
+    assert!(head_has(funnel_head, "connection: close"), "expected Connection: close for Funnel req: {funnel_head}");
+
+    let local_resp = send_raw(false);
+    let local_head = local_resp.split_once("\r\n\r\n").map(|(h, _)| h).unwrap_or(&local_resp);
+    assert!(local_head.starts_with("HTTP/1.1 200"));
+    assert!(head_has(local_head, "connection: keep-alive"), "expected Connection: keep-alive for local req: {local_head}");
 
     srv.stop();
     let _ = std::fs::remove_dir_all(&dir);

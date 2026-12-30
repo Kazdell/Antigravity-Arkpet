@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read};
+use std::sync::OnceLock;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -185,6 +187,108 @@ fn build_agy_command(agy_exe: &Path, prompt: &str, opts: AgyInvokeOptions<'_>) -
     cmd
 }
 
+/// P3-17: Minimal borrowed deserialization structs avoiding `serde_json::Value` DOM alloc per chunk.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StreamContentPart<'a> {
+    Obj {
+        #[serde(borrow)]
+        text: Option<Cow<'a, str>>,
+    },
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StreamInnerContent<'a> {
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Arr(#[serde(borrow)] Vec<StreamContentPart<'a>>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StreamCandidate<'a> {
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Obj {
+        #[serde(borrow)]
+        text: Option<Cow<'a, str>>,
+        #[serde(borrow)]
+        content: Option<StreamInnerContent<'a>>,
+    },
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(serde::Deserialize)]
+struct StreamLineTyped<'a> {
+    #[serde(rename = "type", borrow)]
+    ev_type: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    delta: Option<StreamCandidate<'a>>,
+    #[serde(borrow)]
+    text: Option<StreamCandidate<'a>>,
+    #[serde(borrow)]
+    result: Option<StreamCandidate<'a>>,
+    #[serde(borrow)]
+    content: Option<StreamCandidate<'a>>,
+    #[serde(borrow)]
+    message: Option<StreamCandidate<'a>>,
+}
+
+impl<'a> StreamCandidate<'a> {
+    fn into_text(self) -> Option<String> {
+        match self {
+            Self::Str(s) if !s.is_empty() => Some(s.into_owned()),
+            Self::Obj { text, content } => {
+                if let Some(s) = text.filter(|s| !s.is_empty()) {
+                    return Some(s.into_owned());
+                }
+                match content {
+                    Some(StreamInnerContent::Str(s)) if !s.is_empty() => Some(s.into_owned()),
+                    Some(StreamInnerContent::Arr(arr)) => {
+                        let mut joined = String::new();
+                        for part in arr {
+                            if let StreamContentPart::Obj { text: Some(t) } = part {
+                                joined.push_str(&t);
+                            }
+                        }
+                        (!joined.is_empty()).then_some(joined)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn extract_stream_line_typed(trimmed: &str) -> Result<Option<AgyStreamEvent>, ()> {
+    let parsed: StreamLineTyped<'_> = serde_json::from_str(trimmed).map_err(|_| ())?;
+    if parsed
+        .ev_type
+        .as_deref()
+        .is_some_and(|t| t.to_ascii_lowercase().contains("tool"))
+    {
+        if let Some(name) = parsed.name {
+            return Ok(Some(AgyStreamEvent::Tool(name.into_owned())));
+        }
+    }
+    for cand in [
+        parsed.delta,
+        parsed.text,
+        parsed.result,
+        parsed.content,
+        parsed.message,
+    ] {
+        if let Some(txt) = cand.and_then(StreamCandidate::into_text) {
+            return Ok(Some(AgyStreamEvent::Chunk(txt)));
+        }
+    }
+    Ok(None)
+}
+
 fn handle_stream_line(
     trimmed: &str,
     last_chunk: &mut String,
@@ -192,23 +296,17 @@ fn handle_stream_line(
     notify_ptr: usize,
     notify_msg: u32,
 ) {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        let _ = tx.send(AgyStreamEvent::Chunk(format!("{trimmed}\n")));
-        return;
-    };
-    let ev_type = val
-        .get("type")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ev_type.contains("tool") {
-        if let Some(name) = val.get("name").and_then(|x| x.as_str()) {
-            send_and_notify(tx, notify_ptr, notify_msg, AgyStreamEvent::Tool(name.to_string()));
+    let txt = match extract_stream_line_typed(trimmed) {
+        Err(()) => {
+            let _ = tx.send(AgyStreamEvent::Chunk(format!("{trimmed}\n")));
             return;
         }
-    }
-    let Some(txt) = extract_stream_text(&val) else {
-        return;
+        Ok(Some(AgyStreamEvent::Tool(name))) => {
+            send_and_notify(tx, notify_ptr, notify_msg, AgyStreamEvent::Tool(name));
+            return;
+        }
+        Ok(Some(AgyStreamEvent::Chunk(t))) => t,
+        Ok(_) => return,
     };
     if txt == *last_chunk {
         return;
@@ -293,6 +391,92 @@ fn pump_child_stdout(
     false
 }
 
+/// P3-18: Shared single-thread cancel watcher for all active `agy` streams (0 threads/session,
+/// sleeps completely idle on `Condvar::wait` when no streams are active).
+struct CancelWatchEntry {
+    id: u64,
+    child: Arc<Mutex<Option<Child>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct SharedCancelWatchHub {
+    entries: Mutex<Vec<CancelWatchEntry>>,
+    cvar: Condvar,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+fn shared_cancel_hub() -> &'static Arc<SharedCancelWatchHub> {
+    static HUB: OnceLock<Arc<SharedCancelWatchHub>> = OnceLock::new();
+    HUB.get_or_init(|| {
+        let hub = Arc::new(SharedCancelWatchHub {
+            entries: Mutex::new(Vec::new()),
+            cvar: Condvar::new(),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+        });
+        let bg = Arc::clone(&hub);
+        let _ = std::thread::Builder::new()
+            .name("agy-cancel-hub".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let Ok(mut list) = bg.entries.lock() else {
+                    return;
+                };
+                loop {
+                    while list.is_empty() {
+                        let Ok(g) = bg.cvar.wait(list) else {
+                            return;
+                        };
+                        list = g;
+                    }
+                    list.retain(|e| {
+                        if e.cancel.load(Ordering::Relaxed) {
+                            if let Ok(mut cg) = e.child.lock() {
+                                if let Some(ref mut c) = *cg {
+                                    let _ = c.kill();
+                                }
+                            }
+                            return false;
+                        }
+                        true
+                    });
+                    if !list.is_empty() {
+                        let Ok((g, _)) = bg
+                            .cvar
+                            .wait_timeout(list, Duration::from_millis(CANCEL_WATCH_POLL_MS))
+                        else {
+                            return;
+                        };
+                        list = g;
+                    }
+                }
+            });
+        hub
+    })
+}
+
+struct SharedCancelWatchGuard(u64);
+
+impl SharedCancelWatchGuard {
+    fn register(child: Arc<Mutex<Option<Child>>>, cancel: Arc<AtomicBool>) -> Self {
+        let hub = shared_cancel_hub();
+        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut list) = hub.entries.lock() {
+            list.push(CancelWatchEntry { id, child, cancel });
+            hub.cvar.notify_one();
+        }
+        Self(id)
+    }
+}
+
+impl Drop for SharedCancelWatchGuard {
+    fn drop(&mut self) {
+        let hub = shared_cancel_hub();
+        if let Ok(mut list) = hub.entries.lock() {
+            list.retain(|e| e.id != self.0);
+        }
+    }
+}
+
 /// Spawns `agy.exe [--conversation <id>] -p <prompt> --output-format stream-json` asynchronously
 /// and streams parsed text/tool/completion events back over `tx`.
 pub fn spawn_agy_stream(
@@ -325,43 +509,14 @@ pub fn spawn_agy_stream(
         let _job = crate::platform::sys::attach_child_kill_on_close(&child);
         let stdout = child.stdout.take();
         let child_slot = Arc::new(Mutex::new(Some(child)));
-        let finished = Arc::new((Mutex::new(false), Condvar::new()));
-
-        let watcher = {
-            let child_w = Arc::clone(&child_slot);
-            let cancel_w = Arc::clone(&cancel_cl);
-            let fin_w = Arc::clone(&finished);
-            std::thread::spawn(move || {
-                let (lock, cvar) = &*fin_w;
-                let Ok(mut done) = lock.lock() else { return };
-                while !*done {
-                    if cancel_w.load(Ordering::Relaxed) {
-                        if let Ok(mut g) = child_w.lock() {
-                            if let Some(ref mut c) = *g {
-                                let _ = c.kill();
-                            }
-                        }
-                        break;
-                    }
-                    let Ok((g, _)) = cvar.wait_timeout(done, Duration::from_millis(CANCEL_WATCH_POLL_MS)) else {
-                        break;
-                    };
-                    done = g;
-                }
-            })
-        };
+        // P3-18: Register with the single shared cancel-watcher hub instead of spawning a thread per session.
+        let _cancel_reg = SharedCancelWatchGuard::register(Arc::clone(&child_slot), Arc::clone(&cancel_cl));
 
         let cancelled = if let Some(stdout) = stdout {
             pump_child_stdout(stdout, &child_slot, &cancel_cl, &tx, notify_ptr, notify_msg)
         } else {
             false
         };
-
-        if let Ok(mut done) = finished.0.lock() {
-            *done = true;
-            finished.1.notify_all();
-        }
-        let _ = watcher.join();
 
         if cancelled {
             return;
@@ -433,11 +588,11 @@ fn collect_child_output(mut child: Child, timeout: std::time::Duration) -> Resul
     let reader_handle = std::thread::spawn(move || {
         let mut last_chunk = String::new();
         let mut out_conv_id = String::new();
-        for line_res in BufReader::new(stdout).lines() {
+        let mut reader = BufReader::new(stdout);
+        while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_STREAM_LINE_BYTES) {
             if timed_out_reader.load(Ordering::Relaxed) {
                 break;
             }
-            let Ok(line) = line_res else { break; };
             let trimmed = line.trim();
             if !trimmed.is_empty() && !process_stream_line(trimmed, &tx, &mut last_chunk, &mut out_conv_id) {
                 break;
@@ -453,7 +608,7 @@ fn collect_child_output(mut child: Child, timeout: std::time::Duration) -> Resul
         let recv = rem.map(|r| rx.recv_timeout(r));
         match recv {
             Some(Ok(chunk)) => {
-                if collected.len() <= MAX_BLOCKING_REPLY_BYTES {
+                if collected.len() < MAX_BLOCKING_REPLY_BYTES {
                     collected.push_str(&chunk);
                 }
             }

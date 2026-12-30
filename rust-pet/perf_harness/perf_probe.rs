@@ -267,6 +267,154 @@ pub(crate) fn run(_args: &[String]) {
     );
 
     println!("{}", "-".repeat(112));
+    run_w0_baseline(&app_root, &tmp_dir, &store, &mcp, &scopes);
     snapshot_process_telemetry("AFTER");
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+fn measure_single<F: FnMut()>(label: &str, runs: usize, mut f: F) {
+    f(); // warmup
+    let mut samples = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        f();
+        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (p50, p95, max) = stats(samples);
+    println!("{:<34} | p50={:>8.3} ms | p95={:>8.3} ms | max={:>8.3} ms", label, p50, p95, max);
+}
+
+fn run_w0_baseline(
+    app_root: &Path,
+    tmp_dir: &Path,
+    store: &Arc<AssistantStore>,
+    mcp: &Arc<McpServerHandle>,
+    scopes: &[String],
+) {
+    use std::io::Write;
+    use crate::core::telemetry::{TelemetryCollector, TelemetryPrefs};
+    use crate::core::telemetry::transcript::TranscriptCache;
+    use crate::platform::desktop_ctl::capture::capture_rect_bgra_gdi;
+    use crate::platform::desktop_ctl::reflex_vision::match_template_sad;
+    use crate::platform::desktop_ctl::CaptureRect;
+    use crate::platform::sys::cleanup::{
+        scan_app_cache_preview, scan_temp_cleanup_preview, scan_top_process_groups,
+    };
+
+    println!();
+    println!("=== W0 BASELINE PROBE (v0.8.13, release, 1 warmup + 7 runs) ===");
+
+    // 1. Cold-start catalog load
+    let rig_data = app_root.join("rig-data");
+    measure_single("W0::cold_load_catalog", 7, || {
+        let _ = load_catalog(&rig_data, app_root, "vi");
+    });
+
+    // 2. CreateToolhelp32Snapshot / process group scan
+    measure_single("W0::toolhelp32_scan_top_procs", 7, || {
+        let _ = scan_top_process_groups(10);
+    });
+
+    // 3. Telemetry tick on live brain_dir
+    let mut tel = TelemetryCollector::new(app_root, tmp_dir);
+    let prefs = TelemetryPrefs::default();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let day_start = now_ms - (now_ms % 86_400_000);
+    measure_single("W0::telemetry_collect_tick", 7, || {
+        let _ = tel.collect(&prefs, now_ms, day_start, None);
+    });
+
+    // 4. read_tools (ws_read_file on 1.9 MB file, just under 2 MB MAX_READ_FILE_BYTES, lines 1..50)
+    let big_file = tmp_dir.join("big_1_9mb.txt");
+    if let Ok(mut f) = std::fs::File::create(&big_file) {
+        let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+        for _ in 0..(1900 * 1024 / 64) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+    let tmp_str = tmp_dir.to_string_lossy().to_string();
+    if let Ok(ws_tmp) = store.create_workspace("PerfTmp", Some(&tmp_str)) {
+        store.update_workspace_flags(&ws_tmp.id, Some(true), Some(false));
+        let _ = store.set_active_workspace(&ws_tmp.id);
+    }
+    let mut read_args = Map::new();
+    read_args.insert("path".into(), json!(big_file.to_string_lossy().to_string()));
+    read_args.insert("start_line".into(), json!(1));
+    read_args.insert("end_line".into(), json!(50));
+    measure_single("W0::read_tools_1.9MB_head50", 7, || {
+        let _ = mcp.probe_mcp_call("ws_read_file", &read_args, scopes);
+    });
+
+    // 5. temp_clean & app_cache preview
+    measure_single("W0::temp_clean_preview", 5, || {
+        let _ = scan_temp_cleanup_preview();
+    });
+    measure_single("W0::app_cache_preview", 5, || {
+        let _ = scan_app_cache_preview();
+    });
+
+    // 6. transcript.rs (append 1 NDJSON line to 500-line file + TranscriptCache::load)
+    let tr_file = tmp_dir.join("transcript_w0.jsonl");
+    if let Ok(mut f) = std::fs::File::create(&tr_file) {
+        for i in 0..500usize {
+            let _ = writeln!(
+                f,
+                "{{\"type\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:{:02}Z\",\"message\":{{\"model\":\"claude-sonnet-4\",\"usage\":{{\"input_tokens\":1200,\"cache_read_input_tokens\":8000,\"output_tokens\":320}},\"content\":[{{\"type\":\"text\",\"text\":\"Step {} payload with realistic text content for baseline benchmark.\"}}]}}}}",
+                i % 60, i
+            );
+        }
+    }
+    let mut tr_cache = TranscriptCache::default();
+    let _ = tr_cache.load("w0-conv", &tr_file);
+    let mut append_idx = 0usize;
+    measure_single("W0::transcript_append_1line", 7, || {
+        append_idx += 1;
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&tr_file) {
+            let _ = writeln!(
+                f,
+                "{{\"type\":\"assistant\",\"timestamp\":\"2026-12-29T10:05:00Z\",\"message\":{{\"model\":\"claude-sonnet-4\",\"usage\":{{\"input_tokens\":1300,\"cache_read_input_tokens\":8200,\"output_tokens\":350}},\"content\":[{{\"type\":\"text\",\"text\":\"Append line {}\"}}]}}}}",
+                append_idx
+            );
+        }
+        let _ = tr_cache.load("w0-conv", &tr_file);
+    });
+
+    // 7. capture.rs (GDI 1280x720 consecutive frames)
+    let rect = CaptureRect { x: 0, y: 0, width: 1280, height: 720 };
+    measure_single("W0::capture_gdi_720p_1frame", 11, || {
+        let _ = capture_rect_bgra_gdi(rect);
+    });
+
+    // 8. reflex_vision.rs (1920x1080 BGRA + 32x32 template: worst-case bottom-right hit & full miss)
+    let (fw, fh) = (1920usize, 1080usize);
+    let mut frame = vec![0u8; fw * fh * 4];
+    for y in 0..fh {
+        for x in 0..fw {
+            let o = (y * fw + x) * 4;
+            frame[o] = ((x * 3 + y * 5) & 0xFF) as u8;
+            frame[o + 1] = ((x * 7 + y * 2) & 0xFF) as u8;
+            frame[o + 2] = ((x + y * 11) & 0xFF) as u8;
+            frame[o + 3] = 255;
+        }
+    }
+    let (tw, th) = (32usize, 32usize);
+    let mut tpl_hit = vec![0u8; tw * th * 4];
+    let (hx, hy) = (fw - tw - 4, fh - th - 4);
+    for ty in 0..th {
+        let s = ((hy + ty) * fw + hx) * 4;
+        let d = ty * tw * 4;
+        tpl_hit[d..d + tw * 4].copy_from_slice(&frame[s..s + tw * 4]);
+    }
+    let tpl_miss = vec![123u8; tw * th * 4];
+    measure_single("W0::reflex_vision_1080p_hit", 5, || {
+        let hit = match_template_sad(&frame, fw as u32, fh as u32, &tpl_hit, tw as u32, th as u32, 32 * 32 * 12);
+        std::hint::black_box(hit);
+    });
+    measure_single("W0::reflex_vision_1080p_miss", 5, || {
+        let hit = match_template_sad(&frame, fw as u32, fh as u32, &tpl_miss, tw as u32, th as u32, 32 * 32 * 12);
+        std::hint::black_box(hit);
+    });
 }

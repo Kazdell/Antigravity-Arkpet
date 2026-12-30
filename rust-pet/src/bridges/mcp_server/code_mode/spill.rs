@@ -252,6 +252,28 @@ impl SpillStore {
         prune_expired_locked(&mut guard, now_secs)
     }
 
+    pub(crate) fn remove_by_session(&self, session_id: &str) -> usize {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return 0;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.entries.len();
+        let mut freed = 0usize;
+        guard.entries.retain(|e| {
+            let remove = e.session_id == sid;
+            if remove {
+                freed = freed.saturating_add(e.payload.len());
+            }
+            !remove
+        });
+        guard.total_bytes = guard.total_bytes.saturating_sub(freed);
+        if guard.entries.is_empty() {
+            guard.total_bytes = 0;
+        }
+        before.saturating_sub(guard.entries.len())
+    }
+
     pub(crate) fn total_bytes(&self) -> usize {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).total_bytes
     }
@@ -493,5 +515,23 @@ mod tests {
         assert_eq!(res["chunk"], "abc");
         assert_eq!(res["nextOffset"], 5);
         assert_eq!(res["eof"], false);
+    }
+
+    #[test]
+    fn test_remove_by_session_updates_total_bytes_cleanly() {
+        let store = SpillStore::new();
+        let scopes = vec!["ws:read".to_string()];
+        let a1 = store.put_at("sess_a", "ws:read", "A".repeat(100), 6000).expect("a1");
+        let b1 = store.put_at("sess_b", "ws:read", "B".repeat(250), 6001).expect("b1");
+        let a2 = store.put_at("sess_a", "ws:read", "C".repeat(150), 6002).expect("a2");
+        assert_eq!(store.total_bytes(), 500);
+
+        assert_eq!(store.remove_by_session("  sess_a "), 2);
+        assert_eq!(store.total_bytes(), 250);
+        assert_eq!(store.remove_by_session("sess_a"), 0);
+        assert_eq!(store.remove_by_session(""), 0);
+        assert_eq!(store.read_at(&a1, "sess_a", &scopes, 0, None, 6005)["code"], "NOT_FOUND");
+        assert_eq!(store.read_at(&a2, "sess_a", &scopes, 0, None, 6005)["code"], "NOT_FOUND");
+        assert_eq!(store.read_at(&b1, "sess_b", &scopes, 0, None, 6005)["ok"], true);
     }
 }

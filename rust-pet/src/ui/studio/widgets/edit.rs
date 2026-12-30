@@ -1,5 +1,6 @@
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, MapWindowPoints};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows_sys::Win32::UI::Controls::WC_EDITW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, PostMessageW, SendMessageW,
@@ -22,7 +23,28 @@ struct EditHookState {
     kind: u8,
 }
 
-unsafe fn handle_edit_key(st: &EditHookState, msg: u32, wparam: WPARAM) -> Option<LRESULT> {
+/// P4-03: Invalidate only the edit widget's bounding rect (+6px focus ring padding) in parent client coords.
+unsafe fn invalidate_edit_region(hwnd: HWND, parent: HWND) {
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if GetWindowRect(hwnd, &mut rc) != 0 {
+        let mut pts = [
+            POINT { x: rc.left, y: rc.top },
+            POINT { x: rc.right, y: rc.bottom },
+        ];
+        MapWindowPoints(std::ptr::null_mut(), parent, pts.as_mut_ptr(), 2);
+        let dirty = RECT {
+            left: (pts[0].x - 6).max(0),
+            top: (pts[0].y - 6).max(0),
+            right: pts[1].x + 6,
+            bottom: pts[1].y + 6,
+        };
+        InvalidateRect(parent, &dirty, 0);
+    } else {
+        InvalidateRect(parent, std::ptr::null(), 0);
+    }
+}
+
+unsafe fn handle_edit_key(hwnd: HWND, st: &EditHookState, msg: u32, wparam: WPARAM) -> Option<LRESULT> {
     let is_enter_or_esc = wparam == 0x0D || wparam == 0x1B;
     if msg == WM_KEYDOWN && is_enter_or_esc {
         let (app_msg, wp) = if wparam == 0x0D {
@@ -40,7 +62,7 @@ unsafe fn handle_edit_key(st: &EditHookState, msg: u32, wparam: WPARAM) -> Optio
         if st.kind == 0 {
             PostMessageW(st.parent, WM_APP_SEARCH_CHG, 0, 0);
         } else if st.kind == 1 || st.kind == 2 {
-            InvalidateRect(st.parent, std::ptr::null(), 0);
+            invalidate_edit_region(hwnd, st.parent);
         }
     }
     None
@@ -61,7 +83,7 @@ unsafe extern "system" fn edit_sub_proc(
     if msg == WM_DESTROY {
         return restore_and_drop_edit_subclass(hwnd, msg, wparam, lparam, ptr, orig);
     }
-    if let Some(handled) = handle_edit_key(st, msg, wparam) {
+    if let Some(handled) = handle_edit_key(hwnd, st, msg, wparam) {
         return handled;
     }
     let res = call_orig_wnd_proc(orig, hwnd, msg, wparam, lparam);
@@ -69,7 +91,7 @@ unsafe extern "system" fn edit_sub_proc(
         if st.kind == 0 {
             PostMessageW(st.parent, WM_APP_SEARCH_CHG, 0, 0);
         } else if st.kind == 1 || st.kind == 2 {
-            InvalidateRect(st.parent, std::ptr::null(), 0);
+            invalidate_edit_region(hwnd, st.parent);
         }
     } else if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
         PostMessageW(st.parent, WM_APP_EDIT_FOCUS, if msg == WM_SETFOCUS { 1 } else { 0 }, st.kind as LPARAM);

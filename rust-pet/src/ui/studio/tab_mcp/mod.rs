@@ -8,6 +8,7 @@ use super::widgets::BtnTone;
 use super::{HitCmd, StudioTab, StudioWindow};
 
 mod dive_and_logs;
+pub(in crate::ui::studio) mod sessions;
 mod tunnel;
 
 impl StudioWindow {
@@ -87,7 +88,7 @@ impl StudioWindow {
         self.draw_mcp_server_section(col, x0, cw, &mut y, mcp_st, has_tunnel_url);
         self.with_pm(|pm| draw_divider_1px(pm, (x0 as f32, y as f32), ((x0 + cw) as f32, y as f32), p.border_subtle));
         y += sc.dp(10);
-        self.draw_mcp_tunnel_section(col, x0, cw, &mut y, tun, p);
+        self.draw_mcp_tunnel_section(col, x0, cw, &mut y, mcp_st, p);
 
         let (ws_lbl, ws_tone) = match self.assistant.active_workspace() {
             Some(ws) => {

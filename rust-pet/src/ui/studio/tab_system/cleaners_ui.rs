@@ -55,7 +55,7 @@ impl StudioWindow {
         clip: RectI,
     ) {
         if let Some(hit) = Self::intersect_rect(r, clip) {
-            self.draw_pill_btn(&r, lbl, tone, icon);
+            self.draw_pill_btn_clipped(&r, lbl, tone, icon, Some(clip));
             self.zone(hit, HitCmd::System(cmd));
         }
     }
@@ -75,17 +75,8 @@ impl StudioWindow {
             }
         } else if self.sys_tab.temp_busy {
             s.dp(28)
-        } else if let Some(ref prev) = self.sys_tab.temp_preview {
-            let mut active_cats = 0i32;
-            let mut present = [false; 3];
-            for item in &prev.items {
-                let cat = temp_item_category(item);
-                if !present[cat] {
-                    present[cat] = true;
-                    active_cats += 1;
-                }
-            }
-            (active_cats.max(1)) * row_h + s.dp(8)
+        } else if self.sys_tab.temp_preview.is_some() {
+            (self.sys_tab.temp_active_cats.max(1)) * row_h + s.dp(8)
         } else {
             s.dp(34)
         };
@@ -283,13 +274,10 @@ impl StudioWindow {
         r: RectI,
         (checked, frac): (bool, f32),
         (title, meta): (&str, &str),
-        cmd: SysCmd,
         clip: RectI,
         p: ThemePalette,
-    ) {
-        let Some(hit) = Self::intersect_rect(r, clip) else {
-            return;
-        };
+    ) -> Option<RectI> {
+        let hit = Self::intersect_rect(r, clip)?;
         let s = self.dpi_scale;
         let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
         let cb_sz = s.dp(15);
@@ -343,7 +331,7 @@ impl StudioWindow {
             if checked { p.ink_primary } else { p.ink_muted },
             hit,
         );
-        self.zone(hit, HitCmd::System(cmd));
+        Some(hit)
     }
 
     pub(super) fn draw_sys_cleaners_card(
@@ -465,37 +453,43 @@ impl StudioWindow {
             *cy += s.dp(28);
             return;
         }
-        if let Some(prev) = self.sys_tab.app_cache_preview.clone() {
-            let sel_bytes: u64 = prev
+        if let Some(prev) = self.sys_tab.app_cache_preview.as_ref() {
+            let total_groups = prev.groups.len();
+            let max_b = prev.groups.first().map(|g| g.bytes).unwrap_or(1).max(1) as f32;
+            let visible_rows: Vec<(String, u64, usize, bool)> = prev
                 .groups
                 .iter()
-                .filter(|g| self.sys_tab.selected_app_caches.contains(&g.app_name))
-                .map(|g| g.bytes)
-                .sum();
-            let sel_n = prev
-                .groups
-                .iter()
-                .filter(|g| self.sys_tab.selected_app_caches.contains(&g.app_name))
-                .count();
-            let sum = format!("Đã chọn {sel_n}/{} · {:.1} MB", prev.groups.len(), sel_bytes as f64 / (1024.0 * 1024.0));
+                .take(7)
+                .map(|g| {
+                    let checked = self.sys_tab.selected_app_caches.contains(&g.app_name);
+                    (g.app_name.clone(), g.bytes, g.file_count, checked)
+                })
+                .collect();
+            let sel_bytes = self.sys_tab.app_sel_bytes;
+            let sel_n = self.sys_tab.app_sel_count;
             let sum_i18n = match self.lang_code() {
-                "en" => format!("Selected {sel_n}/{} · {:.1} MB", prev.groups.len(), sel_bytes as f64 / (1024.0 * 1024.0)),
-                "zh" => format!("已选 {sel_n}/{} · {:.1} MB", prev.groups.len(), sel_bytes as f64 / (1024.0 * 1024.0)),
-                _ => sum,
+                "en" => format!("Selected {sel_n}/{total_groups} · {:.1} MB", sel_bytes as f64 / (1024.0 * 1024.0)),
+                "zh" => format!("已选 {sel_n}/{total_groups} · {:.1} MB", sel_bytes as f64 / (1024.0 * 1024.0)),
+                _ => format!("Đã chọn {sel_n}/{total_groups} · {:.1} MB", sel_bytes as f64 / (1024.0 * 1024.0)),
             };
             self.draw_select_all_controls((x, *cy, w), &sum_i18n, (SysCmd::SetAllAppCacheItems(true), SysCmd::SetAllAppCacheItems(false)), clip, p);
             *cy += s.dp(24);
-            let max_b = prev.groups.first().map(|g| g.bytes).unwrap_or(1).max(1) as f32;
             let row_h = s.dp(28);
-            for g in prev.groups.iter().take(7) {
-                let checked = self.sys_tab.selected_app_caches.contains(&g.app_name);
-                let meta = format!("{:.1} MB · {} files", g.bytes as f64 / (1024.0 * 1024.0), g.file_count);
+            for (app_name, bytes, file_count, checked) in visible_rows {
+                let meta = format!("{:.1} MB · {file_count} files", bytes as f64 / (1024.0 * 1024.0));
                 let rr = RectI::new(x + s.dp(10), *cy, w - s.dp(20), row_h - s.dp(2));
-                self.draw_checkbox_row(rr, (checked, g.bytes as f32 / max_b), (&g.app_name, &meta), SysCmd::ToggleAppCacheItem(g.app_name.clone()), clip, p);
+                if let Some(hit) = self.draw_checkbox_row(rr, (checked, bytes as f32 / max_b), (&app_name, &meta), clip, p) {
+                    self.zone(hit, HitCmd::System(SysCmd::ToggleAppCacheItem(app_name)));
+                }
                 *cy += row_h;
             }
-            if prev.groups.len() > 7 {
-                let more = format!("+{} ứng dụng khác", prev.groups.len() - 7);
+            if total_groups > 7 {
+                let extra = total_groups - 7;
+                let more = match self.lang_code() {
+                    "en" => format!("+{extra} more apps"),
+                    "zh" => format!("+{extra} 个其他应用"),
+                    _ => format!("+{extra} ứng dụng khác"),
+                };
                 self.draw_text_clipped(self.font_badge, &more, x + s.dp(20), *cy, p.ink_muted, clip);
             }
             return;
@@ -527,16 +521,11 @@ impl StudioWindow {
             *cy += s.dp(28);
             return;
         }
-        if let Some(prev) = self.sys_tab.temp_preview.clone() {
-            let mut counts = [0usize; 3];
-            let mut bytes = [0u64; 3];
-            for item in &prev.items {
-                let c = temp_item_category(item);
-                counts[c] += 1;
-                bytes[c] = bytes[c].saturating_add(item.bytes);
-            }
-            let sel_bytes: u64 = (0..3).filter(|&i| self.sys_tab.selected_temp_cats[i]).map(|i| bytes[i]).sum();
-            let sel_items: usize = (0..3).filter(|&i| self.sys_tab.selected_temp_cats[i]).map(|i| counts[i]).sum();
+        if self.sys_tab.temp_preview.is_some() {
+            let counts = self.sys_tab.temp_cat_counts;
+            let bytes = self.sys_tab.temp_cat_bytes;
+            let sel_bytes = self.sys_tab.temp_sel_bytes;
+            let sel_items = self.sys_tab.temp_sel_items;
             let sum = match self.lang_code() {
                 "en" => format!("Selected {sel_items} items · {:.1} MB", sel_bytes as f64 / (1024.0 * 1024.0)),
                 "zh" => format!("已选 {sel_items} 项 · {:.1} MB", sel_bytes as f64 / (1024.0 * 1024.0)),
@@ -558,7 +547,9 @@ impl StudioWindow {
                 let checked = self.sys_tab.selected_temp_cats[i];
                 let meta = format!("{:.1} MB · {} items", bytes[i] as f64 / (1024.0 * 1024.0), counts[i]);
                 let rr = RectI::new(x + s.dp(10), *cy, w - s.dp(20), row_h - s.dp(2));
-                self.draw_checkbox_row(rr, (checked, bytes[i] as f32 / max_b), (labels[i], &meta), SysCmd::ToggleTempCat(i), clip, p);
+                if let Some(hit) = self.draw_checkbox_row(rr, (checked, bytes[i] as f32 / max_b), (labels[i], &meta), clip, p) {
+                    self.zone(hit, HitCmd::System(SysCmd::ToggleTempCat(i)));
+                }
                 *cy += row_h;
             }
             if shown == 0 {

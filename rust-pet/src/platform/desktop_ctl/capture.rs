@@ -1,6 +1,8 @@
 //! Fast GDI physical-pixel screen capture, bilinear downscale, PNG encoding & capture exclusion.
 
+use std::cell::RefCell;
 use std::io;
+use std::marker::PhantomData;
 use std::mem::size_of;
 use std::ptr::null_mut;
 
@@ -34,124 +36,203 @@ pub fn set_exclude_from_capture(hwnd: HWND, exclude: bool) -> bool {
     }
 }
 
-struct CaptureDib {
-    screen_dc: HDC,
+/// SP-3 (Capture): Thread-local reusable GDI DIB scratch surface (!Send + !Sync).
+pub(crate) struct CaptureScratchSurface {
     mem_dc: HDC,
     bmp: HBITMAP,
     prev_obj: HGDIOBJ,
     bits: *mut u8,
-    width: u32,
-    height: u32,
+    cap_w: u32,
+    cap_h: u32,
+    _not_send_sync: PhantomData<*mut ()>,
 }
 
-impl CaptureDib {
+#[allow(dead_code)] // W0 SP-3 (Capture); wired into P5-18 in W1.
+impl CaptureScratchSurface {
     fn new(width: u32, height: u32) -> Result<Self, DesktopCtlError> {
-        let byte_len = width
+        let mut s = Self {
+            mem_dc: null_mut(),
+            bmp: null_mut(),
+            prev_obj: null_mut(),
+            bits: null_mut(),
+            cap_w: 0,
+            cap_h: 0,
+            _not_send_sync: PhantomData,
+        };
+        s.ensure_size(width, height)?;
+        Ok(s)
+    }
+
+    fn ensure_size(&mut self, width: u32, height: u32) -> Result<(), DesktopCtlError> {
+        let _byte_len = width
             .checked_mul(height)
             .and_then(|px| px.checked_mul(4))
             .filter(|&n| n > 0 && n <= i32::MAX as u32)
             .ok_or_else(|| DesktopCtlError::new("Capture dimensions overflow DIB size"))?;
 
+        if !self.mem_dc.is_null() && !self.bits.is_null() && self.cap_w >= width && self.cap_h >= height {
+            return Ok(());
+        }
+
         let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
         bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = width as i32;
-        bmi.bmiHeader.biHeight = -(height as i32); // top-down scanlines
+        bmi.bmiHeader.biHeight = -(height as i32);
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
 
         unsafe {
+            self.release_bitmap_only();
             let screen_dc = GetDC(null_mut());
             if screen_dc.is_null() {
                 return Err(DesktopCtlError::new(format!("GetDC failed: {}", io::Error::last_os_error())));
             }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(null_mut(), screen_dc);
-                return Err(DesktopCtlError::new(format!("CreateCompatibleDC failed: {}", io::Error::last_os_error())));
+            if self.mem_dc.is_null() {
+                self.mem_dc = CreateCompatibleDC(screen_dc);
+                if self.mem_dc.is_null() {
+                    let err = io::Error::last_os_error();
+                    ReleaseDC(null_mut(), screen_dc);
+                    return Err(DesktopCtlError::new(format!("CreateCompatibleDC failed: {err}")));
+                }
             }
             let mut bits: *mut std::ffi::c_void = null_mut();
             let bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            ReleaseDC(null_mut(), screen_dc);
             if bmp.is_null() || bits.is_null() {
                 let err = io::Error::last_os_error();
-                DeleteDC(mem_dc);
-                ReleaseDC(null_mut(), screen_dc);
+                if !bmp.is_null() {
+                    DeleteObject(bmp as _);
+                }
                 return Err(DesktopCtlError::new(format!("CreateDIBSection failed: {err}")));
             }
-            let prev_obj = SelectObject(mem_dc, bmp as HGDIOBJ);
+            let prev_obj = SelectObject(self.mem_dc, bmp as HGDIOBJ);
             if prev_obj.is_null() || prev_obj == (-1isize) as HGDIOBJ {
                 let err = io::Error::last_os_error();
                 DeleteObject(bmp as _);
-                DeleteDC(mem_dc);
-                ReleaseDC(null_mut(), screen_dc);
                 return Err(DesktopCtlError::new(format!("SelectObject failed: {err}")));
             }
-            let _ = byte_len;
-            Ok(Self {
-                screen_dc,
-                mem_dc,
-                bmp,
-                prev_obj,
-                bits: bits.cast(),
-                width,
-                height,
-            })
+            self.bmp = bmp;
+            self.prev_obj = prev_obj;
+            self.bits = bits.cast();
+            self.cap_w = width;
+            self.cap_h = height;
+            Ok(())
         }
     }
 
-    fn capture_rect_bgra(&mut self, rect: CaptureRect) -> Result<Vec<u8>, DesktopCtlError> {
-        let ok = unsafe {
-            BitBlt(
+    pub(crate) fn capacity_size(&self) -> (u32, u32) {
+        (self.cap_w, self.cap_h)
+    }
+
+    pub(crate) fn capture_rect_bgra(&mut self, rect: CaptureRect) -> Result<Vec<u8>, DesktopCtlError> {
+        self.ensure_size(rect.width, rect.height)?;
+        unsafe {
+            let screen_dc = GetDC(null_mut());
+            if screen_dc.is_null() {
+                return Err(DesktopCtlError::new(format!("GetDC failed: {}", io::Error::last_os_error())));
+            }
+            let ok = BitBlt(
                 self.mem_dc,
                 0,
                 0,
-                self.width as i32,
-                self.height as i32,
-                self.screen_dc,
+                rect.width as i32,
+                rect.height as i32,
+                screen_dc,
                 rect.x,
                 rect.y,
                 SRCCOPY | CAPTUREBLT,
-            )
-        };
-        if ok == 0 {
-            return Err(DesktopCtlError::new(format!("BitBlt failed: {}", io::Error::last_os_error())));
+            );
+            ReleaseDC(null_mut(), screen_dc);
+            if ok == 0 {
+                return Err(DesktopCtlError::new(format!("BitBlt failed: {}", io::Error::last_os_error())));
+            }
+            let stride = (self.cap_w as usize) * 4;
+            let row_bytes = (rect.width as usize) * 4;
+            let total_cap = stride * (self.cap_h as usize);
+            let src = std::slice::from_raw_parts(self.bits, total_cap);
+            if self.cap_w == rect.width {
+                return Ok(src[..row_bytes * (rect.height as usize)].to_vec());
+            }
+            let mut out = Vec::with_capacity(row_bytes * (rect.height as usize));
+            for y in 0..(rect.height as usize) {
+                let start = y * stride;
+                out.extend_from_slice(&src[start..start + row_bytes]);
+            }
+            Ok(out)
         }
-        let px_count = (self.width as usize) * (self.height as usize);
-        let src = unsafe { std::slice::from_raw_parts(self.bits, px_count * 4) };
-        Ok(src.to_vec())
     }
 
-    fn capture_rect(&mut self, rect: CaptureRect) -> Result<Vec<u8>, DesktopCtlError> {
-        let bgra = self.capture_rect_bgra(rect)?;
-        let mut rgba = vec![0u8; bgra.len()];
-        bgra_desktop_to_rgba(&bgra, &mut rgba);
-        Ok(rgba)
+    unsafe fn release_bitmap_only(&mut self) {
+        if !self.mem_dc.is_null() && !self.prev_obj.is_null() {
+            SelectObject(self.mem_dc, self.prev_obj);
+            self.prev_obj = null_mut();
+        }
+        if !self.bmp.is_null() {
+            DeleteObject(self.bmp as _);
+            self.bmp = null_mut();
+        }
+        self.bits = null_mut();
+        self.cap_w = 0;
+        self.cap_h = 0;
     }
 }
 
-impl Drop for CaptureDib {
+impl Drop for CaptureScratchSurface {
     fn drop(&mut self) {
         unsafe {
-            if !self.mem_dc.is_null() && !self.prev_obj.is_null() {
-                SelectObject(self.mem_dc, self.prev_obj);
-            }
-            if !self.bmp.is_null() {
-                DeleteObject(self.bmp as _);
-            }
+            self.release_bitmap_only();
             if !self.mem_dc.is_null() {
                 DeleteDC(self.mem_dc);
-            }
-            if !self.screen_dc.is_null() {
-                ReleaseDC(null_mut(), self.screen_dc);
+                self.mem_dc = null_mut();
             }
         }
     }
+}
+
+thread_local! {
+    static CAPTURE_GDI_SCRATCH: RefCell<Option<CaptureScratchSurface>> = const { RefCell::new(None) };
+}
+
+/// Borrows the current thread's reusable `CaptureScratchSurface` sized for at least `(width, height)`.
+#[allow(dead_code)] // W0 SP-3 (Capture); wired into P5-18 in W1.
+pub(crate) fn with_capture_scratch<R>(
+    width: u32,
+    height: u32,
+    f: impl FnOnce(&mut CaptureScratchSurface) -> Result<R, DesktopCtlError>,
+) -> Result<R, DesktopCtlError> {
+    CAPTURE_GDI_SCRATCH.with(|cell| {
+        let mut slot = cell
+            .try_borrow_mut()
+            .map_err(|_| DesktopCtlError::new("Capture scratch surface already borrowed on this thread"))?;
+        let surf = match slot.as_mut() {
+            Some(existing) => {
+                existing.ensure_size(width, height)?;
+                existing
+            }
+            None => {
+                let created = CaptureScratchSurface::new(width, height)?;
+                slot.insert(created)
+            }
+        };
+        f(surf)
+    })
+}
+
+/// Releases the current thread's cached capture scratch surface.
+#[allow(dead_code)] // W0 SP-3 (Capture); wired into P5-18 in W1.
+pub(crate) fn release_capture_scratch() {
+    CAPTURE_GDI_SCRATCH.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = None;
+        }
+    });
 }
 
 /// Converts Windows GDI 32-bpp BGRA (with undefined alpha) to opaque RGBA.
 /// Captures a physical desktop rectangle directly to BGRA via GDI (zero swizzle / encoding).
 pub fn capture_rect_bgra_gdi(rect: CaptureRect) -> Result<Vec<u8>, DesktopCtlError> {
-    CaptureDib::new(rect.width, rect.height)?.capture_rect_bgra(rect)
+    with_capture_scratch(rect.width, rect.height, |s| s.capture_rect_bgra(rect))
 }
 
 pub fn bgra_desktop_to_rgba(bgra: &[u8], rgba: &mut [u8]) {
@@ -384,12 +465,12 @@ pub fn capture_monitor(
             };
             (bytes, "dxgi", frame.unchanged, frame.dirty_rects.len())
         } else {
-            let mut dib = CaptureDib::new(captured_rect.width, captured_rect.height)?;
+            let bgra = capture_rect_bgra_gdi(captured_rect)?;
             let bytes = if opts.format == ImageFormat::Jpeg && no_scale {
-                let bgra = dib.capture_rect_bgra(captured_rect)?;
                 super::wic_jpeg::encode_bgra_jpeg(&bgra, out_w, out_h, opts.jpeg_quality)?
             } else {
-                let rgba = dib.capture_rect(captured_rect)?;
+                let mut rgba = vec![0u8; bgra.len()];
+                bgra_desktop_to_rgba(&bgra, &mut rgba);
                 let scaled = downscale_rgba_bilinear(&rgba, captured_rect.width, captured_rect.height, out_w, out_h);
                 match opts.format {
                     ImageFormat::Png => encode_rgb_png(&scaled, out_w, out_h)?,
@@ -456,5 +537,16 @@ mod tests {
         let mut buf = vec![0u8; reader.output_buffer_size()];
         let info = reader.next_frame(&mut buf).unwrap();
         assert_eq!(&buf[..info.buffer_size()], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn sp3_capture_scratch_reuses_thread_local_surface_and_releases_cleanly() {
+        let cap1 = with_capture_scratch(64, 32, |s| Ok(s.capacity_size())).unwrap();
+        assert_eq!(cap1, (64, 32));
+        let cap2 = with_capture_scratch(32, 16, |s| Ok(s.capacity_size())).unwrap();
+        assert_eq!(cap2, (64, 32));
+        let cap3 = with_capture_scratch(96, 48, |s| Ok(s.capacity_size())).unwrap();
+        assert_eq!(cap3, (96, 48));
+        release_capture_scratch();
     }
 }

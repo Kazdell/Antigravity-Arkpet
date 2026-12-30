@@ -1,13 +1,11 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use serde_json::{Map, Value};
 
 use crate::core::settings::PetSettings;
 use crate::platform::sys::cleanup::{
-    execute_app_cache_cleanup, execute_temp_cleanup, scan_app_cache_preview,
-    scan_temp_cleanup_preview, set_hkcu_startup_enabled, terminate_user_process_group,
+    set_hkcu_startup_enabled, terminate_user_process_group,
 };
 use crate::platform::sys::memory::{request_elevated_flush_async, FlushMode};
 use crate::ui::studio::{StudioAction, StudioWindow};
@@ -42,6 +40,7 @@ pub(in crate::ui::studio) enum SysCmd {
     CleanTemp,
     ScanAppCache,
     CleanAppCache,
+    ToggleDevAdmin(bool),
 }
 
 /// Parses and clamps direct numeric input for a System & RAM alert threshold field.
@@ -212,14 +211,6 @@ pub(super) fn apply_sys_setting_cmd(
             Some(("ramWhitelistApps", Value::Array(arr)))
         }
         _ => None,
-    }
-}
-
-struct BusyResetGuard(Arc<AtomicBool>);
-
-impl Drop for BusyResetGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -398,6 +389,7 @@ impl StudioWindow {
                 ),
             };
             self.sys_tab.selected_temp_cats = [true, true, true];
+            self.recompute_temp_totals(&prev);
             self.sys_tab.temp_preview = Some(prev);
             self.set_banner(msg, true);
             changed = true;
@@ -421,6 +413,7 @@ impl StudioWindow {
             };
             self.sys_tab.last_temp_report = Some(rep);
             self.sys_tab.temp_preview = None;
+            self.reset_temp_totals();
             self.set_banner(msg, true);
             changed = true;
         }
@@ -446,6 +439,7 @@ impl StudioWindow {
                 .iter()
                 .map(|g| g.app_name.clone())
                 .collect();
+            self.recompute_app_cache_totals(&prev);
             self.sys_tab.app_cache_preview = Some(prev);
             self.set_banner(msg, true);
             changed = true;
@@ -469,11 +463,85 @@ impl StudioWindow {
             };
             self.sys_tab.last_app_cache_report = Some(rep);
             self.sys_tab.app_cache_preview = None;
+            self.reset_app_cache_totals();
             self.set_banner(msg, true);
             changed = true;
         }
 
         changed
+    }
+
+
+    fn reset_app_cache_totals(&mut self) {
+        self.sys_tab.app_sel_count = 0;
+        self.sys_tab.app_sel_bytes = 0;
+    }
+
+    fn recompute_app_cache_totals(&mut self, prev: &crate::platform::sys::cleanup::AppCachePreview) {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for g in &prev.groups {
+            if self.sys_tab.selected_app_caches.contains(&g.app_name) {
+                count += 1;
+                bytes = bytes.saturating_add(g.bytes);
+            }
+        }
+        self.sys_tab.app_sel_count = count;
+        self.sys_tab.app_sel_bytes = bytes;
+    }
+
+    fn toggle_app_cache_totals(&mut self, bytes: u64, now_selected: bool) {
+        if now_selected {
+            self.sys_tab.app_sel_count = self.sys_tab.app_sel_count.saturating_add(1);
+            self.sys_tab.app_sel_bytes = self.sys_tab.app_sel_bytes.saturating_add(bytes);
+        } else {
+            self.sys_tab.app_sel_count = self.sys_tab.app_sel_count.saturating_sub(1);
+            self.sys_tab.app_sel_bytes = self.sys_tab.app_sel_bytes.saturating_sub(bytes);
+        }
+    }
+
+    fn set_all_app_cache_totals(&mut self, count: usize, total_bytes: u64, all: bool) {
+        if all {
+            self.sys_tab.app_sel_count = count;
+            self.sys_tab.app_sel_bytes = total_bytes;
+        } else {
+            self.reset_app_cache_totals();
+        }
+    }
+
+    fn reset_temp_totals(&mut self) {
+        self.sys_tab.temp_cat_counts = [0; 3];
+        self.sys_tab.temp_cat_bytes = [0; 3];
+        self.sys_tab.temp_active_cats = 0;
+        self.sys_tab.temp_sel_items = 0;
+        self.sys_tab.temp_sel_bytes = 0;
+    }
+
+    fn recompute_temp_totals(&mut self, prev: &crate::platform::sys::cleanup::TempCleanupPreview) {
+        let mut counts = [0usize; 3];
+        let mut bytes = [0u64; 3];
+        for item in &prev.items {
+            let c = super::temp_item_category(item);
+            counts[c] += 1;
+            bytes[c] = bytes[c].saturating_add(item.bytes);
+        }
+        self.sys_tab.temp_cat_counts = counts;
+        self.sys_tab.temp_cat_bytes = bytes;
+        self.sys_tab.temp_active_cats = counts.iter().filter(|&&n| n > 0).count() as i32;
+        self.recompute_temp_selected_totals();
+    }
+
+    fn recompute_temp_selected_totals(&mut self) {
+        let mut items = 0usize;
+        let mut bytes = 0u64;
+        for i in 0..3 {
+            if self.sys_tab.selected_temp_cats[i] {
+                items = items.saturating_add(self.sys_tab.temp_cat_counts[i]);
+                bytes = bytes.saturating_add(self.sys_tab.temp_cat_bytes[i]);
+            }
+        }
+        self.sys_tab.temp_sel_items = items;
+        self.sys_tab.temp_sel_bytes = bytes;
     }
 
     pub(in crate::ui::studio) fn handle_sys_cmd(&mut self, cmd: SysCmd) {
@@ -502,30 +570,55 @@ impl StudioWindow {
                 self.focus_sys_numeric_field(field);
             }
             SysCmd::ToggleAppCacheItem(app_name) => {
-                if !self.sys_tab.selected_app_caches.remove(&app_name) {
+                let bytes = self
+                    .sys_tab
+                    .app_cache_preview
+                    .as_ref()
+                    .and_then(|p| p.groups.iter().find(|g| g.app_name == app_name))
+                    .map(|g| g.bytes)
+                    .unwrap_or(0);
+                let now_selected = if self.sys_tab.selected_app_caches.remove(&app_name) {
+                    false
+                } else {
                     self.sys_tab.selected_app_caches.insert(app_name);
-                }
+                    true
+                };
+                self.toggle_app_cache_totals(bytes, now_selected);
             }
             SysCmd::SetAllAppCacheItems(all) => {
-                if all {
-                    if let Some(ref prev) = self.sys_tab.app_cache_preview {
+                let totals = if let Some(ref prev) = self.sys_tab.app_cache_preview {
+                    if all {
                         self.sys_tab.selected_app_caches =
                             prev.groups.iter().map(|g| g.app_name.clone()).collect();
+                    } else {
+                        self.sys_tab.selected_app_caches.clear();
                     }
+                    Some((prev.groups.len(), prev.total_bytes))
                 } else {
-                    self.sys_tab.selected_app_caches.clear();
+                    if !all {
+                        self.sys_tab.selected_app_caches.clear();
+                    }
+                    None
+                };
+                if let Some((count, total_bytes)) = totals {
+                    self.set_all_app_cache_totals(count, total_bytes, all);
                 }
             }
             SysCmd::ToggleTempCat(cat) => {
                 if let Some(slot) = self.sys_tab.selected_temp_cats.get_mut(cat) {
                     *slot = !*slot;
+                    self.recompute_temp_selected_totals();
                 }
             }
             SysCmd::SetAllTempCats(all) => {
                 self.sys_tab.selected_temp_cats = [all, all, all];
+                self.recompute_temp_selected_totals();
             }
             SysCmd::Refresh => {
                 self.sys_tab.request_refresh(true);
+            }
+            SysCmd::ToggleDevAdmin(en) => {
+                let _ = self.action_tx.send(StudioAction::ToggleDevAdmin(en));
             }
             SysCmd::FlushRam(mode) => {
                 if !self.sys_tab.flush_busy_flag.swap(true, Ordering::AcqRel) {
@@ -599,25 +692,17 @@ impl StudioWindow {
                 self.sys_tab.clean_mode_app_cache = is_app_cache;
             }
             SysCmd::ScanAppCache => {
-                if !self.sys_tab.app_cache_busy_flag.swap(true, Ordering::AcqRel) {
-                    self.sys_tab.app_cache_busy = true;
-                    self.sys_tab.last_app_cache_report = None;
-                    let (tx, rx) = mpsc::channel();
-                    self.sys_tab.app_cache_scan_rx = Some(rx);
-                    let flag = Arc::clone(&self.sys_tab.app_cache_busy_flag);
-                    std::thread::spawn(move || {
-                        let _guard = BusyResetGuard(flag);
-                        let _ = tx.send(scan_app_cache_preview());
-                    });
-                    let msg = self
-                        .tr(
-                            "Đang quét App Cache ở nền...",
-                            "Scanning App Cache in background...",
-                            "正在后台扫描应用缓存…",
-                        )
-                        .to_string();
-                    self.set_banner(msg, true);
-                }
+                self.sys_tab.app_cache_busy = true;
+                self.sys_tab.last_app_cache_report = None;
+                self.sys_tab.submit_cleaner_job(false, None, None);
+                let msg = self
+                    .tr(
+                        "Đang quét App Cache ở nền...",
+                        "Scanning App Cache in background...",
+                        "正在后台扫描应用缓存…",
+                    )
+                    .to_string();
+                self.set_banner(msg, true);
             }
             SysCmd::CleanAppCache => {
                 if let Some(prev) = self.sys_tab.app_cache_preview.clone() {
@@ -635,46 +720,31 @@ impl StudioWindow {
                         self.invalidate();
                         return;
                     }
-                    if !self.sys_tab.app_cache_busy_flag.swap(true, Ordering::AcqRel) {
-                        self.sys_tab.app_cache_busy = true;
-                        let (tx, rx) = mpsc::channel();
-                        self.sys_tab.app_cache_clean_rx = Some(rx);
-                        let flag = Arc::clone(&self.sys_tab.app_cache_busy_flag);
-                        std::thread::spawn(move || {
-                            let _guard = BusyResetGuard(flag);
-                            let _ = tx.send(execute_app_cache_cleanup(&filtered));
-                        });
-                        let msg = self
-                            .tr(
-                                "Đang dọn App Cache ở nền...",
-                                "Cleaning App Cache in background...",
-                                "正在后台清理应用缓存…",
-                            )
-                            .to_string();
-                        self.set_banner(msg, true);
-                    }
-                }
-            }
-            SysCmd::ScanTemp => {
-                if !self.sys_tab.temp_busy_flag.swap(true, Ordering::AcqRel) {
-                    self.sys_tab.temp_busy = true;
-                    self.sys_tab.last_temp_report = None;
-                    let (tx, rx) = mpsc::channel();
-                    self.sys_tab.temp_scan_rx = Some(rx);
-                    let flag = Arc::clone(&self.sys_tab.temp_busy_flag);
-                    std::thread::spawn(move || {
-                        let _guard = BusyResetGuard(flag);
-                        let _ = tx.send(scan_temp_cleanup_preview());
-                    });
+                    self.sys_tab.app_cache_busy = true;
+                    self.sys_tab
+                        .submit_cleaner_job(false, Some(filtered), None);
                     let msg = self
                         .tr(
-                            "Đang quét thư mục %TEMP% ở nền...",
-                            "Scanning %TEMP% in background...",
-                            "正在后台扫描 %TEMP%…",
+                            "Đang dọn App Cache ở nền...",
+                            "Cleaning App Cache in background...",
+                            "正在后台清理应用缓存…",
                         )
                         .to_string();
                     self.set_banner(msg, true);
                 }
+            }
+            SysCmd::ScanTemp => {
+                self.sys_tab.temp_busy = true;
+                self.sys_tab.last_temp_report = None;
+                self.sys_tab.submit_cleaner_job(true, None, None);
+                let msg = self
+                    .tr(
+                        "Đang quét thư mục %TEMP% ở nền...",
+                        "Scanning %TEMP% in background...",
+                        "正在后台扫描 %TEMP%…",
+                    )
+                    .to_string();
+                self.set_banner(msg, true);
             }
             SysCmd::CleanTemp => {
                 if let Some(prev) = self.sys_tab.temp_preview.clone() {
@@ -691,24 +761,17 @@ impl StudioWindow {
                         self.invalidate();
                         return;
                     }
-                    if !self.sys_tab.temp_busy_flag.swap(true, Ordering::AcqRel) {
-                        self.sys_tab.temp_busy = true;
-                        let (tx, rx) = mpsc::channel();
-                        self.sys_tab.temp_clean_rx = Some(rx);
-                        let flag = Arc::clone(&self.sys_tab.temp_busy_flag);
-                        std::thread::spawn(move || {
-                            let _guard = BusyResetGuard(flag);
-                            let _ = tx.send(execute_temp_cleanup(&filtered));
-                        });
-                        let msg = self
-                            .tr(
-                                "Đang dọn %TEMP% ở nền...",
-                                "Cleaning %TEMP% in background...",
-                                "正在后台清理 %TEMP%…",
-                            )
-                            .to_string();
-                        self.set_banner(msg, true);
-                    }
+                    self.sys_tab.temp_busy = true;
+                    self.sys_tab
+                        .submit_cleaner_job(true, None, Some(filtered));
+                    let msg = self
+                        .tr(
+                            "Đang dọn %TEMP% ở nền...",
+                            "Cleaning %TEMP% in background...",
+                            "正在后台清理 %TEMP%…",
+                        )
+                        .to_string();
+                    self.set_banner(msg, true);
                 }
             }
             _ => {}

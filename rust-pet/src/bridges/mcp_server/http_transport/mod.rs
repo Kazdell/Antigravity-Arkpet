@@ -18,7 +18,7 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-pub(super) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const KEEP_ALIVE_MAX_REQUESTS: usize = 512;

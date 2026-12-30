@@ -1,6 +1,7 @@
 mod anim;
 mod controls;
 mod edit;
+pub(crate) mod view_model;
 pub(in crate::ui::studio) use popovers::{filter_cmd_entries, CmdPaletteEntry};
 mod popovers;
 pub(in crate::ui::studio) use anim::TIMER_STUDIO_ANIM;
@@ -364,25 +365,47 @@ impl StudioWindow {
         tone: BtnTone,
         ico: Option<IconKind>,
     ) {
-        let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
+        self.draw_pill_btn_clipped(r, label, tone, ico, None);
+    }
+
+    pub(super) fn draw_pill_btn_clipped(
+        &mut self,
+        r: &RectI,
+        label: &str,
+        tone: BtnTone,
+        ico: Option<IconKind>,
+        clip: Option<RectI>,
+    ) {
+        let vis = match clip {
+            Some(c) => {
+                let x0 = r.x.max(c.x);
+                let y0 = r.y.max(c.y);
+                let x1 = (r.x + r.w).min(c.x + c.w);
+                let y1 = (r.y + r.h).min(c.y + c.h);
+                if x1 <= x0 || y1 <= y0 {
+                    return;
+                }
+                RectI::new(x0, y0, x1 - x0, y1 - y0)
+            }
+            None => *r,
+        };
+        let hov = vis.contains(self.hover_pt.0, self.hover_pt.1);
         let sc = self.dpi_scale;
-        let fg = self.draw_pill_btn_bg(r, tone, hov);
+        let fg = self.draw_pill_btn_bg(&vis, tone, hov);
         let ico_gap = if ico.is_some() { sc.dp(18) } else { 0 };
         let trunc = self.truncate(self.font_small, label, (r.w - ico_gap - sc.dp(12)).max(sc.dp(16)));
         let (tw, th) = self.measure(self.font_small, &trunc);
         let total_w = tw + ico_gap;
         let start_x = r.x + ((r.w - total_w) / 2).max(sc.dp(6));
         if let Some(ic) = ico {
-            self.with_pm(|pm| {
-                draw_icon(
-                    pm,
-                    ic,
-                    start_x as f32 + sc.dpf(7.0),
-                    r.y as f32 + r.h as f32 * 0.5,
-                    sc.dpf(13.0),
-                    fg,
-                )
-            });
+            let ic_x = start_x + sc.dp(7);
+            let ic_y = r.y + r.h / 2;
+            let ic_pad = sc.dp(6);
+            if ic_x - ic_pad >= vis.x && ic_x + ic_pad <= vis.x + vis.w && ic_y - ic_pad >= vis.y && ic_y + ic_pad <= vis.y + vis.h {
+                self.with_pm(|pm| {
+                    draw_icon(pm, ic, ic_x as f32, r.y as f32 + r.h as f32 * 0.5, sc.dpf(13.0), fg)
+                });
+            }
         }
         self.draw_text_clipped(
             self.font_small,
@@ -390,7 +413,7 @@ impl StudioWindow {
             start_x + ico_gap,
             r.y + ((r.h - th) / 2).max(2),
             fg,
-            *r,
+            vis,
         );
     }
 

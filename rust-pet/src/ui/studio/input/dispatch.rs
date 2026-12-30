@@ -2,7 +2,7 @@
 use serde_json::{Map, Value};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    KillTimer, SetWindowTextW, ShowWindow, SW_HIDE, SW_MINIMIZE, SW_SHOW,
+    SetWindowTextW, ShowWindow, SW_HIDE, SW_MINIMIZE, SW_SHOW,
 };
 
 use crate::platform::gfx::{wide_null, DibSurface};
@@ -12,7 +12,6 @@ use crate::platform::sys::{
 
 use super::super::{
     HitCmd, StudioAction, StudioTab, StudioWindow,
-    TIMER_PREVIEW,
 };
 
 impl StudioWindow {
@@ -113,8 +112,8 @@ impl StudioWindow {
             HitCmd::Close => {
                 self.visible = false;
                 self.has_full_frame = false;
+                self.sync_preview_timer();
                 unsafe {
-                    KillTimer(self.hwnd, TIMER_PREVIEW);
                     ShowWindow(self.hwnd, SW_HIDE);
                 }
                 self.anim.reset_on_close(self.hwnd);
@@ -157,6 +156,7 @@ impl StudioWindow {
                 }
                 self.sync_user_title_edit();
                 self.sync_child_edits();
+                self.sync_preview_timer();
                 self.invalidate();
             }
             HitCmd::SaveUserTitle => {
@@ -325,9 +325,18 @@ impl StudioWindow {
             HitCmd::RevokeMcpOauth => self.handle_revoke_mcp_oauth(),
             HitCmd::SelectTunnelProvider(prov) => self.handle_select_tunnel_provider(prov),
             HitCmd::ToggleTunnel => self.handle_toggle_tunnel(),
+            HitCmd::ToggleWarmAlwaysOn => {
+                let next = if self.assistant.warm_window_mins() == 0 { 30 } else { 0 };
+                self.mcp.set_warm_window_mins(next);
+                self.invalidate();
+            }
             HitCmd::ForceReconnectMcp => self.handle_force_reconnect_mcp(),
             HitCmd::CopyMcpDiagnostics => self.handle_copy_mcp_diagnostics(),
             HitCmd::TestMcp => self.handle_test_mcp(),
+            HitCmd::SetMcpLogSubTab(show_sessions) => self.handle_set_mcp_log_subtab(show_sessions),
+            HitCmd::RefreshMcpSessions => self.handle_refresh_mcp_sessions(),
+            HitCmd::PruneDeadMcpSessions => self.handle_prune_dead_mcp_sessions(),
+            HitCmd::RevokeMcpSession(handle) => self.handle_revoke_mcp_session(handle),
             HitCmd::OpenExternalUrl(url) => { std::thread::spawn(move || { let _ = open_external_url(&url); }); }
             c @ (HitCmd::CreateWorkspace
             | HitCmd::SelectWorkspace(_)

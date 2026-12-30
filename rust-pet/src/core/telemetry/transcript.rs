@@ -2,10 +2,36 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
-use serde_json::Value;
+use serde::Deserialize;
 
 use crate::core::settings::ChatFeedMsg;
+
+/// P3-09: Typed NDJSON row avoiding generic `serde_json::Value` map allocations per line.
+#[derive(Deserialize)]
+struct RawTranscriptRow<'a> {
+    #[serde(rename = "type", default)]
+    ty: &'a str,
+    #[serde(default)]
+    created_at: Option<&'a str>,
+    #[serde(default)]
+    content: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    response: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    text: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    thinking: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    model: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    input_tokens: Option<f64>,
+    #[serde(default)]
+    cache_read_tokens: Option<f64>,
+    #[serde(default)]
+    output_tokens: Option<f64>,
+}
 
 const MAX_CACHE_ENTRIES: usize = 160;
 const MAX_MSG_CHARS: usize = 680;
@@ -171,10 +197,9 @@ pub fn extract_user_request_text(raw: &str) -> (String, bool) {
     (clean_text(&raw[..cut]), false)
 }
 
-fn token(row: &Value, key: &str) -> u64 {
-    row.get(key)
-        .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.max(0.0) as u64)))
-        .unwrap_or(0)
+#[inline]
+fn opt_tok(v: Option<f64>) -> u64 {
+    v.map(|f| f.max(0.0) as u64).unwrap_or(0)
 }
 
 fn push_msg(feed: &mut Vec<ChatFeedMsg>, role: &str, text: &str, ts_ms: i64) {
@@ -208,36 +233,37 @@ struct TranscriptParseState {
     first_title_cand: String,
     title: String,
     prev_ts: Option<i64>,
-    parsed: ParsedTranscript,
+    parsed: Arc<ParsedTranscript>,
 }
 
 impl TranscriptParseState {
     fn new(conv_id: &str, mtime_ms: i64) -> Self {
         Self {
-            parsed: ParsedTranscript { conv_id: conv_id.to_string(), mtime_ms, ..Default::default() },
+            parsed: Arc::new(ParsedTranscript { conv_id: conv_id.to_string(), mtime_ms, ..Default::default() }),
             ..Default::default()
         }
     }
 
-    fn feed_row(&mut self, row: Value, fallback_ms: i64) {
-        self.parsed.step_count += 1;
+    fn feed_row(&mut self, row: RawTranscriptRow<'_>, fallback_ms: i64) {
+        let parsed = Arc::make_mut(&mut self.parsed);
+        parsed.step_count += 1;
         let idx = self.next_row_seq;
         self.next_row_seq += 1;
-        let ty = row.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let ty = row.ty;
         if !self.seen_first {
             self.seen_first = true;
             self.saw_leading_system = ty == "SYSTEM_MESSAGE";
         }
-        let ts = row.get("created_at").and_then(|x| x.as_str()).and_then(parse_iso8601_ms);
+        let ts = row.created_at.and_then(parse_iso8601_ms);
         match ty {
             "USER_INPUT" => {
                 self.user_inputs += 1;
                 if let Some(t) = ts {
                     self.last_user_ms = self.last_user_ms.max(t);
                 }
-                let raw = row.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                let raw = row.content.as_deref().unwrap_or("");
                 let (msg, tagged) = extract_user_request_text(raw);
-                self.parsed.has_req_tag |= tagged;
+                parsed.has_req_tag |= tagged;
                 if self.first_user_trim.is_empty() {
                     self.first_user_trim = raw.trim().chars().take(24).collect();
                 }
@@ -248,32 +274,32 @@ impl TranscriptParseState {
                     if self.title.is_empty() && !msg.trim().eq_ignore_ascii_case("/compact") {
                         self.title = msg.clone();
                     }
-                    push_msg(&mut self.parsed.recent_messages, "user", &msg, ts.unwrap_or(fallback_ms));
+                    push_msg(&mut parsed.recent_messages, "user", &msg, ts.unwrap_or(fallback_ms));
                 }
             }
             "CHECKPOINT" => {
-                self.parsed.last_checkpoint_idx = Some(idx);
-                self.parsed.checkpoint_usage.push(ParsedResponse {
+                parsed.last_checkpoint_idx = Some(idx);
+                parsed.checkpoint_usage.push(ParsedResponse {
                     line_idx: idx,
                     ts_ms: ts.unwrap_or(fallback_ms),
-                    model: row.get("model").and_then(|x| x.as_str()).unwrap_or("unknown").to_string(),
-                    input: token(&row, "input_tokens"),
-                    cache_read: token(&row, "cache_read_tokens"),
-                    output: token(&row, "output_tokens"),
+                    model: row.model.map(|c| c.into_owned()).unwrap_or_else(|| "unknown".into()),
+                    input: opt_tok(row.input_tokens),
+                    cache_read: opt_tok(row.cache_read_tokens),
+                    output: opt_tok(row.output_tokens),
                     est_thinking: 0,
                     duration_sec: None,
                 });
             }
             "PLANNER_RESPONSE" => {
-                let reply = ["response", "content", "text"]
-                    .iter()
-                    .find_map(|k| row.get(*k).and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()))
+                let reply = [row.response.as_deref(), row.content.as_deref(), row.text.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .find(|s| !s.trim().is_empty())
                     .unwrap_or("");
                 if !reply.is_empty() {
-                    push_msg(&mut self.parsed.recent_messages, "assistant", reply, ts.unwrap_or(fallback_ms));
+                    push_msg(&mut parsed.recent_messages, "assistant", reply, ts.unwrap_or(fallback_ms));
                 }
-                let thinking_chars =
-                    row.get("thinking").and_then(|x| x.as_str()).map(|s| s.chars().count()).unwrap_or(0) as u64;
+                let thinking_chars = row.thinking.as_deref().map(|s| s.chars().count()).unwrap_or(0) as u64;
                 let duration_sec = match (ts, self.prev_ts) {
                     (Some(a), Some(b)) => {
                         let dt = (a - b) as f64 / 1000.0;
@@ -281,13 +307,13 @@ impl TranscriptParseState {
                     }
                     _ => None,
                 };
-                self.parsed.responses.push(ParsedResponse {
+                parsed.responses.push(ParsedResponse {
                     line_idx: idx,
                     ts_ms: ts.unwrap_or(fallback_ms),
-                    model: row.get("model").and_then(|x| x.as_str()).unwrap_or("unknown").to_string(),
-                    input: token(&row, "input_tokens"),
-                    cache_read: token(&row, "cache_read_tokens"),
-                    output: token(&row, "output_tokens"),
+                    model: row.model.map(|c| c.into_owned()).unwrap_or_else(|| "unknown".into()),
+                    input: opt_tok(row.input_tokens),
+                    cache_read: opt_tok(row.cache_read_tokens),
+                    output: opt_tok(row.output_tokens),
                     est_thinking: thinking_chars / 4,
                     duration_sec,
                 });
@@ -301,24 +327,29 @@ impl TranscriptParseState {
 
     fn finalize(&mut self, mtime_ms: i64) {
         self.mtime_ms = mtime_ms;
-        self.parsed.mtime_ms = mtime_ms;
+        let parsed = Arc::make_mut(&mut self.parsed);
+        parsed.mtime_ms = mtime_ms;
         let first_trim = self.first_user_trim.trim();
-        self.parsed.is_user_conv = self.parsed.has_req_tag
+        parsed.is_user_conv = parsed.has_req_tag
             || (self.user_inputs > 0
                 && !self.saw_leading_system
                 && !first_trim.starts_with("TASK:")
                 && !first_trim.starts_with("You are "));
         let raw_title = if !self.title.is_empty() { &self.title } else { &self.first_title_cand };
-        self.parsed.title = if raw_title.is_empty() {
-            self.parsed.conv_id.chars().take(8).collect()
+        parsed.title = if raw_title.is_empty() {
+            parsed.conv_id.chars().take(8).collect()
         } else {
             truncate_chars(raw_title, MAX_TITLE_CHARS)
         };
-        let last_resp_ms = self.parsed.responses.last().map(|r| r.ts_ms).unwrap_or(0);
-        self.parsed.last_activity_ms = match self.last_user_ms.max(last_resp_ms) {
+        let last_resp_ms = parsed.responses.last().map(|r| r.ts_ms).unwrap_or(0);
+        parsed.last_activity_ms = match self.last_user_ms.max(last_resp_ms) {
             0 => mtime_ms,
             v => v,
         };
+    }
+
+    fn parsed_arc(&self) -> Arc<ParsedTranscript> {
+        Arc::clone(&self.parsed)
     }
 
     /// True when the cached parse already covers the whole file at this mtime.
@@ -349,7 +380,7 @@ impl TranscriptParseState {
             if let Some(nl_rel) = buf[pos..].iter().position(|&b| b == b'\n') {
                 let trimmed = buf[pos..pos + nl_rel].trim_ascii();
                 if !trimmed.is_empty() {
-                    if let Ok(row) = serde_json::from_slice::<Value>(trimmed) {
+                    if let Ok(row) = serde_json::from_slice::<RawTranscriptRow<'_>>(trimmed) {
                         self.feed_row(row, mtime_ms);
                     }
                 }
@@ -361,7 +392,7 @@ impl TranscriptParseState {
                 let trimmed = tail.trim_ascii();
                 if trimmed.is_empty() {
                     consumed += tail.len() as u64;
-                } else if let Ok(row) = serde_json::from_slice::<Value>(trimmed) {
+                } else if let Ok(row) = serde_json::from_slice::<RawTranscriptRow<'_>>(trimmed) {
                     self.feed_row(row, mtime_ms);
                     consumed += tail.len() as u64;
                 }
@@ -383,12 +414,12 @@ fn parse_transcript_text(conv_id: &str, text: &str, mtime_ms: i64) -> ParsedTran
         if line.is_empty() {
             continue;
         }
-        if let Ok(row) = serde_json::from_str::<Value>(line) {
+        if let Ok(row) = serde_json::from_str::<RawTranscriptRow<'_>>(line) {
             state.feed_row(row, mtime_ms);
         }
     }
     state.finalize(mtime_ms);
-    state.parsed
+    (*state.parsed_arc()).clone()
 }
 
 /// Bounded `conv_id -> TranscriptParseState` cache so unchanged transcripts are never re-parsed
@@ -399,7 +430,8 @@ pub struct TranscriptCache {
 }
 
 impl TranscriptCache {
-    pub fn load(&mut self, conv_id: &str, path: &Path) -> Option<ParsedTranscript> {
+    /// Zero-clone cached load using `Arc<ParsedTranscript>` (P3-08/09).
+    pub fn load_arc(&mut self, conv_id: &str, path: &Path) -> Option<Arc<ParsedTranscript>> {
         let meta = std::fs::metadata(path).ok()?;
         let len = meta.len();
         let mtime_ms = meta
@@ -410,7 +442,7 @@ impl TranscriptCache {
             .unwrap_or(0);
         if let Some(st) = self.map.get(conv_id) {
             if st.is_current(mtime_ms, len) {
-                return Some(st.parsed.clone());
+                return Some(st.parsed_arc());
             }
             if st.is_truncated_by(len) {
                 self.map.remove(conv_id);
@@ -428,7 +460,12 @@ impl TranscriptCache {
             .entry(conv_id.to_string())
             .or_insert_with(|| TranscriptParseState::new(conv_id, mtime_ms));
         st.read_delta(path, len, mtime_ms)?;
-        Some(st.parsed.clone())
+        Some(st.parsed_arc())
+    }
+
+    #[cfg(any(test, feature = "perf_probe"))]
+    pub fn load(&mut self, conv_id: &str, path: &Path) -> Option<ParsedTranscript> {
+        self.load_arc(conv_id, path).map(|a| (*a).clone())
     }
 }
 

@@ -397,6 +397,7 @@ impl AppState {
             ram_alert_mode: self.settings.ram_alert_mode.clone(),
             ram_alert_used_pct: self.settings.ram_alert_used_pct,
             ram_alert_avail_gb: self.settings.ram_alert_avail_gb,
+            is_elevated: crate::platform::sys::elevation::is_elevated(),
         }
     }
 

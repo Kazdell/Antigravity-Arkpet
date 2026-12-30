@@ -136,29 +136,15 @@ pub(super) fn process_exe_name_by_pid(target_pid: u32) -> String {
             return g.1.clone();
         }
     }
-    let out = unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return String::new();
+    // P2-01 + P2-07: O(1) QueryFullProcessImageNameW fast path; fallback to SP-1 cached snapshot.
+    crate::platform::sys::proc_cache::global_process_cache().invalidate_if_fg_changed(target_pid);
+    let mut out = get_process_exe_name(target_pid);
+    if out.is_empty() {
+        let snap = crate::platform::sys::proc_cache::global_process_cache().snapshot();
+        if let Some(entry) = snap.iter().find(|e| e.pid == target_pid) {
+            out = entry.exe_lower.to_string();
         }
-        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut exe = String::new();
-        if Process32FirstW(snap, &mut pe) != 0 {
-            loop {
-                if pe.th32ProcessID == target_pid {
-                    let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
-                    exe = String::from_utf16_lossy(&pe.szExeFile[..len]).to_ascii_lowercase();
-                    break;
-                }
-                if Process32NextW(snap, &mut pe) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-        exe
-    };
+    }
     if let Ok(mut g) = LAST_FG_EXE.lock() {
         *g = (target_pid, out.clone());
     }

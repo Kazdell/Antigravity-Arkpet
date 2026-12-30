@@ -45,18 +45,11 @@ where
             st.consecutive_public_fails.store(0, Ordering::Release);
             st.last_public_probe_ok.store(false, Ordering::Release);
             st.fast_probe_gen.fetch_add(1, Ordering::AcqRel);
-            {
-                let _g = lock_mutex(&st.sse_wake_lock);
-                st.sse_wake_cv.notify_all();
-            }
+            st.wake_keep_warm();
 
             // 3. Force reconnect active tunnel provider + wake FunnelWatchdog immediately.
             let res = st.tunnel.force_reconnect(eff_port);
-            let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-            crate::core::record_diagnostic(
-                "mcp",
-                &format!("force_reconnect completed (port={eff_port}, ok={ok})"),
-            );
+            let _ = record_force_reconnect_outcome(eff_port, &res);
         });
     if spawned.is_err() {
         state.tunnel.release_op();
@@ -69,6 +62,66 @@ where
     json!({ "ok": true, "pending": true })
 }
 
+/// P1-26: Direct non-blocking self-heal after 2 consecutive public failures while local is healthy.
+/// Does NOT increment `fast_probe_gen` so `WatchdogCircuitBreaker` is preserved (B2-#41).
+pub(crate) fn spawn_tunnel_self_heal(state: Arc<McpState>, eff_port: u16) -> bool {
+    if !state.tunnel.try_acquire_op() {
+        return false;
+    }
+    state.bump_status_seq();
+    let st = Arc::clone(&state);
+    let ok = thread::Builder::new()
+        .name("PetMcpTunnelSelfHeal".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let _guard = ReconnectOpGuard(Arc::clone(&st));
+            let res = st.tunnel.force_reconnect(eff_port);
+            if record_self_heal_outcome(eff_port, &res) {
+                st.consecutive_public_fails.store(0, Ordering::Release);
+                let hosts = st.allowed_public_hosts(eff_port);
+                let pub_ok = super::keep_warm::select_public_probe_host(&hosts)
+                    .is_some_and(|h| super::keep_warm::probe_public_health_https(&h).is_ok());
+                st.last_public_probe_ok.store(pub_ok, Ordering::Release);
+                st.wake_keep_warm();
+            }
+        });
+    if ok.is_err() {
+        state.tunnel.release_op();
+        state.bump_status_seq();
+        return false;
+    }
+    true
+}
+
+/// P1-26: Record diagnostic only when self-heal fails (`!ok`), never emitting red DIAG on ok=true.
+pub(crate) fn record_self_heal_outcome(eff_port: u16, res: &Value) -> bool {
+    let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !ok {
+        let err = res.get("error").and_then(|v| v.as_str()).unwrap_or("unknown");
+        crate::core::record_diagnostic(
+            "tunnel",
+            &format!("self_heal failed (port={eff_port}, error={err})"),
+        );
+    }
+    ok
+}
+
+/// P1-24b: Only push a diagnostic entry when `force_reconnect` fails (`!ok`),
+/// preventing false-positive red `DIAG (1)` banners on healthy reconnects.
+pub(crate) fn record_force_reconnect_outcome(eff_port: u16, res: &Value) -> bool {
+    let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !ok {
+        let err = res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        crate::core::record_diagnostic(
+            "mcp",
+            &format!("force_reconnect failed (port={eff_port}, error={err})"),
+        );
+    }
+    ok
+}
 
 /// P18: Build a redacted diagnostics JSON bundle safe to copy/share.
 pub(crate) fn build_redacted_diagnostics_bundle(
@@ -260,6 +313,70 @@ mod tests {
         }));
         assert!(res.is_err());
         assert!(!state.self_test_inflight.load(std::sync::atomic::Ordering::Acquire));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_24b_force_reconnect_ok_does_not_record_diagnostic() {
+        let marker_ok = "p1_24b_ok_should_not_appear";
+        let before = crate::core::diagnostic_logs().len();
+        let ok = super::record_force_reconnect_outcome(
+            37918,
+            &serde_json::json!({ "ok": true, "note": marker_ok }),
+        );
+        assert!(ok);
+        let after_ok = crate::core::diagnostic_logs();
+        assert!(
+            !after_ok.iter().any(|l| l.contains(marker_ok) || l.contains("force_reconnect completed")),
+            "healthy force_reconnect(ok=true) must not emit a diagnostic banner"
+        );
+        assert_eq!(after_ok.len(), before);
+
+        let marker_err = "p1_24b_simulated_tunnel_down";
+        let failed = super::record_force_reconnect_outcome(
+            37918,
+            &serde_json::json!({ "ok": false, "error": marker_err }),
+        );
+        assert!(!failed);
+        let after_err = crate::core::diagnostic_logs();
+        assert!(
+            after_err.iter().any(|l| l.contains(marker_err)),
+            "failed force_reconnect(ok=false) must record a diagnostic entry"
+        );
+    }
+
+    #[test]
+    fn p1_26_self_heal_uses_cb_and_no_diag_on_ok() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_p1_26_heal_{}", new_id("sh")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = Arc::new(McpState::new_for_test(store, tx));
+
+        // 1. Atomic op guard prevents concurrent self-heal spam.
+        assert!(state.tunnel.try_acquire_op());
+        assert!(!super::spawn_tunnel_self_heal(Arc::clone(&state), 37918));
+        state.tunnel.release_op();
+
+        // 2. Circuit breaker enforces <= 3 resets / 10m.
+        let mut cb = super::super::keep_warm::WatchdogCircuitBreaker::new();
+        let t0 = 1_700_000_000u64;
+        for step in 0..3 {
+            let (wake, next_fails) = super::super::keep_warm::decide_watchdog_heal(&mut cb, t0 + step * 10, 2);
+            assert!(wake, "reset #{step} within 3/10m budget must be allowed");
+            assert_eq!(next_fails, 0);
+        }
+        let (wake4, _) = super::super::keep_warm::decide_watchdog_heal(&mut cb, t0 + 35, 2);
+        assert!(!wake4, "4th reset within 10m must be blocked by WatchdogCircuitBreaker");
+
+        // 3. Healthy self-heal (ok=true) must NOT emit a red diagnostic banner.
+        let marker = "p1_26_self_heal_ok_silent";
+        let before = crate::core::diagnostic_logs().len();
+        assert!(super::record_self_heal_outcome(37918, &serde_json::json!({ "ok": true, "note": marker })));
+        let after = crate::core::diagnostic_logs();
+        assert_eq!(after.len(), before);
+        assert!(!after.iter().any(|l| l.contains(marker)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

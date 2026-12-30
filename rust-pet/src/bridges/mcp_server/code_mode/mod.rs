@@ -11,6 +11,7 @@ mod bootstrap;
 mod desktop_sdk;
 pub(super) mod guard;
 pub(super) use self::guard::ScriptExecutionPermit;
+mod pipeline;
 mod preflight;
 pub(super) mod registry;
 pub(super) mod resources;
@@ -55,6 +56,44 @@ pub(super) fn tool_mcp_execute_with_rate_mode(
     session_id: &str,
     outer_precharged: bool,
 ) -> Value {
+    let has_code = args.get("code").is_some_and(|v| !v.is_null());
+    let has_steps = args.get("steps").is_some_and(|v| !v.is_null());
+    if has_code == has_steps {
+        return json!({
+            "ok": false,
+            "code": "INVALID_ARGS",
+            "error": "Provide exactly one of 'code' (ES2023 JS) or 'steps' (pure-Rust pipeline array)."
+        });
+    }
+
+    let timeout_secs = match parse_timeout_secs(args) {
+        Ok(secs) => secs,
+        Err(err_val) => return err_val,
+    };
+
+    if has_steps {
+        let Some(steps_val) = args.get("steps") else {
+            return json!({ "ok": false, "code": "INVALID_ARGS", "error": "steps is required" });
+        };
+        let Some(_slot) = ScriptExecutionPermit::try_acquire(&state.code_exec_inflight, guard::MAX_INFLIGHT_SCRIPTS) else {
+            state.rejected_busy_total.fetch_add(1, Ordering::Relaxed);
+            state.record_tool_log("mcp_execute", "busy", "rate_limited");
+            return guard::busy_retry_tool_payload();
+        };
+        let res = pipeline::run_pipeline(state, steps_val, scopes, session_id, timeout_secs, outer_precharged);
+        let verdict = if res.get("ok") == Some(&Value::Bool(true)) {
+            "ok"
+        } else if res.get("code").and_then(|v| v.as_str()) == Some("APPROVAL_REQUIRED") {
+            "approval_required"
+        } else {
+            "error"
+        };
+        let calls = res.get("apiCalls").and_then(|v| v.as_u64()).unwrap_or(0);
+        let dur = res.get("durationMs").and_then(|v| v.as_u64()).unwrap_or(0);
+        state.record_tool_log("mcp_execute", &format!("pipe {calls} calls · {dur}ms"), verdict);
+        return res;
+    }
+
     let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
     if code.trim().is_empty() {
         return json!({ "ok": false, "code": "INVALID_ARGS", "error": "code is required" });
@@ -66,11 +105,6 @@ pub(super) fn tool_mcp_execute_with_rate_mode(
             "error": format!("code exceeds max {} bytes", guard::MAX_SCRIPT_SOURCE_BYTES)
         });
     }
-
-    let timeout_secs = match parse_timeout_secs(args) {
-        Ok(secs) => secs,
-        Err(err_val) => return err_val,
-    };
 
     // P21 (QA-hardened): Acquire Read-lane slot (24) first; Write/Shell lane (12) is acquired lazily in bindings.rs.
     let Some(_slot) = ScriptExecutionPermit::try_acquire(&state.code_exec_inflight, guard::MAX_INFLIGHT_SCRIPTS) else {

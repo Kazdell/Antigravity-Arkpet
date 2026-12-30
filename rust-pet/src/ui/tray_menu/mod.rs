@@ -50,6 +50,7 @@ pub enum TrayAction {
     FlushRam(crate::platform::sys::memory::FlushMode),
     ToggleRamAlert,
     ToggleRamAlertMode,
+    DropAdmin,
     Quit,
 }
 
@@ -91,6 +92,7 @@ pub struct TrayMenuSnapshot {
     pub ram_alert_mode: String,
     pub ram_alert_used_pct: u8,
     pub ram_alert_avail_gb: f32,
+    pub is_elevated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +136,8 @@ pub(super) fn compute_menu_raw_height(page: MenuPage, snap: &TrayMenuSnapshot) -
         MenuPage::QuickSettings => 52 + 3 * 32 + 4 + 8 + 34 + 12,
         MenuPage::System => {
             let rows = snap.sys_top_procs.len().clamp(1, 5) as i32;
-            50 + 58 + 36 + 78 + 22 + rows * 22 + 12
+            let admin_h = if snap.is_elevated { 34 } else { 0 };
+            50 + 58 + 36 + 78 + admin_h + 22 + rows * 22 + 12
         }
     }
 }
@@ -658,6 +661,7 @@ mod tests {
             ram_alert_mode: "percent".into(),
             ram_alert_used_pct: 85,
             ram_alert_avail_gb: 2.0,
+            is_elevated: false,
         }
     }
 

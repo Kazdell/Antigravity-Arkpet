@@ -31,7 +31,7 @@ pub(super) const MAX_NOTES: usize = 200;
 pub(super) const MAX_REMINDERS: usize = 200;
 const MAX_OAUTH_CLIENTS: usize = 50;
 const MAX_OAUTH_TOKENS: usize = 256;
-pub const MAX_MCP_SESSIONS: usize = 512;
+pub const MAX_MCP_SESSIONS: usize = 2048;
 pub const MCP_SESSION_TTL_SEC: f64 = 7.0 * 86400.0;
 const OAUTH_ACCESS_TTL_SEC: f64 = 30.0 * 86400.0;
 const OAUTH_CODE_TTL_SEC: f64 = 180.0;
@@ -620,8 +620,25 @@ impl AssistantStore {
         self.sessions.record(sid);
     }
 
+    #[cfg(test)]
     pub fn remove_mcp_session(&self, sid: &str) {
         self.sessions.remove(sid);
+    }
+
+    pub fn remove_mcp_sessions_batch(&self, sids: &[String]) -> usize {
+        self.sessions.remove_batch(sids)
+    }
+
+    pub fn load_revoked_mcp_sessions(&self) -> HashMap<String, f64> {
+        self.sessions.load_revoked()
+    }
+
+    pub fn record_revoked_mcp_session(&self, sid: &str) {
+        self.sessions.record_revoked(sid);
+    }
+
+    pub fn flush_mcp_sessions(&self) {
+        self.sessions.flush_all();
     }
 
 }
@@ -629,6 +646,7 @@ impl AssistantStore {
 mod oauth;
 pub use oauth::{is_allowed_oauth_redirect_uri, RefreshTokenLookup, CURRENT_AUTH_EPOCH};
 mod sessions;
+pub use sessions::{MAX_REVOKED_SESSIONS, REVOKED_SESSION_TTL_SEC};
 pub mod pomodoro;
 #[cfg(test)]
 mod tests;

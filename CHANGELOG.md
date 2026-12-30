@@ -6,6 +6,22 @@ Mọi thay đổi đáng chú ý của dự án được ghi nhận theo phiên 
 
 ## [Unreleased]
 
+## [0.8.16] — 2026-12-30
+
+### Cải tiến
+- **Ổn định mạng & Funnel:** Tự phục hồi khi đổi mạng, hỗ trợ proxy và giữ kết nối khi máy thức dậy hoặc chạy nền.
+- **Phiên MCP & Nhật ký:** Lưu phiên bị thu hồi bền vững qua khởi động lại và tách rõ lỗi timeout/exit của lệnh shell.
+- **Dev Mode Admin Hot-Switch:** Chuyển nhanh chế độ quản trị mà không làm gián đoạn Funnel hay phiên MCP.
+- **Tối ưu Studio & Sandbox:** Tăng tốc cắt chữ giao diện, sửa tràn nút cuộn, giảm cấp phát thừa ở Tab Quota và siết an toàn JS sandbox.
+
+## [0.8.15] — 2026-12-30
+
+### Cải tiến
+- **Nâng cấp MCP Engine:** Cập nhật JS sandbox mới hơn, tối ưu khởi chạy và bổ sung chế độ chạy tuần tự thuần Rust dự phòng.
+- **Quản lý phiên MCP trên Studio:** Thêm mục **Phiên** để xem trạng thái kết nối trực tiếp, dọn phiên chết và ngắt phiên thủ công có xác nhận.
+- **Ổn định kết nối & hiệu năng:** Tích hợp tối ưu render/bộ nhớ Studio, vá lỗi rớt Tailscale Funnel và tự kết nối lại OAuth ổn định hơn.
+- **Chất lượng & bảo mật:** Vá đồng bộ kết nối, siết an toàn truy cập tệp, dọn tài nguyên thừa và hoàn thiện đa ngôn ngữ (3 ngôn ngữ).
+
 ## [0.8.13] — 2026-12-29
 
 ### Cải tiến

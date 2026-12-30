@@ -588,6 +588,28 @@ mod tests {
     }
 
     #[test]
+    fn test_16d_ipc_cleanup_pid_guard_does_not_delete_new_instance_files() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_ipc_16d_pid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ipc_path = dir.join(IPC_FILE_NAME);
+        let pid_path = dir.join(PID_FILE_NAME);
+        std::fs::write(&ipc_path, br#"{"port":12345,"token":"abc","pid":99999}"#).unwrap();
+        std::fs::write(&pid_path, b"99999").unwrap();
+
+        // Old instance (pid=11111) must NOT delete files owned by new instance (pid=99999).
+        cleanup_runtime_files_if_owned(&dir, 11111);
+        assert!(ipc_path.exists());
+        assert!(pid_path.exists());
+
+        // Owning instance (pid=99999) cleans up its own files.
+        cleanup_runtime_files_if_owned(&dir, 99999);
+        assert!(!ipc_path.exists());
+        assert!(!pid_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_dispatch_bridge_list_and_send() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

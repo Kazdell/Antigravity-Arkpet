@@ -4,13 +4,14 @@ mod render;
 mod sparkline;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 use crate::platform::sys::cleanup::{
-    list_hkcu_startup_entries, scan_top_process_groups, AppCachePreview, TempCleanupItem,
-    TempCleanupPreview, TempCleanupReport,
+    execute_app_cache_cleanup, execute_temp_cleanup, list_hkcu_startup_entries,
+    scan_app_cache_preview, scan_temp_cleanup_preview, scan_top_process_groups, AppCachePreview,
+    TempCleanupItem, TempCleanupPreview, TempCleanupReport,
 };
 use crate::platform::sys::memory::{read_ram_snapshot, FlushReport};
 use crate::core::sys_health::{RamHistoryRing, RamSample};
@@ -18,7 +19,7 @@ use crate::platform::sys::ram_worker::{RamSnapshotWorker, SysSnapshot};
 
 pub(in crate::ui::studio) use controls::SysCmd;
 
-pub(super) const CONFIRM_KILL_TIMEOUT_SECS: u64 = 8;
+const CONFIRM_KILL_TIMEOUT_SECS: u64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui::studio) enum SysNumericField {
@@ -31,7 +32,7 @@ pub(in crate::ui::studio) enum SysNumericField {
 }
 
 /// Categorizes a `%TEMP%` preview item: `0 = .tmp`, `1 = .dmp`, `2 = directory`.
-pub(super) fn temp_item_category(item: &TempCleanupItem) -> usize {
+fn temp_item_category(item: &TempCleanupItem) -> usize {
     if item.is_dir {
         2
     } else if item
@@ -46,7 +47,7 @@ pub(super) fn temp_item_category(item: &TempCleanupItem) -> usize {
     }
 }
 
-pub(super) fn filter_app_cache_preview(
+fn filter_app_cache_preview(
     prev: &AppCachePreview,
     selected: &HashSet<String>,
 ) -> AppCachePreview {
@@ -65,7 +66,7 @@ pub(super) fn filter_app_cache_preview(
     }
 }
 
-pub(super) fn filter_temp_preview(
+fn filter_temp_preview(
     prev: &TempCleanupPreview,
     cats: [bool; 3],
 ) -> TempCleanupPreview {
@@ -86,29 +87,124 @@ pub(super) fn filter_temp_preview(
     out
 }
 
+
+enum SysJob {
+    ScanAppCache,
+    CleanAppCache(AppCachePreview),
+    ScanTemp,
+    CleanTemp(TempCleanupPreview),
+}
+
+enum SysJobOutcome {
+    AppCachePreview(AppCachePreview),
+    AppCacheReport(TempCleanupReport),
+    TempPreview(TempCleanupPreview),
+    TempReport(TempCleanupReport),
+}
+
+/// P2-12: Single reusable background worker with generation counter + cancel flag.
+pub(in crate::ui::studio) struct SysJobRunner {
+    tx: Option<mpsc::Sender<(u64, SysJob)>>,
+    rx: mpsc::Receiver<(u64, SysJobOutcome)>,
+    latest_gen: Arc<AtomicU64>,
+    cancel_flag: Arc<AtomicBool>,
+    in_flight: Arc<AtomicBool>,
+}
+
+impl SysJobRunner {
+    fn new() -> Self {
+        let (tx, job_rx) = mpsc::channel::<(u64, SysJob)>();
+        let (res_tx, rx) = mpsc::channel::<(u64, SysJobOutcome)>();
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let gen_bg = Arc::clone(&latest_gen);
+        let cancel_bg = Arc::clone(&cancel_flag);
+        let busy_bg = Arc::clone(&in_flight);
+        let _ = std::thread::Builder::new()
+            .name("studio-sys-runner".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                while let Ok((job_gen, job)) = job_rx.recv() {
+                    if job_gen < gen_bg.load(Ordering::Acquire) || cancel_bg.load(Ordering::Acquire) {
+                        busy_bg.store(false, Ordering::Release);
+                        continue;
+                    }
+                    let outcome = match job {
+                        SysJob::ScanAppCache => SysJobOutcome::AppCachePreview(scan_app_cache_preview()),
+                        SysJob::CleanAppCache(filtered) => SysJobOutcome::AppCacheReport(execute_app_cache_cleanup(&filtered)),
+                        SysJob::ScanTemp => SysJobOutcome::TempPreview(scan_temp_cleanup_preview()),
+                        SysJob::CleanTemp(filtered) => SysJobOutcome::TempReport(execute_temp_cleanup(&filtered)),
+                    };
+                    if job_gen == gen_bg.load(Ordering::Acquire) && !cancel_bg.load(Ordering::Acquire) {
+                        let _ = res_tx.send((job_gen, outcome));
+                    }
+                    if job_gen == gen_bg.load(Ordering::Acquire) {
+                        busy_bg.store(false, Ordering::Release);
+                    }
+                }
+            });
+        Self { tx: Some(tx), rx, latest_gen, cancel_flag, in_flight }
+    }
+
+    fn submit(&self, job: SysJob) -> u64 {
+        self.cancel_flag.store(false, Ordering::Release);
+        self.in_flight.store(true, Ordering::Release);
+        let gen = self.latest_gen.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send((gen, job));
+        }
+        gen
+    }
+
+    fn is_idle(&self) -> bool {
+        !self.in_flight.load(Ordering::Acquire)
+    }
+
+    fn cancel_current(&self) {
+        self.cancel_flag.store(true, Ordering::Release);
+        self.in_flight.store(false, Ordering::Release);
+        self.latest_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn drain_current(&self) -> Vec<SysJobOutcome> {
+        let cur = self.latest_gen.load(Ordering::Acquire);
+        let mut out = Vec::new();
+        while let Ok((job_gen, outcome)) = self.rx.try_recv() {
+            if job_gen == cur {
+                out.push(outcome);
+            }
+        }
+        out
+    }
+}
+
 pub(in crate::ui::studio) struct SystemTabState {
     pub ram_worker: Arc<RamSnapshotWorker>,
     pub ram_history: Arc<Mutex<RamHistoryRing>>,
     pub last_seq: u64,
+    pub last_history_rev: u64,
     pub snapshot: Arc<SysSnapshot>,
     pub history: Vec<RamSample>,
+    pub runner: SysJobRunner,
     pub temp_preview: Option<TempCleanupPreview>,
+    pub(self) temp_cat_counts: [usize; 3],
+    pub(self) temp_cat_bytes: [u64; 3],
+    pub(self) temp_active_cats: i32,
+    pub(self) temp_sel_items: usize,
+    pub(self) temp_sel_bytes: u64,
     pub last_temp_report: Option<TempCleanupReport>,
     pub confirm_kill_exe: Option<(String, Instant)>,
     pub flush_rx: Option<mpsc::Receiver<FlushReport>>,
     pub flush_busy: bool,
     pub flush_busy_flag: Arc<AtomicBool>,
-    pub temp_scan_rx: Option<mpsc::Receiver<TempCleanupPreview>>,
-    pub temp_clean_rx: Option<mpsc::Receiver<TempCleanupReport>>,
     pub temp_busy: bool,
-    pub temp_busy_flag: Arc<AtomicBool>,
     pub clean_mode_app_cache: bool,
     pub app_cache_preview: Option<AppCachePreview>,
+    pub(self) app_sel_count: usize,
+    pub(self) app_sel_bytes: u64,
     pub last_app_cache_report: Option<TempCleanupReport>,
-    pub app_cache_scan_rx: Option<mpsc::Receiver<AppCachePreview>>,
-    pub app_cache_clean_rx: Option<mpsc::Receiver<TempCleanupReport>>,
     pub app_cache_busy: bool,
-    pub app_cache_busy_flag: Arc<AtomicBool>,
     pub editing_field: Option<SysNumericField>,
     pub edit_buf: String,
     pub edit_replace_on_type: bool,
@@ -130,25 +226,28 @@ impl SystemTabState {
             ram_worker,
             ram_history,
             last_seq,
+            last_history_rev: 0,
             snapshot,
             history,
+            runner: SysJobRunner::new(),
             temp_preview: None,
+            temp_cat_counts: [0; 3],
+            temp_cat_bytes: [0; 3],
+            temp_active_cats: 0,
+            temp_sel_items: 0,
+            temp_sel_bytes: 0,
             last_temp_report: None,
             confirm_kill_exe: None,
             flush_rx: None,
             flush_busy: false,
             flush_busy_flag: Arc::new(AtomicBool::new(false)),
-            temp_scan_rx: None,
-            temp_clean_rx: None,
             temp_busy: false,
-            temp_busy_flag: Arc::new(AtomicBool::new(false)),
             clean_mode_app_cache: false,
             app_cache_preview: None,
+            app_sel_count: 0,
+            app_sel_bytes: 0,
             last_app_cache_report: None,
-            app_cache_scan_rx: None,
-            app_cache_clean_rx: None,
             app_cache_busy: false,
-            app_cache_busy_flag: Arc::new(AtomicBool::new(false)),
             editing_field: None,
             edit_buf: String::new(),
             edit_replace_on_type: false,
@@ -166,20 +265,12 @@ impl SystemTabState {
         self.history.clear();
         self.history.shrink_to_fit();
         self.last_seq = 0;
-        self.temp_preview = None;
-        self.last_temp_report = None;
+        self.last_history_rev = 0;
+        self.reset_runner_and_cleaners();
         self.confirm_kill_exe = None;
         self.flush_rx = None;
         self.flush_busy = false;
         self.flush_busy_flag.store(false, Ordering::Release);
-        self.temp_scan_rx = None;
-        self.temp_clean_rx = None;
-        self.temp_busy = self.temp_busy_flag.load(Ordering::Acquire);
-        self.app_cache_preview = None;
-        self.last_app_cache_report = None;
-        self.app_cache_scan_rx = None;
-        self.app_cache_clean_rx = None;
-        self.app_cache_busy = self.app_cache_busy_flag.load(Ordering::Acquire);
         self.editing_field = None;
         self.edit_buf.clear();
         self.edit_replace_on_type = false;
@@ -191,17 +282,55 @@ impl SystemTabState {
 
     pub fn sync_from_worker(&mut self) -> bool {
         let snap = self.ram_worker.latest();
+        let mut changed = false;
         if snap.seq != self.last_seq {
             self.last_seq = snap.seq;
             self.snapshot = snap;
+            changed = true;
+        }
+        self.sync_history_from_worker(changed) || changed
+    }
+
+    fn sync_history_from_worker(&mut self, snap_changed: bool) -> bool {
+        // P2-21 / SP-2: Single atomic load fast-path via RevisionedRamHistory; fallback to ring only on first sync.
+        if let Some((rev, samples)) = self.ram_worker.history().snapshot_if_changed(self.last_history_rev) {
+            self.last_history_rev = rev;
             self.history.clear();
+            self.history.extend(samples.iter().map(Self::map_ram_sample));
+            return true;
+        }
+        if snap_changed && self.history.is_empty() {
             if let Ok(g) = self.ram_history.lock() {
                 self.history.extend(g.to_vec());
             }
-            true
-        } else {
-            false
         }
+        false
+    }
+
+    fn map_ram_sample(s: &crate::platform::sys::ram_worker::RamHistorySample) -> RamSample {
+        RamSample {
+            load_pct: s.load_pct,
+            standby_pct: s.standby_pct,
+            commit_pct: s.commit_pct,
+            avail_mb: s.avail_mb,
+        }
+    }
+
+    fn reset_runner_and_cleaners(&mut self) {
+        self.runner.cancel_current();
+        self.temp_preview = None;
+        self.temp_cat_counts = [0; 3];
+        self.temp_cat_bytes = [0; 3];
+        self.temp_active_cats = 0;
+        self.temp_sel_items = 0;
+        self.temp_sel_bytes = 0;
+        self.last_temp_report = None;
+        self.temp_busy = false;
+        self.app_cache_preview = None;
+        self.app_sel_count = 0;
+        self.app_sel_bytes = 0;
+        self.last_app_cache_report = None;
+        self.app_cache_busy = false;
     }
 
     pub fn set_startup_scan_enabled(&self, enabled: bool) {
@@ -236,6 +365,21 @@ impl SystemTabState {
         });
     }
 
+    fn submit_cleaner_job(
+        &self,
+        is_temp: bool,
+        app_clean: Option<AppCachePreview>,
+        temp_clean: Option<TempCleanupPreview>,
+    ) -> u64 {
+        let job = match (is_temp, app_clean, temp_clean) {
+            (false, Some(p), _) => SysJob::CleanAppCache(p),
+            (false, None, _) => SysJob::ScanAppCache,
+            (true, _, Some(p)) => SysJob::CleanTemp(p),
+            (true, _, None) => SysJob::ScanTemp,
+        };
+        self.runner.submit(job)
+    }
+
     fn drain_async(&mut self) -> SysAsyncBatch {
         let mut out = SysAsyncBatch {
             scan_updated: self.sync_from_worker(),
@@ -257,86 +401,42 @@ impl SystemTabState {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(rx) = self.temp_scan_rx.as_ref() {
-            match rx.try_recv() {
-                Ok(prev) => {
-                    self.temp_scan_rx = None;
+        for outcome in self.runner.drain_current() {
+            match outcome {
+                SysJobOutcome::TempPreview(prev) => {
                     self.temp_busy = false;
-                    self.temp_busy_flag.store(false, Ordering::Release);
                     out.temp_preview = Some(prev);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.temp_scan_rx = None;
-                    self.temp_busy = self.temp_busy_flag.load(Ordering::Acquire);
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(rx) = self.temp_clean_rx.as_ref() {
-            match rx.try_recv() {
-                Ok(rep) => {
-                    self.temp_clean_rx = None;
+                SysJobOutcome::TempReport(rep) => {
                     self.temp_busy = false;
-                    self.temp_busy_flag.store(false, Ordering::Release);
                     out.temp_report = Some(rep);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.temp_clean_rx = None;
-                    self.temp_busy = self.temp_busy_flag.load(Ordering::Acquire);
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(rx) = self.app_cache_scan_rx.as_ref() {
-            match rx.try_recv() {
-                Ok(prev) => {
-                    self.app_cache_scan_rx = None;
+                SysJobOutcome::AppCachePreview(prev) => {
                     self.app_cache_busy = false;
-                    self.app_cache_busy_flag.store(false, Ordering::Release);
                     out.app_cache_preview = Some(prev);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.app_cache_scan_rx = None;
-                    self.app_cache_busy = self.app_cache_busy_flag.load(Ordering::Acquire);
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(rx) = self.app_cache_clean_rx.as_ref() {
-            match rx.try_recv() {
-                Ok(rep) => {
-                    self.app_cache_clean_rx = None;
+                SysJobOutcome::AppCacheReport(rep) => {
                     self.app_cache_busy = false;
-                    self.app_cache_busy_flag.store(false, Ordering::Release);
                     out.app_cache_report = Some(rep);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.app_cache_clean_rx = None;
-                    self.app_cache_busy = self.app_cache_busy_flag.load(Ordering::Acquire);
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.temp_scan_rx.is_none() && self.temp_clean_rx.is_none() {
-            let now_busy = self.temp_busy_flag.load(Ordering::Acquire);
-            if self.temp_busy && !now_busy {
+        if self.runner.is_idle() {
+            if self.temp_busy {
+                self.temp_busy = false;
                 out.scan_updated = true;
             }
-            self.temp_busy = now_busy;
-        }
-        if self.app_cache_scan_rx.is_none() && self.app_cache_clean_rx.is_none() {
-            let now_busy = self.app_cache_busy_flag.load(Ordering::Acquire);
-            if self.app_cache_busy && !now_busy {
+            if self.app_cache_busy {
+                self.app_cache_busy = false;
                 out.scan_updated = true;
             }
-            self.app_cache_busy = now_busy;
         }
         out
     }
 }
 
 #[derive(Default)]
-pub(super) struct SysAsyncBatch {
+struct SysAsyncBatch {
     pub scan_updated: bool,
     pub flush_report: Option<FlushReport>,
     pub temp_preview: Option<TempCleanupPreview>,
@@ -369,14 +469,22 @@ mod tests {
     }
 
     #[test]
+    fn p2_12_runner_drops_stale_generations() {
+        let runner = SysJobRunner::new();
+        let g1 = runner.submit(SysJob::CleanAppCache(AppCachePreview::default()));
+        let g2 = runner.submit(SysJob::CleanTemp(TempCleanupPreview::default()));
+        assert_eq!(g2, g1 + 1);
+        runner.cancel_current();
+        assert!(runner.drain_current().is_empty());
+    }
+
+    #[test]
     fn test_14p5_i9_drain_async_resyncs_busy_when_receivers_are_none() {
         let worker = Arc::new(RamSnapshotWorker::start(60_000));
         let history = Arc::new(Mutex::new(RamHistoryRing::new()));
         let mut st = SystemTabState::new(worker, history);
         st.temp_busy = true;
-        st.temp_busy_flag.store(false, Ordering::Release);
         st.app_cache_busy = true;
-        st.app_cache_busy_flag.store(false, Ordering::Release);
 
         let batch = st.drain_async();
         assert!(batch.scan_updated, "scan_updated must fire when busy transitions true -> false");
@@ -440,6 +548,8 @@ mod tests {
                     app_name: "Microsoft Edge".into(),
                     root: PathBuf::from("C:\\edge"),
                     targets: vec![],
+                    files: vec![],
+                    dirs: vec![],
                     bytes: 1000,
                     file_count: 10,
                 },
@@ -447,6 +557,8 @@ mod tests {
                     app_name: "VS Code".into(),
                     root: PathBuf::from("C:\\code"),
                     targets: vec![],
+                    files: vec![],
+                    dirs: vec![],
                     bytes: 500,
                     file_count: 5,
                 },

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::{
     load_settings, ActiveAgentInfo, ChatFeedMsg, ConversationItem, PetSettings, QuotaBucketInfo,
@@ -122,25 +122,76 @@ const SNAPSHOT_ALLOWED_UI_KEYS: &[&str] = &[
     "audioBeatMode",
 ];
 
-pub fn merge_settings_from_snapshot(rt_dir: &Path, snap_val: &Value, prev: &PetSettings) -> PetSettings {
-    let disk = load_settings(rt_dir);
-    let mut merged: Map<String, Value> = serde_json::to_value(&disk)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_else(|| {
-            serde_json::to_value(prev)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default()
-        });
+pub fn merge_settings_from_snapshot(rt_dir: &Path, snap_val: &Value, _prev: &PetSettings) -> PetSettings {
+    let mut st = load_settings(rt_dir);
     if let Some(obj) = snap_val.get("settings").and_then(|s| s.as_object()) {
         for (k, val) in obj {
-            if SNAPSHOT_ALLOWED_UI_KEYS.contains(&k.as_str()) {
-                merged.insert(k.clone(), val.clone());
+            let key = k.as_str();
+            if !SNAPSHOT_ALLOWED_UI_KEYS.contains(&key) {
+                continue;
+            }
+            match key {
+                "petId" => if let Some(v) = val.as_str() { st.pet_id = v.to_string(); },
+                "language" => if let Some(v) = val.as_str() { st.language = v.to_string(); },
+                "autoMode" => if let Some(v) = val.as_bool() { st.auto_mode = v; },
+                "pinnedAction" => {
+                    if val.is_null() {
+                        st.pinned_action = None;
+                    } else if let Some(v) = val.as_str() {
+                        st.pinned_action = Some(v.to_string());
+                    }
+                }
+                "pinnedQuotaId" => if let Some(v) = val.as_str() { st.pinned_quota_id = v.to_string(); },
+                "pinnedConversationId" => if let Some(v) = val.as_str() { st.pinned_conversation_id = v.to_string(); },
+                "showBubble" => if let Some(v) = val.as_bool() { st.show_bubble = v; },
+                "staticIdle" => if let Some(v) = val.as_bool() { st.static_idle = v; },
+                "autoStartDesktop" => if let Some(v) = val.as_bool() { st.auto_start_desktop = v; },
+                "windowsStartup" => if let Some(v) = val.as_bool() { st.windows_startup = v; },
+                "wakeAntigravityOnChat" => if let Some(v) = val.as_bool() { st.wake_antigravity_on_chat = v; },
+                "alwaysOnTop" => if let Some(v) = val.as_bool() { st.always_on_top = v; },
+                "autoHideFullscreen" => if let Some(v) = val.as_bool() { st.auto_hide_fullscreen = v; },
+                "ghostMode" => if let Some(v) = val.as_bool() { st.ghost_mode = v; },
+                "snapToTaskbar" => if let Some(v) = val.as_bool() { st.snap_to_taskbar = v; },
+                "freeRoam" => if let Some(v) = val.as_bool() { st.free_roam = v; },
+                "windowPhysics" => if let Some(v) = val.as_bool() { st.window_physics = v; },
+                "multiMonitor" => if let Some(v) = val.as_bool() { st.multi_monitor = v; },
+                "hideMetricsOffline" => if let Some(v) = val.as_bool() { st.hide_metrics_offline = v; },
+                "soundAlert" => if let Some(v) = val.as_bool() { st.sound_alert = v; },
+                "showHoverDock" => if let Some(v) = val.as_bool() { st.show_hover_dock = v; },
+                "showSwarmRadar" => if let Some(v) = val.as_bool() { st.show_swarm_radar = v; },
+                "livingIdle" => if let Some(v) = val.as_bool() { st.living_idle = v; },
+                "showShadow" => if let Some(v) = val.as_bool() { st.show_shadow = v; },
+                "showDesktopQuotaRing" => if let Some(v) = val.as_bool() { st.show_desktop_quota_ring = v; },
+                "showDesktopCtxRing" => if let Some(v) = val.as_bool() { st.show_desktop_ctx_ring = v; },
+                "showDesktopCacheRing" => if let Some(v) = val.as_bool() { st.show_desktop_cache_ring = v; },
+                "desktopHudStyle" => if let Some(v) = val.as_str() { st.desktop_hud_style = v.to_string(); },
+                "desktopSize" => if let Some(v) = val.as_i64() { st.desktop_size = v as i32; },
+                "petCount" => if let Some(v) = val.as_u64() { st.pet_count = v; },
+                "globalHotkey" => if let Some(v) = val.as_str() { st.global_hotkey = v.to_string(); },
+                "petWaitingAlert" => if let Some(v) = val.as_bool() { st.pet_waiting_alert = v; },
+                "currency" => if let Some(v) = val.as_str() { st.currency = v.to_string(); },
+                "petOpacity" => if let Some(v) = val.as_u64() { st.pet_opacity = v.min(u8::MAX as u64) as u8; },
+                "translucentOnHover" => if let Some(v) = val.as_bool() { st.translucent_on_hover = v; },
+                "fpsMode" => if let Some(v) = val.as_str() { st.fps_mode = v.to_string(); },
+                "windowBlacklist" => if let Some(arr) = val.as_array() {
+                    st.window_blacklist = arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                },
+                "taskbarYOffset" => if let Some(v) = val.as_i64() { st.taskbar_y_offset = v as i32; },
+                "companionScale" => if let Some(v) = val.as_u64() { st.companion_scale = v.min(u8::MAX as u64) as u8; },
+                "hotkeyGatherAll" => if let Some(v) = val.as_str() { st.hotkey_gather_all = v.to_string(); },
+                "hotkeyNextMonitor" => if let Some(v) = val.as_str() { st.hotkey_next_monitor = v.to_string(); },
+                "hotkeyHideShowAll" => if let Some(v) = val.as_str() { st.hotkey_hide_show_all = v.to_string(); },
+                "musicReactEnabled" => if let Some(v) = val.as_bool() { st.music_react_enabled = v; },
+                "voiceEnabled" => if let Some(v) = val.as_bool() { st.voice_enabled = v; },
+                "voiceVolume" => if let Some(v) = val.as_u64() { st.voice_volume = v.min(u8::MAX as u64) as u8; },
+                "chimeVolume" => if let Some(v) = val.as_u64() { st.chime_volume = v.min(u8::MAX as u64) as u8; },
+                "aiBanterEnabled" => if let Some(v) = val.as_bool() { st.ai_banter_enabled = v; },
+                "banterIntervalMins" => if let Some(v) = val.as_u64() { st.banter_interval_mins = v.min(u16::MAX as u64) as u16; },
+                "audioBeatMode" => if let Some(v) = val.as_str() { st.audio_beat_mode = v.to_string(); },
+                _ => {}
             }
         }
     }
-    let mut st: PetSettings = serde_json::from_value(Value::Object(merged)).unwrap_or(disk);
     st.user_title = super::normalize_user_title(&st.user_title);
     st.pet_opacity = super::clamp_pet_opacity(st.pet_opacity);
     st.fps_mode = super::normalize_fps_mode(&st.fps_mode);

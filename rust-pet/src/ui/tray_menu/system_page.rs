@@ -151,6 +151,19 @@ impl MenuInner {
         );
         y += sc.dp(34);
 
+        if snap.is_elevated {
+            let drop_lbl = Self::tr(snap, "Ngắt quyền Admin", "Drop Admin", "退出管理员模式");
+            c.draw_menu_row(
+                y,
+                IconKind::Close,
+                rgb(p.err_fg),
+                drop_lbl,
+                "ADMIN",
+                HitAction::Emit(TrayAction::DropAdmin, true),
+            );
+            y += sc.dp(34);
+        }
+
         c.draw_separator(y);
         y += sc.dp(6);
 

@@ -135,11 +135,9 @@ pub fn make_role_font(role: FontRole, px: i32, bold: bool) -> HFONT {
 }
 
 /// Reusable white-on-black GDI text mask for crisp Unicode/Vietnamese anti-aliased rendering.
+/// Backed by SP-3 `GdiScratchSurface` (thread-local / UI-thread owned) + DirectWrite LRU cache.
 pub struct GdiTextMask {
-    hdc: HDC,
-    hbmp: HBITMAP,
-    old_bmp: HGDIOBJ,
-    bits: *mut u8,
+    scratch: Option<super::scratch::GdiScratchSurface>,
     w: i32,
     h: i32,
     dwrite: Option<super::dwrite_text::DWriteTextRenderer>,
@@ -149,30 +147,12 @@ pub struct GdiTextMask {
 impl GdiTextMask {
     pub fn new(w: i32, h: i32) -> Self {
         let (w, h) = (w.max(1), h.max(1));
-        unsafe {
-            let hdc = CreateCompatibleDC(std::ptr::null_mut());
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = w;
-            bmi.bmiHeader.biHeight = -h;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-            let old_bmp = SelectObject(hdc, hbmp as _);
-            SetBkMode(hdc, TRANSPARENT as i32);
-            SetTextColor(hdc, 0x00FF_FFFF);
-            Self {
-                hdc,
-                hbmp,
-                old_bmp,
-                bits: bits as *mut u8,
-                w,
-                h,
-                dwrite: None,
-                dwrite_init_attempted: false,
-            }
+        Self {
+            scratch: super::scratch::GdiScratchSurface::new(w, h),
+            w,
+            h,
+            dwrite: None,
+            dwrite_init_attempted: false,
         }
     }
 
@@ -202,14 +182,19 @@ impl GdiTextMask {
     }
 
     fn clear(&mut self, rw: i32, rh: i32) {
-        if self.bits.is_null() {
+        let Some(surf) = self.scratch.as_mut() else {
+            return;
+        };
+        let (aw, ah) = surf.active_size();
+        let rows = rh.clamp(0, ah) as usize;
+        let cols = rw.clamp(0, aw) as usize;
+        let stride = surf.stride_bytes();
+        let slice = surf.bits_mut();
+        if slice.len() < rows * stride {
             return;
         }
-        let rows = rh.clamp(0, self.h) as usize;
-        let cols = rw.clamp(0, self.w) as usize;
-        let slice = unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize) };
         for y in 0..rows {
-            let start = y * (self.w as usize) * 4;
+            let start = y * stride;
             slice[start..start + cols * 4].fill(0);
         }
     }
@@ -218,11 +203,15 @@ impl GdiTextMask {
         if wide.is_empty() {
             return (0, 0);
         }
+        let Some(surf) = self.scratch.as_ref() else {
+            return (0, 0);
+        };
+        let hdc = surf.hdc();
         unsafe {
-            let prev = SelectObject(self.hdc, font as _);
+            let prev = SelectObject(hdc, font as _);
             let mut sz = SIZE { cx: 0, cy: 0 };
-            GetTextExtentPoint32W(self.hdc, wide.as_ptr(), wide.len() as i32, &mut sz);
-            SelectObject(self.hdc, prev);
+            GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut sz);
+            SelectObject(hdc, prev);
             (sz.cx, sz.cy)
         }
     }
@@ -232,19 +221,21 @@ impl GdiTextMask {
     }
 
     pub fn truncate(&self, font: HFONT, text: &str, max_w: i32) -> String {
+        if max_w <= 0 {
+            return String::new();
+        }
         let wfull = to_wide(text);
         if self.measure_wide(font, &wfull).0 <= max_w {
             return text.to_string();
         }
         let ell_w = self.measure_wide(font, &to_wide("...")).0;
-        let mut out = String::new();
-        for ch in text.chars() {
-            out.push(ch);
-            if self.measure_wide(font, &to_wide(&out)).0 + ell_w > max_w {
-                out.pop();
-                break;
-            }
-        }
+        let Some(cut) = binary_search_truncate_len(text, max_w, ell_w, |prefix| {
+            self.measure_wide(font, &to_wide(prefix)).0
+        }) else {
+            return String::new();
+        };
+        let mut out = String::with_capacity(cut + 3);
+        out.push_str(&text[..cut]);
         out.push_str("...");
         out
     }
@@ -294,10 +285,15 @@ impl GdiTextMask {
         let rw = (tw + 4).clamp(1, self.w);
         let rh = (th + 4).clamp(1, self.h);
         self.clear(rw, rh);
+        let Some(surf) = self.scratch.as_mut() else {
+            return;
+        };
+        surf.reset_dc_state();
+        let hdc = surf.hdc();
         unsafe {
-            let prev = SelectObject(self.hdc, font as _);
-            TextOutW(self.hdc, 1, 1, wide.as_ptr(), wide.len() as i32);
-            SelectObject(self.hdc, prev);
+            let prev = SelectObject(hdc, font as _);
+            TextOutW(hdc, 1, 1, wide.as_ptr(), wide.len() as i32);
+            SelectObject(hdc, prev);
         }
 
         let (cw, ch) = csize;
@@ -309,11 +305,12 @@ impl GdiTextMask {
             return;
         }
 
-        if self.bits.is_null() {
+        let stride = surf.stride_bytes();
+        let sw = stride / 4;
+        let src_slice = surf.bits_mut();
+        if src_slice.len() < (rh as usize) * stride {
             return;
         }
-        let sw = self.w as usize;
-        let src_slice = unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize) };
         let (dst_x, dst_y) = pos;
         let row_start = (y_min - dst_y + 1).max(0) as usize;
         let row_end = (y_max - dst_y + 1).clamp(0, rh) as usize;
@@ -365,21 +362,7 @@ pub(super) fn blend_text_mask_row(
     }
 }
 
-impl Drop for GdiTextMask {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.hdc.is_null() {
-                if !self.old_bmp.is_null() {
-                    SelectObject(self.hdc, self.old_bmp);
-                }
-                DeleteDC(self.hdc);
-            }
-            if !self.hbmp.is_null() {
-                DeleteObject(self.hbmp as _);
-            }
-        }
-    }
-}
+// Drop handled automatically by GdiScratchSurface (restores old_bmp + deletes DIB & DC).
 
 
 fn blend_alpha_mask_clipped(
@@ -434,6 +417,39 @@ pub fn window_dpi_scale(hwnd: HWND) -> DpiScale {
     DpiScale::from_dpi(dpi)
 }
 
+/// Pure binary-search prefix byte length for ASCII "..." truncation (no HDC/HFONT needed).
+/// Returns None when max_w <= 0 or 0 < max_w <= ell_w (caller returns empty string).
+pub(crate) fn binary_search_truncate_len<F>(
+    text: &str,
+    max_w: i32,
+    ell_w: i32,
+    mut measure_prefix: F,
+) -> Option<usize>
+where
+    F: FnMut(&str) -> i32,
+{
+    if max_w <= 0 || max_w <= ell_w {
+        return None;
+    }
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len() - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let prefix = &text[..boundaries[mid]];
+        if measure_prefix(prefix).saturating_add(ell_w) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(boundaries[lo])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +478,32 @@ mod tests {
         assert_eq!(mask.cache_len(), 0);
         assert_eq!(mask.cache_bytes(), 0);
         unsafe { DeleteObject(font as _) };
+    }
+
+    #[test]
+    fn test_16c_binary_search_truncate_len_ascii_ellipsis_utf8_and_guards() {
+        let measure = |s: &str| (s.chars().count() as i32) * 10;
+        let ell_w = measure("..."); // 30
+        assert_eq!(binary_search_truncate_len("hello world", 0, ell_w, measure), None);
+        assert_eq!(binary_search_truncate_len("hello world", -5, ell_w, measure), None);
+        assert_eq!(binary_search_truncate_len("hello world", 30, ell_w, measure), None);
+        assert_eq!(binary_search_truncate_len("hello world", 20, ell_w, measure), None);
+
+        // Vietnamese diacritics & CJK: cut strictly on UTF-8 char boundaries, never OOB panic.
+        let vi = "Tiếng Việt có dấu 123";
+        let cut_vi = binary_search_truncate_len(vi, 80, ell_w, measure).unwrap();
+        assert!(vi.is_char_boundary(cut_vi));
+        assert_eq!(&vi[..cut_vi], "Tiếng");
+        assert!(measure(&vi[..cut_vi]) + ell_w <= 80);
+
+        let cjk = "宠物工坊测试";
+        let cut_cjk = binary_search_truncate_len(cjk, 60, ell_w, measure).unwrap();
+        assert!(cjk.is_char_boundary(cut_cjk));
+        assert_eq!(&cjk[..cut_cjk], "宠物工");
+
+        // Full string fits with ellipsis (exercises mid == char_count via .chain(once(text.len()))).
+        let short = "ab";
+        let cut_all = binary_search_truncate_len(short, 100, ell_w, measure).unwrap();
+        assert_eq!(cut_all, short.len());
     }
 }

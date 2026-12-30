@@ -104,27 +104,40 @@ pub(crate) fn scan_temp_dir_at(root: &Path, min_age_secs: u64) -> TempCleanupPre
         if lower.starts_with("rust-pet-flush-") {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let Ok(ft) = ent.file_type() else {
             continue;
         };
-        if is_reparse_point(&meta) || !is_older_than(&meta, now, min_age_secs) {
+        if ft.is_symlink() {
             continue;
         }
-        if meta.is_file() {
-            if lower.ends_with(".tmp") || lower.ends_with(".dmp") {
-                let bytes = meta.len();
-                preview.total_bytes = preview.total_bytes.saturating_add(bytes);
-                preview.file_count += 1;
-                preview.items.push(TempCleanupItem {
-                    path,
-                    bytes,
-                    is_dir: false,
-                });
+        if ft.is_file() {
+            if !lower.ends_with(".tmp") && !lower.ends_with(".dmp") {
+                continue;
             }
-        } else if meta.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_reparse_point(&meta) || !is_older_than(&meta, now, min_age_secs) {
+                continue;
+            }
+            let bytes = meta.len();
+            preview.total_bytes = preview.total_bytes.saturating_add(bytes);
+            preview.file_count += 1;
+            preview.items.push(TempCleanupItem {
+                path,
+                bytes,
+                is_dir: false,
+            });
+        } else if ft.is_dir() {
             let is_scoped = lower.starts_with("scoped_dir");
             let is_empty = !is_scoped && is_dir_empty_no_reparse(&path);
             if is_scoped || is_empty {
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if is_reparse_point(&meta) || !is_older_than(&meta, now, min_age_secs) {
+                    continue;
+                }
                 if let Some(bytes) = dir_size_all_older_no_reparse(&path, now, min_age_secs, 0) {
                     preview.total_bytes = preview.total_bytes.saturating_add(bytes);
                     preview.dir_count += 1;
@@ -157,6 +170,7 @@ pub(super) fn path_confined_to_root(path: &Path, canon_root: &Path) -> bool {
     let Some(parent) = path.parent() else {
         return false;
     };
+    // Always canonicalize parent to prevent NTFS junction TOCTOU traversal between scan and delete.
     let Ok(canon_parent) = fs::canonicalize(parent) else {
         return false;
     };
@@ -347,6 +361,23 @@ mod tests {
         assert_eq!(rep2.removed_files, 0);
         assert_eq!(rep2.skipped_locked, 1);
         assert!(fresh_file.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_p2_18_path_confined_blocks_parent_dir_bypass() {
+        let base = std::env::temp_dir().join(format!("rust_pet_p2_18_dotdot_{}", std::process::id()));
+        let sub = base.join("sub");
+        let _ = fs::create_dir_all(&sub);
+        let canon_root = fs::canonicalize(&base).unwrap();
+        let ok_file = sub.join("ok.tmp");
+        assert!(path_confined_to_root(&ok_file, &canon_root));
+
+        let escape_via_parent = canon_root.join("sub").join("..").join("..").join("escape.tmp");
+        assert!(!path_confined_to_root(&escape_via_parent, &canon_root));
+        let escape_direct = canon_root.join("..").join("outside.tmp");
+        assert!(!path_confined_to_root(&escape_direct, &canon_root));
 
         let _ = fs::remove_dir_all(&base);
     }

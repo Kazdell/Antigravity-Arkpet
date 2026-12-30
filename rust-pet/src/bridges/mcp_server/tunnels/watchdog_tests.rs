@@ -31,6 +31,21 @@
     }
 
     #[test]
+    fn test_fast_failure_backoff_from_zero_ramps_5_to_120() {
+        let fail = WatchdogTickOutcome { ok: false, login_recovered: false };
+        let ok = WatchdogTickOutcome { ok: true, login_recovered: false };
+        let recovered = WatchdogTickOutcome { ok: false, login_recovered: true };
+
+        let mut secs = 0u64;
+        for expected in [5u64, 10, 20, 40, 80, 120, 120] {
+            secs = next_backoff_secs(secs, fail);
+            assert_eq!(secs, expected);
+        }
+        assert_eq!(next_backoff_secs(secs, ok), 30);
+        assert_eq!(next_backoff_secs(secs, recovered), 15);
+    }
+
+    #[test]
     fn test_watchdog_state_machine_cli_timeout_missing_handler_and_health() {
         let mut st = WatchdogHealState::default();
 

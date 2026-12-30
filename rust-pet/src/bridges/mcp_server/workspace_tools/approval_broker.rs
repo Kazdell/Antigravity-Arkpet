@@ -99,6 +99,18 @@ impl ApprovalBroker {
         }
     }
 
+    /// Wave 16D (SP-2): Cancels all pending approvals during privilege hot-switch.
+    pub(crate) fn cancel_all(&self) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dedup = self.dedup_index.lock().unwrap_or_else(|e| e.into_inner());
+        for e in entries.values_mut() {
+            if e.decision == ApprovalDecision::Pending {
+                e.decision = ApprovalDecision::Denied;
+            }
+        }
+        dedup.clear();
+    }
+
     pub(crate) fn reap_session(&self, session_id: &str) {
         let sid = session_id.trim();
         if sid.is_empty() {

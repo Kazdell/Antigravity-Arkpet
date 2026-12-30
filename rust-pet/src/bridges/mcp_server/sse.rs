@@ -113,6 +113,37 @@ pub(super) fn sse_event_matches_session(target_session: Option<&str>, stream_ses
     }
 }
 
+struct SseSessionCountGuard {
+    state: Arc<McpState>,
+    session_id: String,
+}
+
+impl SseSessionCountGuard {
+    fn enter(state: Arc<McpState>, session_id: String) -> Option<Self> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return None;
+        }
+        {
+            let mut sec = super::write_rwlock(&state.session_security);
+            sec.ensure_meta_entry(sid, crate::core::assistant::now_epoch_f64());
+            if let Some(meta) = sec.session_meta.get_mut(sid) {
+                meta.live_sse_count = meta.live_sse_count.saturating_add(1);
+            }
+        }
+        Some(Self { state, session_id: sid.to_string() })
+    }
+}
+
+impl Drop for SseSessionCountGuard {
+    fn drop(&mut self) {
+        let mut sec = super::write_rwlock(&self.state.session_security);
+        if let Some(meta) = sec.session_meta.get_mut(&self.session_id) {
+            meta.live_sse_count = meta.live_sse_count.saturating_sub(1);
+        }
+    }
+}
+
 pub(super) fn spawn_mcp_sse_stream(
     req: HttpRequest,
     state: Arc<McpState>,
@@ -132,11 +163,13 @@ pub(super) fn spawn_mcp_sse_stream(
     let _ = w.set_write_timeout(Some(Duration::from_secs(10)));
     let allowed_origin = resolve_allowed_origin(&origin_hdr, &extra_origins);
     let err_stream = w.try_clone().ok();
+    let sess_count_guard = SseSessionCountGuard::enter(Arc::clone(&state), session_id.clone());
     let spawned = thread::Builder::new()
         .name("PetMcpSse".into())
         .stack_size(512 * 1024)
         .spawn(move || {
             let _guard = guard;
+            let _sess_count_guard = sess_count_guard;
             let mut hdrs = String::from(
                 "HTTP/1.1 200 OK\r\n\
                  Content-Type: text/event-stream; charset=utf-8\r\n\
@@ -240,7 +273,7 @@ mod tests {
     use std::sync::{mpsc, Arc};
 
     use super::{format_sse_message, parse_last_event_id, sse_event_matches_session};
-    use super::super::{lock_mutex, touch_session_if_active_at, McpState};
+    use super::super::{read_rwlock, touch_session_if_active_at, write_rwlock, McpState};
     use crate::core::assistant::{new_id, AssistantStore, MCP_SESSION_TTL_SEC};
 
     #[test]
@@ -269,27 +302,27 @@ mod tests {
         let state = McpState::new_for_test(store, tx);
         let sid = "sse_sess_1";
         let init_exp = T0 + MCP_SESSION_TTL_SEC;
-        lock_mutex(&state.active_sessions).insert(sid.to_string(), init_exp);
+        write_rwlock(&state.session_security).active_sessions.insert(sid.to_string(), init_exp);
 
         // Simulate 20 SSE 15s pings (total 300s): exp must NOT bump early (prevents disk-refresh starvation).
         for step in 1..=20 {
             assert!(touch_session_if_active_at(&state, sid, T0 + (step as f64) * 15.0));
-            assert_eq!(lock_mutex(&state.active_sessions).get(sid).copied(), Some(init_exp));
+            assert_eq!(read_rwlock(&state.session_security).active_sessions.get(sid).copied(), Some(init_exp));
         }
         // Next 15s ping at T0 + 315s (> 300s): exp bumps and triggers disk persist.
         assert!(touch_session_if_active_at(&state, sid, T0 + 315.0));
         assert_eq!(
-            lock_mutex(&state.active_sessions).get(sid).copied(),
+            read_rwlock(&state.session_security).active_sessions.get(sid).copied(),
             Some(T0 + 315.0 + MCP_SESSION_TTL_SEC)
         );
 
         // Expired session must return false and be evicted so SSE stream closes.
         assert!(!touch_session_if_active_at(&state, sid, T0 + 315.0 + MCP_SESSION_TTL_SEC + 1.0));
-        assert!(!lock_mutex(&state.active_sessions).contains_key(sid));
+        assert!(!read_rwlock(&state.session_security).active_sessions.contains_key(sid));
 
         // Deleted session (DELETE /mcp) must NEVER be resurrected.
         assert!(!touch_session_if_active_at(&state, sid, T0 + 320.0));
-        assert!(!lock_mutex(&state.active_sessions).contains_key(sid));
+        assert!(!read_rwlock(&state.session_security).active_sessions.contains_key(sid));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

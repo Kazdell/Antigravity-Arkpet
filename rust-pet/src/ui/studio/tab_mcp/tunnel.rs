@@ -58,9 +58,12 @@ impl StudioWindow {
         x0: i32,
         cw: i32,
         y: &mut i32,
-        tun: Option<&serde_json::Value>,
+        mcp_st: &serde_json::Value,
         p: ThemePalette,
     ) {
+        let tun = mcp_st.get("tunnel");
+        let warm_mins = mcp_st.get("warmWindowMins").and_then(|v| v.as_u64()).unwrap_or(0);
+        let warm_always_on = mcp_st.get("warmAlwaysOn").and_then(|v| v.as_bool()).unwrap_or(false);
         let pref_prov = tun.and_then(|t| t.get("preferredProvider")).and_then(|v| v.as_str()).unwrap_or("tailscale");
         let t_state = tun.and_then(|t| t.get("state")).and_then(|v| v.as_str()).unwrap_or("stopped");
         let op_inflight = tun.and_then(|t| t.get("opInflight")).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -188,7 +191,41 @@ impl StudioWindow {
         };
         let t_tr = self.truncate(t_font, &t_lbl, cw);
         self.draw_text_clipped(t_font, &t_tr, x0, *y, t_col, col);
-        *y += sc.dp(24);
+        *y += sc.dp(22);
+
+        let btn_w = sc.dp(68);
+        let btn_h = sc.dp(22);
+        let warm_lbl = if warm_always_on {
+            self.tr(
+                "Giữ mạng thức: Luôn thức (Funnel)",
+                "Keep network awake: Always awake (Funnel)",
+                "保持网络唤醒：Funnel 开启时常亮",
+            )
+        } else if warm_mins == 0 {
+            self.tr(
+                "Giữ mạng thức khi Funnel bật",
+                "Keep network awake while Funnel is on",
+                "Funnel 开启时保持网络唤醒",
+            )
+        } else {
+            self.tr(
+                "Giữ mạng thức: Cửa sổ 30 phút",
+                "Keep network awake: 30m window",
+                "保持网络唤醒：30 分钟窗口",
+            )
+        };
+        let warm_col = if warm_always_on { p.status_ok } else { p.ink_secondary };
+        let warm_tr = self.truncate(self.font_small, warm_lbl, (cw - btn_w - sc.dp(8)).max(40));
+        self.draw_text_clipped(self.font_small, &warm_tr, x0, *y + sc.dp(3), warm_col, col);
+        let w_btn = RectI::new(x0 + cw - btn_w, *y, btn_w, btn_h);
+        let (w_btn_lbl, w_tone) = if warm_mins == 0 {
+            (self.tr("Bật", "ON", "开启"), BtnTone::SoftActive)
+        } else {
+            ("30m", BtnTone::Secondary)
+        };
+        self.draw_pill_btn(&w_btn, w_btn_lbl, w_tone, None);
+        self.zone(w_btn, HitCmd::ToggleWarmAlwaysOn);
+        *y += btn_h + sc.dp(6);
     }
 
 }

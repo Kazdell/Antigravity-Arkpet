@@ -189,7 +189,7 @@ fn test_store_concurrent_reads_and_mutate_and_save_no_deadlock_or_corrupt_json()
     assert!(parsed["notes"].as_array().unwrap().len() >= 5);
     let sess_raw = fs::read_to_string(dir.join("mcp_sessions.json")).unwrap();
     let sess_parsed: Value = serde_json::from_str(&sess_raw).expect("mcp_sessions.json must be valid JSON");
-    assert!(sess_parsed.as_object().unwrap().len() >= 5);
+    assert!(sess_parsed["sessions"].as_object().unwrap().len() >= 5);
 
     let _ = fs::remove_dir_all(&dir);
 }

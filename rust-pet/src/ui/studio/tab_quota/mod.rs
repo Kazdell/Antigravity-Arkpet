@@ -4,8 +4,10 @@ use crate::ui::theme::{ThemePalette, RAD_CARD, RAD_CTRL};
 use super::{ScrollTarget, StudioWindow};
 
 mod sessions;
+pub(in crate::ui::studio) mod vm;
+use self::vm::QuotaViewModel;
 
-type StatStripCell<'a> = (&'a str, String, [u8; 4], Option<(String, [u8; 4])>);
+type StatStripCell<'a> = (&'a str, &'a str, [u8; 4], Option<(&'a str, [u8; 4])>);
 
 pub(super) fn format_compact_tokens(n: u64) -> String {
     if n >= 1_000_000_000 {
@@ -43,12 +45,26 @@ impl StudioWindow {
         let mut y = start_y;
         let inner_w = clip.w - sc.dp(14);
         let x0 = clip.x;
+        // P3-23 + P3-24 (SP-4): Rebuild pre-formatted QuotaViewModel only on (metrics_rev + lang, inner_w) change.
+        let lang = self.lang_code();
+        let lang_bits: u64 = match lang { "en" => 1, "zh" => 2, _ => 0 };
+        let key = super::widgets::view_model::ViewCacheKey::new(
+            (self.metrics_rev << 2) | lang_bits,
+            inner_w,
+        );
+        let vm = std::rc::Rc::clone(self.quota_vm.get_or_rebuild(key, |dst| {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            std::rc::Rc::make_mut(dst).rebuild(&self.metrics, lang, now_ms);
+        }));
 
         // Row 1: 3 summary cards (Model Quota, Context Window Tier, Cache Hit & Warmth)
         let card_gap = sc.dp(12);
         let card_w = (inner_w - card_gap * 2) / 3;
         let card_h = sc.dp(128);
-        self.draw_quota_overview_row(RectI::new(x0, y, inner_w, card_h), card_w, card_gap, clip, p);
+        self.draw_quota_overview_row(RectI::new(x0, y, inner_w, card_h), card_w, card_gap, clip, p, &vm);
         y += card_h + sc.dp(14);
 
         // Row 2: Detailed Context Breakdown + Speed & Sparkline (2 columns)
@@ -56,13 +72,13 @@ impl StudioWindow {
         let col_gap = sc.dp(12);
         let left_w = (inner_w - col_gap) * 54 / 100;
         let right_w = inner_w - col_gap - left_w;
-        self.draw_context_detail_card(RectI::new(x0, y, left_w, detail_h), clip, p);
-        self.draw_speed_sparkline_card(RectI::new(x0 + left_w + col_gap, y, right_w, detail_h), clip, p);
+        self.draw_context_detail_card(RectI::new(x0, y, left_w, detail_h), clip, p, &vm);
+        self.draw_speed_sparkline_card(RectI::new(x0 + left_w + col_gap, y, right_w, detail_h), clip, p, &vm);
         y += detail_h + sc.dp(14);
 
         // Row 3: Usage & Cost Summary (Session / Today / 7d) + Top Models
         let usage_h = sc.dp(204);
-        self.draw_usage_cost_card(RectI::new(x0, y, inner_w, usage_h), clip, p);
+        self.draw_usage_cost_card(RectI::new(x0, y, inner_w, usage_h), clip, p, &vm);
         y += usage_h + sc.dp(14);
 
         // Row 4: Recent Conversations & Pet Activity
@@ -165,16 +181,13 @@ impl StudioWindow {
         });
     }
 
-    fn draw_quota_model_card(&mut self, card: RectI, clip: RectI, p: ThemePalette) {
+    fn draw_quota_model_card(&mut self, card: RectI, clip: RectI, p: ThemePalette, vm: &QuotaViewModel) {
         let Some(vc) = self.draw_card_box_clipped(card, clip, p) else { return; };
         let sc = self.dpi_scale;
-        let title = format!("Model Quota ({})", self.metrics.quota_label);
-        let val = self.metrics.quota_pct.map(|pct| format!("{pct:.0}%")).unwrap_or_else(|| "—".into());
-        let sub = self.format_quota_buckets_line();
-        self.draw_text_clipped(self.font_small, &title, card.x + sc.dp(14), card.y + sc.dp(12), p.ink_secondary, vc);
-        self.draw_text_clipped(self.font_mono, &val, card.x + sc.dp(14), card.y + sc.dp(42), p.status_ok, vc);
+        self.draw_text_clipped(self.font_small, &vm.model_title, card.x + sc.dp(14), card.y + sc.dp(12), p.ink_secondary, vc);
+        self.draw_text_clipped(self.font_mono, &vm.model_val, card.x + sc.dp(14), card.y + sc.dp(42), p.status_ok, vc);
         let max_sub_w = card.w - sc.dp(28);
-        let sub_lines = self.wrap_quota_buckets(&sub, max_sub_w);
+        let sub_lines = self.wrap_quota_buckets(&vm.model_buckets_sub, max_sub_w);
         if sub_lines.len() == 1 {
             self.draw_text_clipped(self.font_mono, &sub_lines[0], card.x + sc.dp(14), card.y + sc.dp(72), p.ink_secondary, vc);
         } else {
@@ -234,26 +247,13 @@ impl StudioWindow {
         lines
     }
 
-    fn draw_quota_context_card(&mut self, card: RectI, clip: RectI, p: ThemePalette) {
+    fn draw_quota_context_card(&mut self, card: RectI, clip: RectI, p: ThemePalette, vm: &QuotaViewModel) {
         let bar = self.ctx_bar_color(p);
         let Some(vc) = self.draw_card_box_bar(card, clip, bar, p) else { return; };
         let sc = self.dpi_scale;
-        let cap_lbl = if self.metrics.ctx_cap_label.is_empty() { "CTX".into() } else { self.metrics.ctx_cap_label.clone() };
-        let title = format!("Context Window ({cap_lbl})");
         let col = tier_color_rgba(&self.metrics.ctx_color, p);
-        let val = self.metrics.ctx_pct.map(|pct| format!("{pct:.0}%")).unwrap_or_else(|| "—".into());
-        let sub = if self.metrics.context_limit > 0 {
-            format!(
-                "{} / {} ({:.1}%)",
-                format_compact_tokens(self.metrics.context_used),
-                format_compact_tokens(self.metrics.context_limit),
-                self.metrics.context_total_pct
-            )
-        } else {
-            self.tr("Chờ dữ liệu context...", "Waiting for context data...", "等待上下文数据...").into()
-        };
-        self.draw_text_clipped(self.font_small, &title, card.x + sc.dp(14), card.y + sc.dp(12), p.ink_secondary, vc);
-        self.draw_text_clipped(self.font_mono, &val, card.x + sc.dp(14), card.y + sc.dp(42), col, vc);
+        self.draw_text_clipped(self.font_small, &vm.ctx_title, card.x + sc.dp(14), card.y + sc.dp(12), p.ink_secondary, vc);
+        self.draw_text_clipped(self.font_mono, &vm.ctx_val, card.x + sc.dp(14), card.y + sc.dp(42), col, vc);
         if self.metrics.context_compact_hint && card.y + sc.dp(42) >= vc.y && card.y + sc.dp(62) <= vc.y + vc.h {
             let hint_lbl = self.tr("Nên /compact", "Use /compact", "建议 /compact");
             let bw = self.measure(self.font_badge, hint_lbl).0 + sc.dp(14);
@@ -264,7 +264,7 @@ impl StudioWindow {
             self.draw_text_clipped(self.font_badge, hint_lbl, b.x + sc.dp(7), b.y + sc.dp(4), p.status_warn, vc);
         }
         let sub_font = if self.metrics.context_limit > 0 { self.font_mono } else { self.font_badge };
-        let sub_tr = self.truncate(sub_font, &sub, card.w - sc.dp(28));
+        let sub_tr = self.truncate(sub_font, &vm.ctx_sub, card.w - sc.dp(28));
         self.draw_text_clipped(sub_font, &sub_tr, card.x + sc.dp(14), card.y + sc.dp(72), p.ink_muted, vc);
         let frac = self.metrics.ctx_pct.unwrap_or(0.0) / 100.0;
         self.draw_progress_bar_clipped(
@@ -276,27 +276,15 @@ impl StudioWindow {
         );
     }
 
-    fn draw_quota_cache_card(&mut self, card: RectI, clip: RectI, p: ThemePalette) {
+    fn draw_quota_cache_card(&mut self, card: RectI, clip: RectI, p: ThemePalette, vm: &QuotaViewModel) {
         let Some(vc) = self.draw_card_box_clipped(card, clip, p) else { return; };
         let sc = self.dpi_scale;
-        let val = self.metrics.cache_pct.map(|pct| format!("{pct:.1}%")).unwrap_or_else(|| "—".into());
         let has_warmth = self.metrics.cache_warmth_pct.is_some();
-        let warm_sub = if let Some(wp) = self.metrics.cache_warmth_pct {
-            let st = if self.metrics.cache_warmth_status.is_empty() { "WARM" } else { &self.metrics.cache_warmth_status };
-            let (left, ttl) = (self.metrics.cache_warmth_left_sec, self.metrics.cache_warmth_ttl_sec);
-            match self.lang_code() {
-                "en" => format!("Cache {st} · {left}s/{ttl}s left ({wp:.0}%)"),
-                "zh" => format!("缓存 {st} · 剩余 {left}s/{ttl}s ({wp:.0}%)"),
-                _ => format!("Cache {st} · còn {left}s/{ttl}s ({wp:.0}%)"),
-            }
-        } else {
-            self.tr("Cache Read Hit Rate", "Cache Read Hit Rate", "缓存读取命中率").into()
-        };
         let cache_title = self.tr("Prompt Cache & Warmth", "Prompt Cache & Warmth", "Prompt 缓存与热度");
         self.draw_text_clipped(self.font_small, cache_title, card.x + sc.dp(14), card.y + sc.dp(12), p.ink_secondary, vc);
-        self.draw_text_clipped(self.font_mono, &val, card.x + sc.dp(14), card.y + sc.dp(42), p.status_ok, vc);
+        self.draw_text_clipped(self.font_mono, &vm.cache_val, card.x + sc.dp(14), card.y + sc.dp(42), p.status_ok, vc);
         let sub_font = if has_warmth { self.font_mono } else { self.font_badge };
-        let sub_tr = self.truncate(sub_font, &warm_sub, card.w - sc.dp(28));
+        let sub_tr = self.truncate(sub_font, &vm.cache_sub, card.w - sc.dp(28));
         self.draw_text_clipped(sub_font, &sub_tr, card.x + sc.dp(14), card.y + sc.dp(72), p.ink_muted, vc);
         let wfrac = self.metrics.cache_warmth_pct.or(self.metrics.cache_pct).unwrap_or(0.0) / 100.0;
         self.draw_progress_bar_clipped(
@@ -308,29 +296,13 @@ impl StudioWindow {
         );
     }
 
-    fn draw_quota_overview_row(&mut self, row: RectI, card_w: i32, gap: i32, clip: RectI, p: ThemePalette) {
+    fn draw_quota_overview_row(&mut self, row: RectI, card_w: i32, gap: i32, clip: RectI, p: ThemePalette, vm: &QuotaViewModel) {
         let c0 = RectI::new(row.x, row.y, card_w, row.h);
         let c1 = RectI::new(row.x + card_w + gap, row.y, card_w, row.h);
         let c2 = RectI::new(row.x + (card_w + gap) * 2, row.y, row.w - (card_w + gap) * 2, row.h);
-        self.draw_quota_model_card(c0, clip, p);
-        self.draw_quota_context_card(c1, clip, p);
-        self.draw_quota_cache_card(c2, clip, p);
-    }
-
-    fn format_quota_buckets_line(&self) -> String {
-        if self.metrics.quota_buckets.is_empty() {
-            return self.tr("Theo dõi quota Antigravity", "Antigravity quota tracker", "Antigravity 配额监控").into();
-        }
-        let mut parts = Vec::new();
-        for b in self.metrics.quota_buckets.iter().take(3) {
-            let tag = if b.group.to_ascii_lowercase().contains("gemini") { "Gem" } else { "3P" };
-            if b.countdown.is_empty() {
-                parts.push(format!("{tag} {}: {:.0}%", b.window, b.percent));
-            } else {
-                parts.push(format!("{tag} {}: {:.0}% ({})", b.window, b.percent, b.countdown));
-            }
-        }
-        parts.join(" · ")
+        self.draw_quota_model_card(c0, clip, p, vm);
+        self.draw_quota_context_card(c1, clip, p, vm);
+        self.draw_quota_cache_card(c2, clip, p, vm);
     }
 
     fn draw_context_thresholds(&mut self, bar: RectI, limit: f32, vc: RectI, p: ThemePalette) {
@@ -349,57 +321,28 @@ impl StudioWindow {
         }
     }
 
-    fn draw_context_burn_line(&mut self, burn_r: RectI, vc: RectI, p: ThemePalette) {
+    fn draw_context_burn_line(&mut self, burn_r: RectI, vc: RectI, p: ThemePalette, vm: &QuotaViewModel) {
         if burn_r.y < vc.y + 2 || burn_r.y + burn_r.h > vc.y + vc.h - 2 {
             return;
         }
         let sc = self.dpi_scale;
         self.with_pm(|pm| fill_rr(pm, (burn_r.x as f32, burn_r.y as f32, burn_r.w as f32, burn_r.h as f32), sc.dpf(RAD_CTRL), p.bg_base));
         let has_burn = self.metrics.burn_avg_delta > 0 || self.metrics.burn_tok_per_min > 0;
-        let burn_txt = if has_burn {
-            let d_str = format_compact_tokens(self.metrics.burn_avg_delta);
-            let m_str = format_compact_tokens(self.metrics.burn_tok_per_min);
-            match self.lang_code() {
-                "en" => {
-                    let eta = match (self.metrics.burn_turns_to_cap, self.metrics.burn_eta_min) {
-                        (Some(t), Some(m)) => format!(" · ~{t} turns (~{m}m) to {}", self.metrics.burn_cap_label),
-                        _ => String::new(),
-                    };
-                    format!("Burn: +{d_str}/turn · {m_str}/min{eta}")
-                }
-                "zh" => {
-                    let eta = match (self.metrics.burn_turns_to_cap, self.metrics.burn_eta_min) {
-                        (Some(t), Some(m)) => format!(" · 约 {t} 轮 (~{m}分) 达 {}", self.metrics.burn_cap_label),
-                        _ => String::new(),
-                    };
-                    format!("消耗: +{d_str}/轮 · {m_str}/分{eta}")
-                }
-                _ => {
-                    let eta = match (self.metrics.burn_turns_to_cap, self.metrics.burn_eta_min) {
-                        (Some(t), Some(m)) => format!(" · Còn ~{t} lượt (~{m}p) chạm {}", self.metrics.burn_cap_label),
-                        _ => String::new(),
-                    };
-                    format!("Burn: +{d_str}/lượt · {m_str}/phút{eta}")
-                }
-            }
-        } else {
-            self.tr("Burn Rate: đang thu thập dữ liệu lượt chạy...", "Burn Rate: collecting turn data...", "消耗速率：正在采集轮次数据...").into()
-        };
+        let burn_txt = vm.burn_txt.as_str();
         let fnt = if has_burn { self.font_mono } else { self.font_small };
         let max_bw = burn_r.w - sc.dp(16);
-        if self.measure(fnt, &burn_txt).0 <= max_bw {
-            self.draw_text_clipped(fnt, &burn_txt, burn_r.x + sc.dp(8), burn_r.y + sc.dp(10), p.ink_secondary, vc);
+        if self.measure(fnt, burn_txt).0 <= max_bw {
+            self.draw_text_clipped(fnt, burn_txt, burn_r.x + sc.dp(8), burn_r.y + sc.dp(10), p.ink_secondary, vc);
         } else if let Some((a, b)) = burn_txt.rsplit_once(" · ") {
             let b_clean = b.trim();
             self.draw_text_clipped(fnt, &self.truncate(fnt, a, max_bw), burn_r.x + sc.dp(8), burn_r.y + sc.dp(3), p.ink_secondary, vc);
             self.draw_text_clipped(fnt, &self.truncate(fnt, b_clean, max_bw), burn_r.x + sc.dp(8), burn_r.y + sc.dp(19), p.ink_primary, vc);
         } else {
-            let tr = self.truncate(fnt, &burn_txt, max_bw);
+            let tr = self.truncate(fnt, burn_txt, max_bw);
             self.draw_text_clipped(fnt, &tr, burn_r.x + sc.dp(8), burn_r.y + sc.dp(10), p.ink_secondary, vc);
         }
     }
-
-    fn draw_context_detail_card(&mut self, card: RectI, clip: RectI, p: ThemePalette) {
+    fn draw_context_detail_card(&mut self, card: RectI, clip: RectI, p: ThemePalette, vm: &QuotaViewModel) {
         let bar = self.ctx_bar_color(p);
         let Some(vc) = self.draw_card_box_bar(card, clip, bar, p) else { return; };
         let sc = self.dpi_scale;
@@ -414,12 +357,7 @@ impl StudioWindow {
             vc,
         );
 
-        let model_lbl = if self.metrics.context_model.is_empty() {
-            self.tr("Chưa có model active", "No active model", "暂无活动模型").into()
-        } else {
-            format!("{} · {} steps", self.metrics.context_model, self.metrics.context_step_count)
-        };
-        let model_lbl = self.truncate(self.font_small, &model_lbl, w_in - sc.dp(116));
+        let model_lbl = self.truncate(self.font_small, &vm.detail_model_lbl, w_in - sc.dp(116));
         self.draw_text_clipped(self.font_small, &model_lbl, x0, card.y + sc.dp(40), p.ink_primary, vc);
         self.draw_session_controls(card, x0, w_in, vc, p);
 
@@ -432,16 +370,16 @@ impl StudioWindow {
 
         let cell_y = card.y + sc.dp(122);
         let cells = [
-            ("Fresh Input", format_compact_tokens(self.metrics.context_input_tokens), p.ink_primary, None),
-            ("Cache Read", format_compact_tokens(self.metrics.context_cache_read_tokens), p.status_ok, None),
-            ("Last Output", format_compact_tokens(self.metrics.context_output_tokens), p.accent, None),
+            ("Fresh Input", vm.fresh_input.as_str(), p.ink_primary, None),
+            ("Cache Read", vm.cache_read.as_str(), p.status_ok, None),
+            ("Last Output", vm.last_output.as_str(), p.accent, None),
         ];
         self.draw_stat_strip(RectI::new(x0, cell_y, w_in, sc.dp(44)), &cells, vc, p);
 
-        self.draw_context_burn_line(RectI::new(x0, card.y + sc.dp(176), w_in, sc.dp(36)), vc, p);
+        self.draw_context_burn_line(RectI::new(x0, card.y + sc.dp(176), w_in, sc.dp(36)), vc, p, vm);
     }
 
-    fn draw_sparkline_box(&mut self, sp_r: RectI, vc: RectI, p: ThemePalette) {
+    fn draw_sparkline_box(&mut self, sp_r: RectI, vc: RectI, p: ThemePalette, vm: &QuotaViewModel) {
         if sp_r.y < vc.y + 2 || sp_r.y + sp_r.h > vc.y + vc.h - 2 {
             return;
         }
@@ -460,17 +398,9 @@ impl StudioWindow {
             );
             return;
         }
-        let min_u = self.metrics.sparkline.iter().map(|pt| pt.0).min().unwrap_or(0);
-        let max_u = self.metrics.sparkline.iter().map(|pt| pt.0).max().unwrap_or(1).max(min_u + 1);
-        let n_pts = self.metrics.sparkline.len();
-        let min_s = format_compact_tokens(min_u);
-        let max_s = format_compact_tokens(max_u);
-        let header = match self.lang_code() {
-            "en" => format!("Context last {n_pts} turns ({min_s} -> {max_s})"),
-            "zh" => format!("最近 {n_pts} 轮上下文 ({min_s} -> {max_s})"),
-            _ => format!("Context {n_pts} lượt gần nhất ({min_s} -> {max_s})"),
-        };
-        self.draw_text_clipped(self.font_mono, &header, sp_r.x + sc.dp(2), sp_r.y + sc.dp(6), p.ink_muted, vc);
+        let min_u = vm.sparkline_min;
+        let max_u = vm.sparkline_max;
+        self.draw_text_clipped(self.font_mono, &vm.sparkline_header, sp_r.x + sc.dp(2), sp_r.y + sc.dp(6), p.ink_muted, vc);
 
         let pts = self.metrics.sparkline.clone();
         let n = pts.len();
@@ -493,7 +423,7 @@ impl StudioWindow {
         });
     }
 
-    fn draw_speed_sparkline_card(&mut self, card: RectI, clip: RectI, p: ThemePalette) {
+    fn draw_speed_sparkline_card(&mut self, card: RectI, clip: RectI, p: ThemePalette, vm: &QuotaViewModel) {
         let Some(vc) = self.draw_card_box_clipped(card, clip, p) else { return; };
         let sc = self.dpi_scale;
         let x0 = card.x + sc.dp(16);
@@ -508,22 +438,17 @@ impl StudioWindow {
         );
 
         let speed_cells = [
-            (self.tr("Tốc độ live", "Live Speed", "实时速度"), format!("{:.1} tok/s", self.metrics.speed_tps), p.status_ok, None),
-            (self.tr("TB phiên", "Session Avg", "会话均值"), format!("{:.1} tok/s", self.metrics.speed_avg_tps), p.ink_primary, None),
-            ("TTFT / Turn", format!("{:.1}s / {:.1}s", self.metrics.speed_ttft_sec, self.metrics.speed_turn_sec), p.accent, None),
+            (self.tr("Tốc độ live", "Live Speed", "实时速度"), vm.speed_live.as_str(), p.status_ok, None),
+            (self.tr("TB phiên", "Session Avg", "会话均值"), vm.speed_avg.as_str(), p.ink_primary, None),
+            ("TTFT / Turn", vm.speed_ttft.as_str(), p.accent, None),
         ];
         self.draw_stat_strip(RectI::new(x0, card.y + sc.dp(42), w_in, sc.dp(46)), &speed_cells, vc, p);
 
-        let think_txt = format!(
-            "Last Turn: {} output · {} thinking tokens",
-            format_compact_tokens(self.metrics.speed_last_out),
-            format_compact_tokens(self.metrics.speed_last_thinking),
-        );
-        self.draw_text_clipped(self.font_mono, &think_txt, x0, card.y + sc.dp(98), p.ink_secondary, vc);
-        self.draw_sparkline_box(RectI::new(x0, card.y + sc.dp(120), w_in, sc.dp(92)), vc, p);
+        self.draw_text_clipped(self.font_mono, &vm.think_txt, x0, card.y + sc.dp(98), p.ink_secondary, vc);
+        self.draw_sparkline_box(RectI::new(x0, card.y + sc.dp(120), w_in, sc.dp(92)), vc, p, vm);
     }
 
-    fn draw_usage_cost_card(&mut self, card: RectI, clip: RectI, p: ThemePalette) {
+    fn draw_usage_cost_card(&mut self, card: RectI, clip: RectI, p: ThemePalette, vm: &QuotaViewModel) {
         let Some(vc) = self.draw_card_box_clipped(card, clip, p) else { return; };
         let sc = self.dpi_scale;
         let x0 = card.x + sc.dp(16);
@@ -537,27 +462,24 @@ impl StudioWindow {
             vc,
         );
 
-        let u_sess = &self.metrics.usage_session;
-        let u_today = &self.metrics.usage_today;
-        let u_week = &self.metrics.usage_week;
         let usage_cells = [
             (
                 self.tr("Phiên hiện tại", "Current Session", "当前会话"),
-                format!("{} turns · {}", u_sess.turns, format_compact_tokens(u_sess.total_tokens)),
+                vm.usage_sess_val.as_str(),
                 p.ink_primary,
-                Some((format!("~${:.2} · Cache {:.1}%", u_sess.cost_usd, u_sess.cache_hit_rate), p.status_ok)),
+                Some((vm.usage_sess_sub.as_str(), p.status_ok)),
             ),
             (
                 self.tr("Hôm nay", "Today", "今日"),
-                format!("{} turns · {}", u_today.turns, format_compact_tokens(u_today.total_tokens)),
+                vm.usage_today_val.as_str(),
                 p.ink_primary,
-                Some((format!("~${:.2} · Cache {:.1}%", u_today.cost_usd, u_today.cache_hit_rate), p.status_ok)),
+                Some((vm.usage_today_sub.as_str(), p.status_ok)),
             ),
             (
                 self.tr("7 ngày gần nhất", "Last 7 Days", "近 7 天"),
-                format!("{} turns · {}", u_week.turns, format_compact_tokens(u_week.total_tokens)),
+                vm.usage_week_val.as_str(),
                 p.ink_primary,
-                Some((format!("~${:.2} · Cache {:.1}%", u_week.cost_usd, u_week.cache_hit_rate), p.status_ok)),
+                Some((vm.usage_week_sub.as_str(), p.status_ok)),
             ),
         ];
         self.draw_stat_strip(RectI::new(x0, card.y + sc.dp(42), w_in, sc.dp(58)), &usage_cells, vc, p);
@@ -570,31 +492,16 @@ impl StudioWindow {
             p.ink_muted,
             vc,
         );
-        let models = if !self.metrics.usage_today.top_models.is_empty() {
-            self.metrics.usage_today.top_models.clone()
-        } else {
-            self.metrics.usage_week.top_models.clone()
-        };
-        let total_tok = models.iter().map(|m| m.total_tokens).sum::<u64>().max(1) as f32;
-        let turn_unit = self.tr("lượt", "turns", "次");
         let mut my = card.y + sc.dp(130);
-        for m in models.iter().take(3) {
+        for m in &vm.top_models {
             if my + sc.dp(20) > vc.y + vc.h - 4 { break; }
-            let frac = (m.total_tokens as f32 / total_tok).clamp(0.03, 1.0);
-            let txt = format!(
-                "{} · {} {turn_unit} · {} · ~${:.2}",
-                m.short,
-                m.turns,
-                format_compact_tokens(m.total_tokens),
-                m.cost_usd
-            );
             let bar_w = sc.dp(140);
-            let txt_tr = self.truncate(self.font_mono, &txt, (w_in - bar_w - sc.dp(14)).max(80));
+            let txt_tr = self.truncate(self.font_mono, &m.label, (w_in - bar_w - sc.dp(14)).max(80));
             self.draw_text_clipped(self.font_mono, &txt_tr, x0, my, p.ink_secondary, vc);
-            self.draw_progress_bar_clipped(RectI::new(x0 + w_in - bar_w, my + sc.dp(5), bar_w, sc.dp(6)), frac, p.accent, vc, p);
+            self.draw_progress_bar_clipped(RectI::new(x0 + w_in - bar_w, my + sc.dp(5), bar_w, sc.dp(6)), m.frac, p.accent, vc, p);
             my += sc.dp(23);
         }
-        if models.is_empty() {
+        if vm.top_models.is_empty() {
             self.draw_text_clipped(
                 self.font_small,
                 self.tr("Chưa có thống kê theo model.", "No per-model usage stats yet.", "暂无模型用量统计。"),
@@ -626,5 +533,21 @@ mod tests {
         assert_eq!(tier_color_rgba("amber", p), p.status_warn);
         assert_eq!(tier_color_rgba("red", p), p.status_danger);
         assert_eq!(tier_color_rgba("green", p), p.status_ok);
+    }
+
+    #[test]
+    fn test_16c_quota_vm_rc_sharing_in_revisioned_vm() {
+        use std::rc::Rc;
+        use crate::ui::studio::widgets::view_model::{RevisionedViewModel, ViewCacheKey};
+        let mut cache: RevisionedViewModel<Rc<vm::QuotaViewModel>> = RevisionedViewModel::default();
+        let k1 = ViewCacheKey::new(1, 800);
+        if let Some(dst) = cache.begin_rebuild_if_stale(k1) {
+            Rc::make_mut(dst).model_title = "Claude".to_string();
+        }
+        let a = Rc::clone(cache.get());
+        assert!(cache.begin_rebuild_if_stale(k1).is_none());
+        let b = Rc::clone(cache.get());
+        assert!(Rc::ptr_eq(&a, &b));
+        assert_eq!(b.model_title, "Claude");
     }
 }

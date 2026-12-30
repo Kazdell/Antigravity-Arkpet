@@ -104,6 +104,10 @@ impl AppState {
             || self.phys.oneshot_clip.is_some()
             || self.hover_dwell_start.is_some()
             || self.companions.has_active_motion();
+        // SP-5 / P4-09: Publish zero-lock activity state for background workers & studio timers.
+        let act = crate::platform::sys::activity::app_activity();
+        act.set_pet_idle(!is_active);
+        act.set_window_occluded(!visible || meeting_dnd || power_paused);
         let companion_count = self.settings.companion_pets.len()
             + if self.settings.swarm_companions {
                 self.metrics
@@ -664,13 +668,12 @@ impl AppState {
             ghost_alt_active,
             active_bubble_text.as_deref(),
         );
-        self.surface.present_rgba(&self.canvas_rgba);
+        self.surface.present_rgba_dirty(&self.canvas_rgba, None);
         self.present_layered_window(pt_dst, effective_alpha);
         self.static_render_sig = Some(curr_key.hud_sig);
         set_last_dirty_key(Some(curr_key));
         self.sync_timer_cadence();
     }
 }
-
 
 

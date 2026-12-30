@@ -99,7 +99,7 @@ fn test_b2_54_oom_guards_block_repeat_join_replace_array_from_and_dag_bomb() {
 
     for (label, snippet) in [
         ("repeat_infinity", r#"return "x".repeat(Infinity);"#),
-        ("join_large_elems", r#"const b = "a".repeat(1024 * 1024); return new Array(20).fill(b).join("");"#),
+        ("join_large_elems", r#"const b = "a".repeat(1024).repeat(1024); return new Array(20).fill(b).join("");"#),
         ("array_from_huge", r#"return Array.from({ length: 20 * 1024 * 1024 }).length;"#),
         ("replace_all_blowup", r#"return "x".repeat(200).replaceAll("x", "a".repeat(100000)).length;"#),
         ("json_dag_bomb", r#"let a = "x".repeat(4096); for (let i = 0; i < 14; i++) a = [a, a]; return a;"#),
@@ -275,7 +275,7 @@ fn test_14p5_b8_i7_sandbox_oom_bypass_hardening() {
     for (label, snippet) in [
         ("array_proto_ctor_bypass", r#"return new ([].constructor)(20 * 1024 * 1024).length;"#),
         ("uint8_proto_ctor_bypass", r#"return new (new Uint8Array(0).constructor)(70 * 1024 * 1024).byteLength;"#),
-        ("array_join_after_64_sampling", r#"const a = new Array(5000).fill(""); a[4999] = "x".repeat(4 * 1024 * 1024); a[4998] = "y".repeat(5 * 1024 * 1024); return a.join("");"#),
+        ("array_join_after_64_sampling", r#"const a = new Array(5000).fill(""); a[4999] = "x".repeat(1024).repeat(4096); a[4998] = "y".repeat(1024).repeat(5120); return a.join("");"#),
         ("typed_array_from_infinite_gen", r#"function* g() { while (true) yield 1; } return Uint8Array.from(g()).length;"#),
         ("safe_stringify_huge_keys", r#"const o = {}; const k = "k".repeat(200000); for (let i = 0; i < 25; i++) o[k + i] = 1; return o;"#),
     ] {
@@ -288,4 +288,118 @@ fn test_14p5_b8_i7_sandbox_oom_bypass_hardening() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_format_sandbox_panic_error_and_bridge_scope_guard_unwind() {
+    let (code, msg) = super::format_sandbox_panic_error("must be declarative environment");
+    assert_eq!(code, "JS_ENGINE_ERROR");
+    assert!(msg.contains("must be declarative environment"));
+    assert!(msg.contains("ES2023"));
+
+    let (state, dir) = mk_test_state();
+    let scopes = vec!["pet:read".to_string()];
+    let mut bridge = super::super::bindings::SandboxBridge::new(&state, &scopes, "sess_unwind", None, false);
+    let before = super::ACTIVE_BRIDGE.with(|c| c.get());
+    assert!(before.is_null());
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = super::BridgeScopeGuard::enter(&mut bridge);
+        assert!(!super::ACTIVE_BRIDGE.with(|c| c.get()).is_null());
+        panic!("simulated boa panic");
+    }));
+    assert!(res.is_err());
+    assert!(super::ACTIVE_BRIDGE.with(|c| c.get()).is_null());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_boa_022_complex_es2023_and_breakout_rejection() {
+    let (state, dir) = mk_test_state();
+    let scopes = vec!["pet:read".to_string()];
+
+    // Complex nested let/const, closures, destructuring, try/catch, template literals with nested {}, regex
+    let complex = r#"
+        const items = [{ k: "a", v: 1 }, { k: "b", v: 2 }];
+        let total = 0;
+        const makeAdder = (base) => ({ v }) => base + v;
+        for (const item of items) {
+            const { k, v } = item;
+            try {
+                const add = makeAdder(total);
+                if (/^[a-z]+$/.test(k)) {
+                    total = add({ v });
+                }
+            } catch (e) {
+                total = -1;
+            }
+        }
+        const label = `sum=${(() => { const inner = total * 2; return inner; })()}`;
+        return { total, label };
+    "#;
+    let ok = run_js_sandbox(&state, complex, &scopes, "sess_022_ok", 5, false);
+    assert_eq!(ok["ok"], true, "complex ES2023 failed on boa 0.22: {ok}");
+    assert_eq!(ok["result"]["total"], 3);
+    assert_eq!(ok["result"]["label"], "sum=6");
+
+    // Unmatched `}` breakout attempts must be rejected
+    for (label, bad) in [
+        ("unmatched_brace", "return 1; } const a = 2;"),
+        ("iife_escape", "return 1; }); (function(){ return 2;"),
+    ] {
+        let out = run_js_sandbox(&state, bad, &scopes, "sess_022_esc", 5, false);
+        assert_eq!(out["ok"], false, "{label} should be rejected: {out}");
+    }
+
+    // JS_ENGINE_ERROR code preserved
+    let (code, _msg) = super::format_sandbox_panic_error("simulated");
+    assert_eq!(code, "JS_ENGINE_ERROR");
+
+    // Loop iteration limit enforced as TIMEOUT
+    let loop_out = run_js_sandbox(&state, "while (true) {}", &scopes, "sess_022_loop", 5, false);
+    assert_eq!(loop_out["ok"], false);
+    assert_eq!(loop_out["code"], "TIMEOUT");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_16c_template_literal_depth_regex_and_brace_cap() {
+    let make_nested = |depth: usize| -> String {
+        let mut s = String::from("1");
+        for _ in 0..depth {
+            s = format!("\x60${{{s}}}\x60");
+        }
+        format!("return {s};")
+    };
+    assert!(super::check_template_literal_depth(&make_nested(16), super::MAX_TEMPLATE_LITERAL_DEPTH).is_ok());
+    assert!(super::check_template_literal_depth(&make_nested(17), super::MAX_TEMPLATE_LITERAL_DEPTH).is_err());
+    assert!(super::check_template_literal_depth("return \x60${ { a: { b: 1 } }.a.b }\x60;", 16).is_ok());
+    let safe_cases = [
+        r#"return "
+`
+${";"#,
+        r#"return '
+`
+${';"#,
+        "// \x60${\nreturn 1;",
+        "/* \x60${ */ return 1;",
+        r#"return 
+`
+\
+${not_nested}
+`
+;"#,
+        r#"const r1 = /
+`
+/g; const r2 = /
+\
+${/g; return [r1, r2];"#,
+    ];
+    for c in safe_cases {
+        assert!(super::check_template_literal_depth(c, 16).is_ok(), "false positive on: {c}");
+    }
+    let deep_braces = format!("{}{}", "{".repeat(300), "}".repeat(300));
+    assert!(super::check_template_literal_depth(&deep_braces, 16).is_err());
 }

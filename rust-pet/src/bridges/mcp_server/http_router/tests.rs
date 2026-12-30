@@ -63,17 +63,31 @@ fn get_mcp_sse_rejects_stale_and_allows_empty_or_active_session() {
     assert_eq!(resolve_get_mcp_sse_session(&state, ""), Ok(()));
 
     // 2. Active current-epoch session -> allowed.
-    init_session(&state, "active_sid_01");
-    assert_eq!(resolve_get_mcp_sse_session(&state, "active_sid_01"), Ok(()));
+    init_session(&state, "active_sid_00001");
+    assert_eq!(resolve_get_mcp_sse_session(&state, "active_sid_00001"), Ok(()));
 
-    // 3. Unknown / stale / invalid session -> always 404 (no stateless rehydration).
-    for sid in ["stale_sid_01", "stale_sid_02", "bad sid/!@#"] {
+    // 3. Valid-format evicted/unknown session IDs rehydrate seamlessly (M4 Option B).
+    for sid in ["stale_session_01", "stale_session_02"] {
+        assert_eq!(resolve_get_mcp_sse_session(&state, sid), Ok(()));
+        assert!(is_session_active(&state, sid));
+    }
+
+    // 4. Malformed (<16 chars or invalid chars) or explicitly revoked session IDs still return 404.
+    for bad_sid in ["bad sid/!@#", "short", "short_15_chars_"] {
         assert_eq!(
-            resolve_get_mcp_sse_session(&state, sid),
+            resolve_get_mcp_sse_session(&state, bad_sid),
             Err((404, "Session not found or expired"))
         );
     }
-    assert!(!is_session_active(&state, "stale_sid_01"));
+    record_revoked_session_at(
+        &mut super::super::write_rwlock(&state.session_security).revoked_sessions,
+        "revoked_sse_s_01",
+        now_epoch_f64(),
+    );
+    assert_eq!(
+        resolve_get_mcp_sse_session(&state, "revoked_sse_s_01"),
+        Err((404, "Session not found or expired"))
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -91,25 +105,24 @@ fn test_m4_protocol_version_validation_defaults_and_rejects_legacy() {
 
 #[test]
 fn test_m18_revoked_sessions_ring_blocks_for_60s_and_caps_at_64() {
-    let mut ring = std::collections::VecDeque::new();
+    let mut ring = std::collections::HashMap::new();
     const T0: f64 = 1_700_000_000.0;
     record_revoked_session_at(&mut ring, "del_sid", T0);
     assert!(is_session_revoked_at(&mut ring, "del_sid", T0 + 1.0));
-    assert!(is_session_revoked_at(&mut ring, "del_sid", T0 + 3599.9));
-    // After 60s TTL, session is no longer blocked and may be rehydrated.
-    assert!(!is_session_revoked_at(&mut ring, "del_sid", T0 + 3600.0));
+    assert!(is_session_revoked_at(&mut ring, "del_sid", T0 + REVOKED_SESSION_TTL_SEC - 0.1));
+    assert!(!is_session_revoked_at(&mut ring, "del_sid", T0 + REVOKED_SESSION_TTL_SEC));
 
-    // Ring cap at 64 entries.
+    // Cap at MAX_REVOKED_SESSIONS (512) evicting earliest expiration via f64::total_cmp.
     for i in 0..540 {
-        record_revoked_session_at(&mut ring, &format!("s_{i}"), T0 + 4000.0);
+        record_revoked_session_at(&mut ring, &format!("s_{i}"), T0 + 4000.0 + (i as f64));
     }
     assert_eq!(ring.len(), MAX_REVOKED_SESSIONS);
-    assert!(!is_session_revoked_at(&mut ring, "s_0", T0 + 4010.0));
-    assert!(is_session_revoked_at(&mut ring, "s_539", T0 + 4010.0));
+    assert!(!is_session_revoked_at(&mut ring, "s_0", T0 + 4600.0));
+    assert!(is_session_revoked_at(&mut ring, "s_539", T0 + 4600.0));
 }
 
 #[test]
-fn test_m4_stale_and_revoked_sessions_return_404_never_rehydrate() {
+fn test_m4_rehydrates_evicted_session_but_blocks_revoked_and_malformed() {
     let dir = std::env::temp_dir().join(format!("rust_pet_13a_rehyd_{}", crate::core::assistant::new_id("s")));
     let _ = std::fs::create_dir_all(&dir);
     let store = Arc::new(crate::core::assistant::AssistantStore::load(&dir));
@@ -118,17 +131,24 @@ fn test_m4_stale_and_revoked_sessions_return_404_never_rehydrate() {
     let sid = "sess_retry_after_drop_01";
     assert!(!is_session_active(&state, sid));
 
+    // Valid-format evicted/unknown session rehydrates cleanly to 200 (Option B).
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
     let scopes = vec!["pet:read".to_string()];
     let (status, _resp, new_sid) = handle_post_mcp_body(&state, sid, &body, &scopes);
-    assert_eq!(status, 404);
+    assert_eq!(status, 200);
     assert!(new_sid.is_none());
-    assert!(!is_session_active(&state, sid));
+    assert!(is_session_active(&state, sid));
 
-    // Explicitly revoked active session also returns 404.
-    init_session(&state, sid);
-    lock_mutex(&state.active_sessions).remove(sid);
-    record_revoked_session_at(&mut lock_mutex(&state.revoked_sessions), sid, now_epoch_f64());
+    // Malformed session ID returns 404.
+    let (bad_status, _, _) = handle_post_mcp_body(&state, "bad/sid", &body, &scopes);
+    assert_eq!(bad_status, 404);
+
+    // Explicitly revoked session still returns 404.
+    {
+        let mut sec = super::super::write_rwlock(&state.session_security);
+        sec.active_sessions.remove(sid);
+        record_revoked_session_at(&mut sec.revoked_sessions, sid, now_epoch_f64());
+    }
     let (rev_status, _rev_resp, _rev_sid) = handle_post_mcp_body(&state, sid, &body, &scopes);
     assert_eq!(rev_status, 404);
     let _ = std::fs::remove_dir_all(&dir);

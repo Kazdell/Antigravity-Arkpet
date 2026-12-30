@@ -1,3 +1,5 @@
+pub(in crate::bridges::mcp_server) mod sessions;
+
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -36,8 +38,7 @@ fn extra_allowed_origins(state: &McpState, origin_hdr: &str) -> Vec<String> {
     state.store.allowed_origins()
 }
 
-const REVOKED_SESSION_TTL_SEC: f64 = 3600.0;
-const MAX_REVOKED_SESSIONS: usize = 512;
+use crate::core::assistant::{MAX_REVOKED_SESSIONS, REVOKED_SESSION_TTL_SEC};
 
 /// Supported MCP protocol versions (M4-1.3):
 /// - Missing header defaults to `2025-06-18` (prevents locking out gateways on secondary calls).
@@ -51,48 +52,93 @@ pub(super) fn validate_mcp_protocol_version(hdr: &str) -> Result<&'static str, &
 }
 
 pub(super) fn record_revoked_session_at(
-    ring: &mut std::collections::VecDeque<(String, f64)>,
+    map: &mut std::collections::HashMap<String, f64>,
     sid: &str,
     now: f64,
 ) {
-    ring.retain(|(_, ts)| now - *ts < REVOKED_SESSION_TTL_SEC);
-    ring.retain(|(k, _)| k != sid);
-    while ring.len() >= MAX_REVOKED_SESSIONS {
-        ring.pop_front();
+    map.retain(|_, exp| exp.is_finite() && *exp > now);
+    if !map.contains_key(sid) && map.len() >= MAX_REVOKED_SESSIONS {
+        if let Some(oldest) = map.iter().min_by(|a, b| a.1.total_cmp(b.1)).map(|(k, _)| k.clone()) {
+            map.remove(&oldest);
+        }
     }
-    ring.push_back((sid.to_string(), now));
+    map.insert(sid.to_string(), now + REVOKED_SESSION_TTL_SEC);
 }
 
 pub(super) fn is_session_revoked_at(
-    ring: &mut std::collections::VecDeque<(String, f64)>,
+    map: &mut std::collections::HashMap<String, f64>,
     sid: &str,
     now: f64,
 ) -> bool {
-    ring.retain(|(_, ts)| now - *ts < REVOKED_SESSION_TTL_SEC);
-    ring.iter().any(|(k, _)| k == sid)
-}
-
-fn is_session_revoked(state: &McpState, sid: &str) -> bool {
-    let mut ring = lock_mutex(&state.revoked_sessions);
-    is_session_revoked_at(&mut ring, sid, now_epoch_f64())
+    map.retain(|_, exp| exp.is_finite() && *exp > now);
+    map.get(sid).is_some_and(|&exp| exp > now)
 }
 
 fn is_mcp_path(path: &str) -> bool {
     path == "/mcp" || path == "/mcp/"
 }
 
-fn is_session_current_epoch(state: &McpState, sid: &str) -> bool {
-    lock_mutex(&state.session_epochs).get(sid).copied() == Some(CURRENT_AUTH_EPOCH)
+fn is_valid_session_id_format(sid: &str) -> bool {
+    let b = sid.as_bytes();
+    (16..=128).contains(&b.len())
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+}
+
+/// M4-3.2b + P1-07: Single-lock session check/rehydration under `SessionSecurityState`.
+/// Allows valid-format (16..=128) evicted/expired sessions to seamlessly rehydrate under a
+/// verified epoch=2 Bearer token, while strictly rejecting revoked, stale-epoch, and malformed IDs.
+fn ensure_active_or_rehydrate_session(state: &McpState, sid: &str) -> bool {
+    if !is_valid_session_id_format(sid) {
+        return false;
+    }
+    let now = now_epoch_f64();
+    let new_exp = now + MCP_SESSION_TTL_SEC;
+    let (ok, should_persist) = {
+        let mut sec = super::write_rwlock(&state.session_security);
+        if is_session_revoked_at(&mut sec.revoked_sessions, sid, now)
+            || sec.session_epochs.get(sid).is_some_and(|&ep| ep != CURRENT_AUTH_EPOCH)
+        {
+            (false, false)
+        } else if let Some(exp) = sec.active_sessions.get_mut(sid) {
+            if *exp > now {
+                if new_exp - *exp > super::SESSION_DISK_REFRESH_THROTTLE_SECS {
+                    *exp = new_exp;
+                    (true, true)
+                } else {
+                    (true, false)
+                }
+            } else {
+                let evicted = prune_and_insert_session(&mut sec.active_sessions, sid, now);
+                if let Some(old_k) = evicted {
+                    sec.session_epochs.remove(&old_k);
+                    sec.session_principals.remove(&old_k);
+                    sec.session_meta.remove(&old_k);
+                }
+                sec.session_epochs.insert(sid.to_string(), CURRENT_AUTH_EPOCH);
+                (true, true)
+            }
+        } else {
+            let evicted = prune_and_insert_session(&mut sec.active_sessions, sid, now);
+            if let Some(old_k) = evicted {
+                sec.session_epochs.remove(&old_k);
+                sec.session_principals.remove(&old_k);
+                sec.session_meta.remove(&old_k);
+            }
+            sec.session_epochs.insert(sid.to_string(), CURRENT_AUTH_EPOCH);
+            (true, true)
+        }
+    };
+    if should_persist {
+        state.store.record_mcp_session(sid);
+    }
+    ok
 }
 
 fn resolve_get_mcp_sse_session(state: &McpState, sess: &str) -> Result<(), (u16, &'static str)> {
     if sess.is_empty() {
         return Ok(());
     }
-    if is_session_revoked(state, sess)
-        || !is_session_active(state, sess)
-        || !is_session_current_epoch(state, sess)
-    {
+    if !ensure_active_or_rehydrate_session(state, sess) {
         return Err((404, "Session not found or expired"));
     }
     Ok(())
@@ -233,9 +279,11 @@ fn handle_get_head(
     }
 }
 
+#[cfg(test)]
 fn is_session_active(state: &McpState, sid: &str) -> bool {
     let now = now_epoch_f64();
-    lock_mutex(&state.active_sessions)
+    super::read_rwlock(&state.session_security)
+        .active_sessions
         .get(sid)
         .is_some_and(|exp| *exp > now)
 }
@@ -244,24 +292,20 @@ fn should_persist_session_refresh(prev_exp: Option<f64>, new_exp: f64) -> bool {
     prev_exp.is_none_or(|old_exp| new_exp - old_exp > super::SESSION_DISK_REFRESH_THROTTLE_SECS)
 }
 
-use super::touch_session_if_active;
-
 fn init_session(state: &McpState, sid: &str) {
     let now = now_epoch_f64();
     let new_exp = now + MCP_SESSION_TTL_SEC;
-    let (prev_exp, evicted) = {
-        let mut active_sessions = lock_mutex(&state.active_sessions);
-        let prev = active_sessions.get(sid).copied();
-        let evicted = prune_and_insert_session(&mut active_sessions, sid, now);
-        (prev, evicted)
-    };
-    {
-        let mut epochs = lock_mutex(&state.session_epochs);
-        if let Some(old_k) = evicted {
-            epochs.remove(&old_k);
+    let prev_exp = {
+        let mut sec = super::write_rwlock(&state.session_security);
+        let prev = sec.active_sessions.get(sid).copied();
+        if let Some(old_k) = prune_and_insert_session(&mut sec.active_sessions, sid, now) {
+            sec.session_epochs.remove(&old_k);
+            sec.session_principals.remove(&old_k);
+            sec.session_meta.remove(&old_k);
         }
-        epochs.insert(sid.to_string(), CURRENT_AUTH_EPOCH);
-    }
+        sec.session_epochs.insert(sid.to_string(), CURRENT_AUTH_EPOCH);
+        prev
+    };
     if should_persist_session_refresh(prev_exp, new_exp) {
         state.store.record_mcp_session(sid);
     }
@@ -312,10 +356,7 @@ pub(super) fn handle_post_mcp_body(
         });
         return (400, Some(err), None);
     }
-    if is_session_revoked(state, sess_trimmed)
-        || !touch_session_if_active(state, sess_trimmed)
-        || !is_session_current_epoch(state, sess_trimmed)
-    {
+    if !ensure_active_or_rehydrate_session(state, sess_trimmed) {
         let err = json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -467,10 +508,7 @@ fn handle_post_mcp(
             let hdrs = wire_error_headers(false);
             return (400, send_json(req, 400, &err, origin_hdr, extra_origins, &hdrs), Some(-32600), Some("missing_session".into()));
         }
-        if is_session_revoked(state, sess_trimmed)
-            || !is_session_active(state, sess_trimmed)
-            || !is_session_current_epoch(state, sess_trimmed)
-        {
+        if !ensure_active_or_rehydrate_session(state, sess_trimmed) {
             let err = json!({
                 "jsonrpc": "2.0",
                 "id": body.get("id").cloned().unwrap_or(Value::Null),
@@ -515,6 +553,13 @@ fn handle_post_mcp(
         }
     }
     let (mut status, resp_opt, new_sess) = handle_post_mcp_body(state, &session_hdr, &body, &scopes);
+    let ua_hdr = get_header(&req, "User-Agent");
+    let via_funnel = !get_header(&req, "Tailscale-Funnel-Request").is_empty();
+    if let Some(ref sid) = new_sess {
+        sessions::record_session_meta_on_init(state, sid, &body, &ua_hdr, via_funnel);
+    } else if !is_init && status < 400 {
+        sessions::touch_session_meta_on_call(state, sess_trimmed, &body, &ua_hdr, via_funnel);
+    }
     let (rpc_code, tool_err_kind) = extract_rpc_error_info(resp_opt.as_ref());
     let mut resp_hdrs: Vec<(&str, &str)> = Vec::with_capacity(6);
     if super::code_mode::guard::is_busy_retry_response(resp_opt.as_ref()) {
@@ -658,13 +703,19 @@ pub(super) fn handle_http_request(mut req: HttpRequest, state: &Arc<McpState>) -
                                             let err = json!({ "error": "Session belongs to another principal" });
                                             (403, send_json(req, 403, &err, &origin_hdr, &extra_origins, &[]))
                                         } else {
-                                            lock_mutex(&state.active_sessions).remove(st);
-                                            lock_mutex(&state.session_epochs).remove(st);
-                                            record_revoked_session_at(&mut lock_mutex(&state.revoked_sessions), st, now_epoch_f64());
-                                            state.unbind_session_principal(st);
-                                            state.store.remove_mcp_session(st);
+                                            {
+                                                let mut sec = super::write_rwlock(&state.session_security);
+                                                sec.active_sessions.remove(st);
+                                                sec.session_epochs.remove(st);
+                                                sec.session_principals.remove(st);
+                                                sec.session_meta.remove(st);
+                                                record_revoked_session_at(&mut sec.revoked_sessions, st, now_epoch_f64());
+                                            }
+                                            state.store.record_revoked_mcp_session(st);
+                                            state.spill_store.remove_by_session(st);
                                             state.job_manager.reap_session_jobs(st);
                                             state.approval_broker.reap_session(st);
+                                            state.record_tool_log("session_revoke", &sessions::mask_session_id(st), "ok");
                                             let _g = lock_mutex(&state.sse_wake_lock);
                                             state.sse_wake_cv.notify_all();
                                             let hdrs = [("MCP-Protocol-Version", proto_ver), (AUTH_EPOCH_HEADER, AUTH_EPOCH_VALUE)];

@@ -143,35 +143,13 @@ pub fn detect_running_anticheat(running_exes: &[String]) -> Option<String> {
 
 /// Enumerates all running Windows process executable basenames via ToolHelp32 snapshot.
 /// Returns `Err` on OS failure so callers fail-closed rather than bypassing the Anti-Cheat guard.
+/// P5-23: Consumes shared SP-1 `ProcessSnapshotCache` to eliminate redundant Toolhelp32 snapshots.
 pub fn enumerate_running_process_exes() -> Result<Vec<String>, String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return Err("CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) returned INVALID_HANDLE_VALUE".into());
-        }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut out = Vec::with_capacity(128);
-        if Process32FirstW(snap, &mut entry) != 0 {
-            loop {
-                let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-                if !name.is_empty() {
-                    out.push(name);
-                }
-                if Process32NextW(snap, &mut entry) == 0 {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-        Ok(out)
+    let snap = crate::platform::sys::proc_cache::global_process_cache().snapshot();
+    if snap.is_empty() {
+        return Err("CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) returned empty snapshot".into());
     }
+    Ok(snap.iter().map(|e| e.exe().to_string()).collect())
 }
 
 /// Fail-closed target validation merging OS process snapshot with visible window exes.

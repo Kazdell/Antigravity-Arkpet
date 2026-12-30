@@ -6,6 +6,10 @@ fn test_m1_oauth_redirect_uri_strict_rfc8252_and_fail_closed_client() {
     assert!(oauth::is_allowed_oauth_redirect_uri(concat!("http", "://", "[::1]:54321/cb")));
     assert!(oauth::is_allowed_oauth_redirect_uri(concat!("http", "://", "localhost:8080/oauth")));
     assert!(oauth::is_allowed_oauth_redirect_uri(concat!("https", "://", "gemini.", "google", ".com/cb")));
+    assert!(oauth::is_allowed_oauth_redirect_uri(concat!("https", "://", "oauth-redirect.", "googleusercontent", ".com/r/user_bound_custom_mcp")));
+    assert!(oauth::is_allowed_oauth_redirect_uri(concat!("https", "://", "oauth-redirect-sandbox.", "googleusercontent", ".com/r/user_bound_custom_mcp")));
+    assert!(oauth::is_allowed_oauth_redirect_uri(concat!("https", "://", "oauth-redirect-test.", "googleusercontent", ".com/r/test")));
+    assert!(oauth::is_allowed_oauth_redirect_uri(concat!("https", "://", "vertexaisearch.cloud.", "google", ".com/oauth-redirect")));
     assert!(oauth::is_allowed_oauth_redirect_uri(concat!("https", "://", "claude", ".ai/api/mcp/auth_callback")));
     assert!(!oauth::is_allowed_oauth_redirect_uri(concat!("https", "://", "sub.", "googleusercontent", ".com/cb")));
     assert!(!oauth::is_allowed_oauth_redirect_uri(concat!("https", "://", "gemini.", "google", ".com/cb#frag")));
@@ -146,5 +150,40 @@ fn test_m1_session_isolation_anti_fixation_principal_and_idor() {
     let jobs_a = state.job_manager.list_jobs_for_session("sess_A");
     assert_eq!(jobs_a["count"], 0);
     drop(_rx_keep);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_oauth_refresh_preserves_session_principal() {
+    let dir = std::env::temp_dir().join(format!("rust_pet_oauth_prin_{}", crate::core::assistant::new_id("op")));
+    let _ = std::fs::create_dir_all(&dir);
+    let store = Arc::new(AssistantStore::load(&dir));
+    let full = AssistantStore::full_mcp_oauth_scope();
+
+    let pair1 = store.create_token_pair("client_gemini_a", full);
+    let acc1 = pair1["access_token"].as_str().expect("access_token 1");
+    let ref1 = pair1["refresh_token"].as_str().expect("refresh_token 1");
+    let p1 = store.resolve_bearer_principal(acc1).expect("principal 1");
+    assert_eq!(p1, "oauth:client_gemini_a");
+
+    let pair2 = store
+        .refresh_access_token(ref1, "client_gemini_a")
+        .expect("refresh ok");
+    let acc2 = pair2["access_token"].as_str().expect("access_token 2");
+    assert_ne!(acc1, acc2);
+    let p2 = store.resolve_bearer_principal(acc2).expect("principal 2");
+    assert_eq!(p1, p2);
+
+    let other = store.create_token_pair("client_gemini_b", full);
+    let acc_b = other["access_token"].as_str().expect("access_token b");
+    let p_b = store.resolve_bearer_principal(acc_b).expect("principal b");
+    assert_ne!(p1, p_b);
+
+    let (tx, _rx) = mpsc::channel();
+    let state = Arc::new(McpState::new_for_test(Arc::clone(&store), tx));
+    assert!(state.verify_or_bind_session_principal("sess_refresh", &p1));
+    assert!(state.verify_or_bind_session_principal("sess_refresh", &p2));
+    assert!(!state.verify_or_bind_session_principal("sess_refresh", &p_b));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

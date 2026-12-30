@@ -184,6 +184,8 @@ pub struct PetSettings {
     pub sidebar_collapsed: bool,
     #[serde(default)]
     pub dev_mode: Option<bool>,
+    #[serde(default)]
+    pub dev_admin_enabled: bool,
 }
 
 impl PetSettings {
@@ -458,6 +460,7 @@ impl Default for PetSettings {
             ui_accent: UiAccent::default(),
             sidebar_collapsed: false,
             dev_mode: None,
+            dev_admin_enabled: false,
         }
     }
 }

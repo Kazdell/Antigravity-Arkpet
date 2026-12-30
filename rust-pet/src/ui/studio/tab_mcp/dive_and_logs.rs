@@ -136,36 +136,71 @@ impl StudioWindow {
         let sc = self.dpi_scale;
         let x0 = card.x + sc.dp(14);
         let cw = (card.w - sc.dp(28)).max(160);
-        let logs = self.mcp.tool_logs();
         let active_jobs = crate::bridges::mcp_server::active_jobs();
+        let show_sessions = self.mcp_sessions_ui.show_sessions;
+        let logs = if show_sessions { Vec::new() } else { self.mcp.tool_logs() };
+        self.refresh_mcp_sessions_cache(false);
+        let (active_sess, total_sess) = self.mcp_sessions_ui.active_total_counts();
 
-        self.draw_text_clipped(
-            self.font_h2,
-            self.tr("Nhật ký hoạt động MCP", "MCP Activity Log", "MCP 活动日志"),
-            x0,
-            card.y + sc.dp(12),
-            p.ink_primary,
-            card,
-        );
-        let count_lbl = match self.lang_code() {
-            "en" => format!("{} calls", logs.len()),
-            "zh" => format!("{} 条", logs.len()),
-            _ => format!("{} lượt", logs.len()),
-        };
-        let (tw, _) = self.measure(self.font_mono, &count_lbl);
-        let mut rx = card.x + card.w - sc.dp(14);
+        let hy = card.y + sc.dp(11);
         let bh = sc.dp(20);
-        let diag_w = sc.dp(68);
-        let diag_r = RectI::new(rx - diag_w, card.y + sc.dp(11), diag_w, bh);
-        self.draw_pill_btn(&diag_r, self.tr("Copy Diag", "Copy Diag", "复制诊断"), BtnTone::Secondary, None);
-        self.zone(diag_r, HitCmd::CopyMcpDiagnostics);
-        rx = diag_r.x - sc.dp(6);
-        let test_w = sc.dp(66);
-        let test_r = RectI::new(rx - test_w, card.y + sc.dp(11), test_w, bh);
-        self.draw_pill_btn(&test_r, self.tr("Test MCP", "Test MCP", "测试 MCP"), BtnTone::AccentOutline, None);
-        self.zone(test_r, HitCmd::TestMcp);
-        rx = test_r.x - sc.dp(8);
-        self.draw_text_clipped(self.font_mono, &count_lbl, rx - tw, card.y + sc.dp(15), p.ink_muted, card);
+        let logs_lbl = self.tr("Logs", "Logs", "日志");
+        let sess_lbl = match self.lang_code() {
+            "en" => format!("Sessions ({active_sess}/{total_sess})"),
+            "zh" => format!("会话 ({active_sess}/{total_sess})"),
+            _ => format!("Phiên ({active_sess}/{total_sess})"),
+        };
+        let t_logs_w = (self.measure(self.font_badge, logs_lbl).0 + sc.dp(14)).max(sc.dp(42));
+        let t_sess_w = (self.measure(self.font_badge, &sess_lbl).0 + sc.dp(14)).max(sc.dp(84));
+        let t_logs_r = RectI::new(x0, hy, t_logs_w, bh);
+        let t_sess_r = RectI::new(t_logs_r.x + t_logs_r.w + sc.dp(4), hy, t_sess_w, bh);
+        self.draw_pill_btn(
+            &t_logs_r,
+            logs_lbl,
+            if !show_sessions { BtnTone::SoftActive } else { BtnTone::Secondary },
+            None,
+        );
+        self.draw_pill_btn(
+            &t_sess_r,
+            &sess_lbl,
+            if show_sessions { BtnTone::SoftActive } else { BtnTone::Secondary },
+            None,
+        );
+        self.zone(t_logs_r, HitCmd::SetMcpLogSubTab(false));
+        self.zone(t_sess_r, HitCmd::SetMcpLogSubTab(true));
+
+        let mut rx = card.x + card.w - sc.dp(14);
+        if show_sessions {
+            let ref_w = sc.dp(62);
+            let ref_r = RectI::new(rx - ref_w, hy, ref_w, bh);
+            self.draw_pill_btn(&ref_r, self.tr("Làm mới", "Refresh", "刷新"), BtnTone::Secondary, None);
+            self.zone(ref_r, HitCmd::RefreshMcpSessions);
+            rx = ref_r.x - sc.dp(6);
+            let prune_w = sc.dp(68);
+            let prune_r = RectI::new(rx - prune_w, hy, prune_w, bh);
+            self.draw_pill_btn(&prune_r, self.tr("Dọn chết", "Prune", "清理失效"), BtnTone::Secondary, None);
+            self.zone(prune_r, HitCmd::PruneDeadMcpSessions);
+        } else {
+            let count_lbl = match self.lang_code() {
+                "en" => format!("{} calls", logs.len()),
+                "zh" => format!("{} 条", logs.len()),
+                _ => format!("{} lượt", logs.len()),
+            };
+            let (tw, _) = self.measure(self.font_mono, &count_lbl);
+            let diag_w = sc.dp(68);
+            let diag_r = RectI::new(rx - diag_w, hy, diag_w, bh);
+            self.draw_pill_btn(&diag_r, self.tr("Copy Diag", "Copy Diag", "复制诊断"), BtnTone::Secondary, None);
+            self.zone(diag_r, HitCmd::CopyMcpDiagnostics);
+            rx = diag_r.x - sc.dp(6);
+            let test_w = sc.dp(66);
+            let test_r = RectI::new(rx - test_w, hy, test_w, bh);
+            self.draw_pill_btn(&test_r, self.tr("Test MCP", "Test MCP", "测试 MCP"), BtnTone::AccentOutline, None);
+            self.zone(test_r, HitCmd::TestMcp);
+            rx = test_r.x - sc.dp(8);
+            if rx - tw > t_sess_r.x + t_sess_r.w + sc.dp(6) {
+                self.draw_text_clipped(self.font_mono, &count_lbl, rx - tw, card.y + sc.dp(15), p.ink_muted, card);
+            }
+        }
 
         let diag_h = if diags.is_empty() {
             0
@@ -212,7 +247,9 @@ impl StudioWindow {
             card.w - sc.dp(16),
             (card.h - sc.dp(52) - diag_h - jobs_h).max(sc.dp(40)),
         );
-        if logs.is_empty() {
+        if show_sessions {
+            self.draw_mcp_sessions_list(card, list_clip, p);
+        } else if logs.is_empty() {
             self.mcp_log_max_scroll = 0;
             self.mcp_log_scroll = 0;
             self.draw_text_clipped(
@@ -315,9 +352,9 @@ impl StudioWindow {
 
 fn status_badge_color(status: &str, p: ThemePalette) -> [u8; 4] {
     let up = status.to_ascii_uppercase();
-    if up.contains("ERR") || up.contains("DENY") || up.contains("BLOCK") || up.contains("FAIL") {
+    if up.contains("ERR") || up.contains("DENY") || up.contains("DENI") || up.contains("BLOCK") || up.contains("FAIL") {
         p.err_fg
-    } else if up.contains("WARN") || up.contains("PAUSE") || up.contains("REVIEW") || up.contains("STALE") || up.contains("TIMEOUT") || up.contains("CANCEL") || up.contains("TRUNC") {
+    } else if up.contains("WARN") || up.contains("PAUSE") || up.contains("REVIEW") || up.contains("STALE") || up.contains("TIMEOUT") || up.contains("CANCEL") || up.contains("TRUNC") || up.contains("NON_ZERO") || up.contains("NONZERO") {
         p.status_warn
     } else if up.contains("RUN") {
         p.accent
@@ -375,5 +412,19 @@ mod tests {
             format_mcp_log_line_with_metrics("12:02", "mcp_execute", "ws_read", 42, 3, 128),
             "[12:02] mcp_execute · ws_read · 42ms · 3 api · -128B"
         );
+    }
+
+    #[test]
+    fn test_16b_p1_28_verdict_badge_colors_and_timeout_tree_kill() {
+        use super::status_badge_color;
+        use crate::core::settings::{CatppuccinFlavor, UiAccent};
+        use crate::ui::theme::ThemePalette;
+        let p = ThemePalette::for_theme(CatppuccinFlavor::Mocha, UiAccent::Mauve);
+        assert_eq!(status_badge_color("denied", p), p.err_fg);
+        assert_eq!(status_badge_color("DENIED", p), p.err_fg);
+        assert_eq!(status_badge_color("exit_nonzero", p), p.status_warn);
+        assert_eq!(status_badge_color("NONZERO", p), p.status_warn);
+        assert_eq!(status_badge_color("timeout", p), p.status_warn);
+        assert_eq!(status_badge_color("ok", p), p.status_ok);
     }
 }

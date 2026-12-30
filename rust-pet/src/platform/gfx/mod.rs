@@ -9,11 +9,11 @@ use tiny_skia::{
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    EnumFontFamiliesExW, GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, TextOutW, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    EnumFontFamiliesExW, GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject,
+    TextOutW, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
     DIB_RGB_COLORS, FF_MODERN, FF_SWISS, FIXED_PITCH, FW_BOLD, FW_NORMAL, HBITMAP, HDC, HFONT,
-    HGDIOBJ, LOGFONTW, OUT_TT_PRECIS, TEXTMETRICW, TRANSPARENT,
+    HGDIOBJ, LOGFONTW, OUT_TT_PRECIS, TEXTMETRICW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
@@ -60,6 +60,7 @@ pub struct DibSurface {
     bits: *mut u8,
     pub w: i32,
     pub h: i32,
+    surface_gen: u64,
 }
 
 impl DibSurface {
@@ -71,6 +72,7 @@ impl DibSurface {
             bits: std::ptr::null_mut(),
             w: 0,
             h: 0,
+            surface_gen: 0,
         }
     }
 
@@ -93,8 +95,14 @@ impl DibSurface {
                 bits: bits as *mut u8,
                 w,
                 h,
+                surface_gen: 0,
             }
         }
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.surface_gen
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -113,20 +121,21 @@ impl DibSurface {
         for (dst, src) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
             *dst = swizzle_rgba_to_bgra(*src);
         }
+        self.surface_gen = self.surface_gen.wrapping_add(1);
     }
 
-    pub fn present_rgba_rect(&mut self, rgba: &[u8], rect: RectI) {
+    pub fn present_rgba_rect(&mut self, rgba: &[u8], rect: RectI) -> bool {
         if !self.is_valid() {
-            return;
+            return false;
         }
         let Some((x0, y0, x1, y1)) = clamp_rect_bounds(rect, self.w, self.h) else {
-            return;
+            return false;
         };
         let stride = self.w.max(0) as usize * 4;
         let expected_len = stride * (self.h.max(0) as usize);
         let bgra = self.as_mut_slice();
         if bgra.len() < expected_len || rgba.len() < bgra.len() {
-            return;
+            return false;
         }
         for y in y0..y1 {
             let row_off = y * stride;
@@ -134,6 +143,23 @@ impl DibSurface {
                 let s = row_off + x * 4;
                 let px = swizzle_rgba_to_bgra([rgba[s], rgba[s + 1], rgba[s + 2], rgba[s + 3]]);
                 bgra[s..s + 4].copy_from_slice(&px);
+            }
+        }
+        self.surface_gen = self.surface_gen.wrapping_add(1);
+        true
+    }
+
+    /// Swizzles either only `dirty` rect or the full surface when `dirty` is `None`.
+    /// Returns `false` when `dirty` is completely clipped out (skipping unnecessary swizzle).
+    pub fn present_rgba_dirty(&mut self, rgba: &[u8], dirty: Option<RectI>) -> bool {
+        match dirty {
+            Some(rect) => self.present_rgba_rect(rgba, rect),
+            None => {
+                if !self.is_valid() {
+                    return false;
+                }
+                self.present_rgba(rgba);
+                true
             }
         }
     }
@@ -230,7 +256,54 @@ pub fn compute_visible_vbounds(rgba: &[u8], w: usize, h: usize) -> (usize, usize
     scan_alpha_vbounds(rgba, w, h, 24).unwrap_or((0, h))
 }
 
-pub fn present_layered_surface(hwnd: HWND, surface: &DibSurface, pt_dst: POINT) {
+/// Dirty-gate for `UpdateLayeredWindow`: skips redundant DWM commits when surface content,
+/// destination position, size, and alpha are unchanged from the last presentation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayeredPresentGate {
+    hwnd_key: usize,
+    last_surface_gen: u64,
+    last_pt_x: i32,
+    last_pt_y: i32,
+    last_w: i32,
+    last_h: i32,
+    last_alpha: u8,
+    has_presented: bool,
+}
+
+impl LayeredPresentGate {
+    pub fn should_present(
+        &mut self,
+        hwnd_key: usize,
+        surface_gen: u64,
+        pt_dst: POINT,
+        w: i32,
+        h: i32,
+        alpha: u8,
+    ) -> bool {
+        if self.has_presented
+            && self.hwnd_key == hwnd_key
+            && self.last_surface_gen == surface_gen
+            && self.last_pt_x == pt_dst.x
+            && self.last_pt_y == pt_dst.y
+            && self.last_w == w
+            && self.last_h == h
+            && self.last_alpha == alpha
+        {
+            return false;
+        }
+        self.hwnd_key = hwnd_key;
+        self.last_surface_gen = surface_gen;
+        self.last_pt_x = pt_dst.x;
+        self.last_pt_y = pt_dst.y;
+        self.last_w = w;
+        self.last_h = h;
+        self.last_alpha = alpha;
+        self.has_presented = true;
+        true
+    }
+}
+
+pub fn present_layered_surface_alpha(hwnd: HWND, surface: &DibSurface, pt_dst: POINT, alpha: u8) {
     let sz = SIZE {
         cx: surface.w,
         cy: surface.h,
@@ -239,7 +312,7 @@ pub fn present_layered_surface(hwnd: HWND, surface: &DibSurface, pt_dst: POINT) 
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
-        SourceConstantAlpha: 255,
+        SourceConstantAlpha: alpha,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
     unsafe {
@@ -255,6 +328,24 @@ pub fn present_layered_surface(hwnd: HWND, surface: &DibSurface, pt_dst: POINT) 
             ULW_ALPHA,
         );
     }
+}
+
+pub fn present_layered_surface_if_dirty(
+    hwnd: HWND,
+    surface: &DibSurface,
+    pt_dst: POINT,
+    alpha: u8,
+    gate: &mut LayeredPresentGate,
+) -> bool {
+    if !gate.should_present(hwnd as usize, surface.generation(), pt_dst, surface.w, surface.h, alpha) {
+        return false;
+    }
+    present_layered_surface_alpha(hwnd, surface, pt_dst, alpha);
+    true
+}
+
+pub fn present_layered_surface(hwnd: HWND, surface: &DibSurface, pt_dst: POINT) {
+    present_layered_surface_alpha(hwnd, surface, pt_dst, 255);
 }
 
 pub fn blit_rgba_premul(
@@ -325,6 +416,7 @@ pub fn blit_rgba_premul_clipped(
 
 pub mod backdrop;
 mod draw;
+pub mod scratch;
 mod dwrite_text;
 mod text;
 
@@ -365,5 +457,25 @@ mod tests {
         let empty = vec![0u8; w * h * 4];
         assert_eq!(compute_visible_vbounds(&empty, w, h), (0, h));
         assert_eq!(compute_visible_vbounds(&[], 0, h), (0, h));
+    }
+
+    #[test]
+    fn p4_06_07_layered_present_gate_skips_unchanged_and_tracks_changes() {
+        use super::{clamp_rect_bounds, LayeredPresentGate, RectI};
+        use windows_sys::Win32::Foundation::POINT;
+        let mut gate = LayeredPresentGate::default();
+        let pt = POINT { x: 100, y: 200 };
+        assert!(gate.should_present(1, 1, pt, 300, 300, 255));
+        assert!(!gate.should_present(1, 1, pt, 300, 300, 255));
+        // Surface content gen changed
+        assert!(gate.should_present(1, 2, pt, 300, 300, 255));
+        assert!(!gate.should_present(1, 2, pt, 300, 300, 255));
+        // Position changed
+        assert!(gate.should_present(1, 2, POINT { x: 101, y: 200 }, 300, 300, 255));
+        // Alpha changed
+        assert!(gate.should_present(1, 2, POINT { x: 101, y: 200 }, 300, 300, 180));
+        // Dirty rect clipping
+        assert_eq!(clamp_rect_bounds(RectI::new(-5, -5, 20, 20), 100, 100), Some((0, 0, 15, 15)));
+        assert_eq!(clamp_rect_bounds(RectI::new(100, 0, 10, 10), 100, 100), None);
     }
 }

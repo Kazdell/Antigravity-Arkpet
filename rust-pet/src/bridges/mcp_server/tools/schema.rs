@@ -184,13 +184,30 @@ pub(super) fn mcp_tools_schema_ref() -> &'static Value {
         },
         {
             "name": "mcp_execute",
-            "description": "Execute a sandboxed pure JavaScript (ES2023) script with access ONLY to frozen `api` (`api.ws.*`, `api.jobs.*`, `api.desktop.*`, `api.pet.*`, `api.bridge.*`, `api.agy.*`) and `console.log`/`console.warn`. IMPORTANT: Pure JavaScript (ES2023) ONLY — TypeScript syntax (type annotations, interfaces, `as`) is NOT supported. Use top-level `return <json>;` to return a compact JSON result (<= 32 KB). Hard limits: 64 MB RAM, max 32 api.* calls, timeout 1..=25s (default 20s). If a tool requires manual user approval, fails fast with `APPROVAL_REQUIRED`.",
+            "description": "Execute a sandboxed pure JavaScript (ES2023) script OR a pure-Rust JSON pipeline (`steps[]`, mutually exclusive with `code`) with access ONLY to frozen `api` (`api.ws.*`, `api.jobs.*`, `api.desktop.*`, `api.pet.*`, `api.bridge.*`, `api.agy.*`) and `console.log`/`console.warn`. IMPORTANT: Pure JavaScript (ES2023) ONLY — TypeScript syntax (type annotations, interfaces, `as`) is NOT supported. Use top-level `return <json>;` to return a compact JSON result (<= 32 KB). Hard limits: 64 MB RAM, max 32 api.* calls, timeout 1..=25s (default 20s). If a tool requires manual user approval, fails fast with `APPROVAL_REQUIRED`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "code": {
                         "type": "string",
-                        "description": "Pure JavaScript (ES2023) function body (NO TypeScript syntax). Use `return { ... };` to return JSON."
+                        "description": "Pure JavaScript (ES2023) function body (NO TypeScript syntax). Use `return { ... };` to return JSON. Mutually exclusive with `steps`."
+                    },
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 32,
+                        "description": "Pure-Rust JSON pipeline fallback (mutually exclusive with `code`). Chain prior values via exact string \"$steps.<id>.<field>\".",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Unique step id ([A-Za-z0-9_-]{1,32})." },
+                                "call": { "type": "string", "description": "SDK method name, e.g. 'jobs.start', 'jobs.poll', 'ws.read'." },
+                                "args": { "type": "object", "description": "Tool arguments object." },
+                                "onError": { "type": "string", "enum": ["stop", "continue"], "description": "Error policy (default 'stop')." }
+                            },
+                            "required": ["id", "call"],
+                            "additionalProperties": false
+                        }
                     },
                     "timeout_secs": {
                         "type": "integer",
@@ -199,7 +216,6 @@ pub(super) fn mcp_tools_schema_ref() -> &'static Value {
                         "description": "Execution timeout in seconds (1..=25, default 20). Also clamps nested `api.ws.runCommand`, `api.jobs.poll`, and `api.agy.ask`."
                     }
                 },
-                "required": ["code"],
                 "additionalProperties": false
             }
         }

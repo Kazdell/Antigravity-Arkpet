@@ -134,7 +134,7 @@ fn test_expect_100_continue_handshake() {
 
 #[test]
 fn test_slowloris_read_timeout() {
-    assert_eq!(DEFAULT_READ_TIMEOUT, Duration::from_secs(15));
+    assert_eq!(DEFAULT_READ_TIMEOUT, Duration::from_secs(30));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let client = thread::spawn(move || {

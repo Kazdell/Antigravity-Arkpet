@@ -15,10 +15,21 @@ use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::Shell::NOTIFYICONDATAW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{HICON, WM_APP};
 
+pub(crate) const WM_IPC_EVENT: u32 = WM_APP + 3;
 pub(crate) const WM_AGY_EVENT: u32 = WM_APP + 5;
 pub(crate) const HOTKEY_ID_QUICK_CHAT: i32 = 1;
 pub(crate) const TIMER_FRAME: usize = 1;
 pub(crate) const TIMER_SYNC: usize = 2;
+
+pub(crate) fn spawn_cached_models_scan(cache_root: PathBuf) -> mpsc::Receiver<Vec<String>> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("pet-cache-scan".into())
+        .spawn(move || {
+            let _ = tx.send(list_all_cached_models(&cache_root));
+        });
+    rx
+}
 
 pub(crate) fn list_all_cached_models(cache_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
@@ -84,6 +95,7 @@ pub(crate) struct AppState {
     pub(crate) desktop_ctl: Arc<DesktopController>,
     #[allow(dead_code)] // keeps the overlay window thread alive
     pub(crate) prts_overlay: Arc<AnnotationOverlayHandle>,
+    pub(crate) instance_guard: Option<crate::platform::sys::SingleInstanceGuard>,
     pub(crate) ipc: Option<LocalIpcHandle>,
     pub(crate) ipc_rx: mpsc::Receiver<IpcEvent>,
     pub(crate) quick_chat: QuickChatWindow,
@@ -108,6 +120,7 @@ pub(crate) struct AppState {
     pub(crate) last_mcp_status_fp: u64,
     pub(crate) catalog: Arc<PublicCatalog>,
     pub(crate) all_models: Vec<String>,
+    pub(crate) cached_models_rx: Option<mpsc::Receiver<Vec<String>>>,
     pub(crate) pinned_action: Option<String>,
     pub(crate) settings: PetSettings,
     pub(crate) metrics: SnapshotMetrics,
@@ -398,11 +411,24 @@ impl ApprovalPrompter for McpApprovalPrompter {
             .send(McpPetCommand::RequestApproval { payload, reply_tx })
             .map_err(|_| "Approval channel unavailable".to_string())?;
         let deadline = Instant::now() + Duration::from_secs(25);
+        let mut wait_ms: u64 = 5;
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err("ACCESS_DENIED: cancelled".to_string());
             }
-            match reply_rx.recv_timeout(Duration::from_millis(150)) {
+            let res = match reply_rx.try_recv() {
+                Ok(dec) => Ok(dec),
+                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+                Err(mpsc::TryRecvError::Empty) => {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err("APPROVAL_PENDING: waiting for local approval on Desktop Pet (click Allow or Resume in Tray/Studio)".to_string());
+                    };
+                    let step = Duration::from_millis(wait_ms).min(rem);
+                    wait_ms = (wait_ms * 2).min(40);
+                    reply_rx.recv_timeout(step)
+                }
+            };
+            match res {
                 Ok(dec) if matches!(dec.as_str(), "allow" | "allow_always" | "allow_folder") => {
                     if dec == "allow_always" && target != "session" {
                         let mut guard = self.session_allowed.lock().unwrap_or_else(|e| e.into_inner());

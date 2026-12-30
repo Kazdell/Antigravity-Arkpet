@@ -153,13 +153,23 @@ impl AffinityStore {
             }
             members.push((raw.to_string(), is_main));
         }
+        let n = members.len();
+        let mut adj = vec![false; n * n];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if self.find_pair(&members[i].0, &members[j].0).is_some() {
+                    adj[i * n + j] = true;
+                    adj[j * n + i] = true;
+                }
+            }
+        }
         let mut circles = Vec::new();
-        for i in 0..members.len() {
-            for j in (i + 1)..members.len() {
-                let ij = self.find_pair(&members[i].0, &members[j].0).is_some();
-                for k in (j + 1)..members.len() {
-                    let ik = self.find_pair(&members[i].0, &members[k].0).is_some();
-                    let jk = self.find_pair(&members[j].0, &members[k].0).is_some();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let ij = adj[i * n + j];
+                for k in (j + 1)..n {
+                    let ik = adj[i * n + k];
+                    let jk = adj[j * n + k];
                     let bond_count = usize::from(ij) + usize::from(ik) + usize::from(jk);
                     if bond_count < 2 {
                         continue;

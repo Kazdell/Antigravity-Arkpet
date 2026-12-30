@@ -42,6 +42,10 @@ pub struct AppCacheGroup {
     pub app_name: String,
     pub root: PathBuf,
     pub targets: Vec<PathBuf>,
+    /// P2-14: Pre-scanned verified files under `targets` to avoid double-walking during clean.
+    pub files: Vec<PathBuf>,
+    /// P2-14: Pre-scanned nested subdirectories under `targets` (cleaned deepest-first via `remove_dir`).
+    pub dirs: Vec<PathBuf>,
     pub bytes: u64,
     pub file_count: usize,
 }
@@ -118,39 +122,54 @@ pub(crate) fn is_allowlisted_cache_dir(path: &Path) -> bool {
     false
 }
 
-fn measure_dir_no_reparse(dir: &Path, depth: usize) -> (u64, usize) {
-    if depth > 12 {
-        return (0, 0);
-    }
-    let Ok(meta) = fs::symlink_metadata(dir) else {
+fn measure_dir_no_reparse(
+    root_dir: &Path,
+    _depth: usize,
+    out_files: &mut Vec<PathBuf>,
+    out_dirs: &mut Vec<PathBuf>,
+) -> (u64, usize) {
+    let Ok(meta) = fs::symlink_metadata(root_dir) else {
         return (0, 0);
     };
     if is_reparse_point(&meta) || !meta.is_dir() {
         return (0, 0);
     }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return (0, 0);
-    };
     let mut bytes = 0u64;
     let mut files = 0usize;
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if has_forbidden_cache_segment(&p) {
+    let mut stack: Vec<(PathBuf, usize)> = Vec::with_capacity(32);
+    stack.push((root_dir.to_path_buf(), 0));
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 12 {
             continue;
         }
-        let Ok(cm) = fs::symlink_metadata(&p) else {
+        let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
-        if is_reparse_point(&cm) {
-            continue;
-        }
-        if cm.is_dir() {
-            let (b, f) = measure_dir_no_reparse(&p, depth + 1);
-            bytes = bytes.saturating_add(b);
-            files = files.saturating_add(f);
-        } else if cm.is_file() {
-            bytes = bytes.saturating_add(cm.len());
-            files += 1;
+        for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = ent.path();
+            if has_forbidden_cache_segment(&p) {
+                continue;
+            }
+            let Ok(cm) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if is_reparse_point(&cm) {
+                continue;
+            }
+            if cm.is_dir() {
+                out_dirs.push(p.clone());
+                stack.push((p, depth + 1));
+            } else if cm.is_file() {
+                bytes = bytes.saturating_add(cm.len());
+                files += 1;
+                out_files.push(p);
+            }
         }
     }
     (bytes, files)
@@ -167,6 +186,8 @@ fn collect_group_from_targets(app_name: &str, app_root: &Path, candidates: Vec<P
         return None;
     };
     let mut targets = Vec::new();
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
     let mut bytes = 0u64;
     let mut file_count = 0usize;
     for cand in candidates {
@@ -179,11 +200,16 @@ fn collect_group_from_targets(app_name: &str, app_root: &Path, candidates: Vec<P
         if is_reparse_point(&meta) || !meta.is_dir() {
             continue;
         }
-        let (b, f) = measure_dir_no_reparse(&cand, 0);
+        let prev_files = files.len();
+        let prev_dirs = dirs.len();
+        let (b, f) = measure_dir_no_reparse(&cand, 0, &mut files, &mut dirs);
         if f > 0 {
             bytes = bytes.saturating_add(b);
             file_count = file_count.saturating_add(f);
             targets.push(cand);
+        } else {
+            files.truncate(prev_files);
+            dirs.truncate(prev_dirs);
         }
     }
     if targets.is_empty() {
@@ -193,6 +219,8 @@ fn collect_group_from_targets(app_name: &str, app_root: &Path, candidates: Vec<P
         app_name: app_name.to_string(),
         root: canon_root,
         targets,
+        files,
+        dirs,
         bytes,
         file_count,
     })
@@ -239,6 +267,9 @@ pub(crate) fn scan_app_cache_at(
     if let Some(roaming) = roaming_app_data {
         for &(app_name, rel_root) in ELECTRON_APPS {
             let app_root = roaming.join(rel_root);
+            if !app_root.is_dir() {
+                continue;
+            }
             let candidates: Vec<PathBuf> = ELECTRON_CACHE_SUBDIRS
                 .iter()
                 .map(|sub| app_root.join(sub))
@@ -324,6 +355,7 @@ pub fn execute_app_cache_cleanup(preview: &AppCachePreview) -> TempCleanupReport
             rep.skipped_locked += group.targets.len();
             continue;
         };
+        let mut valid_targets = Vec::with_capacity(group.targets.len());
         for target in &group.targets {
             if !is_allowlisted_cache_dir(target) || !path_confined_to_root(target, &canon_root) {
                 rep.skipped_locked += 1;
@@ -336,7 +368,58 @@ pub fn execute_app_cache_cleanup(preview: &AppCachePreview) -> TempCleanupReport
                 rep.skipped_locked += 1;
                 continue;
             }
-            clean_cache_target_contents(target, &canon_root, &mut rep);
+            valid_targets.push(target);
+        }
+        // P2-14: Delete directly from pre-scanned preview lists (no double fs::read_dir walk),
+        // re-verifying symlink_metadata + is_reparse_point + forbidden segments + confinement.
+        if !group.files.is_empty() || !group.dirs.is_empty() {
+            for p in &group.files {
+                if !valid_targets.iter().any(|t| p.starts_with(t))
+                    || has_forbidden_cache_segment(p)
+                    || !path_confined_to_root(p, &canon_root)
+                {
+                    rep.skipped_locked += 1;
+                    continue;
+                }
+                let cm = match fs::symlink_metadata(p) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        rep.skipped_locked += 1;
+                        continue;
+                    }
+                };
+                if is_reparse_point(&cm) || !cm.is_file() {
+                    rep.skipped_locked += 1;
+                    continue;
+                }
+                let sz = cm.len();
+                match fs::remove_file(p) {
+                    Ok(()) => {
+                        rep.freed_bytes = rep.freed_bytes.saturating_add(sz);
+                        rep.removed_files += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => rep.skipped_locked += 1,
+                }
+            }
+            for d in group.dirs.iter().rev() {
+                if !valid_targets.iter().any(|t| d.starts_with(t))
+                    || has_forbidden_cache_segment(d)
+                    || !path_confined_to_root(d, &canon_root)
+                {
+                    continue;
+                }
+                if let Ok(cm) = fs::symlink_metadata(d) {
+                    if !is_reparse_point(&cm) && cm.is_dir() && fs::remove_dir(d).is_ok() {
+                        rep.removed_dirs += 1;
+                    }
+                }
+            }
+        } else {
+            for target in valid_targets {
+                clean_cache_target_contents(target, &canon_root, &mut rep);
+            }
         }
     }
     rep
@@ -387,7 +470,6 @@ mod tests {
         prev.groups[0].targets.push(edge_def.join("Local Storage"));
         prev.groups[0].targets.push(edge_def.join("Cookies"));
         prev.groups[0].targets.push(PathBuf::from(r"C:\Windows\System32\GPUCache"));
-
         // Hold an open handle on one cache file to verify graceful skipped_locked on Windows
         use std::os::windows::fs::OpenOptionsExt;
         let locked_file = fs::OpenOptions::new()

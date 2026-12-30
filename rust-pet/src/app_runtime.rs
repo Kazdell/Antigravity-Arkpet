@@ -25,7 +25,7 @@ use crate::engine::physics::{
 use crate::platform::gfx::wide_null;
 
 pub(crate) const WM_TRAYICON: u32 = WM_APP + 1;
-pub(crate) const WM_IPC_EVENT: u32 = WM_APP + 3;
+pub(crate) use crate::app::WM_IPC_EVENT;
 pub(crate) const WM_MCP_CMD: u32 = WM_APP + 4;
 pub(crate) const WM_TRAY_ACTION: u32 = WM_APP + 6;
 pub(crate) const WM_STUDIO_UI_ACT: u32 = WM_APP + 7;
@@ -240,7 +240,11 @@ pub(crate) unsafe extern "system" fn wnd_proc(
                     let pbs = &*(lparam as *const PowerBroadcastSetting);
                     if pbs.power_setting == GUID_CONSOLE_DISPLAY_STATE && pbs.data_length >= 4 {
                         let state = std::ptr::read_unaligned(pbs.data.as_ptr() as *const u32);
+                        let was_off = app.display_off;
                         app.display_off = state == 0;
+                        if was_off && !app.display_off {
+                            app.mcp.on_display_wake();
+                        }
                     }
                 }
                 _ => {}

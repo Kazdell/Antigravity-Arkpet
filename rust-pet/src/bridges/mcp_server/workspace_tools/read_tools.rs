@@ -149,45 +149,88 @@ pub(super) fn tool_ws_read_file(state: &McpState, args: &Map<String, Value>) -> 
     if let Err(e) = ensure_path_and_parent_safe(&path) {
         return (json!({ "ok": false, "error": e }), path_str, "denied");
     }
-    let content = match fs::read_to_string(&path) {
-        Ok(c) => c,
+
+    // P1-09: Stream file via BufReader + incremental SHA-256 without buffering full file or Vec<&str>.
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader};
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
         Err(e) => return (json!({ "ok": false, "error": format!("Failed to read UTF-8 file: {}", e) }), path_str, "error"),
     };
-
-    let all_lines: Vec<&str> = content.lines().collect();
-    let total_lines = all_lines.len();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let tail_lines = args
         .get("tail_lines")
         .or_else(|| args.get("tailLines"))
         .and_then(|v| v.as_u64())
         .map(|n| (n as usize).clamp(1, MAX_READ_LINES));
+    let req_start = args
+        .get("start_line")
+        .or_else(|| args.get("startLine"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1)
+        .max(1) as usize;
+    let req_end_cap = args
+        .get("end_line")
+        .or_else(|| args.get("endLine"))
+        .and_then(|v| v.as_u64())
+        .map(|e| e as usize)
+        .unwrap_or(req_start.saturating_add(MAX_READ_LINES - 1))
+        .min(req_start.saturating_add(MAX_READ_LINES - 1));
+
+    let mut hasher = Sha256::new();
+    let mut line_buf = Vec::<u8>::with_capacity(512);
+    let mut total_lines = 0usize;
+    let mut slice = String::new();
+    let mut tail_ring: VecDeque<String> = VecDeque::new();
+
+    loop {
+        line_buf.clear();
+        let n = match reader.read_until(b'\n', &mut line_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => return (json!({ "ok": false, "error": format!("Failed to read UTF-8 file: {}", e) }), path_str, "error"),
+        };
+        hasher.update(&line_buf[..n]);
+        let line_str = match std::str::from_utf8(&line_buf[..n]) {
+            Ok(s) => s,
+            Err(e) => return (json!({ "ok": false, "error": format!("Failed to read UTF-8 file: {}", e) }), path_str, "error"),
+        };
+        total_lines += 1;
+        let trimmed = line_str.strip_suffix('\n').unwrap_or(line_str);
+        let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+        if let Some(tail) = tail_lines {
+            if tail_ring.len() == tail {
+                tail_ring.pop_front();
+            }
+            tail_ring.push_back(trimmed.to_string());
+        } else if total_lines >= req_start && total_lines <= req_end_cap {
+            if !slice.is_empty() {
+                slice.push('\n');
+            }
+            slice.push_str(trimmed);
+        }
+    }
+
     let (start_line, end_line) = if let Some(tail) = tail_lines {
         let start = total_lines.saturating_sub(tail).saturating_add(1);
+        for (i, line) in tail_ring.into_iter().enumerate() {
+            if i > 0 {
+                slice.push('\n');
+            }
+            slice.push_str(&line);
+        }
         (start, total_lines)
     } else {
-        let s = args
-            .get("start_line")
-            .or_else(|| args.get("startLine"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1)
-            .max(1) as usize;
-        let req_end = args
-            .get("end_line")
-            .or_else(|| args.get("endLine"))
-            .and_then(|v| v.as_u64())
-            .map(|e| e as usize)
-            .unwrap_or(s.saturating_add(MAX_READ_LINES - 1));
-        (s, req_end.min(s.saturating_add(MAX_READ_LINES - 1)).min(total_lines))
+        (req_start, req_end_cap.min(total_lines))
     };
 
-    let slice = if start_line <= total_lines && start_line <= end_line {
-        all_lines[start_line - 1..end_line].join("\n")
-    } else {
-        String::new()
-    };
     let (bounded, chars_truncated) = truncate_chars(&slice, MAX_READ_CHARS);
     // P10: Always hash full file bytes on disk (never the sliced window).
-    let sha256 = super::fs_extra::sha256_hex(content.as_bytes());
+    let digest = hasher.finalize();
+    let mut sha256 = String::with_capacity(64);
+    for b in digest {
+        let _ = std::fmt::Write::write_fmt(&mut sha256, format_args!("{b:02x}"));
+    }
 
     (
         json!({

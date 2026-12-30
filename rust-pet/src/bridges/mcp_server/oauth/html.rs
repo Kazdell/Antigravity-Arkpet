@@ -138,8 +138,29 @@ pub(super) fn render_oauth_consent_html(
     .into_bytes()
 }
 
+// Omit `form-action`: Chromium enforces `form-action` across 303/302 redirect chains,
+// which silently blocks cross-origin OAuth callbacks (e.g. oauth-redirect.googleusercontent.com)
+// after POST /oauth/authorize consumes the one-time CSRF nonce.
 pub(super) const CONSENT_HTML_HEADERS: &[(&str, &str)] = &[
     ("X-Frame-Options", "DENY"),
-    ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'"),
+    ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consent_csp_omits_form_action_for_oauth_redirect_chains() {
+        let csp = CONSENT_HTML_HEADERS
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Content-Security-Policy"))
+            .map(|(_, v)| *v)
+            .expect("CSP header must be present");
+        assert!(csp.contains("default-src 'none'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("base-uri 'none'"));
+        assert!(!csp.contains("form-action"));
+    }
+}
 

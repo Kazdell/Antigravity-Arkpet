@@ -11,6 +11,7 @@
 use std::cell::Cell;
 use std::time::Instant;
 
+use boa_engine::error::{EngineError, TryNativeError};
 use boa_engine::{
     Context, JsError, JsNativeError, JsNativeErrorKind, JsString, JsValue, NativeFunction, Source,
 };
@@ -34,6 +35,8 @@ const RECURSION_LIMIT: usize = 128;
 const STACK_SIZE_LIMIT: usize = 512;
 const MAX_SYNTAX_NESTING_DEPTH: usize = 64;
 const MAX_REGEX_LITERAL_LEN: usize = 512;
+pub(super) const MAX_TEMPLATE_LITERAL_DEPTH: usize = 16;
+const MAX_BRACE_STACK_DEPTH: usize = 256;
 
 thread_local! {
     static ACTIVE_BRIDGE: Cell<*mut SandboxBridge<'static>> = const { Cell::new(std::ptr::null_mut()) };
@@ -111,6 +114,39 @@ fn js_arg_to_string_bounded(
     Ok(out)
 }
 
+/// P1-04: Zero-allocation serialized JSON byte-size estimator with early exit past `cap`.
+fn estimate_json_bytes_bounded(val: &Value, cap: usize) -> usize {
+    fn walk(v: &Value, acc: &mut usize, cap: usize) {
+        if *acc > cap { return; }
+        match v {
+            Value::Null => *acc = acc.saturating_add(4),
+            Value::Bool(b) => *acc = acc.saturating_add(if *b { 4 } else { 5 }),
+            Value::Number(_) => *acc = acc.saturating_add(16),
+            Value::String(s) => *acc = acc.saturating_add(s.len().saturating_add(2)),
+            Value::Array(arr) => {
+                *acc = acc.saturating_add(2);
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 { *acc = acc.saturating_add(1); }
+                    walk(item, acc, cap);
+                    if *acc > cap { return; }
+                }
+            }
+            Value::Object(map) => {
+                *acc = acc.saturating_add(2);
+                for (i, (k, item)) in map.iter().enumerate() {
+                    if i > 0 { *acc = acc.saturating_add(1); }
+                    *acc = acc.saturating_add(k.len().saturating_add(3));
+                    walk(item, acc, cap);
+                    if *acc > cap { return; }
+                }
+            }
+        }
+    }
+    let mut acc = 0usize;
+    walk(val, &mut acc, cap);
+    acc
+}
+
 fn host_call_trampoline(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> Result<JsValue, JsError> {
     let tool = js_arg_to_string_bounded(args, 0, ctx, 128)?;
     let payload_str = js_arg_to_string_bounded(args, 1, ctx, MAX_HOST_CALL_PAYLOAD_BYTES)?;
@@ -145,24 +181,25 @@ fn host_call_trampoline(_this: &JsValue, args: &[JsValue], ctx: &mut Context) ->
             .with_message("SANDBOX_ERROR: host bridge unavailable")
             .into()),
         Some(Ok(val)) => {
-            // B2-#63: Propagate serialization failure explicitly instead of silently returning "{}".
-            let serialized = serde_json::to_string(&val).map_err(|e| {
-                JsNativeError::error().with_message(format!(
-                    "SANDBOX_ERROR: failed to serialize tool '{}' response: {e}",
-                    tool
-                ))
-            })?;
-            if serialized.len() > MAX_HOST_RESULT_BYTES {
+            // P1-04: Avoid Rust serde_json::to_string + JS JSON.parse round-trip on every tool call;
+            // enforce MAX_HOST_RESULT_BYTES via zero-alloc byte bound before direct Value -> JsValue conversion.
+            let est_bytes = estimate_json_bytes_bounded(&val, MAX_HOST_RESULT_BYTES);
+            if est_bytes > MAX_HOST_RESULT_BYTES {
                 return Err(JsNativeError::range()
                     .with_message(format!(
                         "MEMORY_LIMIT_EXCEEDED: tool '{}' result {} bytes exceeds {} byte sandbox cap",
-                        tool,
-                        serialized.len(),
-                        MAX_HOST_RESULT_BYTES
+                        tool, est_bytes, MAX_HOST_RESULT_BYTES
                     ))
                     .into());
             }
-            Ok(JsValue::from(JsString::from(serialized.as_str())))
+            JsValue::from_json(&val, ctx).map_err(|e| {
+                JsNativeError::error()
+                    .with_message(format!(
+                        "SANDBOX_ERROR: failed to convert tool '{}' response to JS value: {e}",
+                        tool
+                    ))
+                    .into()
+            })
         }
         Some(Err(msg)) => Err(JsNativeError::error().with_message(msg).into()),
     }
@@ -193,6 +230,23 @@ enum BoaEvalOutput {
     OversizedUnspillable { approx_bytes: usize },
 }
 
+fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("internal engine panic")
+}
+
+pub(super) fn format_sandbox_panic_error(msg: &str) -> (&'static str, String) {
+    (
+        "JS_ENGINE_ERROR",
+        format!(
+            "Sandbox JS engine error ({msg}). Retry with simpler ES2023 syntax (avoid complex nested let/const block declarations or use var/helper functions)."
+        ),
+    )
+}
+
 pub(super) fn run_js_sandbox(
     state: &McpState,
     code: &str,
@@ -207,7 +261,10 @@ pub(super) fn run_js_sandbox(
 
     let eval_result = {
         let _guard = BridgeScopeGuard::enter(&mut bridge);
-        execute_in_boa(code)
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_in_boa(code))) {
+            Ok(res) => res,
+            Err(payload) => Err(format_sandbox_panic_error(extract_panic_message(payload.as_ref()))),
+        }
     };
 
     let total_us = started.elapsed().as_micros().min(u32::MAX as u128) as u32;
@@ -308,6 +365,10 @@ pub(super) fn run_js_sandbox(
                 "durationMs": elapsed_ms,
                 "logs": bridge.console_logs,
             });
+            if err_code == "JS_ENGINE_ERROR" {
+                out["fallbackAvailable"] = json!(true);
+                out["fallbackHint"] = json!("Retry using pure-Rust pipeline: mcp_execute({ steps: [...] })");
+            }
             if bridge.console_truncated {
                 out["logsTruncated"] = json!(true);
             }
@@ -318,7 +379,98 @@ pub(super) fn run_js_sandbox(
 
 /// L4-03: Pre-eval static source scan rejecting excessive bracket nesting and ReDoS regex literals
 /// before `boa_engine` parses or compiles the script.
+/// Wave 16C: O(N) template literal ${...} nesting depth scanner with regex & brace-stack cap.
+pub(super) fn check_template_literal_depth(code: &str, max_depth: usize) -> Result<(), &'static str> {
+    let b = code.as_bytes();
+    let mut i = 0usize;
+    let mut tpl_depth = 0usize;
+    let mut brace_stack: Vec<bool> = Vec::new();
+    let mut in_template = false;
+    let mut prev_sig: u8 = b';';
+    while i < b.len() {
+        if in_template {
+            match b[i] {
+                b'\\' => { i = (i + 2).min(b.len()); }
+                0x60 => { in_template = false; prev_sig = b'0'; i += 1; }
+                b'$' if i + 1 < b.len() && b[i + 1] == b'{' => {
+                    tpl_depth += 1;
+                    if tpl_depth > max_depth { return Err("Template literal nesting depth exceeds limit"); }
+                    if brace_stack.len() >= MAX_BRACE_STACK_DEPTH { return Err("Brace nesting stack exceeds limit"); }
+                    brace_stack.push(true);
+                    in_template = false;
+                    prev_sig = b'{';
+                    i += 2;
+                }
+                _ => { i += 1; }
+            }
+            continue;
+        }
+        let c = b[i];
+        if matches!(c, b' ' | b'\t' | b'\r' | b'\n') { i += 1; continue; }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            let q = c;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' { i = (i + 2).min(b.len()); continue; }
+                if b[i] == q { i += 1; break; }
+                i += 1;
+            }
+            prev_sig = b'0';
+            continue;
+        }
+        if c == 0x60 { in_template = true; i += 1; continue; }
+        let can_regex = matches!(
+            prev_sig,
+            b';' | b'(' | b'[' | b'{' | b',' | b'=' | b':' | b'?' | b'!' | b'&' | b'|' | b'^' | b'~' | b'+' | b'-' | b'*' | b'%' | b'<' | b'>'
+        ) || ends_with_regex_prefix_keyword(&b[..i]);
+        if c == b'/' && can_regex {
+            i += 1;
+            let mut in_cls = false;
+            while i < b.len() {
+                if b[i] == b'\\' { i = (i + 2).min(b.len()); continue; }
+                if b[i] == b'[' { in_cls = true; }
+                else if b[i] == b']' { in_cls = false; }
+                else if b[i] == b'/' && !in_cls { i += 1; break; }
+                else if b[i] == b'\n' || b[i] == b'\r' { break; }
+                i += 1;
+            }
+            while i < b.len() && b[i].is_ascii_alphabetic() { i += 1; }
+            prev_sig = b'0';
+            continue;
+        }
+        if c == b'{' {
+            if brace_stack.len() >= MAX_BRACE_STACK_DEPTH { return Err("Brace nesting stack exceeds limit"); }
+            brace_stack.push(false);
+        } else if c == b'}' {
+            if let Some(is_tpl) = brace_stack.pop() {
+                if is_tpl {
+                    tpl_depth = tpl_depth.saturating_sub(1);
+                    in_template = true;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        prev_sig = c;
+        i += 1;
+    }
+    Ok(())
+}
+
 pub(super) fn scan_js_source_safety(src: &str) -> Result<(), (&'static str, String)> {
+    check_template_literal_depth(src, MAX_TEMPLATE_LITERAL_DEPTH)
+        .map_err(|msg| ("JS_ENGINE_ERROR", msg.to_string()))?;
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
@@ -529,11 +681,13 @@ fn execute_in_boa(user_code: &str) -> Result<BoaEvalOutput, (&'static str, Strin
     let call_fn = NativeFunction::from_copy_closure(host_call_trampoline).to_js_function(ctx.realm());
     let log_fn = NativeFunction::from_copy_closure(host_log_trampoline).to_js_function(ctx.realm());
 
-    let bootstrap = JS_SANDBOX_BOOTSTRAP.replace("__DESKTOP_METHODS__", super::desktop_sdk::DESKTOP_API_JS);
+    static BOOTSTRAP_SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let bootstrap = BOOTSTRAP_SRC
+        .get_or_init(|| JS_SANDBOX_BOOTSTRAP.replace("__DESKTOP_METHODS__", super::desktop_sdk::DESKTOP_API_JS));
     let init_val = ctx
         .eval(Source::from_bytes(bootstrap.as_bytes()))
         .map_err(|e| ("SANDBOX_INIT_ERROR", format!("Bootstrap error: {e}")))?;
-    let Some(init_fn) = init_val.as_callable().cloned() else {
+    let Some(init_fn) = init_val.as_callable() else {
         return Err(("SANDBOX_INIT_ERROR", "Bootstrap did not return initializer function".into()));
     };
     let runner_val = init_fn
@@ -543,7 +697,7 @@ fn execute_in_boa(user_code: &str) -> Result<BoaEvalOutput, (&'static str, Strin
             &mut ctx,
         )
         .map_err(|e| ("SANDBOX_INIT_ERROR", format!("Bootstrap init error: {e}")))?;
-    let Some(runner_fn) = runner_val.as_callable().cloned() else {
+    let Some(runner_fn) = runner_val.as_callable() else {
         return Err(("SANDBOX_INIT_ERROR", "Bootstrap did not return sandbox runner".into()));
     };
 
@@ -591,30 +745,32 @@ fn execute_in_boa(user_code: &str) -> Result<BoaEvalOutput, (&'static str, Strin
     Ok(BoaEvalOutput::Value { val, payload_bytes })
 }
 
-/// B2-#62: Classify Boa errors via typed `JsNativeErrorKind` variants instead of fragile substring matches.
+/// B2-#62: Classify Boa errors via typed `TryNativeError` / `JsNativeErrorKind` variants.
 fn classify_js_error(err: &JsError, ctx: &mut Context) -> (&'static str, String) {
-    if let Ok(native) = err.try_native(ctx) {
-        if native.is_runtime_limit() {
+    match err.try_native(ctx) {
+        Ok(native) => {
+            let nmsg = native.to_string();
+            if matches!(native.kind(), JsNativeErrorKind::Range)
+                && native.message().starts_with("MEMORY_LIMIT_EXCEEDED")
+            {
+                return ("MEMORY_LIMIT_EXCEEDED", nmsg);
+            }
+            if matches!(native.kind(), JsNativeErrorKind::Syntax)
+                && native.message().starts_with("REGEX_DENIED")
+            {
+                return ("REGEX_DENIED", nmsg);
+            }
+            return ("JS_ERROR", nmsg);
+        }
+        Err(TryNativeError::EngineError {
+            source: EngineError::RuntimeLimit(limit_err),
+        }) => {
             return (
                 "TIMEOUT",
-                format!(
-                    "TIMEOUT: script hit sandbox execution limit ({})",
-                    native.message()
-                ),
+                format!("TIMEOUT: script hit sandbox execution limit ({limit_err})"),
             );
         }
-        let nmsg = native.to_string();
-        if matches!(native.kind, JsNativeErrorKind::Range)
-            && native.message().starts_with("MEMORY_LIMIT_EXCEEDED")
-        {
-            return ("MEMORY_LIMIT_EXCEEDED", nmsg);
-        }
-        if matches!(native.kind, JsNativeErrorKind::Syntax)
-            && native.message().starts_with("REGEX_DENIED")
-        {
-            return ("REGEX_DENIED", nmsg);
-        }
-        return ("JS_ERROR", nmsg);
+        Err(_) => {}
     }
     let msg = err.to_string();
     if msg.contains("MEMORY_LIMIT_EXCEEDED") {

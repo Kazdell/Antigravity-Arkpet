@@ -110,27 +110,34 @@ fn capture_in_dir(dir: &Path, ws_id: &str, target_path: &Path, operation: &str) 
         return None;
     }
 
-    let _guard = UNDO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // P1-01: Write the .bak snapshot file outside UNDO_LOCK; keep load_index -> push -> save_index atomic under lock.
     fs::create_dir_all(dir).ok()?;
     let id = new_id("undo");
     let snap_name = format!("{id}.bak");
     atomic_write_bytes(&dir.join(&snap_name), &bytes).ok()?;
 
-    let mut entries = load_index(dir);
-    entries.push(UndoEntry {
-        id: id.clone(),
-        workspace_id: ws_id.to_string(),
-        path: strip_win_verbatim_str(&target_path.to_string_lossy()).to_string(),
-        operation: operation.to_string(),
-        bytes: bytes.len(),
-        timestamp: now_epoch_f64(),
-        snapshot_file: snap_name,
-    });
-    while entries.len() > MAX_UNDO_ENTRIES {
-        let evicted = entries.remove(0);
-        let _ = fs::remove_file(dir.join(&evicted.snapshot_file));
+    let mut evicted_files = Vec::new();
+    {
+        let _guard = UNDO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = load_index(dir);
+        entries.push(UndoEntry {
+            id: id.clone(),
+            workspace_id: ws_id.to_string(),
+            path: strip_win_verbatim_str(&target_path.to_string_lossy()).to_string(),
+            operation: operation.to_string(),
+            bytes: bytes.len(),
+            timestamp: now_epoch_f64(),
+            snapshot_file: snap_name,
+        });
+        while entries.len() > MAX_UNDO_ENTRIES {
+            let evicted = entries.remove(0);
+            evicted_files.push(evicted.snapshot_file);
+        }
+        save_index(dir, &entries);
     }
-    save_index(dir, &entries);
+    for old_snap in evicted_files {
+        let _ = fs::remove_file(dir.join(old_snap));
+    }
     Some(id)
 }
 

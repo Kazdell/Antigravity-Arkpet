@@ -6,7 +6,6 @@ use crate::ui::studio::widgets::BtnTone;
 use crate::ui::studio::{HitCmd, StudioWindow};
 use crate::ui::theme::{ThemePalette, RAD_CARD, RAD_CTRL};
 
-use super::format_compact_tokens;
 
 /// `diff_sec` seconds ago -> "vừa xong" / "5m trước" / "2h trước" / "3d trước".
 pub(super) fn age_label(diff_sec: i64, lang: &str) -> String {
@@ -30,22 +29,11 @@ pub(super) fn age_label(diff_sec: i64, lang: &str) -> String {
     }
 }
 
-fn now_ms_f64() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as f64)
-        .unwrap_or(0.0)
-}
-
 fn inside(r: RectI, vc: RectI) -> bool {
     r.y >= vc.y + 2 && r.y + r.h <= vc.y + vc.h - 2
 }
 
 impl StudioWindow {
-    fn conv_age(&self, mtime_ms: f64) -> String {
-        age_label(((now_ms_f64() - mtime_ms) / 1000.0) as i64, self.lang_code())
-    }
-
     /// Auto/Unpin pill + clickable session selector inside the Context Window detail card.
     pub(super) fn draw_session_controls(&mut self, card: RectI, x0: i32, w_in: i32, vc: RectI, p: ThemePalette) {
         let sc = self.dpi_scale;
@@ -149,8 +137,7 @@ impl StudioWindow {
             }
         }
 
-        let convs: Vec<_> = self.metrics.recent_conversations.iter().take(8).cloned().collect();
-        let active_id = self.metrics.active_conv_id.clone();
+        let convs = self.quota_vm.get().conv_rows.clone();
         let (live_tag, pin_tag) = (self.tr("[LIVE] ", "[LIVE] ", "[实时] "), self.tr("[GHIM] ", "[PIN] ", "[固定] "));
         let mut cy = card.y + sc.dp(68);
         for c in &convs {
@@ -159,7 +146,7 @@ impl StudioWindow {
             if !inside(row, vc) {
                 continue;
             }
-            let active = !active_id.is_empty() && c.id == active_id;
+            let active = c.active;
             let hov = row.contains(self.hover_pt.0, self.hover_pt.1);
             if active || hov {
                 let bg = if active { p.bg_surface0 } else { p.hover_row_bg };
@@ -169,16 +156,15 @@ impl StudioWindow {
                 let bar = if is_pinned { p.status_warn } else { p.accent };
                 self.with_pm(|pm| fill_rr(pm, (row.x as f32, (row.y + sc.dp(4)) as f32, sc.dpf(2.0), (row.h - sc.dp(8)) as f32), 0.0, bar));
             }
-            let stats = if c.used > 0 {
-                format!("{} tok · {}", format_compact_tokens(c.used), self.conv_age(c.mtime_ms))
-            } else {
-                self.conv_age(c.mtime_ms)
-            };
-            let (tw, th) = self.measure(self.font_mono, &stats);
+            let (tw, th) = self.measure(self.font_mono, &c.stats_list);
             let ty = row.y + ((row.h - th) / 2).max(1);
-            self.draw_text_clipped(self.font_mono, &stats, row.x + row.w - sc.dp(10) - tw, ty, p.ink_muted, vc);
+            self.draw_text_clipped(self.font_mono, &c.stats_list, row.x + row.w - sc.dp(10) - tw, ty, p.ink_muted, vc);
             let prefix = if !active { "" } else if is_pinned { pin_tag } else { live_tag };
-            let title = self.truncate(self.font_small, &format!("{prefix}{}", c.title), row.w - tw - sc.dp(36));
+            let title = if prefix.is_empty() {
+                self.truncate(self.font_small, &c.title, row.w - tw - sc.dp(36))
+            } else {
+                self.truncate(self.font_small, &format!("{prefix}{}", c.title), row.w - tw - sc.dp(36))
+            };
             let fg = if active { p.ink_primary } else { p.ink_secondary };
             self.draw_text_clipped(self.font_small, &title, row.x + sc.dp(12), row.y + ((row.h - th) / 2).max(1), fg, vc);
             let cmd = if !pinned_id.is_empty() && pinned_id == c.id {
@@ -210,7 +196,7 @@ impl StudioWindow {
             return;
         }
         let sc = self.dpi_scale;
-        let convs: Vec<_> = self.metrics.recent_conversations.iter().take(8).cloned().collect();
+        let convs = self.quota_vm.get().conv_rows.clone();
         let (item_h, pad) = (sc.dp(28), sc.dp(6));
         let pop_w = anchor.w.max(sc.dp(280)).min((bounds.w - sc.dp(16)).max(200));
         let pop_h = (convs.len() as i32 + 1) * item_h + pad * 2;
@@ -229,20 +215,15 @@ impl StudioWindow {
             fill_rr_border(pm, rf, sc.dpf(RAD_CARD), p.bg_surface0, p.accent_ring);
         });
         let is_pinned = self.metrics.is_conv_pinned;
-        let active_id = self.metrics.active_conv_id.clone();
-        let mut entries: Vec<(String, String, String, bool)> = vec![(
+        let mut entries: Vec<(String, String, String, bool)> = Vec::with_capacity(convs.len() + 1);
+        entries.push((
             String::new(),
             self.tr("● Tự động (theo phiên đang chạy)", "● Auto (follow active session)", "● 自动（跟随活动会话）").to_string(),
             String::new(),
             !is_pinned,
-        )];
+        ));
         for c in &convs {
-            let stats = if c.used > 0 {
-                format!("{} · {}", format_compact_tokens(c.used), self.conv_age(c.mtime_ms))
-            } else {
-                self.conv_age(c.mtime_ms)
-            };
-            entries.push((c.id.clone(), c.title.clone(), stats, is_pinned && c.id == active_id));
+            entries.push((c.id.clone(), c.title.clone(), c.stats_pop.clone(), c.pinned_selected));
         }
         for (idx, (id, title, stats, selected)) in entries.into_iter().enumerate() {
             let ir = RectI::new(pop.x + pad, pop.y + pad + idx as i32 * item_h, pop.w - pad * 2, item_h);

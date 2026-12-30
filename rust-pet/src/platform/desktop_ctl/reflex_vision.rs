@@ -256,40 +256,119 @@ pub fn match_template_sad(
         return None;
     }
 
+    let max_x = w - tw_u;
+    let max_y = h - th_u;
     let mut best: Option<TemplateHit> = None;
     let mut best_sad = max_sad;
 
-    for y in 0..=(h - th_u) {
-        for x in 0..=(w - tw_u) {
-            let mut sad = 0u64;
-            'tpl: for ty in 0..th_u {
-                let s_row = (y + ty) * w * 4 + x * 4;
-                let t_row = ty * tw_u * 4;
-                for tx in 0..tw_u {
-                    let so = s_row + tx * 4;
-                    let to = t_row + tx * 4;
-                    sad += u64::from(bgra[so].abs_diff(tpl_bgra[to]))
-                        + u64::from(bgra[so + 1].abs_diff(tpl_bgra[to + 1]))
-                        + u64::from(bgra[so + 2].abs_diff(tpl_bgra[to + 2]));
-                    if sad > best_sad {
-                        break 'tpl;
-                    }
-                }
-            }
-            if sad <= best_sad {
-                best_sad = sad;
-                best = Some(TemplateHit {
-                    x: x as u32,
-                    y: y as u32,
-                    cx: (x + tw_u / 2) as i32,
-                    cy: (y + th_u / 2) as i32,
-                    sad,
-                });
-                if sad == 0 {
-                    return best;
+    let eval_exact = |x: usize, y: usize, limit: u64| -> Option<u64> {
+        let mut sad = 0u64;
+        for ty in 0..th_u {
+            let s_row = (y + ty) * w * 4 + x * 4;
+            let t_row = ty * tw_u * 4;
+            for tx in 0..tw_u {
+                let so = s_row + tx * 4;
+                let to = t_row + tx * 4;
+                sad += u64::from(bgra[so].abs_diff(tpl_bgra[to]))
+                    + u64::from(bgra[so + 1].abs_diff(tpl_bgra[to + 1]))
+                    + u64::from(bgra[so + 2].abs_diff(tpl_bgra[to + 2]));
+                if sad > limit {
+                    return None;
                 }
             }
         }
+        Some(sad)
+    };
+
+    // P5-19: Coarse-to-fine search when template >= 12x12 and search space is large.
+    // Fallback to exact stride-1 scan for small templates (min(tw, th) < 12) or tiny ROIs.
+    let min_t = tw_u.min(th_u);
+    let coarse_stride = if min_t >= 24 && max_x >= 16 && max_y >= 16 {
+        4usize
+    } else if min_t >= 12 && max_x >= 8 && max_y >= 8 {
+        2usize
+    } else {
+        1usize
+    };
+
+    if coarse_stride == 1 {
+        for y in 0..=max_y {
+            for x in 0..=max_x {
+                if let Some(sad) = eval_exact(x, y, best_sad) {
+                    best_sad = sad;
+                    best = Some(TemplateHit {
+                        x: x as u32,
+                        y: y as u32,
+                        cx: (x + tw_u / 2) as i32,
+                        cy: (y + th_u / 2) as i32,
+                        sad,
+                    });
+                    if sad == 0 {
+                        return best;
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    // P5-19: Coarse-to-fine with inline 1px refine + early-exit so hits return immediately
+    // while worst-case misses stay ~18x faster than brute-force.
+    let slack = (tw_u * th_u) as u64 * 4;
+    let mut coarse_limit = (max_sad / 2).saturating_add(slack);
+    let rad = coarse_stride.saturating_sub(1);
+    let mut y = 0usize;
+    loop {
+        let mut x = 0usize;
+        loop {
+            let mut csad = 0u64;
+            'ctpl: for ty in (0..th_u).step_by(2) {
+                let s_row = (y + ty) * w * 4 + x * 4;
+                let t_row = ty * tw_u * 4;
+                for tx in (0..tw_u).step_by(2) {
+                    let so = s_row + tx * 4;
+                    let to = t_row + tx * 4;
+                    csad += u64::from(bgra[so].abs_diff(tpl_bgra[to]))
+                        + u64::from(bgra[so + 1].abs_diff(tpl_bgra[to + 1]))
+                        + u64::from(bgra[so + 2].abs_diff(tpl_bgra[to + 2]));
+                    if csad > coarse_limit {
+                        break 'ctpl;
+                    }
+                }
+            }
+            if csad <= coarse_limit {
+                let x0 = x.saturating_sub(rad);
+                let y0 = y.saturating_sub(rad);
+                let x1 = (x + rad).min(max_x);
+                let y1 = (y + rad).min(max_y);
+                for ry in y0..=y1 {
+                    for rx in x0..=x1 {
+                        if let Some(sad) = eval_exact(rx, ry, best_sad) {
+                            best_sad = sad;
+                            best = Some(TemplateHit {
+                                x: rx as u32,
+                                y: ry as u32,
+                                cx: (rx + tw_u / 2) as i32,
+                                cy: (ry + th_u / 2) as i32,
+                                sad,
+                            });
+                            if sad == 0 {
+                                return best;
+                            }
+                            coarse_limit = coarse_limit.min((best_sad / 2).saturating_add(slack));
+                        }
+                    }
+                }
+            }
+            if x == max_x {
+                break;
+            }
+            x = (x + coarse_stride).min(max_x);
+        }
+        if y == max_y {
+            break;
+        }
+        y = (y + coarse_stride).min(max_y);
     }
     best
 }

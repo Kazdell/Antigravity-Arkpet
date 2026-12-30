@@ -469,15 +469,55 @@ pub fn set_windows_startup(enabled: bool) {
 }
 
 /// Repairs stale or missing `HKCU\...\Run` entry on release launch when Startup is enabled.
-pub fn sync_windows_startup_on_launch(setting_enabled: bool) {
+/// Pure helper: resolves mutually exclusive startup targets (hkcu_run, elevated_task).
+pub fn compute_startup_actions(windows_startup: bool, dev_admin_enabled: bool) -> (bool, bool) {
+    match (windows_startup, dev_admin_enabled) {
+        (true, true) => (false, true),
+        (true, false) => (true, false),
+        (false, _) => (false, false),
+    }
+}
+
+/// Applies an explicit user-initiated Startup / Dev Admin toggle immediately.
+pub fn apply_windows_startup_setting(windows_startup: bool, dev_admin_enabled: bool, rt_dir: &Path) -> Result<(), String> {
+    let (want_hkcu, want_task) = compute_startup_actions(windows_startup, dev_admin_enabled);
+    set_windows_startup(want_hkcu);
+    if elevation::is_elevated() {
+        elevation::sync_elevated_scheduled_task(want_task, rt_dir)?;
+    }
+    Ok(())
+}
+
+pub fn sync_windows_startup_on_launch(windows_startup: bool, dev_admin_enabled: bool, rt_dir: &Path) -> Result<(), String> {
+    let (want_hkcu, want_task) = compute_startup_actions(windows_startup, dev_admin_enabled);
     #[cfg(not(debug_assertions))]
     {
-        if setting_enabled && !is_startup_disabled_in_task_manager() && !is_windows_startup_pointing_here() {
-            set_windows_startup(true);
+        if want_hkcu {
+            if !is_startup_disabled_in_task_manager() && !is_windows_startup_pointing_here() {
+                set_windows_startup(true);
+            }
+        } else if is_windows_startup_pointing_here() {
+            set_windows_startup(false);
+        }
+        if elevation::is_elevated() {
+            elevation::sync_elevated_scheduled_task(want_task, rt_dir)?;
         }
     }
     #[cfg(debug_assertions)]
-    let _ = setting_enabled;
+    let _ = (want_hkcu, want_task, rt_dir);
+    Ok(())
+}
+
+#[cfg(test)]
+mod startup_16d_tests {
+    use super::compute_startup_actions;
+    #[test]
+    fn test_16d_startup_actions_mutually_exclusive() {
+        assert_eq!(compute_startup_actions(false, false), (false, false));
+        assert_eq!(compute_startup_actions(false, true), (false, false));
+        assert_eq!(compute_startup_actions(true, false), (true, false));
+        assert_eq!(compute_startup_actions(true, true), (false, true));
+    }
 }
 
 pub unsafe fn install_edit_subclass<T>(
@@ -517,7 +557,10 @@ pub fn os_idle_secs() -> f32 {
 
 pub mod audio_voice;
 pub mod cleanup;
+pub mod elevation;
 pub mod memory;
+pub mod activity;
+pub mod proc_cache;
 pub mod ram_worker;
 mod desktop;
 pub mod audio_wasapi;

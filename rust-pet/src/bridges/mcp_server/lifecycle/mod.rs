@@ -24,6 +24,10 @@ pub(super) fn is_pet_mcp_health_response(resp: &str) -> bool {
     resp.starts_with("HTTP/1.1 200") && resp.contains("antigravity-pet-assistant")
 }
 
+pub(super) fn is_funnel_proxied_header(funnel_hdr: &str) -> bool {
+    !funnel_hdr.trim().is_empty()
+}
+
 pub(super) fn should_allow_keep_alive(
     req_idx: usize,
     max_requests: usize,
@@ -110,17 +114,17 @@ impl McpServerHandle {
         let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq), Arc::clone(&last_public_probe_ok));
         let _ = store.ensure_current_auth_epoch();
         let persisted_sessions = store.load_mcp_sessions();
+        let persisted_revoked = store.load_revoked_mcp_sessions();
         let session_epochs: HashMap<String, u64> = persisted_sessions
             .keys()
             .map(|k| (k.clone(), crate::core::assistant::CURRENT_AUTH_EPOCH))
             .collect();
+        let mut init_sec = super::SessionSecurityState::new(persisted_sessions, session_epochs);
+        init_sec.revoked_sessions = persisted_revoked;
         let state = Arc::new(McpState {
-            store, cmd_tx, pet_status: Mutex::new(initial_pet_status), pet_catalog: Mutex::new(json!([])), tunnel,
+            store, cmd_tx, pet_status: Mutex::new(initial_pet_status), pet_catalog: Mutex::new(Arc::new(json!([]))), tunnel,
             csrf_nonces: Mutex::new(HashMap::new()),
-            active_sessions: Mutex::new(persisted_sessions),
-            session_epochs: Mutex::new(session_epochs),
-            revoked_sessions: Mutex::new(VecDeque::with_capacity(512)),
-            session_principals: Mutex::new(HashMap::new()),
+            session_security: std::sync::RwLock::new(init_sec),
             auth_fail_state: Mutex::new(HashMap::new()),
             register_timestamps: Mutex::new(VecDeque::new()),
             authorize_timestamps: Mutex::new(VecDeque::new()),
@@ -130,6 +134,7 @@ impl McpServerHandle {
             sse_streams: AtomicUsize::new(0),
             sse_wake_lock: Mutex::new(()),
             sse_wake_cv: Condvar::new(),
+            connectivity_signal: super::tunnels::net_watch::ConnectivitySignal::new(),
             sse_events: Mutex::new(VecDeque::new()),
             sse_event_seq: AtomicU64::new(0),
             desktop_ctl: Mutex::new(None),
@@ -208,11 +213,12 @@ impl McpServerHandle {
                 };
                 match res {
                     Ok(mut req) => {
+                        let is_funnel_req = is_funnel_proxied_header(&req.header("Tailscale-Funnel-Request"));
                         let allow_ka = should_allow_keep_alive(
                             req_idx,
                             http_transport::KEEP_ALIVE_MAX_REQUESTS,
                             st_w.stop_flag.load(Ordering::Acquire),
-                            pool_saturated.load(Ordering::Acquire),
+                            pool_saturated.load(Ordering::Acquire) || is_funnel_req,
                         );
                         req.set_server_allows_keep_alive(allow_ka);
                         match handle_http_request(req, st_w) {
@@ -313,7 +319,7 @@ impl McpServerHandle {
             Arc::new(move |idx, (stream, enqueued_at)| Self::handle_worker_conn(idx, stream, enqueued_at, &st_pool, &pool_sat_w)),
         );
         state.note_mcp_activity();
-        if let Some(kw) = super::tunnels::keep_warm::spawn_keep_warm_watchdog(Arc::clone(state)) {
+        if let Some(kw) = super::tunnels::keep_warm::spawn_keep_warm_watchdog(Arc::clone(state), super::tunnels::reconnect::spawn_tunnel_self_heal) {
             handles.push(kw);
         }
         if state.stop_flag.load(Ordering::Acquire) {
@@ -339,7 +345,20 @@ impl McpServerHandle {
     fn spawn_listener(&self) -> bool {
         self.state.stop_flag.store(false, Ordering::SeqCst);
         let pref_port = self.state.store.get_mcp_config().get("port").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MCP_PORT as u64) as u16;
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", pref_port)) {
+        let is_handoff = std::env::args().any(|a| a == "--elevated-handoff" || a == "--deelevated-handoff");
+        let mut initial_bind = TcpListener::bind(("127.0.0.1", pref_port));
+        if is_handoff {
+            for _ in 0..5 {
+                match &initial_bind {
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                        thread::sleep(Duration::from_millis(100));
+                        initial_bind = TcpListener::bind(("127.0.0.1", pref_port));
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if let Ok(listener) = initial_bind {
             Self::finish_listener_startup(&self.state, listener, pref_port, false);
             return true;
         }
@@ -383,7 +402,7 @@ impl McpServerHandle {
 
     pub fn set_pet_status(&self, status: Value) { *lock_mutex(&self.state.pet_status) = status; }
     /// Compact catalog `[{id,name,series,rarity}]` served by the `list_pets` tool.
-    pub fn set_pet_catalog(&self, pets: Value) { *lock_mutex(&self.state.pet_catalog) = pets; }
+    pub fn set_pet_catalog(&self, pets: Value) { *lock_mutex(&self.state.pet_catalog) = Arc::new(pets); }
 
     pub fn status_seq(&self) -> u64 { self.state.status_seq.load(Ordering::Relaxed) }
 
@@ -397,10 +416,19 @@ impl McpServerHandle {
             self.state.last_public_probe_ok.store(false, Ordering::Release);
             self.state.consecutive_public_fails.store(0, Ordering::Release);
             self.state.fast_probe_gen.fetch_add(1, Ordering::AcqRel);
+            self.state.connectivity_signal.emit(super::tunnels::net_watch::EV_POWER_RESUME);
             {
                 let _g = lock_mutex(&self.state.sse_wake_lock);
                 self.state.sse_wake_cv.notify_all();
             }
+            self.state.tunnel.wake_watchdog();
+        }
+    }
+
+    /// Lightweight Windows display-wake hook (GUID_CONSOLE_DISPLAY_STATE off -> on).
+    pub fn on_display_wake(&self) {
+        if self.state.running.load(Ordering::Acquire) {
+            self.state.connectivity_signal.emit(super::tunnels::net_watch::EV_DISPLAY_WAKE);
             self.state.tunnel.wake_watchdog();
         }
     }
@@ -468,6 +496,12 @@ impl McpServerHandle {
         json!({ "ok": true, "pending": true })
     }
 
+    pub fn set_warm_window_mins(&self, mins: u64) {
+        self.state.store.update_mcp_config(&json!({ "warmWindowMins": mins }));
+        self.state.wake_keep_warm();
+        self.state.bump_status_seq();
+    }
+
     pub fn set_tunnel_provider(&self, provider: &str) {
         if provider.eq_ignore_ascii_case("cloudflared") {
             self.state.tunnel.clear_tailscale_intent_persisted();
@@ -495,6 +529,30 @@ impl McpServerHandle {
         let n = self.state.store.revoke_all_oauth();
         self.state.bump_status_seq();
         n
+    }
+
+    pub fn list_sessions(&self) -> Vec<super::McpSessionSnapshot> {
+        super::http_router::sessions::list_sessions_at(
+            &self.state,
+            crate::core::assistant::now_epoch_f64(),
+            crate::core::assistant::CURRENT_AUTH_EPOCH,
+        )
+    }
+
+    pub fn prune_dead_sessions(&self) -> usize {
+        super::http_router::sessions::prune_dead_sessions_at(
+            &self.state,
+            crate::core::assistant::now_epoch_f64(),
+            crate::core::assistant::CURRENT_AUTH_EPOCH,
+        )
+    }
+
+    pub fn revoke_session_by_handle(&self, handle: u64) -> bool {
+        super::http_router::sessions::revoke_session_by_handle_at(
+            &self.state,
+            handle,
+            crate::core::assistant::now_epoch_f64(),
+        )
     }
 
     pub fn is_running(&self) -> bool { self.state.running.load(Ordering::SeqCst) }
@@ -576,9 +634,11 @@ impl McpServerHandle {
                     s.total.saturating_sub(s.idle)
                 })
                 .unwrap_or(0),
-            "activeSessions": lock_mutex(&self.state.active_sessions).len(),
+            "activeSessions": super::read_rwlock(&self.state.session_security).active_sessions.len(),
             "lastSelfTest": *lock_mutex(&self.state.last_self_test),
-            "warmWindowSecs": super::tunnels::keep_warm::MCP_WARM_WINDOW_SECS,
+            "warmAlwaysOn": self.state.store.warm_window_mins() == 0 && self.state.store.get_tunnel_desired(),
+            "warmWindowMins": self.state.store.warm_window_mins(),
+            "warmWindowSecs": self.state.store.warm_window_mins().saturating_mul(60),
             "warmRemainingSecs": self.state.warm_remaining_secs(),
             "lastPublicProbeOk": self.state.last_public_probe_ok.load(Ordering::Acquire),
             "lastPublicProbeMs": self.state.last_public_probe_ms.load(Ordering::Acquire),
@@ -599,6 +659,7 @@ impl McpServerHandle {
             let _g = lock_mutex(&self.state.sse_wake_lock);
             self.state.sse_wake_cv.notify_all();
         }
+        self.state.wake_keep_warm();
         self.state.tunnel.shutdown_watchdog();
         // Wake blocking TcpListener::accept() on Windows via dummy self-connect,
         // then join acceptor FIRST so TcpListener & tx drop before waiting on workers.
@@ -649,6 +710,16 @@ impl McpServerHandle {
 
     pub fn restart_listener(&self) -> bool { self.shutdown_listener(); self.spawn_listener() }
 
+    /// Wave 16D (SP-2): Idempotently stops the local MCP listener while keeping Tailscale Funnel alive.
+    pub fn shutdown_listener_preserve_tunnel(&self) {
+        if self.state.bound_port.load(Ordering::Acquire) == 0 && !self.state.running.load(Ordering::Acquire) {
+            return;
+        }
+        self.state.approval_broker.cancel_all();
+        self.state.job_manager.cancel_all();
+        self.shutdown_listener();
+    }
+
     pub fn stop(&self) {
         self.state.job_manager.cancel_all();
         let port = self.state.bound_port.load(Ordering::Relaxed);
@@ -667,3 +738,20 @@ impl Drop for McpServerHandle {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod lifecycle_16d_tests {
+    use super::*;
+    #[test]
+    fn test_16d_shutdown_listener_preserve_tunnel_idempotent() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_16d_lc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let handle = McpServerHandle::start_with_enabled(store, dir.clone(), tx, json!({}), false);
+        handle.shutdown_listener_preserve_tunnel();
+        handle.shutdown_listener_preserve_tunnel();
+        assert!(!handle.is_running());
+        assert_eq!(handle.bound_port(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

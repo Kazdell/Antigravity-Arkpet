@@ -124,6 +124,27 @@ impl BootGuard {
         Self::record_startup_at(rt_dir, now_epoch_secs())
     }
 
+    /// Wave 16D (SP-2): Planned privilege handoff resets crash streak & safe_mode while keeping `clean_exit = false`.
+    pub fn record_handoff_startup(rt_dir: &Path) -> Self {
+        Self::record_handoff_startup_at(rt_dir, now_epoch_secs())
+    }
+
+    pub fn record_handoff_startup_at(rt_dir: &Path, now_secs: u64) -> Self {
+        let path = rt_dir.join(BOOT_GUARD_FILE);
+        let guard = Self {
+            path,
+            state: BootGuardFile {
+                clean_exit: false,
+                consecutive_crashes: 0,
+                last_start_epoch: now_secs,
+                safe_mode: false,
+            },
+            stabilized: false,
+        };
+        guard.save();
+        guard
+    }
+
     pub fn record_startup_at(rt_dir: &Path, now_secs: u64) -> Self {
         let path = rt_dir.join(BOOT_GUARD_FILE);
         let prev = std::fs::read_to_string(&path)
@@ -254,6 +275,26 @@ mod tests {
         assert_eq!(c3.consecutive_crashes(), 0);
         assert!(!c3.is_safe_mode());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_16d_boot_guard_handoff_resets_crashes_keeps_clean_exit_false() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_boot_guard_16d_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _c1 = BootGuard::record_startup_at(&dir, 5000);
+        let _c2 = BootGuard::record_startup_at(&dir, 5002);
+        let _c3 = BootGuard::record_startup_at(&dir, 5004);
+        assert!(_c3.is_safe_mode());
+
+        let handoff = BootGuard::record_handoff_startup_at(&dir, 5005);
+        assert_eq!(handoff.consecutive_crashes(), 0);
+        assert!(!handoff.is_safe_mode());
+        let raw = std::fs::read_to_string(dir.join(BOOT_GUARD_FILE)).unwrap();
+        let parsed: BootGuardFile = serde_json::from_str(&raw).unwrap();
+        assert!(!parsed.clean_exit);
+        assert_eq!(parsed.consecutive_crashes, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

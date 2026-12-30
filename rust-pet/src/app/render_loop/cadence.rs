@@ -6,9 +6,7 @@ use crate::core::constants::{
     TIMER_DND_MS,
 };
 use crate::core::settings::clamp_pet_opacity;
-use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
-use windows_sys::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
-use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+use windows_sys::Win32::Foundation::{HWND, POINT};
 
 use crate::platform::gfx::DibSurface;
 use crate::platform::sys::is_antigravity_running;
@@ -240,6 +238,7 @@ pub(super) fn compute_effective_alpha(pet_opacity: u8, ghost_dim: bool, hover_tr
 }
 
 static LAST_DIRTY_KEY: OnceLock<Mutex<Option<FrameDirtyKey>>> = OnceLock::new();
+static LAST_PRESENT_GATE: OnceLock<Mutex<crate::platform::gfx::LayeredPresentGate>> = OnceLock::new();
 static ANIM_FRAME_SEQ: AtomicU32 = AtomicU32::new(1);
 
 pub(super) fn next_anim_track_q(is_static: bool) -> u32 {
@@ -259,16 +258,11 @@ pub(super) fn get_last_dirty_key() -> Option<FrameDirtyKey> {
 }
 
 pub(super) fn present_layered_surface_alpha(hwnd: HWND, surface: &DibSurface, pt_dst: POINT, alpha: u8) {
-    let sz = SIZE { cx: surface.w, cy: surface.h };
-    let pt_src = POINT { x: 0, y: 0 };
-    let blend = BLENDFUNCTION {
-        BlendOp: AC_SRC_OVER as u8,
-        BlendFlags: 0,
-        SourceConstantAlpha: alpha,
-        AlphaFormat: AC_SRC_ALPHA as u8,
-    };
-    unsafe {
-        UpdateLayeredWindow(hwnd, std::ptr::null_mut(), &pt_dst, &sz, surface.hdc, &pt_src, 0 as COLORREF, &blend, ULW_ALPHA);
+    let gate = LAST_PRESENT_GATE.get_or_init(|| Mutex::new(crate::platform::gfx::LayeredPresentGate::default()));
+    if let Ok(mut g) = gate.lock() {
+        crate::platform::gfx::present_layered_surface_if_dirty(hwnd, surface, pt_dst, alpha, &mut g);
+    } else {
+        crate::platform::gfx::present_layered_surface_alpha(hwnd, surface, pt_dst, alpha);
     }
 }
 

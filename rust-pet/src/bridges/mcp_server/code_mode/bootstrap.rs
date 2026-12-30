@@ -553,8 +553,7 @@ pub(super) const JS_SANDBOX_BOOTSTRAP: &str = r#"
 
   const __invoke = (tool) => (args) => {
     const payload = args === undefined ? "{}" : __safeStringify(args, __MAX_HOST_CALL_CHARS, "tool arguments");
-    const raw = __call(tool, payload === undefined ? "{}" : payload);
-    return __JSONParse(raw);
+    return __call(tool, payload === undefined ? "{}" : payload);
   };
 
   const __fmt = (args) => args.map((v) => {
@@ -664,13 +663,17 @@ __DESKTOP_METHODS__
   __lockGlobal("Function", __blockedDynamicCode, false);
   const __fnProto = Object.getPrototypeOf(function() {});
   if (__fnProto) __lockMethod(__fnProto, "constructor", __blockedDynamicCode);
+  for (const __probeFn of [async function() {}, function*() {}, async function*() {}]) {
+    const __p = Object.getPrototypeOf(__probeFn);
+    if (__p && __p !== __fnProto) __lockMethod(__p, "constructor", __blockedDynamicCode);
+  }
 
   __lockGlobal("__petSandboxVersion", "1", false);
 
   return function __runUser(__userSource) {
     const __src = String(__userSource);
     const __fn = __Function("\"use strict\";\n" + __src + "\n");
-    // B2-#52: Work around boa_engine 0.20 CreateDynamicFunction stopping early at an unmatched `}`
+    // B2-#52: Work around boa_engine 0.20/0.22 CreateDynamicFunction stopping early at an unmatched `}`
     // without checking EOF. Any valid function body parsed to EOF MUST fail to parse with trailing `;)`.
     let __eofReached = false;
     try {

@@ -93,13 +93,18 @@ impl StudioWindow {
         let row2_h = if two_col { alert_raw_h.max(clean_raw_h) } else { alert_raw_h + gap + clean_raw_h };
 
         let row_h = s.dp(32);
+        let admin_h = s.dp(54);
         let procs_h = s.dp(62) + (self.sys_tab.snapshot.top_procs.len().max(1) as i32) * row_h + s.dp(8);
         let startup_h = s.dp(62) + (self.sys_tab.snapshot.startup_entries.len().max(1) as i32) * row_h + s.dp(8);
-        let content_h = (pad + ram_h + gap + row2_h + gap + procs_h + gap + startup_h + pad).max(0);
+        let content_h = (pad + admin_h + gap + ram_h + gap + row2_h + gap + procs_h + gap + startup_h + pad).max(0);
         self.sys_tab.max_scroll = (content_h - area.h).max(0);
         self.sys_tab.scroll = self.sys_tab.scroll.clamp(0, self.sys_tab.max_scroll);
 
         let mut y = area.y + pad - self.sys_tab.scroll;
+
+        // 0. Dev Mode (Admin) privilege banner (Wave 16D SP-2)
+        y = self.draw_sys_dev_admin_card(cx, y, cw, clip, p);
+        y += gap;
 
         // 1. Hero RAM Allocation + Legend + Sparkline + Actions
         y = self.draw_sys_ram_card(cx, y, cw, clip, p);
@@ -133,6 +138,65 @@ impl StudioWindow {
             self.sys_tab.max_scroll,
             clip.h,
         );
+    }
+
+    fn draw_sys_dev_admin_card(&mut self, x: i32, y: i32, w: i32, clip: RectI, p: ThemePalette) -> i32 {
+        let s = self.dpi_scale;
+        let h = s.dp(54);
+        let card = RectI::new(x, y, w, h);
+        if !Self::rect_in_clip(card, clip) {
+            return y + h;
+        }
+        self.draw_sys_card_clipped(card, clip, p);
+        let elevated = crate::platform::sys::elevation::is_elevated();
+        let can_elev = crate::platform::sys::elevation::can_elevate_account();
+        let title = self.tr("Chế độ Dev (Admin)", "Dev Mode (Admin)", "开发者模式（管理员）");
+        self.draw_text_clipped(self.font_h2, title, x + s.dp(14), y + s.dp(10), p.ink_primary, clip);
+        let badge = if elevated { "ADMIN" } else { "STANDARD" };
+        let b_col = if elevated { p.err_fg } else { p.ink_muted };
+        self.draw_text_clipped(self.font_small, badge, x + s.dp(14), y + s.dp(30), b_col, clip);
+        if elevated || can_elev {
+            let bw = s.dp(150);
+            let btn_r = RectI::new(x + w - s.dp(14) - bw, y + s.dp(12), bw, s.dp(30));
+            let (lbl, tone) = if elevated {
+                (self.tr("Ngắt quyền Admin", "Drop Admin", "退出管理员"), BtnTone::StopAction)
+            } else {
+                (self.tr("Bật chế độ Admin", "Enable Admin", "启用管理员"), BtnTone::Secondary)
+            };
+            self.draw_sys_btn_clipped(btn_r, lbl, tone, None, SysCmd::ToggleDevAdmin(!elevated), clip);
+        } else {
+            let note = self.tr(
+                "Tài khoản Standard User — không thể nâng quyền Admin",
+                "Standard User account — Admin elevation unavailable",
+                "标准用户账号 — 无法提升管理员权限",
+            );
+            self.draw_text_clipped(self.font_small, note, x + s.dp(110), y + s.dp(30), p.ink_muted, clip);
+        }
+        y + h
+    }
+
+    /// P1-2 (Wave 16D): Prominent red `ADMIN` pill badge on the Studio header bar when elevated.
+    pub(in crate::ui::studio) fn draw_admin_header_badge(
+        &mut self,
+        x: i32,
+        hdr_y: i32,
+        hdr_h: i32,
+        p: ThemePalette,
+    ) -> i32 {
+        let s = self.dpi_scale;
+        if !crate::platform::sys::elevation::is_elevated() {
+            return x + s.dp(2);
+        }
+        let lbl = "ADMIN";
+        let (bw_txt, bh_txt) = self.measure(self.font_badge, lbl);
+        let bw = bw_txt + s.dp(14);
+        let bh = s.dp(20);
+        let by = hdr_y + (hdr_h - bh) / 2;
+        self.with_pm(|pm| {
+            fill_rr_border(pm, (x as f32, by as f32, bw as f32, bh as f32), s.dpf(RAD_CTRL), p.err_bg, p.err_fg);
+        });
+        self.draw_text(self.font_badge, lbl, x + (bw - bw_txt) / 2, by + (bh - bh_txt) / 2, p.err_fg);
+        x + bw + s.dp(10)
     }
 
     fn draw_sys_ram_card(&mut self, x: i32, y: i32, w: i32, clip: RectI, p: ThemePalette) -> i32 {

@@ -55,11 +55,15 @@ pub struct SwarmAgentEntry {
 struct SwarmBoardFile {
     #[serde(default)]
     entries: HashMap<String, SwarmAgentEntry>,
+    #[serde(skip)]
+    revision: u64,
 }
 
 pub struct SwarmStateBoard {
     path: PathBuf,
     inner: Mutex<SwarmBoardFile>,
+    /// P1-02: Serializes disk writes outside `inner` lock with monotonic `revision` guard.
+    persist_rev: Mutex<u64>,
 }
 
 impl SwarmStateBoard {
@@ -72,16 +76,24 @@ impl SwarmStateBoard {
         Self {
             path,
             inner: Mutex::new(board),
+            persist_rev: Mutex::new(0),
         }
     }
 
-    fn persist_locked(&self, board: &SwarmBoardFile) {
+    fn persist_snapshot(&self, rev: u64, bytes: Option<Vec<u8>>) {
+        let Some(bytes) = bytes else { return };
+        let mut last_rev = self.persist_rev.lock().unwrap_or_else(|e| e.into_inner());
+        if rev <= *last_rev {
+            return;
+        }
         if let Some(parent) = self.path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(board) {
-            let tmp = self.path.with_extension("json.tmp");
-            if fs::write(&tmp, &bytes).is_ok() && rename_with_retry(&tmp, &self.path).is_err() {
+        let tmp = self.path.with_extension("json.tmp");
+        if fs::write(&tmp, &bytes).is_ok() {
+            if rename_with_retry(&tmp, &self.path).is_ok() {
+                *last_rev = rev;
+            } else {
                 let _ = fs::remove_file(&tmp);
             }
         }
@@ -152,26 +164,38 @@ impl SwarmStateBoard {
             note: note.chars().take(400).collect(),
             updated_at: now,
         };
-        let mut board = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::prune_locked(&mut board, now);
-        board.entries.insert(agent.to_string(), entry.clone());
-        Self::prune_locked(&mut board, now);
-        self.persist_locked(&board);
-        json!({ "ok": true, "entry": entry, "count": board.entries.len() })
+        let (rev, bytes, count) = {
+            let mut board = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune_locked(&mut board, now);
+            board.entries.insert(agent.to_string(), entry.clone());
+            Self::prune_locked(&mut board, now);
+            board.revision = board.revision.wrapping_add(1);
+            (board.revision, serde_json::to_vec(&*board).ok(), board.entries.len())
+        };
+        self.persist_snapshot(rev, bytes);
+        json!({ "ok": true, "entry": entry, "count": count })
     }
 
     pub fn release(&self, agent: &str) -> Value {
-        let mut board = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = board.entries.remove(agent).is_some();
-        self.persist_locked(&board);
-        json!({ "ok": true, "agent": agent, "removed": removed, "count": board.entries.len() })
+        let (rev, bytes, removed, count) = {
+            let mut board = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = board.entries.remove(agent).is_some();
+            board.revision = board.revision.wrapping_add(1);
+            (board.revision, serde_json::to_vec(&*board).ok(), removed, board.entries.len())
+        };
+        self.persist_snapshot(rev, bytes);
+        json!({ "ok": true, "agent": agent, "removed": removed, "count": count })
     }
 
     pub fn clear(&self) -> Value {
-        let mut board = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let cleared = board.entries.len();
-        board.entries.clear();
-        self.persist_locked(&board);
+        let (rev, bytes, cleared) = {
+            let mut board = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let cleared = board.entries.len();
+            board.entries.clear();
+            board.revision = board.revision.wrapping_add(1);
+            (board.revision, serde_json::to_vec(&*board).ok(), cleared)
+        };
+        self.persist_snapshot(rev, bytes);
         json!({ "ok": true, "cleared": cleared })
     }
 }
