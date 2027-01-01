@@ -105,36 +105,29 @@
     #[test]
     fn test_esc_priority_and_palette_bounds() {
         use crate::ui::studio::input::EscAction;
+        use crate::ui::studio::widgets::overlay_state::ActiveOverlay;
         assert_eq!(
-            StudioWindow::resolve_esc_action(true, true, true, true, true, true, true),
-            EscAction::CloseCtxMenu
+            StudioWindow::resolve_esc_action(&ActiveOverlay::CmdPalette, true, true),
+            EscAction::CloseOverlay
         );
         assert_eq!(
-            StudioWindow::resolve_esc_action(false, true, true, true, true, true, true),
-            EscAction::CloseThemeDropdown
+            StudioWindow::resolve_esc_action(&ActiveOverlay::ThemeDropdown { anchor: crate::platform::gfx::RectI::new(0, 0, 80, 28) }, true, true),
+            EscAction::CloseOverlay
         );
         assert_eq!(
-            StudioWindow::resolve_esc_action(false, false, true, true, true, true, true),
-            EscAction::CloseCmdPalette
+            StudioWindow::resolve_esc_action(&ActiveOverlay::CmdPalette, false, false),
+            EscAction::CloseOverlay
         );
         assert_eq!(
-            StudioWindow::resolve_esc_action(false, false, false, true, true, true, true),
-            EscAction::CloseConvPopover
-        );
-        assert_eq!(
-            StudioWindow::resolve_esc_action(false, false, false, false, true, true, true),
-            EscAction::CloseModelPopover
-        );
-        assert_eq!(
-            StudioWindow::resolve_esc_action(false, false, false, false, false, true, true),
+            StudioWindow::resolve_esc_action(&ActiveOverlay::None, true, true),
             EscAction::CancelPickCompanion
         );
         assert_eq!(
-            StudioWindow::resolve_esc_action(false, false, false, false, false, false, true),
+            StudioWindow::resolve_esc_action(&ActiveOverlay::None, false, true),
             EscAction::ClearSearch
         );
         assert_eq!(
-            StudioWindow::resolve_esc_action(false, false, false, false, false, false, false),
+            StudioWindow::resolve_esc_action(&ActiveOverlay::None, false, false),
             EscAction::CloseWindow
         );
 

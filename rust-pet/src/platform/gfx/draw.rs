@@ -209,20 +209,6 @@ pub fn draw_divider_1px(pm: &mut PixmapMut, p1: (f32, f32), p2: (f32, f32), col:
     }
 }
 
-/// Flat surface panel: rounded fill + 1px border (no accent stripe, no card-in-card).
-/// `scale` and `accent_bar` are kept only for caller compatibility.
-pub fn draw_prts_panel(
-    pm: &mut PixmapMut,
-    rect: (f32, f32, f32, f32),
-    rad: f32,
-    _scale: DpiScale,
-    bg: [u8; 4],
-    border: [u8; 4],
-    _accent_bar: [u8; 4],
-) {
-    fill_rr_border(pm, rect, rad, bg, border);
-}
-
 fn dashed_stroke(width: f32, dash: f32, gap: f32) -> Stroke {
     Stroke {
         width,

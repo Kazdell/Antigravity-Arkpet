@@ -1,6 +1,6 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use serde_json::{Map, Value};
@@ -26,9 +26,10 @@ use crate::engine::social_director::{apply_social_directive, SocialActorSnapshot
 use crate::engine::physics::{query_screen_metrics, RoamMode, StepCtx};
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{
-    blit_rgba_premul, compute_visible_vbounds, window_dpi_scale, DibSurface,
+    blit_rgba_premul_clipped, compute_visible_vbounds_in_bbox, union_opt_rect, window_dpi_scale,
+    zero_rgba_rect, DibSurface, RectI,
 };
-use crate::platform::sys::{is_fullscreen_app_active, play_subtle_chime};
+use crate::platform::sys::{cached_fullscreen_app_active, play_subtle_chime};
 use crate::ui::companions::CompanionStepCtx;
 use crate::ui::hud::HudRenderCtx;
 
@@ -40,10 +41,26 @@ pub mod wave_runtime;
 
 pub(crate) use cadence::{can_skip_dirty_frame, FrameDirtyKey};
 use cadence::{
-    cached_antigravity_running, compute_effective_alpha, desired_frame_timer_ms_power,
+    cached_antigravity_running, compute_effective_alpha, desired_frame_timer_ms_motion,
     get_last_dirty_key, is_on_battery, next_anim_track_q, present_layered_surface_alpha,
     set_bg_poll_low_power, set_last_dirty_key, AFK_SOFT_SECS, HOVER_TRANSLUCENT_ALPHA,
 };
+
+static LAST_CANVAS_DIRTY: OnceLock<Mutex<Option<RectI>>> = OnceLock::new();
+
+fn get_last_canvas_dirty() -> Option<RectI> {
+    LAST_CANVAS_DIRTY
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+}
+
+fn set_last_canvas_dirty(rect: Option<RectI>) {
+    if let Ok(mut g) = LAST_CANVAS_DIRTY.get_or_init(|| Mutex::new(None)).lock() {
+        *g = rect;
+    }
+}
 
 impl AppState {
     pub(crate) fn compute_layout(pet_size: i32, hud_style: &str) -> (i32, i32, i32, i32) {
@@ -117,7 +134,13 @@ impl AppState {
             } else {
                 0
             };
-        let want_frame = desired_frame_timer_ms_power(
+        let is_moving = self.phys.vx.abs() > 0.1
+            || self.phys.vy.abs() > 0.1
+            || self
+                .social_main_dir
+                .as_ref()
+                .is_some_and(|d| d.target_x.is_some());
+        let want_frame = desired_frame_timer_ms_motion(
             visible,
             meeting_dnd,
             power_paused,
@@ -126,6 +149,7 @@ impl AppState {
             &self.settings.fps_mode,
             is_on_battery(),
             companion_count,
+            is_moving,
             idle_secs,
         );
         let want_sync = if meeting_dnd || power_paused {
@@ -162,6 +186,7 @@ impl AppState {
         self.win_h = wh;
         self.static_render_sig = None;
         set_last_dirty_key(None);
+        set_last_canvas_dirty(None);
         self.surface = DibSurface::new(ww, wh);
         self.canvas_rgba.resize((ww as usize) * (wh as usize) * 4, 0);
         self.settings.desktop_size = ps;
@@ -246,6 +271,7 @@ impl AppState {
         self.smooth_vis_bot = 0.0;
         self.static_render_sig = None;
         set_last_dirty_key(None);
+        set_last_canvas_dirty(None);
         self.click_streak = 0;
         self.last_click_at = None;
         // Refresh cached avatar sprite immediately so Tray Menu & name never show mismatched previous pet frames.
@@ -622,7 +648,9 @@ impl AppState {
         );
         self.sprite_w = sprite_w;
         self.sprite_h = sprite_h;
-        let (vis_top, raw_bot) = compute_visible_vbounds(&self.sprite_rgba, sprite_w, sprite_h);
+        let sprite_bbox = self.player.last_render_bbox();
+        let (vis_top, raw_bot) =
+            compute_visible_vbounds_in_bbox(&self.sprite_rgba, sprite_w, sprite_h, sprite_bbox);
         let vis_bot = if vis_top == 0 && raw_bot == sprite_h && self.smooth_vis_bot > 0.0 {
             self.smooth_vis_bot.round() as usize
         } else {
@@ -631,13 +659,48 @@ impl AppState {
         self.static_vis_bounds = (vis_top, vis_bot);
 
         let (cw, ch) = (self.win_w as usize, self.win_h as usize);
-        self.canvas_rgba.resize(cw * ch * 4, 0);
-        self.canvas_rgba.fill(0);
+        let need_len = cw * ch * 4;
+        let prev_dirty = if self.canvas_rgba.len() != need_len {
+            self.canvas_rgba.resize(need_len, 0);
+            self.canvas_rgba.fill(0);
+            None
+        } else {
+            let prev = get_last_canvas_dirty();
+            if let Some(r) = prev {
+                zero_rgba_rect(&mut self.canvas_rgba, cw, ch, r);
+            } else {
+                self.canvas_rgba.fill(0);
+            }
+            prev
+        };
 
         let cx = (self.win_w as f32) * 0.5;
         let sprite_x = (self.win_w - sprite_w as i32) / 2;
         let sprite_y = foot_off - vis_bot as i32;
         let head_y = (sprite_y + vis_top as i32) as f32;
+
+        let sprite_rect = match sprite_bbox {
+            Some((x0, y0, x1, y1)) if x1 > x0 && y1 > y0 => RectI::new(
+                sprite_x + x0 as i32,
+                sprite_y + y0 as i32,
+                (x1 - x0) as i32,
+                (y1 - y0) as i32,
+            ),
+            _ => RectI::new(sprite_x, sprite_y, sprite_w as i32, sprite_h as i32),
+        };
+        let shadow_rect = if self.settings.show_shadow {
+            let srx = (self.pet_size as f32 * 0.27).max(12.0) + 4.0;
+            let sry = (srx * 0.24).max(4.0) + 4.0;
+            let scy = (foot_off - 2) as f32;
+            Some(RectI::new(
+                (cx - srx).floor() as i32,
+                (scy - sry).floor() as i32,
+                (srx * 2.0).ceil() as i32,
+                (sry * 2.0).ceil() as i32,
+            ))
+        } else {
+            None
+        };
 
         if self.settings.show_shadow {
             self.hud.draw_ground_shadow(
@@ -649,14 +712,16 @@ impl AppState {
                 self.phys.altitude,
             );
         }
-        blit_rgba_premul(
+        blit_rgba_premul_clipped(
             &mut self.canvas_rgba,
             (cw, ch),
             &self.sprite_rgba,
             (sprite_w, sprite_h),
             (sprite_x, sprite_y),
+            sprite_rect,
         );
-        if !self.particles.is_empty() {
+        let has_particles = !self.particles.is_empty();
+        if has_particles {
             self.hud.draw_particles(&mut self.canvas_rgba, cw as u32, ch as u32, &self.particles);
         }
 
@@ -668,7 +733,20 @@ impl AppState {
             ghost_alt_active,
             active_bubble_text.as_deref(),
         );
-        self.surface.present_rgba_dirty(&self.canvas_rgba, None);
+        let curr_dirty = if has_particles {
+            Some(RectI::new(0, 0, cw as i32, ch as i32))
+        } else {
+            union_opt_rect(
+                union_opt_rect(Some(sprite_rect), shadow_rect),
+                self.hud.cached_dirty_rect(),
+            )
+        };
+        let present_dirty = match (prev_dirty, curr_dirty) {
+            (None, _) => None,
+            (p, c) => union_opt_rect(p, c),
+        };
+        self.surface.present_rgba_dirty(&self.canvas_rgba, present_dirty);
+        set_last_canvas_dirty(curr_dirty);
         self.present_layered_window(pt_dst, effective_alpha);
         self.static_render_sig = Some(curr_key.hud_sig);
         set_last_dirty_key(Some(curr_key));

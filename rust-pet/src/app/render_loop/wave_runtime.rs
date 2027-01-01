@@ -23,7 +23,7 @@ use crate::platform::desktop_ctl::CaptureRect;
 use crate::platform::sys::audio_voice::{list_voice_wavs, VoicePlayer};
 use crate::platform::sys::audio_wasapi::WasapiLoopbackMonitor;
 use crate::platform::sys::media_gsmtc::{effective_beat_energy, GsmtcMonitor, MediaPlaybackState};
-use crate::platform::sys::{is_fullscreen_app_active, play_subtle_chime, query_window_identity};
+use crate::platform::sys::{cached_fullscreen_app_active, play_subtle_chime, query_window_identity};
 use crate::ui::overlay::{AnnotationOverlayHandle, PropKind, PropManager};
 
 const APP_PROFILE_POLL_SECS: f32 = 2.0;
@@ -111,7 +111,7 @@ impl WaveRuntime {
             return;
         }
         let (exe, title) = query_window_identity(fg);
-        let is_fs = is_fullscreen_app_active(own_hwnd);
+        let is_fs = cached_fullscreen_app_active(own_hwnd);
         let prof = resolve_app_profile(&exe, &title, is_fs);
         self.profile_auto_dnd = prof.profile_auto_dnd;
         self.active_profile = prof;
@@ -231,10 +231,15 @@ impl WaveRuntime {
     }
 
     fn sync_crash_context(&mut self, pet_id: &str, companions: usize, monitors: usize) {
-        let key = (pet_id.to_string(), companions, monitors);
-        if self.last_crash_ctx != key {
-            set_crash_context(&key.0, key.1, key.2);
-            self.last_crash_ctx = key;
+        if self.last_crash_ctx.0 != pet_id
+            || self.last_crash_ctx.1 != companions
+            || self.last_crash_ctx.2 != monitors
+        {
+            set_crash_context(pet_id, companions, monitors);
+            self.last_crash_ctx.0.clear();
+            self.last_crash_ctx.0.push_str(pet_id);
+            self.last_crash_ctx.1 = companions;
+            self.last_crash_ctx.2 = monitors;
         }
     }
 }
@@ -259,8 +264,7 @@ impl AppState {
 
     fn step_pomodoro_runtime(&mut self, now: Instant, dt: f32, eff_dnd: bool) {
         let toggled = self.hover_dock.take_pomodoro_toggle_requested();
-        let rt_dir = self.rt_dir.clone();
-        let (event, ratio, running) = self.wave_rt.step_pomodoro(&rt_dir, toggled, dt);
+        let (event, ratio, running) = self.wave_rt.step_pomodoro(&self.rt_dir, toggled, dt);
         if ratio.is_some() || self.focus_until.is_none() {
             self.set_pomodoro_ring_snapshot(ratio);
         }

@@ -67,6 +67,8 @@ fn probe_route_local_ip(bind_addr: &str, remote_addr: &str) -> Option<String> {
     }
 }
 
+// Invariant (tailscale#23165): Uses lightweight UDP route probes only;
+// never holds global locks or enumerates Wintun interfaces synchronously.
 impl NetworkContextProvider for BasicRouteContextProvider {
     fn snapshot(&mut self) -> NetworkSnapshot {
         let ipv4 = probe_route_local_ip("0.0.0.0:0", "1.1.1.1:80");

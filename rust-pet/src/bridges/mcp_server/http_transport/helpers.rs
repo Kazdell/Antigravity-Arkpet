@@ -226,7 +226,15 @@ pub fn public_origin(req: &HttpRequest, state: &McpState, bound_port: u16) -> St
         && extra_hosts
             .iter()
             .any(|eh| !eh.is_empty() && hostname == eh.trim().to_ascii_lowercase());
-    let scheme = if behind_matched_tunnel {
+    let via_relay = get_header(req, "X-ArkPet-Relay").trim() == "1";
+    let relay_dev = if via_relay && behind_matched_tunnel {
+        state.active_relay_device_id()
+    } else {
+        None
+    };
+    let scheme = if relay_dev.is_some() {
+        "https".into()
+    } else if behind_matched_tunnel {
         let xf_proto = get_header(req, "X-Forwarded-Proto")
             .split(',')
             .next()
@@ -247,7 +255,12 @@ pub fn public_origin(req: &HttpRequest, state: &McpState, bound_port: u16) -> St
         if scheme == "https" && host_hdr.ends_with(":443") {
             host_hdr.truncate(host_hdr.len() - 4);
         }
-        format!("{}://{}", scheme, host_hdr)
+        // Anti-spoof: derive `/u/<device_id>` from internal relay state, never raw `X-Relay-Prefix`.
+        if let Some(dev_id) = relay_dev {
+            format!("{scheme}://{host_hdr}/u/{dev_id}")
+        } else {
+            format!("{scheme}://{host_hdr}")
+        }
     } else {
         format!("http://127.0.0.1:{}", bound_port)
     }

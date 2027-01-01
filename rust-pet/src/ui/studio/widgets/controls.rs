@@ -1,6 +1,5 @@
-use crate::platform::gfx::{draw_divider_1px, fill_circle, fill_rr, fill_rr_border, RectI};
+use crate::platform::gfx::{draw_divider_1px, fill_circle, fill_rr, fill_rr_border, stroke_rr, RectI};
 use crate::ui::theme::RAD_CTRL;
-use super::anim;
 use super::super::{HitCmd, StudioWindow};
 
 impl StudioWindow {
@@ -51,9 +50,9 @@ impl StudioWindow {
         let sw_y = (r.y + (r.h - sw_h) / 2) as f32;
         let rad = sw_h as f32 * 0.5;
         let knob_r = sc.dpf(6.0);
-        let slide_t = self.anim.toggle_progress(label, val);
+        let slide_t = self.anim_toggle_progress(label, val);
         self.ensure_anim_timer();
-        let hf = self.anim.hover_factor(&r);
+        let hf = self.anim_hover_factor(&r);
         self.with_pm(|pm| {
             if !clean {
                 draw_divider_1px(pm, (r.x as f32 + sc.dpf(8.0), r.y as f32), ((r.x + r.w - sc.dp(8)) as f32, r.y as f32), p.border_subtle);
@@ -64,11 +63,11 @@ impl StudioWindow {
                 fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), sc.dpf(RAD_CTRL), hc);
             }
             let rect = (sw_x, sw_y, sw_w as f32, sw_h as f32);
-            let track_col = anim::lerp_rgba(p.bg_base, p.toggle_on_bg, slide_t);
-            let brd_col = anim::lerp_rgba(p.border_control, p.accent, slide_t);
+            let track_col = Self::lerp_rgba(p.bg_base, p.toggle_on_bg, slide_t);
+            let brd_col = Self::lerp_rgba(p.border_control, p.accent, slide_t);
             fill_rr_border(pm, rect, rad, track_col, brd_col);
             let knob_cx = sw_x + rad + (sw_w as f32 - 2.0 * rad) * slide_t;
-            let knob_col = anim::lerp_rgba(p.ink_secondary, p.ink_primary, slide_t);
+            let knob_col = Self::lerp_rgba(p.ink_secondary, p.ink_primary, slide_t);
             fill_circle(pm, knob_cx, sw_y + rad + 1.0, knob_r, [0, 0, 0, 72]);
             fill_circle(pm, knob_cx, sw_y + rad, knob_r, knob_col);
         });
@@ -84,5 +83,91 @@ impl StudioWindow {
     }
     pub(in crate::ui::studio) fn draw_toggle_row(&mut self, r: RectI, clip: RectI, label: &str, val: bool, cmd: HitCmd) {
         self.draw_toggle_row_styled(r, clip, label, val, cmd, false);
+    }
+    pub(in crate::ui::studio) fn draw_focus_outline(&mut self, r: RectI, radius: f32) {
+        let scale = self.dpi_scale;
+        let ring = self.palette().focus_ring;
+        self.with_pm(|pm| {
+            stroke_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), radius, scale.dpf(1.5), ring);
+        });
+    }
+    /// Shared Fluent 2 segmented bar (bg_base container, bg_surface0 active pill, 1px border_subtle).
+    pub(in crate::ui::studio) fn draw_segmented_bar(
+        &mut self,
+        bar: RectI,
+        clip: RectI,
+        items: &[(&str, bool, HitCmd)],
+    ) {
+        if items.is_empty() || bar.w <= 0 || bar.h <= 0 {
+            return;
+        }
+        let sc = self.dpi_scale;
+        let p = self.palette();
+        let pad = sc.dp(2);
+        let gap = sc.dp(2);
+        self.with_pm(|pm| {
+            fill_rr_border(
+                pm,
+                (bar.x as f32, bar.y as f32, bar.w as f32, bar.h as f32),
+                sc.dpf(RAD_CTRL),
+                p.bg_base,
+                p.border_subtle,
+            );
+        });
+        let n = items.len() as i32;
+        let avail_w = (bar.w - pad * 2 - gap * (n - 1)).max(n);
+        let seg_w = avail_w / n;
+        let seg_h = (bar.h - pad * 2).max(1);
+        let mut sx = bar.x + pad;
+        for (idx, (lbl, active, cmd)) in items.iter().enumerate() {
+            let w = if idx + 1 == items.len() {
+                (bar.x + bar.w - pad - sx).max(1)
+            } else {
+                seg_w
+            };
+            let sr = RectI::new(sx, bar.y + pad, w, seg_h);
+            let hov = sr.contains(self.hover_pt.0, self.hover_pt.1);
+            if *active || hov {
+                self.with_pm(|pm| {
+                    let rf = (sr.x as f32, sr.y as f32, sr.w as f32, sr.h as f32);
+                    let rr = sc.dpf(RAD_CTRL);
+                    if *active {
+                        fill_rr_border(pm, rf, rr, p.bg_surface0, p.border_subtle);
+                    } else {
+                        fill_rr(pm, rf, rr, p.hover_row_bg);
+                    }
+                });
+            }
+            let tr = self.truncate(self.font_badge, lbl, (sr.w - sc.dp(8)).max(12));
+            let (tw, th) = self.measure(self.font_badge, &tr);
+            self.draw_text_clipped(
+                self.font_badge,
+                &tr,
+                sr.x + (sr.w - tw) / 2,
+                sr.y + (sr.h - th) / 2,
+                if *active { p.ink_primary } else { p.ink_secondary },
+                clip,
+            );
+            if let Some(hit) = Self::intersect_rect(sr, clip) {
+                self.zone(hit, cmd.clone());
+            }
+            sx += w + gap;
+        }
+    }
+
+    pub(in crate::ui::studio) fn draw_section_kicker(&mut self, rect: RectI, clip: RectI, text: &str) {
+        if rect.y + rect.h <= clip.y + 2 || rect.y >= clip.y + clip.h - 2 {
+            return;
+        }
+        let sc = self.dpi_scale;
+        let (_, th) = self.measure(self.font_badge, text);
+        self.draw_text_clipped(
+            self.font_badge,
+            text,
+            rect.x + sc.dp(14),
+            rect.y + ((rect.h - th) / 2).max(0),
+            self.palette().ink_muted,
+            clip,
+        );
     }
 }

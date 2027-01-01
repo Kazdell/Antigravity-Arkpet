@@ -135,7 +135,11 @@ fn load_initial_player(
     (player, all_models, None)
 }
 
-fn handle_cli_early_exit(args: &[String], rt_dir: &Path) -> bool {
+fn handle_cli_early_exit(args: &[String], rt_dir: &Path, app_root: &Path) -> bool {
+    if args.get(1).map(String::as_str) == Some("mcp") {
+        crate::core::assistant::mcp_setup::run_mcp_cli(args, rt_dir, app_root);
+        return true;
+    }
     #[cfg(feature = "perf_probe")]
     if args.iter().any(|a| a == "--perf-probe") {
         perf_probe::run(args);
@@ -220,7 +224,7 @@ fn main() {
     let poses_path = rig_data.join("spine").join("custom_poses.json");
 
     let args: Vec<String> = std::env::args().collect();
-    if handle_cli_early_exit(&args, &rt_dir) {
+    if handle_cli_early_exit(&args, &rt_dir, &app_root) {
         return;
     }
 

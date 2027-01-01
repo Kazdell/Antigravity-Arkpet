@@ -380,6 +380,7 @@ impl JobEntry {
         (self.started_epoch, item)
     }
 
+    #[allow(dead_code)]
     pub(super) fn active_snapshot(&self) -> Option<(f64, super::super::super::ActiveJobSnapshot)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.status != JobStatus::Running {

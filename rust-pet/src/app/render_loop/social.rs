@@ -115,6 +115,28 @@ impl AppState {
     }
 
     pub(super) fn step_social_director(&mut self, dt: f32, ghost_dim: bool) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SOLO_SOCIAL_ACC_BITS: AtomicU32 = AtomicU32::new(0);
+        const SOLO_SOCIAL_STEP_SECS: f32 = 0.20;
+
+        let solo_calm = self.settings.companion_pets.is_empty()
+            && self.metrics.active_swarms.is_empty()
+            && self.social_main_dir.is_none()
+            && self.social_main_bubble.is_none()
+            && !self.phys.just_landed;
+        let step_dt = if solo_calm {
+            let acc = f32::from_bits(SOLO_SOCIAL_ACC_BITS.load(Ordering::Relaxed)) + dt;
+            if acc < SOLO_SOCIAL_STEP_SECS {
+                SOLO_SOCIAL_ACC_BITS.store(acc.to_bits(), Ordering::Relaxed);
+                return;
+            }
+            SOLO_SOCIAL_ACC_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+            acc
+        } else {
+            let prev = f32::from_bits(SOLO_SOCIAL_ACC_BITS.swap(0.0f32.to_bits(), Ordering::Relaxed));
+            dt + prev
+        };
+
         self.companions.set_main_center_x(self.phys.x + (self.win_w as f32) * 0.5);
         for (a_id, b_id) in self.companions.take_pending_pair_drops() {
             self.trigger_pair_drop(&a_id, &b_id);
@@ -130,7 +152,7 @@ impl AppState {
         let os_idle_secs = crate::platform::sys::os_idle_secs();
         let actors = self.collect_all_social_actors();
         let mut dirs = self.social.step(
-            dt,
+            step_dt,
             &actors,
             &self.affinity,
             &self.settings.language,
@@ -146,7 +168,7 @@ impl AppState {
                     .social_main_dir
                     .as_ref()
                     .is_some_and(|d| d.hold_roam || d.target_x.is_some() || d.clip_override.is_some());
-                let steer_dt = if prev_locked { dt } else { 0.0 };
+                let steer_dt = if prev_locked { step_dt } else { 0.0 };
                 apply_social_directive(
                     &mut self.phys,
                     &mut self.particles,

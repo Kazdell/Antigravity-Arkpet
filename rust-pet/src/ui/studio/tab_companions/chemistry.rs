@@ -1,4 +1,4 @@
-use crate::core::affinity::{bond_badge_label, BondTier, DynamicBondStore};
+use crate::core::affinity::{bond_badge_label, dynamic_bonds_rev, BondTier, DynamicBondStore};
 
 fn bond_tier_label(tier: BondTier, lang: &str) -> &'static str {
     match (tier, lang) {
@@ -17,8 +17,7 @@ fn bond_tier_label(tier: BondTier, lang: &str) -> &'static str {
     }
 }
 use crate::platform::gfx::{
-    draw_divider_1px, draw_prts_panel, fill_rr, fill_rr_border,
-    RectI,
+    draw_divider_1px, fill_rr, fill_rr_border, RectI,
 };
 use crate::ui::icons::IconKind;
 use crate::ui::theme::{RAD_CARD, RAD_CTRL};
@@ -63,8 +62,8 @@ impl StudioWindow {
         });
 
         let fully_visible = row_r.y >= list_clip.y && row_r.y + row_r.h <= list_clip.y + list_clip.h;
-        let btn_w = sc.dp(84);
-        let btn_h = sc.dp(22).max(20);
+        let btn_w = sc.dp(86);
+        let btn_h = sc.dp(28).max(28);
         let btn_r = RectI::new(
             row_r.x + row_r.w - btn_w - sc.dp(6),
             row_r.y + (row_r.h - btn_h) / 2,
@@ -124,14 +123,12 @@ impl StudioWindow {
         let sc = self.dpi_scale;
         let p = self.palette();
         self.with_pm(|pm| {
-            draw_prts_panel(
+            fill_rr_border(
                 pm,
                 (card.x as f32, card.y as f32, card.w as f32, card.h as f32),
                 sc.dpf(RAD_CARD),
-                sc,
                 p.bg_mantle,
                 p.border_subtle,
-                p.border_control,
             );
         });
 
@@ -232,9 +229,41 @@ impl StudioWindow {
             card.w - sc.dp(24),
             (card.h - sc.dp(46)).max(28),
         );
-        let row_h = sc.dp(26);
+        let row_h = sc.dp(42);
         let row_gap = sc.dp(4);
-        let total_items = circles.len() + bonds.len();
+        let rt_dir = self.assistant.rt_dir();
+        let bonds_key = super::super::widgets::view_model::ViewCacheKey::new(dynamic_bonds_rev(), 0);
+        let dynamic_bonds = self
+            .overlay
+            .bonds_vm
+            .get_or_rebuild(bonds_key, |dst| *dst = DynamicBondStore::load(&rt_dir))
+            .clone();
+
+        // Compute up to 3 synergy suggestions (3-Pet Circle first, then 2-Pet Pair)
+        let mut suggestions: Vec<(String, String, u8)> = Vec::new();
+        if let Some(cat) = self.catalog.as_ref() {
+            let main_id = &self.settings.pet_id;
+            let comps = &self.settings.companion_pets;
+            for grp in cat.operator_groups.iter().chain(cat.boss_groups.iter()) {
+                let Some(v) = grp.variants.first() else { continue; };
+                if &v.id == main_id || comps.iter().any(|c| c == &v.id) { continue; }
+                let mut probe = comps.clone();
+                probe.push(v.id.clone());
+                let tier = if self.affinity.squad_circles(main_id, &probe).len() > circles.len() {
+                    2
+                } else if self.affinity.squad_chemistry(main_id, &probe).len() > bonds.len() {
+                    1
+                } else {
+                    0
+                };
+                if tier > 0 {
+                    suggestions.push((v.id.clone(), v.name.clone(), tier));
+                }
+            }
+            suggestions.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+            suggestions.truncate(3);
+        }
+        let total_items = circles.len() + bonds.len() + suggestions.len();
         let total_h = (total_items as i32) * (row_h + row_gap) - row_gap;
         self.chem_max_scroll = (total_h - list_clip.h).max(0);
         self.chem_scroll = self.chem_scroll.clamp(0, self.chem_max_scroll);
@@ -275,23 +304,23 @@ impl StudioWindow {
             ry += row_h + row_gap;
         }
 
-        let dynamic_bonds = DynamicBondStore::load(&self.assistant.rt_dir());
-
         for bond in &bonds {
             let (left_name, _, _) = self.resolve_pet_display_and_persona(&bond.left_id);
             let (right_name, _, _) = self.resolve_pet_display_and_persona(&bond.right_id);
             let pair_txt = format!("{left_name} ⚡ {right_name}");
             let base_badge = bond_badge_label(&bond.category, &bond.tone, lang);
             let dyn_score = dynamic_bonds.score(&bond.left_id, &bond.right_id);
+            let (_, next_thr, ratio) = BondTier::progress(dyn_score);
             let dyn_tier = bond_tier_label(dynamic_bonds.tier(&bond.left_id, &bond.right_id), lang);
-            let badge_txt = format!("{base_badge} · {dyn_tier} ({dyn_score})");
+            let badge_txt = format!("{base_badge} · {dyn_tier} ({dyn_score}/{next_thr})");
             let pill_colors = if bond.is_main_link {
                 (p.accent_soft_bg, p.accent_soft_fg)
             } else {
                 (p.ok_soft_bg, p.status_ok)
             };
+            let rr = RectI::new(list_clip.x, ry, row_w, row_h);
             self.draw_chem_action_row(
-                RectI::new(list_clip.x, ry, row_w, row_h),
+                rr,
                 list_clip,
                 &pair_txt,
                 &badge_txt,
@@ -299,6 +328,39 @@ impl StudioWindow {
                 pill_colors,
                 false,
                 HitCmd::PlayChemPair(bond.left_id.clone(), bond.right_id.clone()),
+            );
+            // Line 2: 4dp BondTier progress bar
+            let bar_y = rr.y + rr.h - sc.dp(7);
+            if bar_y >= list_clip.y && bar_y + sc.dp(4) <= list_clip.y + list_clip.h {
+                let bar_w = (rr.w - sc.dp(110)).max(sc.dp(60));
+                let fill_w = ((bar_w as f32) * ratio.clamp(0.0, 1.0)).round() as i32;
+                self.with_pm(|pm| {
+                    fill_rr(pm, ((rr.x + sc.dp(10)) as f32, bar_y as f32, bar_w as f32, sc.dpf(4.0)), sc.dpf(2.0), p.bg_surface0);
+                    if fill_w > 0 {
+                        fill_rr(pm, ((rr.x + sc.dp(10)) as f32, bar_y as f32, fill_w as f32, sc.dpf(4.0)), sc.dpf(2.0), p.accent);
+                    }
+                });
+            }
+            ry += row_h + row_gap;
+        }
+
+        let add_btn = self.tr("+ Thêm", "+ Add", "+ 添加");
+        for (sid, sname, stier) in &suggestions {
+            let title = format!("{} {sname}", self.tr("Gợi ý:", "Suggest:", "推荐:"));
+            let badge = if *stier >= 2 {
+                self.tr("Mở Vòng 3 Pet", "Unlocks 3-Pet Trio", "解锁三人圈")
+            } else {
+                self.tr("Mở Cặp 2 Pet", "Unlocks 2-Pet Pair", "解锁双人羁绊")
+            };
+            self.draw_chem_action_row(
+                RectI::new(list_clip.x, ry, row_w, row_h),
+                list_clip,
+                &title,
+                badge,
+                add_btn,
+                (p.bg_surface0, p.ink_secondary),
+                false,
+                HitCmd::Squad(super::SquadCmd::AddSynergyPet(sid.clone())),
             );
             ry += row_h + row_gap;
         }

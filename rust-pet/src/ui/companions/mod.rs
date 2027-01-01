@@ -1,4 +1,5 @@
 mod bubble;
+pub mod formation;
 pub mod handoff;
 mod render;
 mod slot;
@@ -12,112 +13,21 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU}
 
 use crate::core::constants::{HARD_LANDING_IMPACT_MIN_VEL, MAX_COMPANIONS};
 use crate::core::persona::{ParticleKind, PersonaStore, ReactionParticle};
-use crate::core::settings::{PetSettings, SnapshotMetrics};
+use crate::core::settings::{FormationMode, PetSettings, SnapshotMetrics};
 use crate::engine::social_director::{apply_social_directive, ActorDirective, SocialActorSnapshot};
 use crate::engine::catalog::PublicCatalog;
 use crate::engine::physics::{query_screen_metrics, RoamMode, ScreenMetrics, StepCtx, WindowBarrier};
 use crate::engine::poses::CustomPoseStore;
-use crate::engine::spine::{find_rig_files, list_cached_rig_keys};
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{make_role_font, window_dpi_scale, FontRole, GdiTextMask};
-use slot::{
-    is_active_swarm_status, CompanionRole, CompanionSlot, DesiredSlot,
-};
-
-const MAX_PINNED_COMPANIONS: usize = MAX_COMPANIONS;
+use formation::{collect_available_ark_models, compute_desired_slots};
+use slot::{CompanionRole, CompanionSlot, DesiredSlot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanionInteraction {
     pub slot_key: String,
     pub pet_id: String,
     pub pet_increment: u64,
-}
-
-fn collect_available_ark_models(catalog: &PublicCatalog, rig_cache: &Path) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out: Vec<String> = catalog
-        .by_id
-        .values()
-        .filter(|e| e.id.starts_with("ark:") && seen.insert(e.id.clone()))
-        .filter(|e| find_rig_files(rig_cache, &e.ark_key).is_some())
-        .map(|e| e.id.clone())
-        .collect();
-    if out.is_empty() {
-        out = list_cached_rig_keys(rig_cache)
-            .into_iter()
-            .filter(|name| find_rig_files(rig_cache, name).is_some())
-            .map(|name| format!("ark:{name}"))
-            .collect();
-    }
-    out
-}
-
-fn compute_desired_slots(
-    settings: &PetSettings,
-    snap: &SnapshotMetrics,
-    available_models: &[String],
-) -> Vec<DesiredSlot> {
-    let max_pinned = settings
-        .swarm_max_companions
-        .clamp(1, MAX_PINNED_COMPANIONS as i32) as usize;
-    let mut slots: Vec<DesiredSlot> = settings
-        .companion_pets
-        .iter()
-        .filter(|s| !s.trim().is_empty())
-        .take(max_pinned)
-        .enumerate()
-        .map(|(idx, pid)| DesiredSlot {
-            slot_key: format!("pinned:{idx}"),
-            pet_id: pid.trim().to_string(),
-            role: CompanionRole::Pinned,
-            badge_label: String::new(),
-            swarm_status: String::new(),
-        })
-        .collect();
-
-    if !settings.swarm_companions {
-        return slots;
-    }
-    let fallback: Vec<String> = available_models
-        .iter()
-        .filter(|m| m.as_str() != settings.pet_id.as_str())
-        .cloned()
-        .collect();
-    let pool = if fallback.is_empty() { available_models } else { fallback.as_slice() };
-
-    let max_swarm = settings.swarm_max_companions.clamp(1, MAX_COMPANIONS as i32) as usize;
-    let mut swarm_idx = 0usize;
-    for ag in &snap.active_agents {
-        if swarm_idx >= max_swarm {
-            break;
-        }
-        if ag.id.is_empty() || !ag.is_subagent || !is_active_swarm_status(&ag.status) {
-            continue;
-        }
-        let configured = settings
-            .swarm_pet_models
-            .get(swarm_idx)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let pet_id = configured
-            .or_else(|| (!pool.is_empty()).then(|| pool[swarm_idx % pool.len()].clone()))
-            .unwrap_or_else(|| settings.pet_id.clone());
-        let badge_label = if ag.title.trim().is_empty() {
-            ag.id.clone()
-        } else {
-            ag.title.trim().to_string()
-        };
-        slots.push(DesiredSlot {
-            slot_key: format!("swarm:{}", ag.id),
-            pet_id,
-            role: CompanionRole::Swarm,
-            badge_label,
-            swarm_status: ag.status.clone(),
-        });
-        swarm_idx += 1;
-    }
-    slots
 }
 
 pub struct CompanionStepCtx<'a> {
@@ -147,6 +57,7 @@ pub struct CompanionManager {
     pending_pair_drops: Vec<(String, String)>,
     handoff_completed_pets: Vec<String>,
     last_main_center_x: f32,
+    orbit_phase_rad: f32,
 }
 
 struct SlotStepEnv<'a> {
@@ -156,6 +67,9 @@ struct SlotStepEnv<'a> {
     force_topmost: bool,
     rig_cache: &'a Path,
     font_badge: HFONT,
+    main_cx: f32,
+    orbit_phase_rad: f32,
+    total_slots: usize,
 }
 
 impl CompanionManager {
@@ -177,6 +91,7 @@ impl CompanionManager {
             pending_pair_drops: Vec::new(),
             handoff_completed_pets: Vec::new(),
             last_main_center_x: 600.0,
+            orbit_phase_rad: 0.0,
         }
     }
 
@@ -318,6 +233,7 @@ impl CompanionManager {
 
     fn step_single_slot(
         slot: &mut CompanionSlot,
+        slot_index: usize,
         env: &SlotStepEnv<'_>,
         scratch: &mut GdiTextMask,
         interactions: &mut Vec<CompanionInteraction>,
@@ -360,7 +276,34 @@ impl CompanionManager {
                 && d.target_x.is_none()
                 && d.roam_mode_hint.is_none()
         });
-        if lock_roam || social_freezes_walk || !ctx.settings.free_roam {
+        let behavior = formation::resolve_slot_behavior(ctx.settings, &slot.pet_id);
+        let slot_cx = slot.phys.x + (slot.win_w as f32) * 0.5;
+        let bstep = if !is_grabbed
+            && !slot.phys.airborne
+            && !is_swarm_working
+            && !social_locks_roam
+            && slot.handoff.is_none()
+        {
+            formation::evaluate_behavior_step(
+                behavior,
+                ctx.settings.formation_mode,
+                slot_cx,
+                env.main_cx,
+                slot_index,
+                env.total_slots,
+                ctx.settings.formation_spacing_px,
+                env.orbit_phase_rad,
+                env.dt,
+            )
+        } else {
+            formation::BehaviorStep { freeze_walk: false, allow_roam: true, steer_dx: 0.0 }
+        };
+        if bstep.steer_dx.abs() > 0.01 {
+            slot.phys.x += bstep.steer_dx;
+            slot.phys.facing_left = bstep.steer_dx < 0.0;
+            slot.idle_render_accum = 0.0;
+        }
+        if lock_roam || social_freezes_walk || bstep.freeze_walk || !ctx.settings.free_roam {
             slot.phys.pause_walk();
         }
         let foot_off = slot.foot_offset();
@@ -377,7 +320,7 @@ impl CompanionManager {
             floor_win_y: slot_scr.work_bottom - foot_off,
             scr: &slot_scr,
             barriers: ctx.barriers,
-            free_roam: ctx.settings.free_roam && !lock_roam && !social_locks_roam,
+            free_roam: ctx.settings.free_roam && !lock_roam && !social_locks_roam && bstep.allow_roam,
             window_physics: ctx.settings.window_physics,
             is_grabbed,
             phase,
@@ -414,6 +357,10 @@ impl CompanionManager {
         } else {
             false
         };
+        if ctx.visible && ctx.settings.formation_mode == FormationMode::Orbit {
+            self.orbit_phase_rad = (self.orbit_phase_rad + dt * 0.45) % std::f32::consts::TAU;
+        }
+        let total_slots = self.slots.len().max(1);
         let env = SlotStepEnv {
             ctx,
             dt,
@@ -421,6 +368,9 @@ impl CompanionManager {
             force_topmost,
             rig_cache: &self.rig_cache,
             font_badge: self.font_badge,
+            main_cx: self.last_main_center_x,
+            orbit_phase_rad: self.orbit_phase_rad,
+            total_slots,
         };
 
         if !ctx.visible {
@@ -429,7 +379,7 @@ impl CompanionManager {
         let main_cx = self.last_main_center_x;
         let mut handoff_bubble: Option<(i32, i32, String, ScreenMetrics)> = None;
         let mut completed_pets = Vec::new();
-        for slot in &mut self.slots {
+        for (slot_idx, slot) in self.slots.iter_mut().enumerate() {
             slot.pair_highlight = self.pair_drop_target.as_deref() == Some(slot.slot_key.as_str());
             if let Some(ref mut h) = slot.handoff {
                 let phase = h.step(dt);
@@ -456,7 +406,7 @@ impl CompanionManager {
                     }
                 }
             }
-            Self::step_single_slot(slot, &env, &mut self.scratch, &mut interactions);
+            Self::step_single_slot(slot, slot_idx, &env, &mut self.scratch, &mut interactions);
         }
         self.slots.retain_mut(|slot| {
             let done = slot.handoff.as_ref().is_some_and(|h| h.phase() == handoff::HandoffPhase::Done);
@@ -639,38 +589,10 @@ impl CompanionManager {
     }
 
     fn build_shuffled_model_pool(&mut self, catalog: &PublicCatalog, main_pet_id: &str) -> Vec<String> {
-        let cached = self.cached_available_ark_models(catalog);
-        let mut models: Vec<String> = cached.to_vec();
-        if models.is_empty() {
-            let mut seen = HashSet::new();
-            models = catalog
-                .by_id
-                .values()
-                .filter(|e| e.id.starts_with("ark:") && seen.insert(e.id.clone()))
-                .map(|e| e.id.clone())
-                .collect();
-        }
-        if models.is_empty() {
-            return models;
-        }
-        let filtered: Vec<String> = models.iter().filter(|m| m.as_str() != main_pet_id).cloned().collect();
-        let mut pool = if filtered.is_empty() { models } else { filtered };
-
         self.spawn_seq = self.spawn_seq.wrapping_add(1);
-        let mut seed = 0x9E37_79B9_7F4A_7C15u64
-            ^ (self.spawn_seq as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-            ^ std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as u64)
-                .unwrap_or(0);
-        for i in (1..pool.len()).rev() {
-            seed ^= seed >> 12;
-            seed ^= seed << 25;
-            seed ^= seed >> 27;
-            let j = (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as usize % (i + 1);
-            pool.swap(i, j);
-        }
-        pool
+        let seq = self.spawn_seq;
+        let cached = self.cached_available_ark_models(catalog);
+        formation::shuffle_model_pool(cached, catalog, main_pet_id, seq)
     }
 
     fn apply_shuffled_models_to_slots(&mut self, models: &[String]) -> usize {

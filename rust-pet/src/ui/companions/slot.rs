@@ -1,5 +1,3 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Once;
 use std::time::Instant;
@@ -18,48 +16,24 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+pub(super) use super::formation::{CompanionRole, DesiredSlot};
+use super::formation::{
+    compute_scaled_slot_dims, compute_static_render_sig, load_fallback_spine,
+    phase_for_swarm_status, resolve_effective_scale_pct, select_clip_from_fields,
+    step_idle_render_cadence,
+};
 use super::render::{render_companion_frame, status_rgb, CachedBadge, SlotRenderCtx};
 use super::CompanionInteraction;
-use crate::core::constants::{
-    COMPANION_MAX_SIZE_PX, DRAG_THROW_MAX_VEL_PX_SEC, MIN_DESKTOP_SIZE_PX, PET_HEIGHT_ASPECT_RATIO,
-};
+use crate::core::constants::DRAG_THROW_MAX_VEL_PX_SEC;
 use crate::core::persona::{ParticleKind, PersonaStore, ReactionParticle};
 use crate::core::settings::PetSettings;
 use crate::engine::social_director::ActorDirective;
 use crate::engine::physics::{PetPhysics, ScreenMetrics};
 use crate::engine::poses::CustomPoseStore;
-use crate::engine::spine::{list_cached_rig_keys, SpinePlayer};
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{compute_visible_vbounds, wide_null, DibSurface, GdiTextMask};
 
 static REGISTER_CLASS_ONCE: Once = Once::new();
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CompanionRole {
-    Pinned,
-    Swarm,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DesiredSlot {
-    pub slot_key: String,
-    pub pet_id: String,
-    pub role: CompanionRole,
-    pub badge_label: String,
-    pub swarm_status: String,
-}
-
-pub(super) fn phase_for_swarm_status(status: &str) -> &'static str {
-    match status {
-        "coding" | "editing" | "running" => "editing",
-        "thinking" | "reading" | "searching" => "thinking",
-        _ => "idle",
-    }
-}
-
-pub(super) fn is_active_swarm_status(status: &str) -> bool {
-    matches!(status, "thinking" | "coding" | "running" | "waiting")
-}
 
 pub(super) struct CompanionInputState {
     pub dragging: bool,
@@ -231,7 +205,8 @@ pub(super) struct CompanionSlot {
     pub topmost_now: bool,
     pub ghost_now: bool,
     pub hover_translucent_now: bool,
-    pub companion_scale: u8,
+    pub companion_scale: u16,
+    pub idle_render_accum: f32,
     pub capture_excluded_now: bool,
     pub cached_badge: Option<CachedBadge>,
     pub cached_scr: ScreenMetrics,
@@ -253,8 +228,8 @@ impl CompanionSlot {
         scr: ScreenMetrics,
         spawn_seq: usize,
     ) -> Self {
-        let companion_scale = settings.companion_scale.clamp(75, 100);
-        let (ps, ph, ww, wh) = Self::compute_dims_scaled(settings.desktop_size, companion_scale);
+        let companion_scale = resolve_effective_scale_pct(settings, &d.pet_id);
+        let (ps, ph, ww, wh) = compute_scaled_slot_dims(settings.desktop_size, companion_scale);
         let offset_x = ((spawn_seq.wrapping_sub(1) % 4) as i32) * 86 + 120;
         let max_x = (scr.work_right - ww).max(scr.work_left);
         let init_x = (scr.work_left + offset_x).clamp(scr.work_left, max_x) as f32;
@@ -292,7 +267,7 @@ impl CompanionSlot {
             sprite_rgba: Vec::new(), pet_size: ps, pet_h: ph, win_w: ww, win_h: wh,
             particles: Vec::new(), click_streak: 0, last_click_at: None,
             visible_now: false, topmost_now: false, ghost_now: false, hover_translucent_now: false,
-            companion_scale, capture_excluded_now: false,
+            companion_scale, idle_render_accum: 0.0, capture_excluded_now: false,
             cached_badge: None, cached_scr: scr, scr_tick: 0,
             last_head_screen_y: init_y as i32 + 24,
             social_dir: None,
@@ -306,16 +281,7 @@ impl CompanionSlot {
 
     #[cfg(test)]
     pub(super) fn compute_dims(desktop_size: i32) -> (i32, i32, i32, i32) {
-        Self::compute_dims_scaled(desktop_size, 100)
-    }
-
-    pub(super) fn compute_dims_scaled(desktop_size: i32, scale_pct: u8) -> (i32, i32, i32, i32) {
-        let scaled = ((desktop_size as f32) * (scale_pct.clamp(75, 100) as f32) / 100.0).round() as i32;
-        let ps = scaled.clamp(MIN_DESKTOP_SIZE_PX, COMPANION_MAX_SIZE_PX);
-        let ph = ((ps as f32) * PET_HEIGHT_ASPECT_RATIO).round() as i32;
-        let ww = ((ps as f32) * 1.95).round().max((ps + 96) as f32) as i32;
-        let wh = ((ph as f32) * 1.40).round() as i32 + 48;
-        (ps, ph, ww.max(200), wh)
+        compute_scaled_slot_dims(desktop_size, 100)
     }
 
     pub(super) fn foot_offset(&self) -> i32 {
@@ -323,7 +289,7 @@ impl CompanionSlot {
     }
 
     pub(super) fn resize_if_needed(&mut self, desktop_size: i32, work_top: i32) {
-        let (ps, ph, ww, wh) = Self::compute_dims_scaled(desktop_size, self.companion_scale);
+        let (ps, ph, ww, wh) = compute_scaled_slot_dims(desktop_size, self.companion_scale);
         if ps == self.pet_size && ww == self.win_w && wh == self.win_h {
             return;
         }
@@ -334,15 +300,7 @@ impl CompanionSlot {
         self.surface = DibSurface::new(ww, wh);
         self.canvas_rgba.resize((ww as usize) * (wh as usize) * 4, 0);
         unsafe {
-            SetWindowPos(
-                self.hwnd,
-                std::ptr::null_mut(),
-                self.phys.x.round() as i32,
-                self.phys.y.round() as i32,
-                ww,
-                wh,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
+            SetWindowPos(self.hwnd, std::ptr::null_mut(), self.phys.x.round() as i32, self.phys.y.round() as i32, ww, wh, SWP_NOACTIVATE | SWP_NOZORDER);
         }
     }
 
@@ -374,17 +332,7 @@ impl CompanionSlot {
         }
         self.topmost_now = always_on_top;
         let z = if always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
-                z,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        unsafe { SetWindowPos(self.hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
     }
 
     pub(super) fn sync_window_flags(
@@ -495,41 +443,12 @@ impl CompanionSlot {
         self.role == CompanionRole::Swarm && self.swarm_phase() != "idle"
     }
 
-    pub(super) fn select_clip_from_fields<'a>(
-        phys: &'a PetPhysics,
-        player: &PetPlayer,
-        is_grabbed: bool,
-        is_working: bool,
-        lock_work: bool,
-        static_idle: bool,
-        scr: &ScreenMetrics,
-    ) -> &'a str {
-        let (has_grab, has_fall) = (player.has_clip("grab"), player.has_clip("fall"));
-        if lock_work {
-            return if player.has_clip("work") { "work" } else { "interact" };
-        }
-        let mut clip = phys.active_clip(is_grabbed, has_grab, has_fall, static_idle);
-        if !phys.can_sit(scr) && player.is_seated(clip) {
-            clip = "idle";
-        }
-        if is_working
-            && !is_grabbed
-            && !phys.airborne
-            && phys.oneshot_clip.is_none()
-            && matches!(clip, "idle" | "interact")
-            && player.has_clip("work")
-        {
-            clip = "work";
-        }
-        clip
-    }
-
     #[cfg(test)]
     pub(super) fn select_animation_clip(&self, static_idle: bool, lock_when_working: bool, scr: &ScreenMetrics) -> &str {
         let is_grabbed = self.input.dragging && self.input.drag_moved;
         let is_working = self.is_swarm_working();
         let lock_work = is_working && lock_when_working && !is_grabbed && !self.phys.airborne && self.phys.oneshot_clip.is_none();
-        Self::select_clip_from_fields(&self.phys, &self.player, is_grabbed, is_working, lock_work, static_idle, scr)
+        select_clip_from_fields(&self.phys, &self.player, is_grabbed, is_working, lock_work, static_idle, scr)
     }
 
     pub(super) fn render_frame(
@@ -546,9 +465,10 @@ impl CompanionSlot {
         }
         self.particles.retain(|p| p.alpha > 0.02);
 
-        let want_scale = settings.companion_scale.clamp(75, 100);
+        let want_scale = resolve_effective_scale_pct(settings, &self.pet_id);
         if want_scale != self.companion_scale {
             self.companion_scale = want_scale;
+            self.idle_render_accum = 0.0;
             self.resize_if_needed(settings.desktop_size, scr.work_top);
         }
 
@@ -573,7 +493,7 @@ impl CompanionSlot {
             && !is_grabbed
             && !self.phys.airborne
             && self.phys.oneshot_clip.is_none();
-        let clip = Self::select_clip_from_fields(
+        let clip = select_clip_from_fields(
             &self.phys,
             &self.player,
             is_grabbed,
@@ -597,23 +517,16 @@ impl CompanionSlot {
             && !self.phys.grab_sway.is_active()
             && self.phys.oneshot_clip.is_none()
             && self.particles.is_empty()
+            && self.handoff.is_none()
+            && !want_hover_translucent
             && self.phys.vx.abs() <= 0.1
             && self.phys.vy.abs() <= 0.1;
         let static_sig = if is_calm && settings.static_idle {
-            let mut h = DefaultHasher::new();
-            clip.hash(&mut h);
-            self.phys.facing_left.hash(&mut h);
-            self.pet_size.hash(&mut h);
-            self.pet_id.hash(&mut h);
-            settings.show_shadow.hash(&mut h);
-            halo_rgb.hash(&mut h);
-            badge_label.hash(&mut h);
-            self.swarm_status.hash(&mut h);
-            win_pos.hash(&mut h);
-            seated.hash(&mut h);
-            effective_alpha.hash(&mut h);
-            self.pair_highlight.hash(&mut h);
-            let sig = h.finish();
+            let sig = compute_static_render_sig(
+                clip, self.phys.facing_left, self.pet_size, &self.pet_id, settings.show_shadow,
+                halo_rgb, badge_label, &self.swarm_status, win_pos, seated, effective_alpha,
+                self.pair_highlight,
+            );
             if self.static_render_sig == Some(sig) {
                 self.last_head_screen_y = win_pos.1 + self.static_head_offset_y;
                 return;
@@ -621,6 +534,16 @@ impl CompanionSlot {
             Some(sig)
         } else {
             None
+        };
+
+        let render_dt = if settings.static_idle {
+            self.idle_render_accum = 0.0;
+            dt
+        } else if let Some(step_dt) = step_idle_render_cadence(&mut self.idle_render_accum, dt, is_calm) {
+            step_dt
+        } else {
+            self.last_head_screen_y = win_pos.1 + self.static_head_offset_y;
+            return;
         };
 
         let is_oneshot_play = !is_grabbed && !self.phys.airborne && self.phys.oneshot_clip.is_some();
@@ -633,7 +556,7 @@ impl CompanionSlot {
         let max_h = (foot_off - 28).max(base_h as i32) as usize;
         self.player.set_grab_tilt_deg(self.phys.grab_sway.tilt_deg());
         let (sprite_w, sprite_h) = self.player.step_and_render_desktop_rgba(
-            clip, dt, self.phys.facing_left, loop_clip, oneshot_seq,
+            clip, render_dt, self.phys.facing_left, loop_clip, oneshot_seq,
             urgent_interrupt, base_h, max_w, max_h, &mut self.sprite_rgba,
         );
 
@@ -724,16 +647,4 @@ impl Drop for CompanionSlot {
     fn drop(&mut self) {
         self.destroy_window();
     }
-}
-
-fn load_fallback_spine(rig_cache: &Path, poses: &CustomPoseStore) -> PetPlayer {
-    if let Ok(sp) = SpinePlayer::load(rig_cache, "2013_cerber", poses) {
-        return PetPlayer::Spine(Box::new(sp));
-    }
-    for name in list_cached_rig_keys(rig_cache) {
-        if let Ok(sp) = SpinePlayer::load(rig_cache, &name, poses) {
-            return PetPlayer::Spine(Box::new(sp));
-        }
-    }
-    PetPlayer::None
 }

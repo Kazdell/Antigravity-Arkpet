@@ -7,43 +7,27 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 
+use super::super::widgets::overlay_state::ActiveOverlay;
 use super::super::{
     HitCmd, ScrollTarget, StudioTab, StudioWindow,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui::studio) enum EscAction {
-    CloseCtxMenu,
-    CloseThemeDropdown,
-    CloseCmdPalette,
-    CloseConvPopover,
-    CloseModelPopover,
+    CloseOverlay,
     CancelPickCompanion,
     ClearSearch,
     CloseWindow,
 }
 
 impl StudioWindow {
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::ui::studio) fn resolve_esc_action(
-        ctx_menu: bool,
-        theme_open: bool,
-        cmd_palette_open: bool,
-        conv_popover_open: bool,
-        model_popover_open: bool,
+        overlay: &ActiveOverlay,
         picking_companion: bool,
         in_catalog_with_query: bool,
     ) -> EscAction {
-        if ctx_menu {
-            EscAction::CloseCtxMenu
-        } else if theme_open {
-            EscAction::CloseThemeDropdown
-        } else if cmd_palette_open {
-            EscAction::CloseCmdPalette
-        } else if conv_popover_open {
-            EscAction::CloseConvPopover
-        } else if model_popover_open {
-            EscAction::CloseModelPopover
+        if super::super::StudioWindow::overlay_is_open(overlay) {
+            EscAction::CloseOverlay
         } else if picking_companion {
             EscAction::CancelPickCompanion
         } else if in_catalog_with_query {
@@ -58,8 +42,8 @@ impl StudioWindow {
             return false;
         }
         if let Some(c) = char::from_u32(ch) {
-            self.cmd_palette_query.push(c);
-            self.cmd_palette_sel = 0;
+            self.overlay.cmd_palette_query.push(c);
+            self.overlay.cmd_palette_sel = 0;
             self.invalidate();
             true
         } else {
@@ -104,40 +88,24 @@ impl StudioWindow {
             return true;
         }
         let ctrl_down = unsafe { (GetKeyState(0x11) as u16 & 0x8000) != 0 };
+        let shift_down = unsafe { (GetKeyState(0x10) as u16 & 0x8000) != 0 };
         if vk == 0x1B {
+            if self.overlay.pending_delete_ws.take().is_some()
+                || self.sys_tab.u4.cleanup_drawer_open
+                || self.sys_tab.u4.inspected_spike.is_some()
+            {
+                self.sys_tab.u4.cleanup_drawer_open = false;
+                self.sys_tab.u4.inspected_spike = None;
+                self.invalidate();
+                return true;
+            }
             match Self::resolve_esc_action(
-                self.ctx_menu.is_some(),
-                self.theme_dropdown_open,
-                self.cmd_palette_open,
-                self.conv_popover_open,
-                self.model_popover_open,
+                &self.overlay.active,
                 self.picking_companion_slot.is_some(),
                 self.tab == StudioTab::Catalog && !self.search_query.is_empty(),
             ) {
-                EscAction::CloseCtxMenu => {
-                    self.ctx_menu = None;
-                    self.invalidate();
-                }
-                EscAction::CloseThemeDropdown => {
-                    self.theme_dropdown_open = false;
-                    self.invalidate();
-                }
-                EscAction::CloseCmdPalette => {
-                    self.cmd_palette_open = false;
-                    self.cmd_palette_query.clear();
-                    self.cmd_palette_sel = 0;
-                    self.invalidate();
-                }
-                EscAction::CloseConvPopover => {
-                    self.conv_popover_open = false;
-                    self.invalidate();
-                }
-                EscAction::CloseModelPopover => {
-                    self.model_popover_open = false;
-                    self.invalidate();
-                }
-                EscAction::CancelPickCompanion => {
-                    self.picking_companion_slot = None;
+                EscAction::CloseOverlay | EscAction::CancelPickCompanion => {
+                    self.dismiss_all_overlays();
                     self.invalidate();
                 }
                 EscAction::ClearSearch => self.dispatch_cmd(HitCmd::ClearSearch),
@@ -153,26 +121,43 @@ impl StudioWindow {
             self.dispatch_cmd(HitCmd::ToggleCmdPalette);
             return true;
         }
-        if self.cmd_palette_open {
+        if ctrl_down && shift_down && vk == 0x49 {
+            let on = Self::toggle_layout_debug();
+            let msg = if on {
+                self.tr("Layout Debug Overlay: BẬT (Ctrl+Shift+I)", "Layout Debug Overlay: ON (Ctrl+Shift+I)", "布局调试叠加层：开启 (Ctrl+Shift+I)")
+            } else {
+                self.tr("Layout Debug Overlay: TẮT", "Layout Debug Overlay: OFF", "布局调试叠加层：关闭")
+            };
+            self.set_banner(msg, true);
+            return true;
+        }
+        if matches!(self.overlay.active, ActiveOverlay::CompanionPicker { .. }) {
+            let (handled, cmd) = self.handle_companion_picker_keydown(vk as u16);
+            if let Some(c) = cmd {
+                self.dispatch_cmd(c);
+            }
+            return handled;
+        }
+        if matches!(self.overlay.active, ActiveOverlay::CmdPalette) {
             let len = self.cmd_palette_entries().len();
             return match vk {
                 0x26 => {
-                    self.cmd_palette_sel = Self::move_palette_sel(self.cmd_palette_sel, len, false);
+                    self.overlay.cmd_palette_sel = Self::move_palette_sel(self.overlay.cmd_palette_sel, len, false);
                     self.invalidate();
                     true
                 }
                 0x28 => {
-                    self.cmd_palette_sel = Self::move_palette_sel(self.cmd_palette_sel, len, true);
+                    self.overlay.cmd_palette_sel = Self::move_palette_sel(self.overlay.cmd_palette_sel, len, true);
                     self.invalidate();
                     true
                 }
                 0x0D => {
-                    self.dispatch_cmd(HitCmd::ExecCmdPalette(self.cmd_palette_sel));
+                    self.dispatch_cmd(HitCmd::ExecCmdPalette(self.overlay.cmd_palette_sel));
                     true
                 }
                 0x08 => {
-                    self.cmd_palette_query.pop();
-                    self.cmd_palette_sel = 0;
+                    self.overlay.cmd_palette_query.pop();
+                    self.overlay.cmd_palette_sel = 0;
                     self.invalidate();
                     true
                 }

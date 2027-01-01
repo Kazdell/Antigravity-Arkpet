@@ -7,6 +7,7 @@ mod bridge;
 pub use bridge::*;
 mod notes_reminders;
 pub use notes_reminders::*;
+pub mod mcp_setup;
 pub mod swarm_state;
 pub mod workspaces;
 pub use workspaces::*;
@@ -26,7 +27,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 pub const DEFAULT_MCP_PORT: u16 = 37918;
-pub const DEFAULT_WARM_WINDOW_MINS: u64 = 30;
+pub const DEFAULT_WARM_WINDOW_MINS: u64 = 120;
 pub(super) const MAX_NOTES: usize = 200;
 pub(super) const MAX_REMINDERS: usize = 200;
 const MAX_OAUTH_CLIENTS: usize = 50;
@@ -249,6 +250,31 @@ pub struct AssistantStore {
     swarm_board: Arc<swarm_state::SwarmStateBoard>,
 }
 
+pub const DEFAULT_RELAY_URL: &str = "https://arkpet-relay.arkpet.workers.dev";
+
+/// Encodes 128 random bits into a compact 22-char Base62 device ID (`[0-9A-Za-z]`).
+pub(crate) fn encode_base62_128(bytes: [u8; 16]) -> String {
+    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut n = u128::from_be_bytes(bytes);
+    let mut out = [b'0'; 22];
+    for slot in out.iter_mut().rev() {
+        *slot = ALPHABET[(n % 62) as usize];
+        n /= 62;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_valid_relay_base_url(raw: &str) -> bool {
+    let t = raw.trim().trim_end_matches('/');
+    if t.is_empty() || t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = t.strip_prefix("https://") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/') && !rest.contains('?') && !rest.contains('@')
+}
+
 impl AssistantStore {
     pub fn swarm_snapshot_json(&self) -> Value { self.swarm_board.snapshot_json() }
     pub fn swarm_upsert(&self, agent: &str, task: &str, files: Vec<String>, status: &str, note: &str) -> Value {
@@ -361,7 +387,7 @@ impl AssistantStore {
             changed = true;
         }
         let prov = mcp.get("tunnelProvider").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
-        if prov != "tailscale" && prov != "cloudflared" {
+        if prov != "tailscale" && prov != "cloudflared" && prov != "relay" {
             mcp.insert("tunnelProvider".into(), Value::String("tailscale".into()));
             changed = true;
         }
@@ -386,8 +412,16 @@ impl AssistantStore {
             mcp.insert("port".into(), json!(DEFAULT_MCP_PORT));
             changed = true;
         }
-        if !mcp.get("warmWindowMins").is_some_and(|v| v.as_u64().is_some()) {
+        let had_warm = mcp.get("warmWindowMins").and_then(|v| v.as_u64());
+        if had_warm.is_none() {
             mcp.insert("warmWindowMins".into(), json!(DEFAULT_WARM_WINDOW_MINS));
+            mcp.insert("warmWindowMigrated".into(), Value::Bool(true));
+            changed = true;
+        } else if !mcp.get("warmWindowMigrated").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if had_warm == Some(30) {
+                mcp.insert("warmWindowMins".into(), json!(DEFAULT_WARM_WINDOW_MINS));
+            }
+            mcp.insert("warmWindowMigrated".into(), Value::Bool(true));
             changed = true;
         }
         changed
@@ -419,6 +453,10 @@ impl AssistantStore {
         let passcode_configured = mcp.get("passcodeHash").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty());
         let allowed_origins = mcp.get("allowedOrigins").cloned().unwrap_or_else(|| json!(default_allowed_origins()));
 
+        let relay_url_raw = mcp.get("relayUrl").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let relay_url = if relay_url_raw.is_empty() { DEFAULT_RELAY_URL } else { relay_url_raw };
+        let relay_secret_cfg = mcp.get("relayDeviceSecret").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty());
+
         json!({
             "enabled": mcp.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
             "port": mcp.get("port").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MCP_PORT as u64),
@@ -426,6 +464,9 @@ impl AssistantStore {
             "tunnelProvider": mcp.get("tunnelProvider").and_then(|v| v.as_str()).unwrap_or("tailscale"),
             "tunnelDesired": mcp.get("tunnelDesired").and_then(|v| v.as_bool()).unwrap_or(false),
             "lastTailscaleDns": mcp.get("lastTailscaleDns").and_then(|v| v.as_str()).unwrap_or(""),
+            "relayUrl": relay_url,
+            "relayDeviceId": mcp.get("relayDeviceId").and_then(|v| v.as_str()).unwrap_or(""),
+            "relaySecretConfigured": relay_secret_cfg,
             "passcodeConfigured": passcode_configured, "allowedOrigins": allowed_origins,
             "oauthClientId": mcp.get("oauthClientId").and_then(|v| v.as_str()).unwrap_or("antigravity-pet-mcp"),
             "oauthConnectedCount": active_oauth,
@@ -441,7 +482,15 @@ impl AssistantStore {
         }
         if let Some(prov) = patch.get("tunnelProvider").and_then(|v| v.as_str()) {
             let p = prov.trim().to_ascii_lowercase();
-            if p == "tailscale" || p == "cloudflared" { mcp.insert("tunnelProvider".into(), Value::String(p)); }
+            if p == "tailscale" || p == "cloudflared" || p == "relay" {
+                mcp.insert("tunnelProvider".into(), Value::String(p));
+            }
+        }
+        if let Some(rurl) = patch.get("relayUrl").and_then(|v| v.as_str()) {
+            let clean = rurl.trim().trim_end_matches('/');
+            if clean.is_empty() || is_valid_relay_base_url(clean) {
+                mcp.insert("relayUrl".into(), Value::String(clean.to_string()));
+            }
         }
         if let Some(desired) = patch.get("tunnelDesired").and_then(|v| v.as_bool()) {
             mcp.insert("tunnelDesired".into(), Value::Bool(desired));
@@ -484,6 +533,69 @@ impl AssistantStore {
         self.get_mcp_config()
     }
 
+    pub fn get_relay_url(&self) -> String {
+        let raw = self
+            .lock_inner()
+            .mcp_obj()
+            .get("relayUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if raw.is_empty() {
+            DEFAULT_RELAY_URL.to_string()
+        } else {
+            raw
+        }
+    }
+
+    pub fn set_relay_url(&self, raw: &str) -> Result<String, String> {
+        let clean = raw.trim().trim_end_matches('/');
+        if !clean.is_empty() && !is_valid_relay_base_url(clean) {
+            return Err("Relay URL must be an https:// origin (no path or query)".into());
+        }
+        self.mutate_and_save(|guard| {
+            guard.with_mcp_mut(|mcp| {
+                mcp.insert("relayUrl".into(), Value::String(clean.to_string()));
+            });
+            ((), true)
+        });
+        Ok(self.get_relay_url())
+    }
+
+    /// Loads or generates persistent `(device_id, device_secret)` protected with Windows DPAPI.
+    pub fn ensure_relay_credentials(&self) -> Result<(String, String), String> {
+        let (existing_id, existing_enc) = {
+            let g = self.lock_inner();
+            let mcp = g.mcp_obj();
+            (
+                mcp.get("relayDeviceId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+                mcp.get("relayDeviceSecret").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+            )
+        };
+        if !existing_id.is_empty() && !existing_enc.is_empty() {
+            if let Ok(secret) = crate::platform::http_client::dpapi_unprotect_str(&existing_enc) {
+                if secret.len() >= 16 {
+                    return Ok((existing_id, secret));
+                }
+            }
+        }
+        let mut id_bytes = [0u8; 16];
+        getrandom::getrandom(&mut id_bytes).map_err(|e| format!("random id failed: {e}"))?;
+        let device_id = encode_base62_128(id_bytes);
+        let secret = random_urlsafe_token(32);
+        let protected = crate::platform::http_client::dpapi_protect_str(&secret)?;
+        self.mutate_and_save(|guard| {
+            guard.with_mcp_mut(|mcp| {
+                mcp.insert("relayDeviceId".into(), Value::String(device_id.clone()));
+                mcp.insert("relayDeviceSecret".into(), Value::String(protected.clone()));
+            });
+            ((), true)
+        });
+        Ok((device_id, secret))
+    }
+
     pub fn get_tunnel_desired(&self) -> bool {
         self.lock_inner()
             .mcp_obj()
@@ -492,7 +604,7 @@ impl AssistantStore {
             .unwrap_or(false)
     }
 
-    /// Configured keep-warm window in minutes (`0` = always-on, default `30`).
+    /// Configured keep-warm window in minutes (`0` = always-on, default `120`).
     pub fn warm_window_mins(&self) -> u64 {
         self.lock_inner()
             .mcp_obj()
@@ -635,6 +747,15 @@ impl AssistantStore {
 
     pub fn record_revoked_mcp_session(&self, sid: &str) {
         self.sessions.record_revoked(sid);
+    }
+
+    #[cfg(test)]
+    pub fn unrevoke_mcp_session(&self, sid: &str) -> bool {
+        self.sessions.unrevoke(sid)
+    }
+
+    pub fn clear_revoked_mcp_sessions(&self) -> usize {
+        self.sessions.clear_revoked()
     }
 
     pub fn flush_mcp_sessions(&self) {

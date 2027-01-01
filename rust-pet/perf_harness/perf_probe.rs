@@ -2,6 +2,8 @@
 //!
 //! Run: `cargo run --release --features perf_probe -- --perf-probe`
 
+mod ui_bench;
+
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -174,9 +176,13 @@ fn baseline_walker_search(root: &Path, query: &str, limit: usize) -> Vec<(String
     out
 }
 
-pub(crate) fn run(_args: &[String]) {
+pub(crate) fn run(args: &[String]) {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let app_root = manifest_dir.parent().unwrap_or(&manifest_dir).to_path_buf();
+    if args.iter().any(|a| a == "--ui") {
+        ui_bench::run_ui_probe(&app_root);
+        return;
+    }
     let rig_data = app_root.join("rig-data");
     let src_root = manifest_dir.join("src");
     let tmp_dir = std::env::temp_dir().join(format!("arkpet_perf_ab_{}", new_id("ab")));
@@ -267,9 +273,85 @@ pub(crate) fn run(_args: &[String]) {
     );
 
     println!("{}", "-".repeat(112));
+    run_perf_p4_p5(&app_root);
     run_w0_baseline(&app_root, &tmp_dir, &store, &mcp, &scopes);
     snapshot_process_telemetry("AFTER");
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+fn run_perf_p4_p5(app_root: &Path) {
+    use crate::engine::poses::CustomPoseStore;
+    use crate::engine::PetPlayer;
+    use crate::platform::gfx::{
+        blit_rgba_premul, blit_rgba_premul_clipped, zero_rgba_rect, DibSurface, RectI,
+    };
+
+    // P4: Spine sp38_render_ex on a real cached Arknights model at desktopSize 184 (~220px height)
+    let rig_data = app_root.join("rig-data");
+    let cache_root = rig_data.join("ark-models").join("cache");
+    let poses = CustomPoseStore::load(&rig_data.join("spine").join("custom_poses.json"));
+    let mut player = PetPlayer::load_by_id("ark:248_mgllan_epoque#60", &cache_root, &poses);
+    if !matches!(player, PetPlayer::None) {
+        let mut rgba = Vec::new();
+        measure_single("P4::Spine::sp38_render_184px", 15, || {
+            let (w, h) = player.step_and_render_desktop_rgba(
+                "idle",
+                0.033,
+                false,
+                true,
+                0,
+                false,
+                195,
+                396,
+                260,
+                &mut rgba,
+            );
+            std::hint::black_box((w, h, player.last_render_bbox()));
+        });
+        let bbox = player.last_render_bbox();
+        let bad_pma = rgba.as_chunks::<4>().0.iter().any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
+        println!("P4_CHECK: bbox={bbox:?} pma_ok={}", !bad_pma);
+    }
+
+    // P5: Interleaved A/B — Full canvas clear/blit/swizzle vs Dirty-rect clear/blit/swizzle
+    let (cw, ch) = (396usize, 396usize);
+    let len = cw * ch * 4;
+    let dirty = RectI::new(110, 80, 140, 210);
+    let mut sprite = vec![0u8; len];
+    for y in 80..290 {
+        for x in 110..250 {
+            let i = (y * cw + x) * 4;
+            sprite[i] = 180;
+            sprite[i + 1] = 140;
+            sprite[i + 2] = 220;
+            sprite[i + 3] = 255;
+        }
+    }
+    let mut canvas_a = vec![0u8; len];
+    let mut canvas_b = vec![0u8; len];
+    let mut surf_a = DibSurface::new(cw as i32, ch as i32);
+    let mut surf_b = DibSurface::new(cw as i32, ch as i32);
+    // Warm identical initial state
+    blit_rgba_premul(&mut canvas_a, (cw, ch), &sprite, (cw, ch), (0, 0));
+    surf_a.present_rgba_dirty(&canvas_a, None);
+    blit_rgba_premul_clipped(&mut canvas_b, (cw, ch), &sprite, (cw, ch), (0, 0), dirty);
+    surf_b.present_rgba_dirty(&canvas_b, Some(dirty));
+    let p5_match = canvas_a == canvas_b && surf_a.as_mut_slice() == surf_b.as_mut_slice();
+    measure_ab(
+        "P5::Gfx::dirty_composite",
+        |is_b| {
+            if is_b {
+                zero_rgba_rect(&mut canvas_b, cw, ch, dirty);
+                blit_rgba_premul_clipped(&mut canvas_b, (cw, ch), &sprite, (cw, ch), (0, 0), dirty);
+                let _ = surf_b.present_rgba_dirty(&canvas_b, Some(dirty));
+            } else {
+                canvas_a.fill(0);
+                blit_rgba_premul(&mut canvas_a, (cw, ch), &sprite, (cw, ch), (0, 0));
+                let _ = surf_a.present_rgba_dirty(&canvas_a, None);
+            }
+        },
+        p5_match,
+    );
 }
 
 fn measure_single<F: FnMut()>(label: &str, runs: usize, mut f: F) {

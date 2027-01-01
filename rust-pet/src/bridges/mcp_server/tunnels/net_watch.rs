@@ -137,6 +137,8 @@ mod win_notify {
         fn CancelMibChangeNotify2(notification_handle: *mut c_void) -> u32;
     }
 
+    // Invariant (tailscale#23165): Callback only bumps AtomicU64 + Condvar inside catch_unwind;
+    // never acquires global locks or enumerates Wintun adapters from the IP Helper callback thread.
     unsafe extern "system" fn on_route_change(
         caller_context: *mut c_void,
         _row: *mut c_void,

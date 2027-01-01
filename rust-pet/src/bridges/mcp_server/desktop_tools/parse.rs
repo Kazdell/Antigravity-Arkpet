@@ -18,8 +18,39 @@ pub(super) fn err_json(code: &str, msg: &str) -> Value {
     json!({ "ok": false, "code": code, "error": msg })
 }
 
+/// Classifies desktop tool failures into explicit `tool_err_kind` tags (Sprint 3.2).
+pub(super) fn classify_desktop_err_kind(code: &str, msg: &str) -> Option<&'static str> {
+    let lower = msg.to_ascii_lowercase();
+    if code == "RATE_LIMITED" || code == "BUSY" || lower.contains("rate limit") || lower.contains("busy") {
+        Some("busy_rate_limited")
+    } else if matches!(code, "REMOTE_DISABLED" | "BLOCKED" | "APPROVAL_REQUIRED" | "APPROVAL_PENDING" | "FORBIDDEN")
+        || lower.contains("permission")
+        || lower.contains("access denied")
+        || lower.contains("uipi")
+    {
+        Some("permission_denied")
+    } else if matches!(code, "MONITOR_NOT_FOUND" | "WINDOW_NOT_FOUND" | "STALE_SCENE")
+        || lower.contains("target_missing")
+        || lower.contains("no target window")
+        || lower.contains("window not found")
+        || lower.contains("no matching window")
+    {
+        Some("target_missing")
+    } else if lower.contains("not found") || lower.contains("timeout") || lower.contains("timed out") {
+        Some("ui_timeout")
+    } else {
+        None
+    }
+}
+
 pub(super) fn ctl_err(e: &ControlError) -> Value {
-    json!({ "ok": false, "code": e.code(), "error": e.to_string() })
+    let code = e.code();
+    let msg = e.to_string();
+    let mut out = json!({ "ok": false, "code": code, "error": msg });
+    if let Some(kind) = classify_desktop_err_kind(code, &msg) {
+        out["toolErrKind"] = json!(kind);
+    }
+    out
 }
 
 pub(super) fn state_name(s: SessionState) -> String {

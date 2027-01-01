@@ -410,6 +410,13 @@ fn test_keep_alive_forces_close_on_client_close_leftover_and_400_or_500() {
 }
 
 #[test]
+fn test_phase_b_monotonic_header_deadline_clamps_slowloris() {
+    assert_eq!(clamp_header_deadline_ms(0, 30_000, 10_000), 10_000);
+    assert_eq!(clamp_header_deadline_ms(50_000, 80_000, 10_000), 60_000);
+    assert_eq!(clamp_header_deadline_ms(1_000, 5_000, 10_000), 5_000);
+}
+
+#[test]
 fn test_m5_send_plain_error_attaches_retry_after_only_for_503_and_429() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

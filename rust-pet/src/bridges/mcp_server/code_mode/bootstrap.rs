@@ -75,30 +75,62 @@ pub(super) const JS_SANDBOX_BOOTSTRAP: &str = r#"
   }
 
   const __MAX_JSON_DEPTH = 64;
+  const __MAX_JSON_NODES = 200000;
   const __Set = Set;
-  function __checkJsonDepth(val, depth, seen) {
-    if (val === null || typeof val !== "object") return;
-    if (seen.has(val)) {
-      throw new TypeError("SERIALIZATION_ERROR: circular reference cannot be serialized to JSON");
-    }
-    if (depth > __MAX_JSON_DEPTH) {
-      __oom("JSON serialization exceeds max depth (" + __MAX_JSON_DEPTH + ")");
-    }
-    seen.add(val);
-    try {
-      if (__ArrayIsArray(val)) {
-        for (let i = 0; i < val.length; i++) __checkJsonDepth(val[i], depth + 1, seen);
-        return;
+  const __ObjectKeys = Object.keys;
+  // Iterative depth/cycle/toJSON/sparse-array guard (Boa #5637): single JS cap = 64.
+  function __checkJsonDepth(rootVal) {
+    if (rootVal === null || typeof rootVal !== "object") return;
+    const ancestors = new __Set();
+    const stack = [{ val: rootVal, depth: 0, leaving: false }];
+    let visited = 0;
+    while (stack.length > 0) {
+      const frame = stack.pop();
+      const cur = frame.val;
+      if (frame.leaving) {
+        ancestors.delete(cur);
+        continue;
       }
-      const keys = Object.keys(val);
-      for (let i = 0; i < keys.length; i++) __checkJsonDepth(val[keys[i]], depth + 1, seen);
-    } finally {
-      seen.delete(val);
+      if (cur === null || typeof cur !== "object") continue;
+      if (ancestors.has(cur)) {
+        throw new TypeError("SERIALIZATION_ERROR: circular reference cannot be serialized to JSON");
+      }
+      if (frame.depth > __MAX_JSON_DEPTH) {
+        __oom("JSON serialization exceeds max depth (" + __MAX_JSON_DEPTH + ")");
+      }
+      visited++;
+      if (visited > __MAX_JSON_NODES) {
+        __oom("JSON serialization exceeds max node budget (" + __MAX_JSON_NODES + ")");
+      }
+      ancestors.add(cur);
+      stack.push({ val: cur, depth: frame.depth, leaving: true });
+      let target = cur;
+      const toJsonFn = cur.toJSON;
+      if (typeof toJsonFn === "function") {
+        const replaced = toJsonFn.call(cur, "");
+        if (replaced === null || typeof replaced !== "object") continue;
+        if (replaced !== cur) {
+          if (frame.depth + 1 > __MAX_JSON_DEPTH) {
+            __oom("JSON serialization exceeds max depth (" + __MAX_JSON_DEPTH + ")");
+          }
+          stack.push({ val: replaced, depth: frame.depth + 1, leaving: false });
+          continue;
+        }
+        target = replaced;
+      }
+      // Use Object.keys for both arrays and objects so sparse arrays (a[1e9] = 1) never hang.
+      const keys = __ObjectKeys(target);
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const child = target[keys[i]];
+        if (child !== null && typeof child === "object") {
+          stack.push({ val: child, depth: frame.depth + 1, leaving: false });
+        }
+      }
     }
   }
 
   function __safeStringify(val, maxChars, label) {
-    __checkJsonDepth(val, 0, new __Set());
+    __checkJsonDepth(val);
     let chars = 0;
     try {
       return __JSONStringify(val, function(k, v) {
@@ -645,11 +677,24 @@ __DESKTOP_METHODS__
     });
   }
   __lockMethod(JSON, "stringify", function stringify(val, replacer, space) {
-    __checkJsonDepth(val, 0, new __Set());
+    __checkJsonDepth(val);
     if (replacer === undefined && space === undefined) {
       return __safeStringify(val, __MAX_STRING_CHARS, "JSON.stringify");
     }
-    const out = __JSONStringify(val, replacer, space);
+    let guardedReplacer = replacer;
+    if (typeof replacer === "function") {
+      let repCalls = 0;
+      guardedReplacer = function(k, v) {
+        repCalls++;
+        if (repCalls > __MAX_JSON_NODES) __oom("JSON.stringify replacer exceeded node budget");
+        const outVal = replacer.call(this, k, v);
+        if (outVal !== null && typeof outVal === "object" && outVal !== v) {
+          __checkJsonDepth(outVal);
+        }
+        return outVal;
+      };
+    }
+    const out = __JSONStringify(val, guardedReplacer, space);
     if (typeof out === "string" && out.length > __MAX_STRING_CHARS) {
       __oom("JSON.stringify exceeds 16 MB string cap");
     }

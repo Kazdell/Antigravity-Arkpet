@@ -4,10 +4,10 @@ use tiny_skia::PixmapMut;
 use windows_sys::Win32::Graphics::Gdi::DeleteObject;
 
 use crate::platform::gfx::{
-    draw_line, draw_prts_panel, fill_circle, fill_rr, fill_rr_border, make_role_font, stroke_rr,
+    draw_line, fill_circle, fill_rr, fill_rr_border, make_role_font, stroke_rr,
     FontRole, GdiTextMask,
 };
-use crate::ui::theme::{DpiScale, ThemePalette, RAD_CTRL};
+use crate::ui::theme::{ThemePalette, RAD_CTRL};
 #[cfg(test)]
 use crate::ui::theme::{CatppuccinFlavor, UiAccent};
 
@@ -123,9 +123,9 @@ fn draw_session_banner_pill(rgba: &mut [u8], size: (usize, usize), b: &SessionHu
     let py = 8;
     let accent = if b.is_amber { p.status_warn } else { p.accent };
     let bg = [p.bg_mantle[0], p.bg_mantle[1], p.bg_mantle[2], 238];
-    let border = [accent[0], accent[1], accent[2], 185];
+    let border = [p.border_subtle[0], p.border_subtle[1], p.border_subtle[2], 220];
     if let Some(mut pm) = PixmapMut::from_bytes(rgba, size.0 as u32, size.1 as u32) {
-        draw_prts_panel(&mut pm, (px as f32, py as f32, pw as f32, ph as f32), RAD_CTRL, DpiScale::DEFAULT, bg, border, accent);
+        fill_rr_border(&mut pm, (px as f32, py as f32, pw as f32, ph as f32), RAD_CTRL, bg, border);
         fill_circle(&mut pm, px as f32 + 12.0, py as f32 + ph as f32 * 0.5, 3.5, [accent[0], accent[1], accent[2], 255]);
     }
     mask.draw_text(rgba, size, font, &txt, (px + 22, py + (ph - th) / 2), p.ink_primary);

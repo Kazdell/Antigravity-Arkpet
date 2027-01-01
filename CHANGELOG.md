@@ -6,6 +6,13 @@ Mọi thay đổi đáng chú ý của dự án được ghi nhận theo phiên 
 
 ## [Unreleased]
 
+## [0.8.17] — 2027-01-01
+
+### Cải tiến
+- **ArkPet Relay & Kết nối MCP:** Bổ sung ArkPet Relay cho URL HTTPS cố định, tự kiểm tra và phục hồi kết nối công khai, sửa lỗi treo khi kết nối lại.
+- **Tối ưu hiệu năng & Giao diện Studio:** Giảm tải CPU/RAM khi chạy nền, làm mượt phản hồi giao diện, cải thiện bố cục tab Hệ thống, quản lý phiên và phân quyền công cụ MCP.
+- **Ổn định & Bảo trì:** Tinh gọn cấu trúc mã nguồn, tăng cường kiểm soát chất lượng và độ tin cậy khi vận hành.
+
 ## [0.8.16] — 2026-12-30
 
 ### Cải tiến

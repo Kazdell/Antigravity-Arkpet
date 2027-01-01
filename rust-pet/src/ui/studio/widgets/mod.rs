@@ -1,10 +1,19 @@
-mod anim;
+pub(in crate::ui::studio) mod anim;
 mod controls;
+pub(in crate::ui::studio) mod debug_overlay;
 mod edit;
+pub(in crate::ui::studio) mod overlay_state;
 pub(crate) mod view_model;
-pub(in crate::ui::studio) use popovers::{filter_cmd_entries, CmdPaletteEntry};
-mod popovers;
+pub(in crate::ui::studio) use popovers::CmdPaletteEntry;
+pub(in crate::ui::studio) mod popovers;
+mod settings_card;
+mod sidebar;
+mod status_badge;
+pub(in crate::ui::studio) mod text_cache;
+pub(in crate::ui::studio) mod toast_host;
 pub(in crate::ui::studio) use anim::TIMER_STUDIO_ANIM;
+pub(in crate::ui::studio) use settings_card::SettingsCardSpec;
+pub(in crate::ui::studio) use status_badge::BadgeTone;
 
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
@@ -19,8 +28,7 @@ use crate::engine::catalog::CatalogVariant;
 use crate::engine::poses::CustomPoseStore;
 use crate::engine::PetPlayer;
 use crate::platform::gfx::{
-    blit_rgba_premul_clipped, fill_circle, fill_rr, fill_rr_border,
-    stroke_rr, RectI,
+    blit_rgba_premul_clipped, fill_circle, fill_rr, fill_rr_border, RectI,
 };
 
 use crate::ui::icons::{draw_icon, IconKind};
@@ -37,33 +45,58 @@ pub(super) enum BtnTone {
 }
 
 impl StudioWindow {
+    #[inline]
+    pub(in crate::ui::studio) fn intersect_rect(r: RectI, clip: RectI) -> Option<RectI> {
+        let x0 = r.x.max(clip.x);
+        let y0 = r.y.max(clip.y);
+        let x1 = (r.x + r.w).min(clip.x + clip.w);
+        let y1 = (r.y + r.h).min(clip.y + clip.h);
+        (x1 > x0 && y1 > y0).then_some(RectI::new(x0, y0, x1 - x0, y1 - y0))
+    }
+
     pub(super) fn with_pm(&mut self, f: impl FnOnce(&mut PixmapMut)) {
-        if let Some(mut pm) =
-            PixmapMut::from_bytes(&mut self.canvas, self.win_w as u32, self.win_h as u32)
-        {
+        let bw = self.surf.w.max(self.win_w).max(1) as u32;
+        let bh = self.surf.h.max(self.win_h).max(1) as u32;
+        if let Some(mut pm) = PixmapMut::from_bytes(&mut self.canvas, bw, bh) {
             f(&mut pm);
         }
     }
 
     pub(super) fn zone(&mut self, rect: RectI, cmd: HitCmd) {
-        self.zones.push(HitZone { rect, cmd });
+        if !self.preserve_zones_on_partial {
+            self.zones.push(HitZone { rect, cmd });
+        }
+    }
+
+    #[inline]
+    fn font_slot_id(&self, font: HFONT) -> u8 {
+        if font == self.font_h1 {
+            0
+        } else if font == self.font_h2 {
+            1
+        } else if font == self.font_body {
+            2
+        } else if font == self.font_small {
+            3
+        } else if font == self.font_badge {
+            4
+        } else if font == self.font_mono {
+            5
+        } else {
+            u8::MAX
+        }
     }
 
     pub(super) fn measure(&self, font: HFONT, text: &str) -> (i32, i32) {
-        self.tmask.measure(font, text)
+        let fid = self.font_slot_id(font);
+        self.text_cache
+            .borrow_mut()
+            .measure_or_insert(fid, text, || self.tmask.measure(font, text))
     }
 
     /// Active theme preset + accent palette for this Studio window.
     pub(in crate::ui::studio) fn palette(&self) -> ThemePalette {
         ThemePalette::for_theme(self.effective_theme(), self.settings.ui_accent)
-    }
-
-    pub(super) fn draw_focus_outline(&mut self, r: RectI, radius: f32) {
-        let scale = self.dpi_scale;
-        let ring = self.palette().focus_ring;
-        self.with_pm(|pm| {
-            stroke_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), radius, scale.dpf(1.5), ring);
-        });
     }
 
     pub(super) fn draw_scrollbar(
@@ -107,16 +140,41 @@ impl StudioWindow {
             fill_rr(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), srad, p.bg_base);
             fill_rr(pm, (track.x as f32, thumb_y, track.w as f32, thumb_h), srad, thumb_col);
         });
+        if !self.preserve_zones_on_partial {
         self.scrollbar_tracks.push(ScrollbarHit {
             target,
             track,
             thumb,
             max_scroll,
         });
+        }
     }
 
     pub(super) fn truncate(&self, font: HFONT, text: &str, max_w: i32) -> String {
-        self.tmask.truncate(font, text, max_w)
+        let fid = self.font_slot_id(font);
+        self.text_cache
+            .borrow_mut()
+            .truncate_or_insert(fid, max_w, text, || self.tmask.truncate(font, text, max_w))
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(in crate::ui::studio) fn draw_text_truncated(
+        &mut self,
+        font: HFONT,
+        text: &str,
+        max_w: i32,
+        dst_x: i32,
+        dst_y: i32,
+        color: [u8; 4],
+        clip: RectI,
+    ) {
+        let (w, _) = self.measure(font, text);
+        if w <= max_w {
+            self.draw_text_clipped(font, text, dst_x, dst_y, color, clip);
+        } else {
+            let truncated = self.truncate(font, text, max_w);
+            self.draw_text_clipped(font, &truncated, dst_x, dst_y, color, clip);
+        }
     }
 
     pub(super) fn draw_text_clipped(
@@ -130,7 +188,7 @@ impl StudioWindow {
     ) {
         self.tmask.draw_text_clipped(
             &mut self.canvas,
-            (self.win_w as usize, self.win_h as usize),
+            (self.surf.w.max(self.win_w) as usize, self.surf.h.max(self.win_h) as usize),
             (font, color),
             text,
             (dst_x, dst_y),
@@ -148,7 +206,7 @@ impl StudioWindow {
     ) {
         self.tmask.draw_text(
             &mut self.canvas,
-            (self.win_w as usize, self.win_h as usize),
+            (self.surf.w.max(self.win_w) as usize, self.surf.h.max(self.win_h) as usize),
             font,
             text,
             (dst_x, dst_y),
@@ -167,7 +225,7 @@ impl StudioWindow {
     ) {
         blit_rgba_premul_clipped(
             &mut self.canvas,
-            (self.win_w as usize, self.win_h as usize),
+            (self.surf.w.max(self.win_w) as usize, self.surf.h.max(self.win_h) as usize),
             src,
             (sw, sh),
             (dst_x, dst_y),
@@ -227,7 +285,9 @@ impl StudioWindow {
     ) -> Option<Arc<[u8]>> {
         let key = format!("{}|m|{}", v.id, target);
         if let Some(entry) = self.thumb_cache.get(&key) {
-            return entry.clone();
+            let hit = entry.clone();
+            Self::touch_thumb_lru(&mut self.thumb_cache_order, &key);
+            return hit;
         }
         let chibi_path = self
             .rig_data
@@ -235,16 +295,13 @@ impl StudioWindow {
             .join("thumbs_chibi")
             .join(format!("{}.png", v.safe_key));
         let loaded = self.load_model_thumb(v, &chibi_path, target);
-        if self.thumb_cache.len() >= 384 {
-            self.thumb_cache.retain(|_, val| val.is_some());
-            if self.thumb_cache.len() >= 384 {
-                let drop_keys: Vec<String> = self.thumb_cache.keys().take(96).cloned().collect();
-                for k in drop_keys {
-                    self.thumb_cache.remove(&k);
-                }
-            }
-        }
-        self.thumb_cache.insert(key, loaded.clone());
+        Self::insert_thumb_with_budget(
+            &mut self.thumb_cache,
+            &mut self.thumb_cache_order,
+            &mut self.thumb_cache_bytes,
+            key,
+            loaded.clone(),
+        );
         loaded
     }
 
@@ -255,7 +312,9 @@ impl StudioWindow {
         };
         let key = format!("{}|{}|{}", v.id, mode_tag, target);
         if let Some(entry) = self.thumb_cache.get(&key) {
-            return entry.clone();
+            let hit = entry.clone();
+            Self::touch_thumb_lru(&mut self.thumb_cache_order, &key);
+            return hit;
         }
 
         let chibi_path = self
@@ -269,16 +328,13 @@ impl StudioWindow {
             CatalogArtMode::Portrait => self.load_portrait_thumb(v, &chibi_path, target),
         };
 
-        if !self.thumb_cache.contains_key(&key) && self.thumb_cache.len() >= 384 {
-            self.thumb_cache.retain(|_, val| val.is_some());
-            if self.thumb_cache.len() >= 384 {
-                let drop_keys: Vec<String> = self.thumb_cache.keys().take(96).cloned().collect();
-                for k in drop_keys {
-                    self.thumb_cache.remove(&k);
-                }
-            }
-        }
-        self.thumb_cache.insert(key, loaded.clone());
+        Self::insert_thumb_with_budget(
+            &mut self.thumb_cache,
+            &mut self.thumb_cache_order,
+            &mut self.thumb_cache_bytes,
+            key,
+            loaded.clone(),
+        );
         loaded
     }
 
@@ -301,7 +357,7 @@ impl StudioWindow {
 
     pub(super) fn draw_icon_btn(&mut self, r: &RectI, ico: IconKind, col: [u8; 4]) {
         let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
-        let hf = self.anim.hover_factor(r);
+        let hf = self.anim_hover_factor(r);
         let sc = self.dpi_scale;
         let mut hc = self.palette().bg_surface1;
         self.with_pm(|pm| {
@@ -324,9 +380,9 @@ impl StudioWindow {
         let rect_f = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
         let rad_card = self.dpi_scale.dpf(RAD_CARD);
         let rad_ctrl = self.dpi_scale.dpf(RAD_CTRL);
-        let hf = if hov { self.anim.hover_factor(r) } else { 0.0 };
+        let hf = if hov { self.anim_hover_factor(r) } else { 0.0 };
         let p = self.palette();
-        let mix = anim::lerp_rgba;
+        let mix = Self::lerp_rgba;
         self.with_pm(|pm| match tone {
             BtnTone::PrimaryCta => {
                 fill_rr(pm, rect_f, rad_card, mix(p.accent, p.accent_hov, hf));
@@ -414,22 +470,6 @@ impl StudioWindow {
             r.y + ((r.h - th) / 2).max(2),
             fg,
             vis,
-        );
-    }
-
-    pub(super) fn draw_section_kicker(&mut self, rect: RectI, clip: RectI, text: &str) {
-        if rect.y + rect.h <= clip.y + 2 || rect.y >= clip.y + clip.h - 2 {
-            return;
-        }
-        let sc = self.dpi_scale;
-        let (_, th) = self.measure(self.font_badge, text);
-        self.draw_text_clipped(
-            self.font_badge,
-            text,
-            rect.x + sc.dp(14),
-            rect.y + ((rect.h - th) / 2).max(0),
-            self.palette().ink_muted,
-            clip,
         );
     }
 

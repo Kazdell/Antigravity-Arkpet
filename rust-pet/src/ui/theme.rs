@@ -1,5 +1,5 @@
 //! Shared Catppuccin 4-Flavor + 3-Accent design tokens across Pet Studio, Quick Chat, Tray Menu,
-//! Approval Card, Hover Dock, Overlay, and HUD. Spec reference: `D:\DesktopPet\DESIGN.md` (v2.1.0).
+//! Approval Card, Hover Dock, Overlay, and HUD. Spec reference: `D:\DesktopPet\DESIGN.md` (v2.2.1).
 
 pub use crate::core::settings::{CatppuccinFlavor, UiAccent};
 
@@ -16,10 +16,33 @@ pub const PARTICLE_TECH_PULSE_RGB: [u8; 3] = [56, 189, 248];
 pub const PARTICLE_DARK_SIGIL_OUTER_RGB: [u8; 3] = [192, 132, 252];
 pub const PARTICLE_DARK_SIGIL_INNER_RGB: [u8; 3] = [239, 68, 68];
 
-// Corner radii
-pub const RAD_WINDOW: f32 = 6.0;
-pub const RAD_CARD: f32 = 10.0;
-pub const RAD_CTRL: f32 = 7.0;
+// Corner radii (Windows 11 Fluent 2 tokens)
+pub const RAD_WINDOW: f32 = 8.0;
+pub const RAD_CARD: f32 = 4.0;
+pub const RAD_CTRL: f32 = 4.0;
+#[allow(dead_code)]
+pub const RAD_GRID: f32 = 0.0;
+
+// 4 epx grid, hit targets & Fluent 2 motion tokens
+#[allow(dead_code)]
+pub const GRID_BASE_DP: i32 = 4;
+#[allow(dead_code)]
+pub const HIT_CTRL_H_DP: i32 = 34;
+#[allow(dead_code)]
+pub const HIT_ICON_MIN_DP: i32 = 28;
+#[allow(dead_code)]
+pub const MOTION_FAST_MS: u32 = 83;
+#[allow(dead_code)]
+pub const MOTION_STD_MS: u32 = 167;
+#[allow(dead_code)]
+pub const MOTION_NAV_MS: u32 = 250;
+
+/// Snaps a logical/scaled coordinate to the nearest integer physical pixel.
+#[inline]
+#[allow(dead_code)]
+pub fn snap_px(v: f32) -> i32 {
+    v.round() as i32
+}
 
 /// Per-flavor / per-accent runtime palette (DESIGN.md 2A/2B).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,14 +67,11 @@ pub struct ThemePalette {
     pub accent_ring: [u8; 4],
     pub toggle_on_bg: [u8; 4],
     pub status_ok: [u8; 4],
-    pub status_ok_border: [u8; 4],
     pub ok_soft_bg: [u8; 4],
     pub status_warn: [u8; 4],
     pub warn_soft_bg: [u8; 4],
-    pub warn_border: [u8; 4],
     pub status_danger: [u8; 4],
     pub danger_soft_bg: [u8; 4],
-    pub danger_border: [u8; 4],
     pub err_bg: [u8; 4],
     pub err_fg: [u8; 4],
     pub success_banner_bg: [u8; 4],
@@ -90,7 +110,7 @@ type FlavorHex = [u32; 14];
 
 const MOCHA: FlavorHex = [
     0x11111B, 0x181825, 0x1E1E2E, 0x28293D, 0x363850, 0x313244, 0x585B70, 0xCDD6F4, 0xA6ADC8,
-    0x8C93B0, 0x11111B, 0xA6E3A1, 0xF9E2AF, 0xF38BA8,
+    0x9EA5C2, 0x11111B, 0xA6E3A1, 0xF9E2AF, 0xF38BA8,
 ];
 const MACCHIATO: FlavorHex = [
     0x181926, 0x1E2030, 0x24273A, 0x2F3348, 0x3E435D, 0x363A4F, 0x6E738D, 0xCAD3F5, 0xA5ADCB,
@@ -126,7 +146,7 @@ const EVERFOREST_DARK: FlavorHex = [
 ];
 const LATTE: FlavorHex = [
     0xDCE0E8, 0xE6E9EF, 0xEFF1F5, 0xFFFFFF, 0xE4E8F0, 0xCCD0DA, 0x8C8FA1, 0x4C4F69, 0x5C5F77,
-    0x646782, 0xFFFFFF, 0x2D7D1E, 0x9A5A05, 0xB81B3D,
+    0x565973, 0xFFFFFF, 0x226616, 0x854C00, 0xB81B3D,
 ];
 const ONE_LIGHT: FlavorHex = [
     0xE1E2E5, 0xEBECEE, 0xF5F6F8, 0xFFFFFF, 0xE5E7EB, 0xCFD2D8, 0x7A7F8C, 0x2B2F3A, 0x464B58,
@@ -203,14 +223,11 @@ impl ThemePalette {
             accent_ring: with_alpha(accent_c, 108),
             toggle_on_bg: mix(s1, accent_c, 150),
             status_ok: ok,
-            status_ok_border: with_alpha(ok, 108),
             ok_soft_bg: with_alpha(ok, 33),
             status_warn: warn,
             warn_soft_bg: with_alpha(warn, 33),
-            warn_border: with_alpha(warn, 115),
             status_danger: danger,
             danger_soft_bg: with_alpha(danger, 33),
-            danger_border: with_alpha(danger, 122),
             err_bg: with_alpha(mix(mantle, danger, 90), 235),
             err_fg: ink,
             success_banner_bg: with_alpha(mix(mantle, ok, 50), 244),
@@ -243,7 +260,8 @@ impl ThemePalette {
 
     /// Card surface (high opacity on Mica to keep WCAG contrast).
     pub fn bg_surface(&self, mica: bool) -> [u8; 4] {
-        if mica { with_alpha(self.bg_mantle, 220) } else { self.bg_mantle }
+        let base = mix(self.bg_mantle, self.bg_surface0, 128);
+        if mica { with_alpha(base, 230) } else { base }
     }
 
     /// Win32 COLORREF (0x00BBGGRR) for child EDIT background.
@@ -305,7 +323,7 @@ pub fn effective_ui_scale(os_dpi: DpiScale, win_w: i32, win_h: i32) -> DpiScale 
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_ui_scale, CatppuccinFlavor, DpiScale, ThemePalette, UiAccent};
+    use super::{effective_ui_scale, snap_px, CatppuccinFlavor, DpiScale, ThemePalette, UiAccent};
 
     fn relative_luminance(c: [u8; 4]) -> f64 {
         let lin = |v: u8| {
@@ -326,8 +344,6 @@ mod tests {
             (_, "border") => 2.2,
             (CatppuccinFlavor::Macchiato, "muted_s0") => 4.4,
             (CatppuccinFlavor::Frappe, "muted_s0") => 3.8,
-            (CatppuccinFlavor::Latte, "ok") => 4.2,
-            (CatppuccinFlavor::Latte, "warn") => 4.49,
             (CatppuccinFlavor::SolarizedLight, "ok") => 4.2,
             (CatppuccinFlavor::SolarizedLight, "warn") => 4.2,
             (CatppuccinFlavor::GruvboxLight, "ok") => 4.2,
@@ -357,8 +373,19 @@ mod tests {
                 assert!(contrast_ratio(p.status_warn, p.bg_mantle) >= floor(f, "warn", 4.5), "{f:?} warn");
                 assert!(contrast_ratio(p.status_danger, p.bg_mantle) >= 4.5, "{f:?} danger");
                 assert!(contrast_ratio(p.border_control, p.bg_base) >= floor(f, "border", 3.0), "{f:?} border");
+                if matches!(f, CatppuccinFlavor::Mocha | CatppuccinFlavor::Latte) {
+                    assert!(contrast_ratio(p.ink_muted, p.bg_surface1) >= 4.5, "{f:?} muted/s1");
+                    assert!(contrast_ratio(p.status_ok, p.bg_surface1) >= 4.5, "{f:?} ok/s1");
+                    assert!(contrast_ratio(p.status_warn, p.bg_surface1) >= 4.5, "{f:?} warn/s1");
+                    let surf = p.bg_surface(false);
+                    assert_eq!(surf[3], 255);
+                    assert_eq!(p.bg_surface(true)[3], 230);
+                    assert!(contrast_ratio(p.ink_muted, surf) >= 4.5, "{f:?} muted/surface");
+                }
             }
         }
+        assert_eq!(snap_px(12.4), 12);
+        assert_eq!(snap_px(12.6), 13);
     }
 
     #[test]

@@ -13,6 +13,10 @@ use windows_sys::Win32::Networking::WinHttp::{
 };
 use windows_sys::Win32::Foundation::GlobalFree;
 
+use super::external_probe::{
+    ExternalTsProbe, PublicProbeErrorKind, PublicProbeFailure, PublicProbeOutcome,
+};
+pub(crate) use super::external_probe::remaining_wall_clock_ms;
 use super::net_context::NetworkSnapshot;
 use super::net_watch::{EV_DISPLAY_WAKE, EV_POWER_RESUME};
 
@@ -20,13 +24,73 @@ pub(crate) const DEBOUNCE_NORMAL_MS: u64 = 600;
 pub(crate) const DEBOUNCE_VPN_MS: u64 = 1_000;
 pub(crate) const FAST_PROBE_TIMEOUT_MS: i32 = 1_500;
 pub(crate) const NORMAL_PROBE_TIMEOUT_MS: i32 = 3_000;
+#[cfg(test)]
 pub(crate) const MIN_SELF_HEAL_COOLDOWN_SECS: u64 = 15;
+pub(crate) const AUTO_HEAL_BACKOFF_SECS: &[u64] = &[15, 30, 60, 120, 300];
 pub(crate) const DISPLAY_POWER_COALESCE_MS: u64 = 3_000;
 pub(crate) const SLEEP_RESUME_CLOCK_JUMP_SECS: u64 = 10;
 
+/// Exponential backoff guard preventing `tailscale funnel reset` spam during prolonged outages.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AutoHealBackoff {
+    last_heal_secs: Option<u64>,
+    consecutive_heals: u32,
+}
+
+impl AutoHealBackoff {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn required_cooldown_secs(&self) -> u64 {
+        if self.consecutive_heals == 0 {
+            return 0;
+        }
+        let idx = (self.consecutive_heals.saturating_sub(1)) as usize;
+        AUTO_HEAL_BACKOFF_SECS.get(idx).copied().unwrap_or(300)
+    }
+
+    pub(crate) fn can_heal(&self, now_secs: u64, offline: bool) -> bool {
+        if offline {
+            return false;
+        }
+        match self.last_heal_secs {
+            Some(prev) => now_secs.saturating_sub(prev) >= self.required_cooldown_secs(),
+            None => true,
+        }
+    }
+
+    pub(crate) fn record_heal(&mut self, now_secs: u64) {
+        self.last_heal_secs = Some(now_secs);
+        self.consecutive_heals = self.consecutive_heals.saturating_add(1);
+    }
+
+    pub(crate) fn on_probe_healthy(&mut self) {
+        self.last_heal_secs = None;
+        self.consecutive_heals = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn consecutive_heals(&self) -> u32 {
+        self.consecutive_heals
+    }
+}
+
+pub(crate) fn should_skip_heal_for_probe_failure(
+    failure: &PublicProbeFailure,
+    offline: bool,
+) -> bool {
+    offline || failure.should_skip_heal_as_offline()
+}
+
 pub(crate) trait ReachabilityProbe: Send {
     fn reset_transport(&mut self);
-    fn probe_public(&mut self, host: &str, timeout_ms: i32) -> Result<u32, (u32, u32)>;
+    fn probe_public_path_detailed(
+        &mut self,
+        host: &str,
+        path: &str,
+        timeout_ms: i32,
+    ) -> Result<PublicProbeOutcome, PublicProbeFailure>;
 }
 
 pub(crate) fn is_http_success_status(status_code: u32) -> bool {
@@ -89,6 +153,7 @@ pub(crate) fn is_warm_always_on(window_secs: u64, tunnel_desired: bool) -> bool 
     window_secs == 0 && tunnel_desired
 }
 
+#[cfg(test)]
 pub(crate) fn can_run_self_heal_with_cooldown(
     last_heal_secs: Option<u64>,
     now_secs: u64,
@@ -199,12 +264,14 @@ impl Drop for WinHttpSessionGuard {
 
 pub(crate) struct WinHttpHeadHealthProbe {
     session: WinHttpSessionGuard,
+    ts_probe: ExternalTsProbe,
 }
 
 impl WinHttpHeadHealthProbe {
     pub(crate) fn new() -> Self {
         Self {
             session: WinHttpSessionGuard::open(),
+            ts_probe: ExternalTsProbe::new(),
         }
     }
 }
@@ -212,17 +279,40 @@ impl WinHttpHeadHealthProbe {
 impl ReachabilityProbe for WinHttpHeadHealthProbe {
     fn reset_transport(&mut self) {
         self.session.reset();
+        self.ts_probe.reset();
     }
 
-    fn probe_public(&mut self, host: &str, timeout_ms: i32) -> Result<u32, (u32, u32)> {
-        let session = self.session.ensure_open()?;
+    fn probe_public_path_detailed(
+        &mut self,
+        host: &str,
+        path: &str,
+        timeout_ms: i32,
+    ) -> Result<PublicProbeOutcome, PublicProbeFailure> {
+        let session = self.session.ensure_open().map_err(|(sc, we)| PublicProbeFailure {
+            kind: PublicProbeErrorKind::ConnectOrTlsFailed,
+            status_code: sc,
+            win_err: we,
+            resolved_ip: None,
+            reason: format!("WinHTTP init failed ({we})"),
+        })?;
+        // Bypass Windows MagicDNS/NRPT completely for Tailscale Funnel hosts.
+        if host.ends_with(".ts.net") {
+            return self.ts_probe.probe_ts_host(session, host, timeout_ms);
+        }
         let host_w = to_wide_null(host);
         let verb_w = to_wide_null("HEAD");
-        let path_w = to_wide_null("/health");
+        let path_w = to_wide_null(if path.is_empty() { "/health" } else { path });
         unsafe {
             let conn = WinHttpConnect(session, host_w.as_ptr(), 443, 0);
             if conn.is_null() {
-                return Err((0, GetLastError()));
+                let we = GetLastError();
+                return Err(PublicProbeFailure {
+                    kind: PublicProbeErrorKind::ConnectOrTlsFailed,
+                    status_code: 0,
+                    win_err: we,
+                    resolved_ip: None,
+                    reason: format!("WinHTTP connect failed ({we})"),
+                });
             }
             let req = WinHttpOpenRequest(
                 conn,
@@ -234,10 +324,23 @@ impl ReachabilityProbe for WinHttpHeadHealthProbe {
                 WINHTTP_FLAG_SECURE,
             );
             let res = if !req.is_null() {
-                // P0-4: Isolate per-request timeout on `req` so fast 1.5s never leaks to 3s probes.
-                WinHttpSetTimeouts(req, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
-                let sent = WinHttpSendRequest(req, ptr::null(), 0, ptr::null(), 0, 0, 0) != 0;
-                let recvd = sent && WinHttpReceiveResponse(req, ptr::null_mut()) != 0;
+                let phase_t0 = std::time::Instant::now();
+                let mut sent = false;
+                if let Some(rem1) = remaining_wall_clock_ms(timeout_ms, 0) {
+                    WinHttpSetTimeouts(req, rem1, rem1, rem1, rem1);
+                    sent = WinHttpSendRequest(req, ptr::null(), 0, ptr::null(), 0, 0, 0) != 0;
+                }
+                let recvd = if sent {
+                    let elapsed = phase_t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    if let Some(rem2) = remaining_wall_clock_ms(timeout_ms, elapsed) {
+                        WinHttpSetTimeouts(req, rem2, rem2, rem2, rem2);
+                        WinHttpReceiveResponse(req, ptr::null_mut()) != 0
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 let r = if recvd {
                     let mut status_code: u32 = 0;
                     let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
@@ -250,17 +353,49 @@ impl ReachabilityProbe for WinHttpHeadHealthProbe {
                         ptr::null_mut(),
                     ) != 0;
                     if queried && is_http_success_status(status_code) {
-                        Ok(status_code)
+                        Ok(PublicProbeOutcome {
+                            status_code,
+                            resolved_ip: None,
+                        })
                     } else {
-                        Err((status_code, if queried { 0 } else { GetLastError() }))
+                        let we = if queried { 0 } else { GetLastError() };
+                        Err(PublicProbeFailure {
+                            kind: if queried {
+                                PublicProbeErrorKind::InvalidHttpStatus
+                            } else {
+                                PublicProbeErrorKind::ConnectOrTlsFailed
+                            },
+                            status_code,
+                            win_err: we,
+                            resolved_ip: None,
+                            reason: if queried {
+                                format!("HTTP {status_code}")
+                            } else {
+                                format!("WinHTTP query failed ({we})")
+                            },
+                        })
                     }
                 } else {
-                    Err((0, GetLastError()))
+                    let we = GetLastError();
+                    Err(PublicProbeFailure {
+                        kind: PublicProbeErrorKind::ConnectOrTlsFailed,
+                        status_code: 0,
+                        win_err: we,
+                        resolved_ip: None,
+                        reason: format!("WinHTTP request failed ({we})"),
+                    })
                 };
                 WinHttpCloseHandle(req);
                 r
             } else {
-                Err((0, GetLastError()))
+                let we = GetLastError();
+                Err(PublicProbeFailure {
+                    kind: PublicProbeErrorKind::ConnectOrTlsFailed,
+                    status_code: 0,
+                    win_err: we,
+                    resolved_ip: None,
+                    reason: format!("WinHTTP open request failed ({we})"),
+                })
             };
             WinHttpCloseHandle(conn);
             res
@@ -268,9 +403,18 @@ impl ReachabilityProbe for WinHttpHeadHealthProbe {
     }
 }
 
-pub(super) fn probe_public_health_https(host: &str) -> Result<u32, (u32, u32)> {
+pub(super) fn probe_public_health_path_detailed(
+    host: &str,
+    path: &str,
+) -> Result<PublicProbeOutcome, PublicProbeFailure> {
     let mut probe = WinHttpHeadHealthProbe::new();
-    probe.probe_public(host, NORMAL_PROBE_TIMEOUT_MS)
+    probe.probe_public_path_detailed(host, path, NORMAL_PROBE_TIMEOUT_MS)
+}
+
+pub(super) fn probe_public_health_detailed(
+    host: &str,
+) -> Result<PublicProbeOutcome, PublicProbeFailure> {
+    probe_public_health_path_detailed(host, "/health")
 }
 
 #[cfg(test)]
@@ -320,5 +464,64 @@ mod tests {
         assert!(!should_coalesce_power_display_ms(Some(3_001), EV_DISPLAY_WAKE));
         assert!(!should_coalesce_power_display_ms(Some(3_001), EV_POWER_RESUME));
         assert!(!should_coalesce_power_display_ms(None, EV_POWER_RESUME));
+    }
+
+    #[test]
+    fn test_phase_b_remaining_wall_clock_ms_never_returns_zero() {
+        assert_eq!(remaining_wall_clock_ms(0, 0), None);
+        assert_eq!(remaining_wall_clock_ms(-1, 0), None);
+        assert_eq!(remaining_wall_clock_ms(1_500, 0), Some(1_500));
+        assert_eq!(remaining_wall_clock_ms(1_500, 1_499), Some(1));
+        assert_eq!(remaining_wall_clock_ms(1_500, 1_500), None);
+        assert_eq!(remaining_wall_clock_ms(1_500, 9_999), None);
+    }
+
+    #[test]
+    fn auto_heal_backoff_escalates_and_resets_on_healthy() {
+        let mut bo = AutoHealBackoff::new();
+        assert_eq!(bo.required_cooldown_secs(), 0);
+        assert!(!bo.can_heal(100, true));
+        assert!(bo.can_heal(100, false));
+
+        bo.record_heal(100);
+        assert_eq!(bo.required_cooldown_secs(), 15);
+        assert!(!bo.can_heal(114, false));
+        assert!(bo.can_heal(115, false));
+
+        bo.record_heal(115);
+        assert_eq!(bo.required_cooldown_secs(), 30);
+        assert!(!bo.can_heal(144, false));
+        assert!(bo.can_heal(145, false));
+
+        bo.record_heal(145);
+        assert_eq!(bo.required_cooldown_secs(), 60);
+        bo.record_heal(205);
+        assert_eq!(bo.required_cooldown_secs(), 120);
+        bo.record_heal(325);
+        assert_eq!(bo.required_cooldown_secs(), 300);
+        bo.record_heal(625);
+        assert_eq!(bo.required_cooldown_secs(), 300);
+        assert_eq!(bo.consecutive_heals(), 6);
+
+        bo.on_probe_healthy();
+        assert_eq!(bo.consecutive_heals(), 0);
+        assert_eq!(bo.required_cooldown_secs(), 0);
+        assert!(bo.can_heal(626, false));
+    }
+
+    #[test]
+    fn should_skip_heal_for_probe_failure_guards_offline_only() {
+        let mk = |kind| PublicProbeFailure {
+            kind,
+            status_code: 0,
+            win_err: 0,
+            resolved_ip: None,
+            reason: "test".into(),
+        };
+        assert!(should_skip_heal_for_probe_failure(&mk(PublicProbeErrorKind::DohUnreachable), false));
+        assert!(should_skip_heal_for_probe_failure(&mk(PublicProbeErrorKind::ConnectOrTlsFailed), true));
+        assert!(!should_skip_heal_for_probe_failure(&mk(PublicProbeErrorKind::NoPublicDnsRecord), false));
+        assert!(!should_skip_heal_for_probe_failure(&mk(PublicProbeErrorKind::ConnectOrTlsFailed), false));
+        assert!(!should_skip_heal_for_probe_failure(&mk(PublicProbeErrorKind::InvalidHttpStatus), false));
     }
 }

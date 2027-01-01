@@ -99,6 +99,22 @@ impl ApprovalBroker {
         }
     }
 
+    /// Phase B: Expires abandoned pending approvals past TTL and removes stale entries.
+    pub(crate) fn expire_paused_at(&self, now: f64) -> usize {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dedup = self.dedup_index.lock().unwrap_or_else(|e| e.into_inner());
+        let before_pending = entries.values().filter(|e| e.decision == ApprovalDecision::Pending).count();
+        let before_len = entries.len();
+        Self::prune_locked(&mut entries, &mut dedup, now);
+        let after_pending = entries.values().filter(|e| e.decision == ApprovalDecision::Pending).count();
+        let after_len = entries.len();
+        before_pending.saturating_sub(after_pending).max(before_len.saturating_sub(after_len))
+    }
+
+    pub(crate) fn expire_paused(&self) -> usize {
+        self.expire_paused_at(now_epoch_f64())
+    }
+
     /// Wave 16D (SP-2): Cancels all pending approvals during privilege hot-switch.
     pub(crate) fn cancel_all(&self) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -431,6 +447,24 @@ mod tests {
             &tx_dead, "sess2", "ws_write_file", "D:\\b.txt", "{}", "d", "s", None, Some(false),
         );
         assert_eq!(dead_res["code"], "APPROVAL_CHANNEL_UNAVAILABLE");
+        assert!(broker.entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_phase_b_expire_paused_cleans_abandoned_approvals() {
+        let broker = Arc::new(ApprovalBroker::new());
+        let (tx, _rx) = mpsc::channel();
+        let r = broker.submit_non_blocking(
+            &tx, "sess_exp", "ws_write_file", r"D:\c.txt", "{}", "d", "s", None, Some(false),
+        );
+        assert_eq!(r["code"], "APPROVAL_PENDING");
+        let id = r["approvalId"].as_str().unwrap().to_string();
+        let expires_at = broker.entries.lock().unwrap().get(&id).unwrap().expires_at;
+        assert_eq!(broker.expire_paused_at(expires_at - 1.0), 0);
+        assert_eq!(broker.expire_paused_at(expires_at + 1.0), 1);
+        assert_eq!(broker.entries.lock().unwrap().get(&id).unwrap().decision, ApprovalDecision::Expired);
+        // After grace window (+60s), stale entry is removed completely.
+        assert_eq!(broker.expire_paused_at(expires_at + 61.0), 1);
         assert!(broker.entries.lock().unwrap().is_empty());
     }
 }

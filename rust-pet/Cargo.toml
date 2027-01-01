@@ -1,6 +1,6 @@
 [package]
 name = "rust-pet"
-version = "0.8.15"
+version = "0.8.17"
 edition = "2021"
 rust-version = "1.95"
 description = "Antigravity ArkPet — Windows desktop pet and IDE companion powered by Spine 3.8 (inspired by isHarryh/Ark-Pets)"
@@ -60,3 +60,8 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = true
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

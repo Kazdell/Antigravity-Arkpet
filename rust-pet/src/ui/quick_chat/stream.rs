@@ -71,6 +71,22 @@ impl QuickChatWindow {
         }
     }
 
+    pub(super) fn should_flush_stream_repaint(elapsed_ms: Option<u128>, force_flush: bool) -> bool {
+        force_flush || elapsed_ms.is_none_or(|ms| ms >= 24)
+    }
+
+    fn repaint_stream_paced(&mut self, force_flush: bool) {
+        if !self.visible {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let elapsed_ms = self.last_stream_paint.map(|t| now.duration_since(t).as_millis());
+        if Self::should_flush_stream_repaint(elapsed_ms, force_flush) {
+            self.last_stream_paint = Some(now);
+            self.layout_and_repaint();
+        }
+    }
+
     pub fn push_message(&mut self, role: &str, text: &str) {
         if text.trim().is_empty() {
             return;
@@ -81,9 +97,8 @@ impl QuickChatWindow {
             role,
             text,
         );
-        if self.visible {
-            self.layout_and_repaint();
-        }
+        let force_flush = role != "assistant" || !self.busy;
+        self.repaint_stream_paced(force_flush);
     }
 
     pub fn push_agy_message(&mut self, role: &str, text: &str) {
@@ -91,9 +106,8 @@ impl QuickChatWindow {
             return;
         }
         Self::push_to_feed(&mut self.agy_messages, role, text);
-        if self.visible {
-            self.layout_and_repaint();
-        }
+        let force_flush = role != "assistant" || !self.busy;
+        self.repaint_stream_paced(force_flush);
     }
 
     pub(super) fn tr(&self, vi: &'static str, en: &'static str, zh: &'static str) -> &'static str {
@@ -125,7 +139,7 @@ impl QuickChatWindow {
         };
         self.pet_messages.push(ChatFeedMsg {
             role: "assistant".to_string(),
-            text: self.tr("Đang suy nghĩ...", "Thinking...", "正在思考...").to_string(),
+            text: self.tr("Đang nghĩ…", "Thinking…", "思考中…").to_string(),
             ts: 0.0,
         });
         if self.pet_messages.len() > 24 {
@@ -265,6 +279,14 @@ impl QuickChatWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_stream_repaint_pacing_and_force_flush() {
+        assert!(QuickChatWindow::should_flush_stream_repaint(None, false));
+        assert!(!QuickChatWindow::should_flush_stream_repaint(Some(8), false));
+        assert!(QuickChatWindow::should_flush_stream_repaint(Some(24), false));
+        assert!(QuickChatWindow::should_flush_stream_repaint(Some(0), true));
+    }
 
     #[test]
     fn test_sync_snapshot_respects_has_local_feed() {

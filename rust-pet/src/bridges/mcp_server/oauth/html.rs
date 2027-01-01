@@ -119,7 +119,7 @@ pub(super) fn render_oauth_consent_html(
         <p class=\"sub\">Application <strong>{}</strong> requests access to {} Desktop Pet &amp; Workspace tools.</p>{}\
         <div class=\"meta\"><div><strong>Client:</strong> {}</div><div><strong>MCP Server:</strong> {}/mcp</div><div><strong>Scope:</strong> {}</div></div>\
         <div class=\"chips\">{}</div>\
-        <form method=\"POST\" action=\"/oauth/authorize\">{}\
+        <form method=\"POST\" action=\"{}/oauth/authorize\">{}\
         <label for=\"passcode\">Pet Access Token / Passcode</label>\
         <input id=\"passcode\" name=\"passcode\" type=\"password\" required autofocus />\
         <p class=\"hint\">{}</p>\
@@ -132,6 +132,7 @@ pub(super) fn render_oauth_consent_html(
         html_escape(origin),
         html_escape(scope),
         tools_html,
+        html_escape(origin),
         hidden_fields,
         html_escape(passcode_hint)
     )
@@ -161,6 +162,23 @@ mod tests {
         assert!(csp.contains("frame-ancestors 'none'"));
         assert!(csp.contains("base-uri 'none'"));
         assert!(!csp.contains("form-action"));
+    }
+
+    #[test]
+    fn consent_form_action_includes_relay_origin_prefix() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_html_{}", crate::core::assistant::new_id("h")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = std::sync::Arc::new(crate::core::assistant::AssistantStore::load(&dir));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let state = McpState::new_for_test(store, tx);
+        let origin = "https://arkpet-relay.example.workers.dev/u/abc12345";
+        let html_bytes = render_oauth_consent_html(&state, &HashMap::new(), origin, "");
+        let html = String::from_utf8_lossy(&html_bytes);
+        assert!(
+            html.contains(r#"action="https://arkpet-relay.example.workers.dev/u/abc12345/oauth/authorize""#),
+            "consent form POST action must include origin prefix"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

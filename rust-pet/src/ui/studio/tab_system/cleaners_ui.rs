@@ -11,15 +11,6 @@ use super::{temp_item_category, SysCmd, SysNumericField};
 
 impl StudioWindow {
     #[inline]
-    pub(super) fn intersect_rect(r: RectI, clip: RectI) -> Option<RectI> {
-        let x0 = r.x.max(clip.x);
-        let y0 = r.y.max(clip.y);
-        let x1 = (r.x + r.w).min(clip.x + clip.w);
-        let y1 = (r.y + r.h).min(clip.y + clip.h);
-        (x1 > x0 && y1 > y0).then_some(RectI::new(x0, y0, x1 - x0, y1 - y0))
-    }
-
-    #[inline]
     pub(super) fn rect_in_clip(r: RectI, clip: RectI) -> bool {
         Self::intersect_rect(r, clip).is_some()
     }
@@ -80,8 +71,17 @@ impl StudioWindow {
         } else {
             s.dp(34)
         };
-        s.dp(116) + list_h
+        let drawer_h = if self.sys_tab.u4.cleanup_drawer_open { s.dp(122) } else { 0 };
+        cleaners_card_total_height(s.dp(116), list_h, drawer_h)
     }
+}
+
+#[inline]
+fn cleaners_card_total_height(chrome_h: i32, list_h: i32, drawer_h: i32) -> i32 {
+    chrome_h + list_h + drawer_h
+}
+
+impl StudioWindow {
 
     pub(super) fn sys_alert_card_height(&self) -> i32 {
         let s = self.dpi_scale;
@@ -188,11 +188,17 @@ impl StudioWindow {
             return;
         }
         self.draw_sys_card_clipped(card, clip, p);
-        let hdr = self.tr("Cảnh báo RAM tự động", "Auto RAM Alerts", "自动内存提醒");
-        self.draw_text_clipped(self.font_h2, hdr, x + s.dp(14), y + s.dp(12), p.ink_primary, clip);
+        let hdr = self.truncate(self.font_h2, self.tr("Cảnh báo RAM tự động", "Auto RAM Alerts", "自动内存提醒"), (w - s.dp(28)).max(s.dp(80)));
+        self.draw_text_clipped(self.font_h2, &hdr, x + s.dp(14), y + s.dp(12), p.ink_primary, clip);
+
+        let is_fixed = self.settings.ram_alert_mode.eq_ignore_ascii_case("fixed");
+        let seg_w = s.dp(68);
+        let seg_fix = RectI::new(x + w - s.dp(14) - seg_w, y + s.dp(38), seg_w, s.dp(25));
+        let seg_pct = RectI::new(seg_fix.x - s.dp(6) - seg_w, y + s.dp(38), seg_w, s.dp(25));
 
         let on = self.settings.ram_alert_enabled;
-        let tog_r = RectI::new(x + s.dp(14), y + s.dp(38), s.dp(92), s.dp(25));
+        let tog_w = s.dp(92).min((seg_pct.x - (x + s.dp(14)) - s.dp(8)).max(s.dp(64)));
+        let tog_r = RectI::new(x + s.dp(14), y + s.dp(38), tog_w, s.dp(25));
         let tog_lbl = if on {
             self.tr("Đang bật", "Enabled", "已开启")
         } else {
@@ -206,10 +212,6 @@ impl StudioWindow {
             SysCmd::ToggleAlertEnabled,
             clip,
         );
-
-        let is_fixed = self.settings.ram_alert_mode.eq_ignore_ascii_case("fixed");
-        let seg_fix = RectI::new(x + w - s.dp(14) - s.dp(70), y + s.dp(38), s.dp(70), s.dp(25));
-        let seg_pct = RectI::new(seg_fix.x - s.dp(6) - s.dp(70), y + s.dp(38), s.dp(70), s.dp(25));
         self.draw_sys_btn_clipped(
             seg_pct,
             "% RAM",
@@ -260,12 +262,16 @@ impl StudioWindow {
         self.draw_sys_numeric_row((x, ry4, w), l4, SysNumericField::CooldownMin, "min", clip, p);
 
         if self.sys_tab.editing_field.is_some() {
-            let hint = self.tr(
-                "Enter để lưu · ↑↓ chỉnh nhanh · Tab chuyển ô · Esc hủy",
-                "Enter save · ↑↓ nudge · Tab next · Esc cancel",
-                "Enter 保存 · ↑↓ 微调 · Tab 切换 · Esc 取消",
+            let hint = self.truncate(
+                self.font_badge,
+                self.tr(
+                    "Enter để lưu · ↑↓ chỉnh nhanh · Tab chuyển ô · Esc hủy",
+                    "Enter save · ↑↓ nudge · Tab next · Esc cancel",
+                    "Enter 保存 · ↑↓ 微调 · Tab 切换 · Esc 取消",
+                ),
+                (w - s.dp(28)).max(s.dp(60)),
             );
-            self.draw_text_clipped(self.font_badge, hint, x + s.dp(14), y + h - s.dp(20), p.ink_muted, clip);
+            self.draw_text_clipped(self.font_badge, &hint, x + s.dp(14), y + h - s.dp(20), p.ink_muted, clip);
         }
     }
 
@@ -350,11 +356,11 @@ impl StudioWindow {
         }
         self.draw_sys_card_clipped(card, clip, p);
         let app_mode = self.sys_tab.clean_mode_app_cache;
-        let hdr = self.tr("Dọn dẹp an toàn", "Safe Cleaners", "安全清理");
-        self.draw_text_clipped(self.font_h2, hdr, x + s.dp(14), y + s.dp(12), p.ink_primary, clip);
-
-        let tab_tmp = RectI::new(x + w - s.dp(14) - s.dp(92), y + s.dp(9), s.dp(92), s.dp(24));
+        let tab_tmp = RectI::new(x + w - s.dp(14) - s.dp(86), y + s.dp(9), s.dp(86), s.dp(24));
         let tab_app = RectI::new(tab_tmp.x - s.dp(6) - s.dp(84), y + s.dp(9), s.dp(84), s.dp(24));
+        let hdr_raw = self.tr("Dọn dẹp an toàn", "Safe Cleaners", "安全清理");
+        let hdr_tr = self.truncate(self.font_h2, hdr_raw, (tab_app.x - (x + s.dp(14)) - s.dp(8)).max(s.dp(56)));
+        self.draw_text_clipped(self.font_h2, &hdr_tr, x + s.dp(14), y + s.dp(12), p.ink_primary, clip);
         self.draw_sys_btn_clipped(
             tab_app,
             "App Cache",
@@ -378,15 +384,106 @@ impl StudioWindow {
         } else {
             self.draw_temp_body(x, &mut cy, w, clip, p);
         }
+        // Real Cleanup Preview Drawer (M-UI-07): measured disk bytes for active cleaner mode
+        if self.sys_tab.u4.cleanup_drawer_open {
+            let dr = RectI::new(x + s.dp(14), cy + s.dp(4), w - s.dp(28), s.dp(112));
+            if let Some(vis) = Self::intersect_rect(dr, clip) {
+                self.with_pm(|pm| {
+                    fill_rr_border(pm, (vis.x as f32, vis.y as f32, vis.w as f32, vis.h as f32), s.dpf(RAD_CTRL), p.bg_base, p.border_subtle);
+                });
+                let hdr = self.tr("Xem trước dọn dẹp · Không đóng app nào", "Cleanup Preview · Closes 0 apps", "清理预览 · 不关闭任何应用");
+                self.draw_text_clipped(self.font_badge, hdr, dr.x + s.dp(10), dr.y + s.dp(8), p.ink_primary, vis);
+                let busy = self.sys_tab.app_cache_busy || self.sys_tab.temp_busy;
+                let (has_scan, rows, tot_bytes): (bool, Vec<(String, u64)>, u64) = if app_mode {
+                    if let Some(ref prev) = self.sys_tab.app_cache_preview {
+                        let mut list: Vec<(String, u64)> = prev
+                            .groups
+                            .iter()
+                            .filter(|a| self.sys_tab.selected_app_caches.contains(&a.app_name) && a.bytes > 0)
+                            .map(|a| (a.app_name.clone(), a.bytes))
+                            .collect();
+                        list.sort_by_key(|a| std::cmp::Reverse(a.1));
+                        let tot: u64 = list.iter().map(|(_, b)| *b).sum();
+                        list.truncate(3);
+                        (true, list, tot)
+                    } else {
+                        (false, Vec::new(), 0)
+                    }
+                } else if self.sys_tab.temp_preview.is_some() {
+                    let labels = [
+                        self.tr("Log & báo cáo cũ", "Old logs & dumps", "旧日志与转储"),
+                        self.tr("Bộ nhớ đệm ứng dụng", "Temp caches", "临时缓存"),
+                        self.tr("Tệp tạm khác", "Other temp files", "其他临时文件"),
+                    ];
+                    let mut list = Vec::new();
+                    let mut tot = 0u64;
+                    for (ci, lbl) in labels.iter().enumerate() {
+                        if self.sys_tab.selected_temp_cats[ci] && self.sys_tab.temp_cat_bytes[ci] > 0 {
+                            let b = self.sys_tab.temp_cat_bytes[ci];
+                            tot = tot.saturating_add(b);
+                            list.push(((*lbl).to_string(), b));
+                        }
+                    }
+                    (true, list, tot)
+                } else {
+                    (false, Vec::new(), 0)
+                };
+                let mut iy = dr.y + s.dp(30);
+                if !has_scan {
+                    let empty = self.tr("Chưa quét — bấm Quét ổ đĩa", "Not scanned — click Scan", "尚未扫描 — 请先扫描");
+                    self.draw_text_clipped(self.font_small, empty, dr.x + s.dp(10), iy, p.ink_muted, vis);
+                } else if rows.is_empty() {
+                    let zero_msg = self.tr("Không có mục nào cần dọn (0 MB)", "Nothing to clean (0 MB)", "无可清理项 (0 MB)");
+                    self.draw_text_clipped(self.font_small, zero_msg, dr.x + s.dp(10), iy, p.ink_muted, vis);
+                } else {
+                    for (lbl, bytes) in rows {
+                        let mb = bytes.div_ceil(1024 * 1024);
+                        let lbl_tr = self.truncate(self.font_small, &lbl, dr.w - s.dp(92));
+                        self.draw_text_clipped(self.font_small, &lbl_tr, dr.x + s.dp(10), iy, p.ink_secondary, vis);
+                        let mb_s = format!("~{mb} MB");
+                        let (mw, _) = self.measure(self.font_mono, &mb_s);
+                        self.draw_text_clipped(self.font_mono, &mb_s, dr.x + dr.w - mw - s.dp(10), iy, p.status_ok, vis);
+                        iy += s.dp(18);
+                    }
+                }
+                let tot_mb = if tot_bytes == 0 { 0 } else { tot_bytes.div_ceil(1024 * 1024) };
+                let ok_lbl = if busy {
+                    self.tr("Đang dọn...", "Cleaning...", "清理中...").to_string()
+                } else {
+                    format!("{} (~{tot_mb} MB)", self.tr("Dọn ngay", "Clean Now", "立即清理"))
+                };
+                let ok_r = RectI::new(dr.x + dr.w - s.dp(154), dr.y + dr.h - s.dp(28), s.dp(144), s.dp(22));
+                let can_clean = has_scan && tot_bytes > 0 && !busy;
+                if can_clean {
+                    let cmd = if app_mode { SysCmd::CleanAppCache } else { SysCmd::CleanTemp };
+                    self.draw_sys_btn_clipped(ok_r, &ok_lbl, BtnTone::Secondary, None, cmd, clip);
+                } else {
+                    self.draw_pill_btn_clipped(&ok_r, &ok_lbl, BtnTone::Secondary, None, Some(clip));
+                }
+            }
+        }
 
         let by = y + h - s.dp(38);
         let bh = s.dp(26);
+        let fdiv_y = (by - s.dp(8)) as f32;
+        if fdiv_y >= clip.y as f32 && fdiv_y <= (clip.y + clip.h) as f32 {
+            self.with_pm(|pm| {
+                draw_divider_1px(pm, ((x + s.dp(14)) as f32, fdiv_y), ((x + w - s.dp(14)) as f32, fdiv_y), p.border_subtle);
+            });
+        }
         let busy = if app_mode { self.sys_tab.app_cache_busy } else { self.sys_tab.temp_busy };
         if !busy {
-            let dry_lbl = self.tr("Quét thử", "Scan", "预扫");
-            let dry_r = RectI::new(x + s.dp(14), by, s.dp(106), bh);
+            let prev_lbl = self.tr("Xem trước dọn dẹp", "Preview Cleanup", "清理预览");
+            let prev_r = RectI::new(x + s.dp(14), by, s.dp(142), bh);
+            let prev_tone = if self.sys_tab.u4.cleanup_drawer_open { BtnTone::SoftActive } else { BtnTone::Secondary };
+            self.draw_pill_btn_clipped(&prev_r, prev_lbl, prev_tone, Some(IconKind::Search), Some(clip));
+            if let Some(hit) = Self::intersect_rect(prev_r, clip) {
+                self.zone(hit, HitCmd::SysU4(2, 0));
+            }
+            let dry_lbl = self.tr("Quét ổ đĩa", "Scan Disk", "扫描磁盘");
+            let dry_r = RectI::new(prev_r.x + prev_r.w + s.dp(6), by, s.dp(92), bh);
             let scan_cmd = if app_mode { SysCmd::ScanAppCache } else { SysCmd::ScanTemp };
-            self.draw_sys_btn_clipped(dry_r, dry_lbl, BtnTone::Secondary, Some(IconKind::Search), scan_cmd, clip);
+            self.draw_sys_btn_clipped(dry_r, dry_lbl, BtnTone::Secondary, None, scan_cmd, clip);
 
             let (sel_count, has_preview, clean_cmd) = if app_mode {
                 let has_p = self.sys_tab.app_cache_preview.is_some();
@@ -436,11 +533,11 @@ impl StudioWindow {
         p: ThemePalette,
     ) {
         let s = self.dpi_scale;
-        let none_r = RectI::new(x + w - s.dp(14) - s.dp(56), y - s.dp(2), s.dp(56), s.dp(20));
-        let all_r = RectI::new(none_r.x - s.dp(4) - s.dp(64), y - s.dp(2), s.dp(64), s.dp(20));
+        let none_r = RectI::new(x + w - s.dp(14) - s.dp(58), y - s.dp(2), s.dp(58), s.dp(22));
+        let all_r = RectI::new(none_r.x - s.dp(5) - s.dp(66), y - s.dp(2), s.dp(66), s.dp(22));
         let sum_max = (all_r.x - (x + s.dp(14)) - s.dp(8)).max(s.dp(40));
         let sum_tr = self.truncate(self.font_small, summary, sum_max);
-        self.draw_text_clipped(self.font_small, &sum_tr, x + s.dp(14), y, p.ink_secondary, clip);
+        self.draw_text_clipped(self.font_small, &sum_tr, x + s.dp(14), y + s.dp(1), p.ink_secondary, clip);
         self.draw_sys_btn_clipped(all_r, self.tr("Chọn hết", "All", "全选"), BtnTone::Secondary, None, all_cmd, clip);
         self.draw_sys_btn_clipped(none_r, self.tr("Bỏ chọn", "None", "清空"), BtnTone::Secondary, None, none_cmd, clip);
     }
@@ -596,9 +693,12 @@ impl StudioWindow {
                 fill_circle(pm, r.x as f32 + s.dpf(12.0), r.y as f32 + r.h as f32 * 0.5, s.dpf(3.5), dot_col);
             }
         });
-        let (_, lh) = self.measure(self.font_badge, label);
-        self.draw_text_clipped(self.font_badge, label, r.x + s.dp(21), r.y + (r.h - lh) / 2, p.ink_muted, vis);
         let (vw, vh) = self.measure(self.font_mono, val);
-        self.draw_text_clipped(self.font_mono, val, r.x + r.w - vw - s.dp(10), r.y + (r.h - vh) / 2, p.ink_primary, vis);
+        let vx = r.x + r.w - vw - s.dp(10);
+        let lx = r.x + s.dp(21);
+        let lbl_tr = self.truncate(self.font_badge, label, (vx - lx - s.dp(6)).max(s.dp(20)));
+        let (_, lh) = self.measure(self.font_badge, &lbl_tr);
+        self.draw_text_clipped(self.font_badge, &lbl_tr, lx, r.y + (r.h - lh) / 2, p.ink_muted, vis);
+        self.draw_text_clipped(self.font_mono, val, vx, r.y + (r.h - vh) / 2, p.ink_primary, vis);
     }
 }

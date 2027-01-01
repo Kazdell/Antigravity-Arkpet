@@ -516,13 +516,24 @@ fn tool_wait_for_change(ctrl: &Arc<DesktopController>, args: &Map<String, Value>
                 "x": el.x, "y": el.y, "name": el.name, "role": el.role,
                 "rect": { "x": el.rect.x, "y": el.rect.y, "width": el.rect.width, "height": el.rect.height }
             }));
-            json!({
+            let tool_err_kind = if r.aborted_reason.as_deref() == Some("target_missing") {
+                Some("target_missing")
+            } else if !r.found && r.aborted_reason.is_none() {
+                Some("ui_timeout")
+            } else {
+                None
+            };
+            let mut out = json!({
                 "ok": r.aborted_reason.is_none(),
                 "changed": r.found,
                 "element": elem,
                 "elapsedMs": r.elapsed_ms,
                 "abortedReason": r.aborted_reason,
-            })
+            });
+            if let Some(kind) = tool_err_kind {
+                out["toolErrKind"] = json!(kind);
+            }
+            out
         }
     }
 }

@@ -42,6 +42,9 @@ fn query_on_battery() -> bool {
 const BG_POLL_ACTIVE_MS: u64 = 2_500;
 const BG_POLL_LOW_POWER_STEPS: u32 = 6; // 6 * 2.5s = 15s
 
+pub(crate) const AFK_MILD_SECS: f32 = 15.0;
+pub(crate) const FRAME_TIMER_AFK_MILD_MS: u32 = 50;
+pub(crate) const FRAME_TIMER_CALM_IDLE_MS: u32 = 50;
 pub(crate) const AFK_SOFT_SECS: f32 = 60.0;
 pub(crate) const FRAME_TIMER_AFK_SOFT_MS: u32 = 66;
 
@@ -141,6 +144,7 @@ pub(crate) fn desired_frame_timer_ms_ex(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn desired_frame_timer_ms_power(
     visible: bool,
@@ -151,6 +155,33 @@ pub(crate) fn desired_frame_timer_ms_power(
     fps_mode: &str,
     on_battery: bool,
     companion_count: usize,
+    idle_secs: f32,
+) -> u32 {
+    desired_frame_timer_ms_motion(
+        visible,
+        meeting_dnd,
+        power_paused,
+        is_active,
+        static_idle,
+        fps_mode,
+        on_battery,
+        companion_count,
+        true,
+        idle_secs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn desired_frame_timer_ms_motion(
+    visible: bool,
+    meeting_dnd: bool,
+    power_paused: bool,
+    is_active: bool,
+    static_idle: bool,
+    fps_mode: &str,
+    on_battery: bool,
+    companion_count: usize,
+    is_moving: bool,
     idle_secs: f32,
 ) -> u32 {
     if meeting_dnd || power_paused {
@@ -171,6 +202,8 @@ pub(crate) fn desired_frame_timer_ms_power(
         FRAME_TIMER_STATIC_MS
     } else if eco {
         66
+    } else if !is_moving {
+        FRAME_TIMER_CALM_IDLE_MS
     } else if cap_30 {
         FRAME_TIMER_IDLE_MS.max(33)
     } else {
@@ -178,6 +211,8 @@ pub(crate) fn desired_frame_timer_ms_power(
     };
     if idle_secs >= AFK_SOFT_SECS {
         base.max(FRAME_TIMER_AFK_SOFT_MS)
+    } else if !is_active && !static_idle && idle_secs >= AFK_MILD_SECS {
+        base.max(FRAME_TIMER_AFK_MILD_MS)
     } else {
         base
     }
@@ -277,7 +312,8 @@ mod tests {
     use super::{
         can_skip_dirty_frame, compute_effective_alpha, desired_bg_poll_interval_ms,
         desired_frame_timer_ms, desired_frame_timer_ms_ex, desired_frame_timer_ms_power,
-        FrameDirtyKey, AFK_SOFT_SECS, FRAME_TIMER_AFK_SOFT_MS, HOVER_TRANSLUCENT_ALPHA,
+        FrameDirtyKey, AFK_MILD_SECS, AFK_SOFT_SECS, FRAME_TIMER_AFK_MILD_MS,
+        FRAME_TIMER_AFK_SOFT_MS, HOVER_TRANSLUCENT_ALPHA,
     };
     use crate::core::constants::{
         FRAME_TIMER_ACTIVE_MS, FRAME_TIMER_HIDDEN_MS, FRAME_TIMER_IDLE_MS, FRAME_TIMER_STATIC_MS,
@@ -392,5 +428,57 @@ mod tests {
         // Adaptive bg-poll interval backs off 2.5s -> 15s in low-power mode
         assert_eq!(desired_bg_poll_interval_ms(false), 2_500);
         assert_eq!(desired_bg_poll_interval_ms(true), 15_000);
+    }
+
+    #[test]
+    fn test_afk_idle_tiers_0_15_60() {
+        // 0s idle: full idle / active frame rates
+        assert_eq!(
+            desired_frame_timer_ms_power(true, false, false, false, false, "60", false, 0, 0.0),
+            FRAME_TIMER_IDLE_MS
+        );
+        assert_eq!(
+            desired_frame_timer_ms_power(true, false, false, true, false, "60", false, 0, AFK_MILD_SECS),
+            FRAME_TIMER_ACTIVE_MS
+        );
+        // 15s idle (mild AFK): drops idle animation to 20 FPS (50ms), preserves static_idle
+        assert_eq!(
+            desired_frame_timer_ms_power(true, false, false, false, false, "60", false, 0, AFK_MILD_SECS),
+            FRAME_TIMER_AFK_MILD_MS
+        );
+        assert_eq!(
+            desired_frame_timer_ms_power(true, false, false, false, true, "60", false, 0, AFK_MILD_SECS),
+            FRAME_TIMER_STATIC_MS
+        );
+        // 60s idle (soft AFK): drops to 15 FPS (66ms)
+        assert_eq!(
+            desired_frame_timer_ms_power(true, false, false, false, false, "60", false, 0, AFK_SOFT_SECS),
+            FRAME_TIMER_AFK_SOFT_MS
+        );
+    }
+
+    #[test]
+    fn test_motion_idle_cadence_tiers() {
+        use super::{desired_frame_timer_ms_motion, FRAME_TIMER_CALM_IDLE_MS};
+        // Stationary breathing idle at os_idle=0 drops to 20 FPS (50ms)
+        assert_eq!(
+            desired_frame_timer_ms_motion(true, false, false, false, false, "60", false, 0, false, 0.0),
+            FRAME_TIMER_CALM_IDLE_MS
+        );
+        // Walking keeps smooth 30 FPS (33ms)
+        assert_eq!(
+            desired_frame_timer_ms_motion(true, false, false, false, false, "60", false, 0, true, 0.0),
+            FRAME_TIMER_IDLE_MS
+        );
+        // Active grab/throw/oneshot keeps 60 FPS (16ms)
+        assert_eq!(
+            desired_frame_timer_ms_motion(true, false, false, true, false, "60", false, 0, false, 0.0),
+            FRAME_TIMER_ACTIVE_MS
+        );
+        // Soft AFK (60s) still steps stationary idle down to 66ms (15 FPS)
+        assert_eq!(
+            desired_frame_timer_ms_motion(true, false, false, false, false, "60", false, 0, false, AFK_SOFT_SECS),
+            FRAME_TIMER_AFK_SOFT_MS
+        );
     }
 }

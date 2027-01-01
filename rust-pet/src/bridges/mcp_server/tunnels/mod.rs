@@ -10,17 +10,22 @@ use serde_json::{json, Value};
 use crate::core::assistant::AssistantStore;
 
 mod cf;
+pub(crate) mod external_probe;
 pub(crate) mod heal_policy;
 pub(crate) mod keep_warm;
 pub(crate) mod net_context;
 pub(crate) mod net_watch;
 pub(crate) mod reconnect;
+pub(crate) mod relay;
+pub(crate) mod relay_proto;
+pub(crate) mod relay_ws;
 mod watchdog;
 #[cfg(test)]
 pub(super) use self::watchdog::proxy_matches_local_port;
 
 use super::lock_mutex;
 use self::cf::CloudflaredTunnelManager;
+use self::relay::ArkPetRelayManager;
 use self::watchdog::find_tailscale_exe;
 use self::watchdog::{
     cached_exe_nonblocking, extract_enable_funnel_url, mcp_url_for_origin, probe_local_health,
@@ -130,7 +135,7 @@ impl TailscaleFunnelManager {
                 && local_health_ok
                 && !dns_name.is_empty()
                 && !public_probe_ok.load(Ordering::Acquire)
-                && keep_warm::probe_public_health_https(&dns_name).is_err();
+                && matches!(keep_warm::probe_public_health_detailed(&dns_name), Err(f) if !f.should_skip_heal_as_offline());
             let effective_probe = if public_broken {
                 ProbeResult::MissingHandler
             } else if raw_active {
@@ -175,16 +180,14 @@ impl TailscaleFunnelManager {
                         return WatchdogTickOutcome { ok: false, login_recovered };
                     };
                     if action == WatchdogAction::HealResetAndBg {
-                        crate::core::record_diagnostic(
-                            "tunnel",
-                            "watchdog escalating after 2x MissingHandler: funnel off + --bg",
-                        );
-                        let (off_rc, _, _) = run_ts(&exe, &["funnel", "--https=443", "off"]);
-                        if off_rc != 0 {
-                            let _ = run_ts(&exe, &["funnel", "reset"]);
+                        crate::core::record_diagnostic("tunnel", "watchdog escalating: tailscale funnel reset + --bg");
+                        let (reset_rc, _, _) = run_ts(&exe, &["funnel", "reset"]);
+                        if reset_rc != 0 {
+                            let _ = run_ts(&exe, &["funnel", "--https=443", "off"]);
                         }
                     }
-                    let (rc, out, err) = run_ts(&exe, &["funnel", "--bg", &port.to_string()]);
+                    let target = format!("http://127.0.0.1:{port}");
+                    let (rc, out, err) = run_ts(&exe, &["funnel", "--bg", &target]);
                     let combined = format!("{out}\n{err}");
                     if let Some(url) = extract_enable_funnel_url(&combined) {
                         let mut g = lock_mutex(&inner);
@@ -204,7 +207,7 @@ impl TailscaleFunnelManager {
                     let healed = lock_mutex(&inner).raw_funnel_active;
                     if healed {
                         lock_mutex(&heal_state).consecutive_missing_handler = 0;
-                        if !dns_name.is_empty() && keep_warm::probe_public_health_https(&dns_name).is_ok() {
+                        if !dns_name.is_empty() && keep_warm::probe_public_health_detailed(&dns_name).is_ok() {
                             public_probe_ok.store(true, Ordering::Release);
                         }
                     }
@@ -241,7 +244,8 @@ impl TailscaleFunnelManager {
                     return;
                 }
                 let Some(exe) = cached_exe_nonblocking(&inner) else { return; };
-                let (rc, _, err) = run_ts(&exe, &["funnel", "--bg", &local_port.to_string()]);
+                let target = format!("http://127.0.0.1:{local_port}");
+                let (rc, _, err) = run_ts(&exe, &["funnel", "--bg", &target]);
                 if rc != 0 {
                     crate::core::record_diagnostic("tunnel", &format!("port-fallback funnel sync rc={rc}: {err}"));
                 }
@@ -394,7 +398,10 @@ impl TailscaleFunnelManager {
     fn bounce_and_start(&self, local_port: u16) -> Value {
         let _op_guard = lock_mutex(&self.funnel_op_lock);
         if let Some(exe) = find_tailscale_exe() {
-            let _ = run_ts(&exe, &["funnel", "--https=443", "off"]);
+            let (rc, _, _) = run_ts(&exe, &["funnel", "reset"]);
+            if rc != 0 {
+                let _ = run_ts(&exe, &["funnel", "--https=443", "off"]);
+            }
         }
         self.invalidate_cache();
         self.start_locked(local_port)
@@ -435,7 +442,8 @@ impl TailscaleFunnelManager {
             g.raw_funnel_active = false;
             g.consecutive_failures = 0;
         }
-        let (rc, out, err) = run_ts(&exe, &["funnel", "--bg", &local_port.to_string()]);
+        let target = format!("http://127.0.0.1:{local_port}");
+        let (rc, out, err) = run_ts(&exe, &["funnel", "--bg", &target]);
         let combined = format!("{}\n{}", out, err);
         if let Some(url) = extract_enable_funnel_url(&combined) {
             let err_msg = "Tailscale Funnel is not enabled on this tailnet. Open the enable link and try again.";
@@ -511,6 +519,7 @@ pub(super) struct PublicTunnelManager {
     store: Arc<AssistantStore>,
     tailscale: TailscaleFunnelManager,
     cloudflared: CloudflaredTunnelManager,
+    relay: ArkPetRelayManager,
     tunnel_op_inflight: AtomicBool,
 }
 
@@ -518,7 +527,8 @@ impl PublicTunnelManager {
     pub(super) fn new(store: Arc<AssistantStore>, status_seq: Arc<AtomicU64>, public_probe_ok: Arc<AtomicBool>) -> Self {
         Self {
             tailscale: TailscaleFunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq), public_probe_ok),
-            cloudflared: CloudflaredTunnelManager::new(status_seq),
+            cloudflared: CloudflaredTunnelManager::new(Arc::clone(&status_seq)),
+            relay: ArkPetRelayManager::new(Arc::clone(&store), status_seq),
             store,
             tunnel_op_inflight: AtomicBool::new(false),
         }
@@ -537,7 +547,11 @@ impl PublicTunnelManager {
     fn active_provider(&self) -> String {
         let prov = self.store.get_mcp_config().get("tunnelProvider")
             .and_then(|v| v.as_str()).unwrap_or("tailscale").to_ascii_lowercase();
-        if prov == "cloudflared" { "cloudflared".into() } else { "tailscale".into() }
+        match prov.as_str() {
+            "cloudflared" => "cloudflared".into(),
+            "relay" => "relay".into(),
+            _ => "tailscale".into(),
+        }
     }
 
     pub(super) fn clear_tailscale_intent_persisted(&self) {
@@ -549,33 +563,59 @@ impl PublicTunnelManager {
     }
 
     pub(crate) fn wake_watchdog(&self) {
-        self.tailscale.wake_watchdog();
+        if self.active_provider() == "relay" {
+            self.relay.wake_now();
+        } else {
+            self.tailscale.wake_watchdog();
+        }
+    }
+
+    pub(crate) fn active_relay_device_id(&self) -> Option<String> {
+        self.relay.active_device_id_fast()
+    }
+
+    pub(super) fn public_probe_target(&self, local_port: u16) -> Option<(String, String)> {
+        if let Some(target) = self.relay.public_health_probe_target() {
+            return Some(target);
+        }
+        let hosts = self.allowed_public_hosts(local_port);
+        keep_warm::select_public_probe_host(&hosts).map(|h| (h, "/health".to_string()))
     }
 
 
     pub(crate) fn force_reconnect(&self, local_port: u16) -> Value {
-        if self.active_provider() == "cloudflared" {
-            let _ = self.cloudflared.stop();
-            self.cloudflared.start(local_port)
-        } else {
-            self.tailscale.invalidate_cache();
-            // Zero-downtime hot re-apply first; only bounce `funnel off` if public edge stays unhealthy.
-            let hot_res = self.tailscale.start(local_port);
-            if hot_res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                let dns = hot_res.get("dnsName").and_then(|v| v.as_str()).unwrap_or("");
-                if dns.is_empty() || keep_warm::probe_public_health_https(dns).is_ok() {
-                    return hot_res;
+        match self.active_provider().as_str() {
+            "relay" => {
+                let _ = self.relay.stop();
+                self.relay.start(local_port)
+            }
+            "cloudflared" => {
+                let _ = self.cloudflared.stop();
+                self.cloudflared.start(local_port)
+            }
+            _ => {
+                self.tailscale.invalidate_cache();
+                let hot_res = self.tailscale.start(local_port);
+                if hot_res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    let dns = hot_res.get("dnsName").and_then(|v| v.as_str()).unwrap_or("");
+                    if dns.is_empty() || keep_warm::probe_public_health_detailed(dns).is_ok() {
+                        return hot_res;
+                    }
                 }
+                let res = self.tailscale.bounce_and_start(local_port);
+                if res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    self.tailscale.wake_watchdog();
+                }
+                res
             }
-            let res = self.tailscale.bounce_and_start(local_port);
-            if res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-                self.tailscale.wake_watchdog();
-            }
-            res
         }
     }
 
     pub(super) fn warmup(&self, local_port: u16, port_fell_back: bool) {
+        if self.store.get_tunnel_desired() && self.active_provider() == "relay" {
+            let _ = self.relay.start(local_port);
+            return;
+        }
         self.tailscale.sync_intent_from_store();
         self.tailscale.ensure_watchdog(local_port);
         if port_fell_back {
@@ -590,53 +630,77 @@ impl PublicTunnelManager {
 
     pub(super) fn status(&self, local_port: u16) -> Value {
         let pref = self.active_provider();
-        let (ts, cf) = (self.tailscale.status_nonblocking(local_port), self.cloudflared.status());
+        let (ts, cf, rl) = (
+            self.tailscale.status_nonblocking(local_port),
+            self.cloudflared.status(),
+            self.relay.status(),
+        );
         let active = |v: &Value| {
             matches!(
                 v.get("state").and_then(|s| s.as_str()),
                 Some("running" | "starting" | "reconnecting")
             )
         };
-        let mut chosen = if pref == "tailscale" {
-            if !active(&ts) && active(&cf) { cf.clone() } else { ts.clone() }
-        } else if !active(&cf) && active(&ts) {
-            ts.clone()
-        } else {
-            cf.clone()
+        let mut chosen = match pref.as_str() {
+            "relay" => {
+                if active(&rl) || (!active(&ts) && !active(&cf)) { rl.clone() }
+                else if active(&ts) { ts.clone() } else { cf.clone() }
+            }
+            "cloudflared" => {
+                if active(&cf) || (!active(&ts) && !active(&rl)) { cf.clone() }
+                else if active(&rl) { rl.clone() } else { ts.clone() }
+            }
+            _ => {
+                if active(&ts) || (!active(&cf) && !active(&rl)) { ts.clone() }
+                else if active(&rl) { rl.clone() } else { cf.clone() }
+            }
         };
         if let Some(obj) = chosen.as_object_mut() {
             obj.insert("preferredProvider".into(), Value::String(pref));
             obj.insert("opInflight".into(), Value::Bool(self.tunnel_op_inflight.load(Ordering::Acquire)));
             obj.insert("tunnelDesired".into(), Value::Bool(self.store.get_tunnel_desired()));
-            obj.insert("providers".into(), json!({ "tailscale": ts, "cloudflared": cf }));
+            obj.insert("providers".into(), json!({ "tailscale": ts, "cloudflared": cf, "relay": rl }));
         }
         chosen
     }
 
     pub(super) fn allowed_public_hosts(&self, local_port: u16) -> Vec<String> {
-        let mut hosts = Vec::with_capacity(2);
+        let mut hosts = Vec::with_capacity(3);
         if let Some(dns) = self.tailscale.dns_name_fast(local_port) { hosts.push(dns); }
         if let Some(host) = self.cloudflared.public_host_fast() { hosts.push(host); }
+        if let Some(host) = self.relay.public_host_fast() { hosts.push(host); }
         hosts
     }
 
     pub(super) fn is_any_tunnel_allowed(&self, local_port: u16) -> bool {
-        self.cloudflared.is_active_fast() || self.tailscale.is_active_fast(local_port)
+        self.relay.is_active_fast()
+            || self.cloudflared.is_active_fast()
+            || self.tailscale.is_active_fast(local_port)
     }
 
     pub(super) fn start(&self, local_port: u16, provider: Option<&str>) -> Value {
         let prov = provider.map(|p| p.trim().to_ascii_lowercase())
-            .filter(|p| p == "tailscale" || p == "cloudflared")
+            .filter(|p| p == "tailscale" || p == "cloudflared" || p == "relay")
             .unwrap_or_else(|| self.active_provider());
         self.store.update_mcp_config(&json!({ "tunnelProvider": prov }));
-        if prov == "tailscale" {
-            if self.cloudflared.is_desired_or_active() {
-                self.cloudflared.stop();
+        // Hotswitch: stop all non-selected providers so 2 tunnels never run simultaneously.
+        match prov.as_str() {
+            "relay" => {
+                if self.cloudflared.is_desired_or_active() { let _ = self.cloudflared.stop(); }
+                if self.tailscale.is_active_fast(local_port) { let _ = self.tailscale.stop(local_port); }
+                self.tailscale.set_desired_persisted(false);
+                self.relay.start(local_port)
             }
-            self.tailscale.start(local_port)
-        } else {
-            self.tailscale.set_desired_persisted(false);
-            self.cloudflared.start(local_port)
+            "tailscale" => {
+                if self.cloudflared.is_desired_or_active() { let _ = self.cloudflared.stop(); }
+                if self.relay.is_desired_or_active() { let _ = self.relay.stop(); }
+                self.tailscale.start(local_port)
+            }
+            _ => {
+                if self.relay.is_desired_or_active() { let _ = self.relay.stop(); }
+                self.tailscale.set_desired_persisted(false);
+                self.cloudflared.start(local_port)
+            }
         }
     }
 
@@ -645,137 +709,20 @@ impl PublicTunnelManager {
             // Preserve persisted `tunnelDesired` across app restarts / deploy-release.ps1
             self.tailscale.clear_intent_in_memory();
             self.tailscale.shutdown_watchdog();
+            let _ = self.relay.stop();
             return self.cloudflared.stop();
         }
         let prov = provider.map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty())
             .unwrap_or_else(|| {
                 self.status(local_port).get("provider").and_then(|v| v.as_str()).unwrap_or("tailscale").to_string()
             });
-        if prov == "tailscale" { self.tailscale.stop(local_port) } else { self.cloudflared.stop() }
+        match prov.as_str() {
+            "relay" => self.relay.stop(),
+            "tailscale" => self.tailscale.stop(local_port),
+            _ => self.cloudflared.stop(),
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bridges::mcp_server::http_transport::is_valid_mcp_host;
-
-    fn mk_store(tag: &str) -> (std::path::PathBuf, Arc<AssistantStore>) {
-        let dir = std::env::temp_dir().join(format!(
-            "rust_pet_tunnel_test_{tag}_{}",
-            crate::core::assistant::new_id("t")
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        (dir.clone(), Arc::new(AssistantStore::load(&dir)))
-    }
-
-    #[test]
-    fn test_tailscale_stale_cache_preserves_active_state_during_refresh() {
-        let (dir, store) = mk_store("stale");
-        let mgr = TailscaleFunnelManager::new(store, Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
-        {
-            let mut g = lock_mutex(&mgr.inner);
-            g.cache_port = 37918;
-            g.last_dns_name = "mybox.tailnet.ts.net".to_string();
-            g.last_funnel_active = true;
-            g.cached = None;
-        }
-        let st = mgr.stale_or_empty(37918).unwrap();
-        assert_eq!(st["state"], "running");
-        assert_eq!(st["dnsName"], "mybox.tailnet.ts.net");
-        assert_eq!(st["publicOrigin"], "https://mybox.tailnet.ts.net");
-        {
-            let mut g = lock_mutex(&mgr.inner);
-            g.last_funnel_active = false;
-        }
-        let st2 = mgr.stale_or_empty(37918).unwrap();
-        assert_eq!(st2["state"], "stopped");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_tailscale_stop_clears_intent_and_active_immediately() {
-        let (dir, store) = mk_store("stop");
-        store.set_tunnel_desired(true);
-        let mgr = TailscaleFunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
-        assert!(mgr.user_desired_funnel.load(Ordering::Acquire));
-        {
-            let mut g = lock_mutex(&mgr.inner);
-            g.last_dns_name = "mybox.tailnet.ts.net".to_string();
-            g.last_funnel_active = true;
-            g.consecutive_failures = 2;
-        }
-        mgr.reset_state_on_stop();
-        assert!(!mgr.user_desired_funnel.load(Ordering::Acquire));
-        assert!(!store.get_tunnel_desired());
-        assert!(!lock_mutex(&mgr.inner).last_funnel_active);
-        assert_eq!(lock_mutex(&mgr.inner).consecutive_failures, 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_on_app_exit_preserves_tunnel_desired_while_user_stop_clears_it() {
-        let (dir, store) = mk_store("persist_exit");
-        store.set_tunnel_desired(true);
-        store.set_last_tailscale_dns("mybox.tailnet.ts.net");
-        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
-        assert!(tunnel.tailscale.user_desired_funnel.load(Ordering::Acquire));
-
-        // App exit clears RAM intent only; assistant.json keeps tunnelDesired = true
-        let _ = tunnel.stop(37918, None, true);
-        assert!(!tunnel.tailscale.user_desired_funnel.load(Ordering::Acquire));
-        assert!(store.get_tunnel_desired(), "on_app_exit must preserve tunnelDesired=true in store");
-        let reloaded = AssistantStore::load(&dir);
-        assert!(reloaded.get_tunnel_desired(), "on_app_exit must preserve tunnelDesired=true on disk");
-
-        // Explicit user stop clears persisted intent
-        let tunnel2 = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
-        tunnel2.tailscale.reset_state_on_stop();
-        assert!(!store.get_tunnel_desired());
-        let reloaded2 = AssistantStore::load(&dir);
-        assert!(!reloaded2.get_tunnel_desired());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_cold_start_403_prevented_when_tunnel_desired_and_dns_persisted() {
-        let (dir, store) = mk_store("cold_403");
-        store.set_tunnel_desired(true);
-        store.set_last_tailscale_dns("mybox.tailnet.ts.net");
-        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
-        // cached is None on cold-start
-        assert!(lock_mutex(&tunnel.tailscale.inner).cached.is_none());
-
-        let allow = tunnel.is_any_tunnel_allowed(37918);
-        let hosts = tunnel.allowed_public_hosts(37918);
-        assert!(allow, "is_any_tunnel_allowed must be true on cold-start");
-        assert!(
-            is_valid_mcp_host("mybox.tailnet.ts.net", allow, &hosts),
-            "Host validation must pass on cold-start without 403"
-        );
-        assert!(!is_valid_mcp_host("evil.example.com", allow, &hosts));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_warmup_restores_tunnel_desired_after_stop_restart_in_same_session() {
-        let (dir, store) = mk_store("warmup_restore");
-        store.set_tunnel_desired(true);
-        let tunnel = PublicTunnelManager::new(Arc::clone(&store), Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
-        assert!(tunnel.tailscale.user_desired_funnel.load(Ordering::Acquire));
-
-        // Toggling MCP server OFF clears RAM intent via on_app_exit=true
-        let _ = tunnel.stop(37918, None, true);
-        assert!(!tunnel.tailscale.user_desired_funnel.load(Ordering::Acquire));
-        assert!(store.get_tunnel_desired());
-
-        // Toggling MCP server back ON calls warmup(), which must restore RAM intent from store
-        tunnel.tailscale.sync_intent_from_store();
-        assert!(
-            tunnel.tailscale.user_desired_funnel.load(Ordering::Acquire),
-            "warmup must restore user_desired_funnel from persisted store"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

@@ -1,11 +1,20 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use super::{ordered_key, strip_pet_prefix};
 
 const BONDS_FILENAME: &str = "dynamic_bonds.json";
+static DYNAMIC_BONDS_REV: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic revision bumped whenever `DynamicBondStore::save()` persists changes.
+#[allow(dead_code)] // Wave B FE API (Sprint 4.5 / 7.2a)
+#[inline]
+pub fn dynamic_bonds_rev() -> u64 {
+    DYNAMIC_BONDS_REV.load(Ordering::Acquire)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BondTier {
@@ -31,6 +40,18 @@ impl BondTier {
             Self::Comrades => "Comrades",
             Self::Trusted => "Trusted",
             Self::Inseparable => "Inseparable",
+        }
+    }
+
+    /// Returns `(score, next_tier_threshold, ratio_0_to_1)` for progress bar display.
+    /// `Inseparable` always returns ratio `1.0` (never divides by zero).
+    #[allow(dead_code)] // Wave B FE API (Sprint 4.5)
+    pub fn progress(score: u32) -> (u32, u32, f32) {
+        match score {
+            0..=9 => (score, 10, (score as f32 / 10.0).clamp(0.0, 1.0)),
+            10..=29 => (score, 30, ((score - 10) as f32 / 20.0).clamp(0.0, 1.0)),
+            30..=64 => (score, 65, ((score - 30) as f32 / 35.0).clamp(0.0, 1.0)),
+            _ => (score, 65, 1.0),
         }
     }
 }
@@ -134,5 +155,36 @@ impl DynamicBondStore {
             let _ = std::fs::write(&self.file_path, json.as_bytes());
             let _ = std::fs::remove_file(&tmp_path);
         }
+        DYNAMIC_BONDS_REV.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bond_tier_progress_bounds_and_inseparable() {
+        assert_eq!(BondTier::progress(0), (0, 10, 0.0));
+        assert_eq!(BondTier::progress(5), (5, 10, 0.5));
+        assert_eq!(BondTier::progress(10), (10, 30, 0.0));
+        assert_eq!(BondTier::progress(20), (20, 30, 0.5));
+        assert_eq!(BondTier::progress(30), (30, 65, 0.0));
+        let (s, next, ratio) = BondTier::progress(64);
+        assert_eq!((s, next), (64, 65));
+        assert!(ratio > 0.9 && ratio < 1.0);
+        assert_eq!(BondTier::progress(65), (65, 65, 1.0));
+        assert_eq!(BondTier::progress(999), (999, 65, 1.0));
+    }
+
+    #[test]
+    fn test_dynamic_bonds_rev_bumps_on_save() {
+        let dir = std::env::temp_dir().join(format!("arkpet_bonds_rev_{}", std::process::id()));
+        let before = dynamic_bonds_rev();
+        let mut store = DynamicBondStore::load(&dir);
+        store.record_encounter("amiya", "kalts", 3);
+        store.save();
+        assert!(dynamic_bonds_rev() > before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

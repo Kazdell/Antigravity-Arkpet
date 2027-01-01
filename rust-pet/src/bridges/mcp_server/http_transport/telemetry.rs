@@ -100,6 +100,19 @@ pub fn take_active_trace() -> RequestTraceSpan {
     ACTIVE_TRACE.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
 }
 
+/// Separates `POST /mcp` (`"rpc_post"`) from `GET /mcp` SSE handshake (`"sse_stream"`)
+/// so keep-alive SSE streams never pollute the RPC latency ring buffer (Sprint 1.5 + 3.1).
+pub fn classify_mcp_latency_bucket(method: &str, path: &str) -> Option<&'static str> {
+    let clean = path.split_once('?').map(|(p, _)| p).unwrap_or(path);
+    if method.eq_ignore_ascii_case("POST") && matches!(clean, "/mcp" | "/mcp/" | "/") {
+        Some("rpc_post")
+    } else if method.eq_ignore_ascii_case("GET") && matches!(clean, "/mcp" | "/mcp/") {
+        Some("sse_stream")
+    } else {
+        None
+    }
+}
+
 pub fn classify_route_for_method(method: &str, path: &str) -> &'static str {
     let clean = path.split_once('?').map(|(p, _)| p).unwrap_or(path);
     if clean == "/mcp" || clean == "/mcp/" {

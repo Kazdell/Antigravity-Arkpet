@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::engine::catalog::CatalogGroup;
@@ -16,11 +15,19 @@ fn is_boss_series(series: &str) -> bool {
     series.eq_ignore_ascii_case("ark-boss") || series.to_ascii_lowercase().contains("boss")
 }
 
-fn format_rarity_badge(series: &str, rarity: i32) -> String {
+fn format_rarity_badge(series: &str, rarity: i32) -> &'static str {
     if is_boss_series(series) {
-        "★".to_string()
+        "★"
     } else {
-        format!("{rarity}★")
+        match rarity {
+            6 => "6★",
+            5 => "5★",
+            4 => "4★",
+            3 => "3★",
+            2 => "2★",
+            1 => "1★",
+            _ => "★",
+        }
     }
 }
 
@@ -53,7 +60,7 @@ impl StudioWindow {
         self.draw_catalog_filters(l.filters_bar);
         self.draw_catalog_grid(l.grid_area);
         self.draw_catalog_inspector(l.inspector);
-        self.draw_catalog_context_menu();
+
     }
 
     fn group_status_pill(&self, g: &CatalogGroup) -> Option<(&'static str, bool)> {
@@ -170,18 +177,23 @@ impl StudioWindow {
         self.grid_scroll = self.grid_scroll.clamp(0, max_scroll);
         let (_, card_w) = grid_card_width(cards_area.w, cols, gap, max_scroll > 0, sc);
 
-        let favs: HashSet<String> = self.settings.favorite_pets.iter().cloned().collect();
-        for idx in 0..self.filtered_groups.len() {
-            let cy = cards_area.y + (idx / cols) as i32 * (card_h + gap) - self.grid_scroll;
+        let p = self.palette();
+        let stride = (card_h + gap).max(1);
+        let first_row = (self.grid_scroll / stride).max(0) as usize;
+        let last_row = ((self.grid_scroll + cards_area.h + stride - 1) / stride).max(0) as usize;
+        let start_idx = (first_row * cols).min(self.filtered_groups.len());
+        let end_idx = (last_row * cols).min(self.filtered_groups.len());
+        for idx in start_idx..end_idx {
+            let cy = cards_area.y + (idx / cols) as i32 * stride - self.grid_scroll;
             if cy + card_h <= cards_area.y || cy >= cards_area.y + cards_area.h {
                 continue;
             }
             let cx = cards_area.x + (idx % cols) as i32 * (card_w + gap);
             let card_r = RectI::new(cx, cy, card_w, card_h);
             if is_gallery {
-                self.draw_catalog_gallery_card(idx, card_r, cards_area, &favs, thumb_side);
+                self.draw_catalog_gallery_card(idx, card_r, cards_area, p, thumb_side);
             } else {
-                self.draw_catalog_card(idx, card_r, cards_area, &favs, thumb_side);
+                self.draw_catalog_card(idx, card_r, cards_area, p, thumb_side);
             }
         }
         self.draw_scrollbar(ScrollTarget::CatalogGrid, cards_area, self.grid_scroll, max_scroll, cards_area.h);
@@ -260,7 +272,7 @@ impl StudioWindow {
         let (bg, brd, fg) = if is_main {
             (p.accent_soft_bg, p.accent_ring, p.accent_soft_fg)
         } else {
-            (p.ok_soft_bg, p.status_ok_border, p.status_ok)
+            (p.ok_soft_bg, p.border_subtle, p.status_ok)
         };
         self.with_pm(|pm| {
             fill_rr_border(pm, (pr.x as f32, pr.y as f32, pr.w as f32, pr.h as f32), sc.dpf(RAD_CTRL), bg, brd);
@@ -285,7 +297,12 @@ impl StudioWindow {
         }
     }
 
-    fn draw_catalog_card(&mut self, idx: usize, card_r: RectI, clip: RectI, favs: &HashSet<String>, thumb_side: i32) {
+    fn is_group_fav(&self, g: &CatalogGroup) -> bool {
+        !self.settings.favorite_pets.is_empty()
+            && g.variants.iter().any(|v| self.settings.favorite_pets.iter().any(|f| f == &v.id))
+    }
+
+    fn draw_catalog_card(&mut self, idx: usize, card_r: RectI, clip: RectI, p: ThemePalette, thumb_side: i32) {
         let Some(g) = self.filtered_groups.get(idx).cloned() else {
             return;
         };
@@ -295,49 +312,63 @@ impl StudioWindow {
             return;
         };
         let sc = self.dpi_scale;
-        let p = self.palette();
         let rcol = rarity_accent_color(&p, &g.series, g.rarity);
         let (cx, cy, card_w, card_h) = (card_r.x, card_r.y, card_r.w, card_r.h);
         let thumb_x = cx + sc.dp(10);
         let thumb_y = cy + (card_h - thumb_side) / 2;
 
         if let Some(v0) = g.variants.first() {
-            if let Some(thumb) = self.load_catalog_thumb(v0, thumb_side as usize) {
-                self.blit_rgba_clipped(&thumb, thumb_side as usize, thumb_side as usize, thumb_x, thumb_y, clip);
-            } else {
-                self.draw_card_thumb_placeholder(thumb_x, thumb_y, thumb_side, clip);
+            if thumb_y + thumb_side > clip.y && thumb_y < clip.y + clip.h {
+                if let Some(thumb) = self.load_catalog_thumb(v0, thumb_side as usize) {
+                    self.blit_rgba_clipped(&thumb, thumb_side as usize, thumb_side as usize, thumb_x, thumb_y, clip);
+                } else {
+                    self.draw_card_thumb_placeholder(thumb_x, thumb_y, thumb_side, clip);
+                }
             }
-            let is_fav = g.variants.iter().any(|v| favs.contains(&v.id));
+            let is_fav = self.is_group_fav(&g);
             self.draw_card_star_badge(RectI::new(cx + card_w - sc.dp(28), cy + sc.dp(8), sc.dp(22), sc.dp(22)), clip, is_fav, &v0.id);
         }
 
         let text_x = thumb_x + thumb_side + sc.dp(10);
         let text_w = (cx + card_w - sc.dp(30) - text_x).max(40);
-        let name_font = if self.measure(self.font_h2, &g.name).0 > text_w { self.font_small } else { self.font_h2 };
         let text_y = cy + (card_h - sc.dp(44)) / 2;
-        let nm = self.truncate(name_font, &g.name, text_w);
-        self.draw_text_clipped(name_font, &nm, text_x, text_y, p.ink_primary, clip);
+        let line_h = sc.dp(20);
+        if text_y + line_h > clip.y && text_y < clip.y + clip.h {
+            let (w_h2, _) = self.measure(self.font_h2, &g.name);
+            if w_h2 <= text_w {
+                self.draw_text_clipped(self.font_h2, &g.name, text_x, text_y, p.ink_primary, clip);
+            } else {
+                let nm = self.truncate(self.font_small, &g.name, text_w);
+                self.draw_text_clipped(self.font_small, &nm, text_x, text_y, p.ink_primary, clip);
+            }
+        }
 
-        let star_str = format_rarity_badge(&g.series, g.rarity);
-        let (sw, _) = self.measure(self.font_badge, &star_str);
-        self.draw_text_clipped(self.font_badge, &star_str, text_x, text_y + sc.dp(22), rcol, clip);
-        let faction = self.group_faction_label(&g);
-        let meta = if g.any_baked {
-            format!("· {faction} · {} {}", g.variants.len(), self.tr("skin", "skins", "套"))
-        } else {
-            format!("· {faction} · {}", self.tr("Chưa tải", "Unbaked", "未加载"))
-        };
-        let meta_col = if g.any_baked { p.ink_secondary } else { p.ink_muted };
-        self.draw_text_clipped(self.font_badge, &meta, text_x + sw + sc.dp(4), text_y + sc.dp(22), meta_col, clip);
+        let meta_y = text_y + sc.dp(22);
+        if meta_y + line_h > clip.y && meta_y < clip.y + clip.h {
+            let star_str = format_rarity_badge(&g.series, g.rarity);
+            let (sw, _) = self.measure(self.font_badge, star_str);
+            self.draw_text_clipped(self.font_badge, star_str, text_x, meta_y, rcol, clip);
+            let faction = self.group_faction_label(&g);
+            let meta = if g.any_baked {
+                format!("· {faction} · {} {}", g.variants.len(), self.tr("skin", "skins", "套"))
+            } else {
+                format!("· {faction} · {}", self.tr("Chưa tải", "Unbaked", "未加载"))
+            };
+            let meta_col = if g.any_baked { p.ink_secondary } else { p.ink_muted };
+            self.draw_text_clipped(self.font_badge, &meta, text_x + sw + sc.dp(4), meta_y, meta_col, clip);
+        }
 
         if let Some((lbl, is_main)) = self.group_status_pill(&g) {
-            let (pw, _) = self.measure(self.font_badge, lbl);
-            self.draw_status_pill(cx + card_w - pw - sc.dp(40), cy + sc.dp(9), lbl, is_main, clip);
+            let py = cy + sc.dp(9);
+            if py >= clip.y && py + sc.dp(18) <= clip.y + clip.h {
+                let (pw, _) = self.measure(self.font_badge, lbl);
+                self.draw_status_pill(cx + card_w - pw - sc.dp(40), py, lbl, is_main, clip);
+            }
         }
         self.zone(RectI::new(cx, draw_y, card_w, draw_h), self.card_click_cmd(idx, &g));
     }
 
-    fn draw_catalog_gallery_card(&mut self, idx: usize, card_r: RectI, clip: RectI, favs: &HashSet<String>, thumb_side: i32) {
+    fn draw_catalog_gallery_card(&mut self, idx: usize, card_r: RectI, clip: RectI, p: ThemePalette, thumb_side: i32) {
         let Some(g) = self.filtered_groups.get(idx).cloned() else {
             return;
         };
@@ -347,7 +378,6 @@ impl StudioWindow {
             return;
         };
         let sc = self.dpi_scale;
-        let p = self.palette();
         let rcol = rarity_accent_color(&p, &g.series, g.rarity);
         let (cx, cy, card_w, card_h) = (card_r.x, card_r.y, card_r.w, card_r.h);
         let stage_h = (card_h - sc.dp(60)).max(sc.dp(76));
@@ -361,15 +391,17 @@ impl StudioWindow {
         }
 
         if let Some(v0) = g.variants.first() {
-            let side = thumb_side.min((stage_r.w - sc.dp(8)).max(32)).min((stage_r.h - sc.dp(8)).max(32));
-            let thumb_x = stage_r.x + (stage_r.w - side) / 2;
-            let thumb_y = stage_r.y + (stage_r.h - side) / 2;
-            if let Some(thumb) = self.load_catalog_thumb(v0, side as usize) {
-                self.blit_rgba_clipped(&thumb, side as usize, side as usize, thumb_x, thumb_y, clip);
-            } else {
-                self.draw_card_thumb_placeholder(thumb_x, thumb_y, side, clip);
+            if sth > 2 {
+                let side = thumb_side.min((stage_r.w - sc.dp(8)).max(32)).min((stage_r.h - sc.dp(8)).max(32));
+                let thumb_x = stage_r.x + (stage_r.w - side) / 2;
+                let thumb_y = stage_r.y + (stage_r.h - side) / 2;
+                if let Some(thumb) = self.load_catalog_thumb(v0, side as usize) {
+                    self.blit_rgba_clipped(&thumb, side as usize, side as usize, thumb_x, thumb_y, clip);
+                } else {
+                    self.draw_card_thumb_placeholder(thumb_x, thumb_y, side, clip);
+                }
             }
-            let is_fav = g.variants.iter().any(|v| favs.contains(&v.id));
+            let is_fav = self.is_group_fav(&g);
             self.draw_card_star_badge(RectI::new(cx + card_w - sc.dp(28), cy + sc.dp(10), sc.dp(22), sc.dp(22)), clip, is_fav, &v0.id);
         }
 
@@ -377,38 +409,47 @@ impl StudioWindow {
             self.draw_status_pill(stage_r.x + sc.dp(6), stage_r.y + sc.dp(6), lbl, is_main, clip);
         }
 
-        let nm_w = card_w - sc.dp(16);
-        let nm_font = if self.measure(self.font_h2, &g.name).0 > nm_w { self.font_small } else { self.font_h2 };
-        let nm = self.truncate(nm_font, &g.name, nm_w);
-        let (nw, _) = self.measure(nm_font, &nm);
-        self.draw_text_clipped(nm_font, &nm, cx + (card_w - nw) / 2, cy + stage_h + sc.dp(13), p.ink_primary, clip);
+        let line_h = sc.dp(20);
+        let nm_y = cy + stage_h + sc.dp(13);
+        if nm_y + line_h > clip.y && nm_y < clip.y + clip.h {
+            let nm_w = card_w - sc.dp(16);
+            let (w_h2, _) = self.measure(self.font_h2, &g.name);
+            if w_h2 <= nm_w {
+                self.draw_text_clipped(self.font_h2, &g.name, cx + (card_w - w_h2) / 2, nm_y, p.ink_primary, clip);
+            } else {
+                let nm = self.truncate(self.font_small, &g.name, nm_w);
+                let (nw, _) = self.measure(self.font_small, &nm);
+                self.draw_text_clipped(self.font_small, &nm, cx + (card_w - nw) / 2, nm_y, p.ink_primary, clip);
+            }
+        }
 
-        let star_str = format_rarity_badge(&g.series, g.rarity);
-        let faction = self.group_faction_label(&g);
-        let tail = if g.any_baked {
-            format!(" · {faction} · {}", g.variants.len())
-        } else {
-            format!(" · {}", self.tr("Chưa tải", "Unbaked", "未加载"))
-        };
-        let (sw, _) = self.measure(self.font_badge, &star_str);
-        let (mw, _) = self.measure(self.font_badge, &tail);
-        let start_x = cx + ((card_w - sw - mw) / 2).max(sc.dp(6));
-        self.draw_text_clipped(self.font_badge, &star_str, start_x, cy + stage_h + sc.dp(34), rcol, clip);
-        self.draw_text_clipped(
-            self.font_badge,
-            &tail,
-            start_x + sw,
-            cy + stage_h + sc.dp(34),
-            if g.any_baked { p.ink_secondary } else { p.ink_muted },
-            clip,
-        );
+        let meta_y = cy + stage_h + sc.dp(34);
+        if meta_y + line_h > clip.y && meta_y < clip.y + clip.h {
+            let star_str = format_rarity_badge(&g.series, g.rarity);
+            let faction = self.group_faction_label(&g);
+            let tail = if g.any_baked {
+                format!(" · {faction} · {}", g.variants.len())
+            } else {
+                format!(" · {}", self.tr("Chưa tải", "Unbaked", "未加载"))
+            };
+            let (sw, _) = self.measure(self.font_badge, star_str);
+            let (mw, _) = self.measure(self.font_badge, &tail);
+            let start_x = cx + ((card_w - sw - mw) / 2).max(sc.dp(6));
+            self.draw_text_clipped(self.font_badge, star_str, start_x, meta_y, rcol, clip);
+            self.draw_text_clipped(
+                self.font_badge,
+                &tail,
+                start_x + sw,
+                meta_y,
+                if g.any_baked { p.ink_secondary } else { p.ink_muted },
+                clip,
+            );
+        }
         self.zone(RectI::new(cx, draw_y, card_w, draw_h), self.card_click_cmd(idx, &g));
     }
 
-    fn draw_catalog_context_menu(&mut self) {
-        let Some((mx, my, vid, gidx)) = self.ctx_menu.clone() else {
-            return;
-        };
+    pub(in crate::ui::studio) fn draw_catalog_context_menu(&mut self, anchor: RectI, vid_str: &str, gidx: usize) {
+        let vid = vid_str.to_string();
         let Some(g) = self.filtered_groups.get(gidx).cloned() else {
             return;
         };
@@ -426,13 +467,15 @@ impl StudioWindow {
         let row_h = sc.dp(32);
         let pad = sc.dp(6);
         let menu_h = row_h * 3 + pad * 2;
-        let x = mx.clamp(sc.dp(8), (self.win_w - menu_w - sc.dp(8)).max(sc.dp(8)));
-        let y = my.clamp(sc.dp(8), (self.win_h - menu_h - sc.dp(8)).max(sc.dp(8)));
+        let pop = Self::clamp_popover(anchor, menu_w, menu_h, RectI::new(0, 0, self.win_w, self.win_h), sc.dp(8));
+        let (x, y) = (pop.x, pop.y);
+        self.overlay.last_overlay_rect = Some(pop);
 
         self.with_pm(|pm| {
             fill_rr_shadow(pm, (x as f32, y as f32, menu_w as f32, menu_h as f32), sc.dpf(RAD_CARD), 110);
-            fill_rr_border(pm, (x as f32, y as f32, menu_w as f32, menu_h as f32), sc.dpf(RAD_CARD), p.bg_mantle, p.focus_ring);
+            fill_rr_border(pm, (x as f32, y as f32, menu_w as f32, menu_h as f32), sc.dpf(RAD_CARD), p.bg_mantle, p.border_control);
         });
+        self.zone(pop, HitCmd::Noop);
 
         let items = [
             (

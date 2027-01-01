@@ -211,9 +211,9 @@ fn paint_approval_card_shapes(
     let ctrl_rad = s.dpf(RAD_CTRL);
     let card_r = (s.dpf(6.0), s.dpf(4.0), (w - s.dp(12)) as f32, (h - s.dp(10)) as f32);
     fill_rr_shadow(&mut pm, card_r, win_rad, 115);
-    let border_col = if ctx.is_risky { p.status_danger } else { p.border_control };
-    let bar_col = if ctx.is_risky { p.status_danger } else { p.status_warn };
-    crate::platform::gfx::draw_prts_panel(&mut pm, card_r, win_rad, s, p.bg_mantle, border_col, bar_col);
+    fill_rr_border(&mut pm, card_r, win_rad, p.bg_mantle, p.border_subtle);
+    let hdr_tint = if ctx.is_risky { p.danger_soft_bg } else { p.warn_soft_bg };
+    fill_rr(&mut pm, (card_r.0 + 1.0, card_r.1 + 1.0, (card_r.2 - 2.0).max(1.0), s.dpf(36.0)), card_rad, hdr_tint);
 
     paint_header_buttons(&mut pm, w, rects, ctx.hover_pt, s, p);
 
@@ -355,7 +355,8 @@ pub fn draw_waiting_card(
         let ctrl_rad = scale.dpf(RAD_CTRL);
         let card_r = (scale.dpf(6.0), scale.dpf(4.0), (w - scale.dp(12)) as f32, (h - scale.dp(10)) as f32);
         fill_rr_shadow(&mut pm, card_r, win_rad, 110);
-        crate::platform::gfx::draw_prts_panel(&mut pm, card_r, win_rad, scale, p.bg_mantle, p.status_warn, p.status_warn);
+        fill_rr_border(&mut pm, card_r, win_rad, p.bg_mantle, p.border_subtle);
+        fill_rr(&mut pm, (card_r.0 + 1.0, card_r.1 + 1.0, (card_r.2 - 2.0).max(1.0), scale.dpf(36.0)), card_rad, p.warn_soft_bg);
 
         let cls_sz = scale.dp(28);
         rects.close = RectI::new(w - scale.dp(18) - cls_sz, scale.dp(12), cls_sz, cls_sz);

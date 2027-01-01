@@ -9,7 +9,14 @@ impl AppState {
             let cx = self.phys.x.round() as i32 + self.win_w / 2;
             let cy = self.phys.y.round() as i32 + self.win_h / 2;
             let is_grabbed = self.dragging && self.drag_moved;
-            if !is_grabbed && (self.topmost_tick.is_multiple_of(2) || !self.scr.contains_point(cx, cy)) {
+            let off_screen = !self.scr.contains_point(cx, cy);
+            let is_moving_or_standing = self.phys.airborne
+                || self.phys.vx.abs() > 0.1
+                || self.phys.vy.abs() > 0.1
+                || self.phys.standing_bar.is_some();
+            if !is_grabbed
+                && should_refresh_window_barriers(self.topmost_tick, is_moving_or_standing, off_screen)
+            {
                 self.scr = query_screen_metrics(cx, cy, self.settings.multi_monitor);
                 if self.settings.window_physics {
                     self.barriers = crate::engine::physics::enumerate_window_barriers_filtered(
@@ -19,7 +26,7 @@ impl AppState {
                 } else {
                     self.barriers.clear();
                 }
-            } else if is_grabbed && !self.scr.contains_point(cx, cy) {
+            } else if is_grabbed && off_screen {
                 self.scr = query_screen_metrics(cx, cy, self.settings.multi_monitor);
             } else if !self.settings.window_physics && !self.barriers.is_empty() {
                 self.barriers.clear();
@@ -125,8 +132,8 @@ impl AppState {
         self.prts_overlay.set_session_banner(banner);
     }
 
-    pub(super) fn sync_fullscreen_visibility(&mut self) {
-        let fs = self.settings.auto_hide_fullscreen && is_fullscreen_app_active(self.hwnd);
+    pub(crate) fn sync_fullscreen_visibility(&mut self) {
+        let fs = self.settings.auto_hide_fullscreen && cached_fullscreen_app_active(self.hwnd);
         if fs == self.hidden_by_fullscreen {
             return;
         }
@@ -378,8 +385,13 @@ impl AppState {
         }
         self.last_sys_seq = snap.seq;
         self.sys_ram = snap.ram.clone();
+        let (top_exe, top_mb) = snap
+            .top_procs
+            .first()
+            .map(|p| (p.exe_name.as_str(), p.working_set_mb.min(u32::MAX as u64) as u32))
+            .unwrap_or(("", 0));
         if let Ok(mut ring) = self.ram_history.lock() {
-            ring.push_snapshot(&self.sys_ram);
+            ring.push_snapshot_with_top(&self.sys_ram, top_exe, top_mb);
         }
         self.sys_top_procs = snap.top_procs.iter().take(5).cloned().collect();
 
@@ -440,6 +452,7 @@ impl AppState {
                             >= 320));
             if should_show {
                 self.hover_dock.set_language(&self.settings.language);
+                self.hover_dock.set_focus_mode_active(self.settings.auto_hide_fullscreen);
                 self.hover_dock.show_at(
                     wx + self.win_w / 2,
                     pet_top,
@@ -495,6 +508,20 @@ impl AppState {
     }
 }
 
+pub(super) fn should_refresh_window_barriers(
+    topmost_tick: u32,
+    is_moving_or_standing: bool,
+    off_screen: bool,
+) -> bool {
+    if off_screen {
+        true
+    } else if is_moving_or_standing {
+        topmost_tick.is_multiple_of(2)
+    } else {
+        topmost_tick.is_multiple_of(6)
+    }
+}
+
 pub(super) fn banner_cache_key(
     state_id: u64,
     actions_done: u64,
@@ -528,5 +555,17 @@ mod tests {
         assert_ne!(k1, k3);
         assert_ne!(k1, k4);
         assert_eq!(k1, banner_cache_key(1, 5, Some((0, 0, 1920, 1080))));
+    }
+
+    #[test]
+    fn should_refresh_window_barriers_tiers() {
+        assert!(should_refresh_window_barriers(1, false, true));
+        assert!(should_refresh_window_barriers(0, true, false));
+        assert!(!should_refresh_window_barriers(1, true, false));
+        assert!(should_refresh_window_barriers(2, true, false));
+        assert!(should_refresh_window_barriers(0, false, false));
+        assert!(!should_refresh_window_barriers(2, false, false));
+        assert!(!should_refresh_window_barriers(4, false, false));
+        assert!(should_refresh_window_barriers(6, false, false));
     }
 }

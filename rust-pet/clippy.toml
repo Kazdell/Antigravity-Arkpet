@@ -1,0 +1,5 @@
+# Phase A-Core (v0.8.17+): Fail-closed clippy guardrails.
+# Production code forbids unwrap/expect/panic; unit tests remain allowed.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

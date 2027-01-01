@@ -302,6 +302,26 @@ impl AppState {
                     self.patch_setting("ghostMode", Value::from(self.settings.ghost_mode));
                     self.sync_studio_shared();
                 }
+                HoverDockCmd::ToggleFocusMode => {
+                    self.settings.auto_hide_fullscreen = !self.settings.auto_hide_fullscreen;
+                    self.patch_setting("autoHideFullscreen", Value::from(self.settings.auto_hide_fullscreen));
+                    crate::platform::sys::invalidate_fullscreen_cache();
+                    self.hover_dock.set_focus_mode_active(self.settings.auto_hide_fullscreen);
+                    self.sync_fullscreen_visibility();
+                    self.sync_studio_shared();
+                }
+                HoverDockCmd::RescuePet => {
+                    let scr = crate::engine::physics::query_screen_metrics(0, 0, true);
+                    let cx = (scr.work_left + scr.work_right - self.win_w) / 2;
+                    let cy = (scr.work_top + scr.work_bottom - self.win_h) / 2;
+                    self.phys.x = cx as f32;
+                    self.phys.y = cy as f32;
+                    self.phys.vx = 0.0;
+                    self.phys.vy = 0.0;
+                    self.settings.ghost_mode = false;
+                    self.patch_setting("ghostMode", Value::from(false));
+                    self.sync_studio_shared();
+                }
                 HoverDockCmd::OpenStudio => self.open_native_studio(),
             }
         }

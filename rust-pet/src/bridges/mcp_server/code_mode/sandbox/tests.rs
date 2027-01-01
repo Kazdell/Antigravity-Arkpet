@@ -403,3 +403,71 @@ ${/g; return [r1, r2];"#,
     let deep_braces = format!("{}{}", "{".repeat(300), "}".repeat(300));
     assert!(super::check_template_literal_depth(&deep_braces, 16).is_err());
 }
+
+#[test]
+fn test_sandbox_declarative_env_edge_cases_no_panic() {
+    let (state, dir) = mk_test_state();
+    let scopes = vec!["pet:read".to_string()];
+    let cases = [
+        ("nested_let_const_blocks", "let x = 1; { const y = x + 2; { let z = y * 3; return z; } }"),
+        ("closure_over_block_let", "const fns = []; for (let i = 0; i < 3; i++) { const k = i * 10; fns.push(() => k + i); } return fns.map(f => f());"),
+        ("switch_block_let", "let v = 2; switch (v) { case 2: { const r = v + 5; return r; } default: return 0; }"),
+        ("try_catch_let", "let a = 1; try { const b = a + 1; throw new Error('e'); } catch (err) { let c = a + 2; return { c, m: err.message }; }"),
+    ];
+    for (label, code) in cases {
+        let out = run_js_sandbox(&state, code, &scopes, "sess_decl_env", 5, false);
+        assert!(
+            out["ok"] == true || out["code"] == "JS_ENGINE_ERROR",
+            "{label} returned unexpected failure without clean handling: {out}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_phase_b_boa_5637_deep_json_and_5654_console_on_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("boa-2mib-depth-test".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let (state, dir) = mk_test_state();
+            let scopes = vec!["pet:read".to_string()];
+
+            for depth in [3_000usize, 1_200usize] {
+                let code = format!(
+                    "let o = {{}}; let cur = o; for (let i = 0; i < {depth}; i++) {{ cur.n = {{}}; cur = cur.n; }} return JSON.stringify(o);"
+                );
+                let out = run_js_sandbox(&state, &code, &scopes, "sess_5637_obj", 5, false);
+                assert_eq!(out["ok"], false, "depth={depth} must be rejected: {out}");
+                assert_eq!(out["code"], "MEMORY_LIMIT_EXCEEDED", "depth={depth} out={out}");
+            }
+
+            let to_json_code = "const x = { toJSON() { let o = {}; let c = o; for (let i = 0; i < 1200; i++) { c.a = {}; c = c.a; } return o; } }; return JSON.stringify(x);";
+            let out_tojson = run_js_sandbox(&state, to_json_code, &scopes, "sess_5637_tojson", 5, false);
+            assert_eq!(out_tojson["code"], "MEMORY_LIMIT_EXCEEDED", "toJSON bypass: {out_tojson}");
+
+            let replacer_code = "return JSON.stringify({ k: 1 }, function(k, v) { if (k === 'k') { let o = {}; let c = o; for (let i = 0; i < 1200; i++) { c.a = {}; c = c.a; } return o; } return v; });";
+            let out_rep = run_js_sandbox(&state, replacer_code, &scopes, "sess_5637_rep", 5, false);
+            assert_eq!(out_rep["code"], "MEMORY_LIMIT_EXCEEDED", "replacer bypass: {out_rep}");
+
+            let sparse_code = "const a = []; a[1000000000] = 1; const x = { ok: true, sparseLen: a.length }; return x;";
+            let out_sparse = run_js_sandbox(&state, sparse_code, &scopes, "sess_5637_sparse", 5, false);
+            assert_eq!(out_sparse["ok"], true, "sparse check failed: {out_sparse}");
+
+            let console_code = "let d = {}; let c = d; for (let i = 0; i < 1200; i++) { c.x = {}; c = c.x; } console.log('%o', d); return { hasDir: typeof console.dir };";
+            let out_con = run_js_sandbox(&state, console_code, &scopes, "sess_5654", 5, false);
+            assert_eq!(out_con["ok"], true, "console regression failed: {out_con}");
+            assert_eq!(out_con["result"]["hasDir"], "undefined");
+
+            let ref_out = run_js_sandbox(&state, "return nonexistentGlobalVar;", &scopes, "sess_ref_hint", 5, false);
+            assert_eq!(ref_out["ok"], false);
+            assert!(
+                ref_out["error"].as_str().unwrap_or("").contains("valid globals: api"),
+                "ReferenceError must list valid globals: {ref_out}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .expect("spawn 2 MiB stack thread");
+    handle.join().expect("2 MiB stack thread panicked");
+}

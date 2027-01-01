@@ -311,28 +311,65 @@ impl StudioWindow {
         let h = self.win_h.max(480);
         self.win_w = w;
         self.win_h = h;
-        let need_len = (w as usize) * (h as usize) * 4;
-        if self.surf.w <= 0 || self.surf.h <= 0 || self.surf.w != w || self.surf.h != h {
-            self.surf = DibSurface::new(w, h);
+        let (bw, bh) = self.layout_cache.ensure_buf_size(w, h);
+        let need_len = (bw as usize) * (bh as usize) * 4;
+        if self.surf.w <= 0 || self.surf.h <= 0 || self.surf.w != bw || self.surf.h != bh {
+            self.surf = DibSurface::new(bw, bh);
         }
         if self.canvas.len() != need_len {
             self.canvas.resize(need_len, 0);
         }
     }
 
+    pub(super) fn ensure_exact_surface_buffers(&mut self) {
+        self.layout_cache.reset_buf_size();
+        self.ensure_surface_buffers();
+    }
+
     pub(super) fn resize_buffers(&mut self, w: i32, h: i32) {
         let (nw, nh) = (w.max(640), h.max(480));
-        if nw == self.win_w && nh == self.win_h && self.surf.w > 0 && self.surf.h > 0 {
+        if nw == self.win_w && nh == self.win_h && self.surf.w >= nw && self.surf.h >= nh {
             return;
         }
         self.win_w = nw;
         self.win_h = nh;
+        self.layout_cache.grow_buf_stepped(nw, nh);
         self.has_full_frame = false;
         if self.visible {
             self.ensure_surface_buffers();
         }
         self.sync_child_edits();
         self.invalidate();
+    }
+
+    pub(in crate::ui::studio) fn shrink_buffers_if_excess(&mut self) {
+        if self.layout_cache.shrink_buf_if_excess(self.win_w, self.win_h) {
+            self.has_full_frame = false;
+            if self.visible {
+                self.ensure_surface_buffers();
+            }
+            self.invalidate();
+        }
+    }
+
+    pub(in crate::ui::studio) fn invalidate_rect_tracked(&mut self, r: RectI) {
+        if !self.has_full_frame || r.w <= 0 || r.h <= 0 {
+            self.invalidate();
+            return;
+        }
+        let pad = self.dpi_scale.dp(4).max(4);
+        let left = (r.x - pad).max(0);
+        let top = (r.y - pad).max(0);
+        let right = (r.x + r.w + pad).min(self.win_w.max(1));
+        let bottom = (r.y + r.h + pad).min(self.win_h.max(1));
+        let padded = RectI::new(left, top, (right - left).max(0), (bottom - top).max(0));
+        if !self.full_dirty {
+            self.layout_cache.add_dirty_rect(padded);
+        }
+        if !self.hwnd.is_null() {
+            let wr = RECT { left, top, right, bottom };
+            unsafe { InvalidateRect(self.hwnd, &wr, 0) };
+        }
     }
 
     pub(super) fn trigger_check_pet_chat_models(&mut self) {
@@ -563,11 +600,9 @@ impl StudioWindow {
         let ws = self.assistant.active_workspace();
         ws.as_ref().map(|w| w.id.as_str()).unwrap_or("").hash(&mut h);
         ws.as_ref().map(|w| (w.allow_workspace_write, w.allow_workspace_shell)).hash(&mut h);
-        let banner_alive = self
-            .banner_msg
-            .as_ref()
-            .is_some_and(|(_, _, until)| Instant::now() < *until);
-        banner_alive.hash(&mut h);
+        let now = Instant::now();
+        let toast_alive = self.overlay.toasts.iter().any(|t| now < t.expires_at);
+        toast_alive.hash(&mut h);
         self.desktop_ctl
             .as_ref()
             .map(|c| {

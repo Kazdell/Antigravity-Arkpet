@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture;
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, SetWindowPos,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
@@ -15,6 +16,7 @@ use super::{
 
 mod dispatch;
 mod keyboard;
+mod shell_dispatch;
 mod window_proc;
 #[cfg(test)]
 pub(in crate::ui::studio) use keyboard::EscAction;
@@ -61,12 +63,18 @@ impl StudioWindow {
         });
         if let Some(idx) = found {
             if let Some(v0) = self.filtered_groups.get(idx).and_then(|g| g.variants.first()) {
-                self.ctx_menu = Some((x, y, v0.id.clone(), idx));
+                self.overlay.active = super::widgets::overlay_state::ActiveOverlay::ContextMenu {
+                    anchor: RectI::new(x, y, 0, 0),
+                    pet_id: v0.id.clone(),
+                    group_idx: idx,
+                };
+                self.sync_child_edits();
                 self.invalidate();
                 return;
             }
         }
-        if self.ctx_menu.take().is_some() {
+        if matches!(self.overlay.active, super::widgets::overlay_state::ActiveOverlay::ContextMenu { .. }) {
+            self.dismiss_all_overlays();
             self.invalidate();
         }
     }
@@ -75,7 +83,7 @@ impl StudioWindow {
         for sb in self.scrollbar_tracks.clone() {
             let hit_track = RectI::new(sb.track.x - self.dpi_scale.dp(4), sb.track.y, sb.track.w + self.dpi_scale.dp(8), sb.track.h);
             if sb.thumb.contains(x, y) {
-                self.anim.clear_scroll();
+                self.anim_clear_scroll();
                 let grab_off_y = y - sb.thumb.y;
                 self.scroll_drag = Some(ScrollDrag {
                     target: sb.target,
@@ -89,7 +97,7 @@ impl StudioWindow {
                 return;
             }
             if hit_track.contains(x, y) {
-                self.anim.clear_scroll();
+                self.anim_clear_scroll();
                 let grab_off_y = sb.thumb.h / 2;
                 let avail = (sb.track.h - sb.thumb.h).max(1) as f32;
                 let ratio = ((y - grab_off_y - sb.track.y) as f32 / avail).clamp(0.0, 1.0);
@@ -108,16 +116,6 @@ impl StudioWindow {
         }
         for z in self.zones.iter().rev().cloned() {
             if z.rect.contains(x, y) {
-                let keep_pop_toggle = matches!(z.cmd, HitCmd::ToggleModelPopover);
-                if !matches!(z.cmd, HitCmd::ToggleConvPopover) {
-                    self.conv_popover_open = false;
-                }
-                if !keep_pop_toggle {
-                    self.ctx_menu = None;
-                    if !self.model_popover_rect.contains(x, y) {
-                        self.model_popover_open = false;
-                    }
-                }
                 self.last_click_x = x;
                 self.last_hit_rect = z.rect;
                 if self.sys_tab.editing_field.is_some()
@@ -136,9 +134,8 @@ impl StudioWindow {
             self.commit_sys_numeric_edit();
             self.invalidate();
         }
-        if self.ctx_menu.take().is_some() || self.model_popover_open || self.conv_popover_open {
-            self.model_popover_open = false;
-            self.conv_popover_open = false;
+        if Self::overlay_is_blocking(&self.overlay.active) {
+            self.dismiss_all_overlays();
             self.invalidate();
             return;
         }
@@ -176,7 +173,7 @@ impl StudioWindow {
     pub(in crate::ui::studio) unsafe fn handle_mouse_move(&mut self, hwnd: HWND, lparam: LPARAM) {
         let (mx, my) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
         if let Some(sd) = self.scroll_drag {
-            self.anim.clear_scroll();
+            self.anim_clear_scroll();
             let avail = (sd.track.h - sd.thumb_h).max(1) as f32;
             let ratio = ((my - sd.grab_off_y - sd.track.y) as f32 / avail).clamp(0.0, 1.0);
             self.apply_scroll_value(sd.target, (ratio * sd.max_scroll as f32).round() as i32);
@@ -206,18 +203,42 @@ impl StudioWindow {
             self.hover_pt = (mx, my);
             let sig = self.hover_sig(mx, my);
             if sig != self.last_hover_sig {
+                let prev = self.last_hover_sig;
                 self.last_hover_sig = sig;
-                self.anim.on_hover_change(sig);
-                self.ensure_anim_timer();
-                self.invalidate();
+                self.anim_on_hover_change(sig);
+                if self.anim_is_active() {
+                    self.ensure_anim_timer();
+                }
+                let sb_w = self.animated_sidebar_w();
+                let touches_collapsed_sb = self.is_sidebar_collapsed()
+                    && (prev.is_some_and(|(x, _, _, _)| x < sb_w)
+                        || sig.is_some_and(|(x, _, _, _)| x < sb_w));
+                if touches_collapsed_sb {
+                    self.invalidate();
+                } else {
+                    match (prev, sig) {
+                        (Some((ax, ay, aw, ah)), Some((bx, by, bw, bh))) => {
+                            let u = super::layout::union_rect(
+                                RectI::new(ax, ay, aw, ah),
+                                RectI::new(bx, by, bw, bh),
+                            );
+                            self.invalidate_rect(u);
+                        }
+                        (Some((x, y, w, h)), None) | (None, Some((x, y, w, h))) => {
+                            self.invalidate_rect(RectI::new(x, y, w, h));
+                        }
+                        (None, None) => self.invalidate(),
+                    }
+                }
             }
         }
     }
 
     pub(in crate::ui::studio) fn handle_anim_timer(&mut self) {
         let sidebar_was_anim = self.anim.sidebar_expand.is_some_and(|t| t.active);
-        let active = self.anim.tick_now();
-        if let Some((target, val)) = self.anim.active_scroll_step() {
+        let only_hover = self.anim_only_hover_active();
+        let active = self.anim_tick_now();
+        if let Some((target, val)) = self.anim_active_scroll_step() {
             let prev_set = self.set_scroll;
             self.apply_scroll_value(target, val);
             // P1 Scroll Guard: never call sync_child_edits() on Catalog/Assistant/Workspaces;
@@ -229,10 +250,18 @@ impl StudioWindow {
         if sidebar_was_anim {
             self.sync_child_edits();
         }
-        self.invalidate();
+        if only_hover {
+            if let Some((x, y, w, h)) = self.anim.hover_rect {
+                self.invalidate_rect(RectI::new(x, y, w, h));
+            } else {
+                self.invalidate();
+            }
+        } else {
+            self.invalidate();
+        }
         if !active {
             self.stop_anim_timer();
-            self.anim.clear_scroll();
+            self.anim_clear_scroll();
         }
     }
 
@@ -241,6 +270,17 @@ impl StudioWindow {
         let (mut cur, mut rc) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
         GetCursorPos(&mut cur);
         GetWindowRect(hwnd, &mut rc);
+        let mut client_pt = cur;
+        ScreenToClient(hwnd, &mut client_pt);
+        if Self::overlay_is_blocking(&self.overlay.active) {
+            if Self::overlay_should_dismiss_on_wheel(&self.overlay.active, (client_pt.x, client_pt.y), self.overlay.last_overlay_rect) {
+                self.dismiss_all_overlays();
+                self.invalidate();
+            } else if Self::overlay_is_scrollable(&self.overlay.active) {
+                return;
+            }
+            return;
+        }
         let layouts = self.layouts();
         let cat_l = layouts.catalog;
         let wheel_spec: Option<(ScrollTarget, i32, i32, i32)> = match self.tab {
@@ -312,16 +352,16 @@ impl StudioWindow {
             }
         };
         if let Some((target, cur_v, max_v, delta)) = wheel_spec {
-            let base = self.anim.scroll_target_value(target, cur_v);
+            let base = self.anim_scroll_target_value(target, cur_v);
             let dest = (base + delta).clamp(0, max_v.max(0));
             if self.anim.reduced_motion {
-                self.anim.clear_scroll();
+                self.anim_clear_scroll();
                 self.apply_scroll_value(target, dest);
                 if target == ScrollTarget::Settings && (dest - cur_v).abs() >= 1 {
                     self.sync_child_edits();
                 }
-            } else if dest != cur_v || self.anim.is_active() {
-                self.anim.set_scroll_target(target, cur_v, dest);
+            } else if dest != cur_v || self.anim_is_active() {
+                self.anim_set_scroll_target(target, cur_v, dest);
                 self.ensure_anim_timer();
             }
         }

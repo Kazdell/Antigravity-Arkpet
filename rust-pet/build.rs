@@ -2,7 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
-    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let Ok(manifest_env) = std::env::var("CARGO_MANIFEST_DIR") else {
+        eprintln!("Missing CARGO_MANIFEST_DIR");
+        std::process::exit(1);
+    };
+    let manifest_dir = PathBuf::from(manifest_env);
     let native_dir = manifest_dir.join("native");
     let tp_dir = native_dir.join("third_party");
     let sp_inc = tp_dir
@@ -28,10 +32,17 @@ fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         build.flag("-std=c11").flag("-ffast-math");
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+            build.flag("-march=x86-64-v2");
+        }
     }
 
-    for entry in fs::read_dir(&sp_src).expect("Missing spine-c src directory") {
-        let path = entry.unwrap().path();
+    let Ok(entries) = fs::read_dir(&sp_src) else {
+        eprintln!("Missing spine-c src directory: {}", sp_src.display());
+        std::process::exit(1);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("c") {
             build.file(path);
         }
@@ -74,7 +85,10 @@ fn embed_windows_icon(manifest_dir: &Path) {
     if !rc_path.is_file() || !ico_path.is_file() {
         return;
     }
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let Ok(out_env) = std::env::var("OUT_DIR") else {
+        return;
+    };
+    let out_dir = PathBuf::from(out_env);
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_env == "msvc" {
         let res_path = out_dir.join("app.res");

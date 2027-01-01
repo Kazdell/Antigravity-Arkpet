@@ -29,12 +29,6 @@ impl StudioWindow {
         self.set_banner(msg, true);
     }
 
-    pub(in crate::ui::studio) fn patch_setting(&self, key: &str, val: Value) {
-        let mut m = Map::new();
-        m.insert(key.to_string(), val);
-        let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(m));
-    }
-
     pub(in crate::ui::studio) fn toggle_setting(&mut self, k: &str) {
         let val = match k {
             "alwaysOnTop" => { self.settings.always_on_top = !self.settings.always_on_top; self.settings.always_on_top }
@@ -88,6 +82,7 @@ impl StudioWindow {
             _ => return,
         };
         self.patch_setting(k, Value::from(val));
+        self.invalidate();
     }
 
     pub(in crate::ui::studio) fn focus_edit_kind(&mut self, k: u8) {
@@ -108,7 +103,21 @@ impl StudioWindow {
     }
 
     pub(in crate::ui::studio) fn dispatch_cmd(&mut self, cmd: HitCmd) {
+        let Some(cmd) = self.handle_companion_and_shell_cmd(cmd) else {
+            return;
+        };
         match cmd {
+            HitCmd::ExecCmdPalette(i) => {
+                let entries = self.cmd_palette_entries();
+                if let Some(entry) = entries.get(i) {
+                    let action = entry.action.clone();
+                    self.overlay.active = super::super::widgets::overlay_state::ActiveOverlay::None;
+                    self.overlay.cmd_palette_query.clear();
+                    self.overlay.cmd_palette_sel = 0;
+                    self.sync_child_edits();
+                    self.dispatch_cmd(action);
+                }
+            }
             HitCmd::Close => {
                 self.visible = false;
                 self.has_full_frame = false;
@@ -116,7 +125,7 @@ impl StudioWindow {
                 unsafe {
                     ShowWindow(self.hwnd, SW_HIDE);
                 }
-                self.anim.reset_on_close(self.hwnd);
+                self.anim_reset_on_close(self.hwnd);
                 self.tmask.clear_cache();
                 self.preview_player = None;
                 self.preview_key.clear();
@@ -126,9 +135,13 @@ impl StudioWindow {
                 self.preview_zoom_buf.shrink_to_fit();
                 self.canvas.clear();
                 self.canvas.shrink_to_fit();
+                self.layout_cache.reset_buf_size();
                 self.surf = DibSurface::empty();
                 self.thumb_cache.clear();
                 self.thumb_cache.shrink_to_fit();
+                self.thumb_cache_order.clear();
+                self.thumb_cache_bytes = 0;
+                self.text_cache.borrow_mut().clear();
                 self.filtered_groups.clear();
                 self.filtered_groups.shrink_to_fit();
                 self.sys_tab.clear_transient_on_close();
@@ -140,14 +153,16 @@ impl StudioWindow {
                     self.commit_sys_numeric_edit();
                 }
                 let prev_y = self.sidebar_tab_y(self.tab);
-                self.anim.set_tab_target(prev_y);
+                self.anim_set_tab_target(prev_y);
                 self.tab = t;
-                self.anim.clear_scroll();
+                if t != StudioTab::Catalog {
+                    self.pending_chibi.clear();
+                }
+                self.anim_clear_scroll();
                 let next_y = self.sidebar_tab_y(t);
-                self.anim.set_tab_target(next_y);
+                self.anim_set_tab_target(next_y);
                 self.ensure_anim_timer();
-                self.conv_popover_open = false;
-                self.model_popover_open = false;
+                self.dismiss_all_overlays();
                 self.last_assist_fp = 0;
                 self.sys_tab.confirm_kill_exe = None;
                 if t == StudioTab::System {
@@ -166,7 +181,10 @@ impl StudioWindow {
             HitCmd::ResetUserTitle => {
                 self.apply_user_title(crate::core::constants::DEFAULT_USER_TITLE.to_string(), false);
             }
-            HitCmd::ToggleVisible => { let _ = self.action_tx.send(StudioAction::ToggleVisible); }
+            HitCmd::ToggleVisible => {
+                let _ = self.action_tx.send(StudioAction::ToggleVisible);
+                self.invalidate();
+            }
             HitCmd::Lang(lc) => {
                 self.settings.language = lc.clone();
                 let _ = self.action_tx.send(StudioAction::SetLanguage(lc));
@@ -193,16 +211,16 @@ impl StudioWindow {
             }
             HitCmd::SelectGroup(idx) => {
                 self.keyboard_card_focus = false;
-                self.ctx_menu = None;
+                self.overlay.active = super::super::widgets::overlay_state::ActiveOverlay::None;
                 self.handle_select_group(idx);
             }
             HitCmd::ToggleFav(pid) => {
-                self.ctx_menu = None;
+                self.overlay.active = super::super::widgets::overlay_state::ActiveOverlay::None;
                 let _ = self.action_tx.send(StudioAction::ToggleFavorite(pid));
             }
             HitCmd::PreviewClip(ck) => { self.preview_clip = ck; self.invalidate(); }
             HitCmd::ApplyAsMain(pid, name) => {
-                self.ctx_menu = None;
+                self.overlay.active = super::super::widgets::overlay_state::ActiveOverlay::None;
                 self.select_pet_in_studio(&pid);
                 let _ = self.action_tx.send(StudioAction::SelectPet(pid, name.clone()));
                 let msg = match self.lang_code() {
@@ -213,7 +231,7 @@ impl StudioWindow {
                 self.set_banner(msg, true);
             }
             HitCmd::AddAsCompanion(pid) => {
-                self.ctx_menu = None;
+                self.overlay.active = super::super::widgets::overlay_state::ActiveOverlay::None;
                 let _ = self.action_tx.send(StudioAction::AddCompanion(Some(pid)));
                 self.set_banner(
                     self.tr("Đã thêm Pet phụ lên màn hình!", "Added companion pet to desktop!", "已添加副宠到桌面！"),
@@ -326,17 +344,21 @@ impl StudioWindow {
             HitCmd::SelectTunnelProvider(prov) => self.handle_select_tunnel_provider(prov),
             HitCmd::ToggleTunnel => self.handle_toggle_tunnel(),
             HitCmd::ToggleWarmAlwaysOn => {
-                let next = if self.assistant.warm_window_mins() == 0 { 30 } else { 0 };
+                let next = if self.assistant.warm_window_mins() == 0 { crate::core::assistant::DEFAULT_WARM_WINDOW_MINS } else { 0 };
                 self.mcp.set_warm_window_mins(next);
                 self.invalidate();
             }
             HitCmd::ForceReconnectMcp => self.handle_force_reconnect_mcp(),
             HitCmd::CopyMcpDiagnostics => self.handle_copy_mcp_diagnostics(),
             HitCmd::TestMcp => self.handle_test_mcp(),
+            HitCmd::PasteRelayUrl => self.handle_paste_relay_url(),
+            HitCmd::ResetRelayUrl => self.handle_reset_relay_url(),
             HitCmd::SetMcpLogSubTab(show_sessions) => self.handle_set_mcp_log_subtab(show_sessions),
             HitCmd::RefreshMcpSessions => self.handle_refresh_mcp_sessions(),
             HitCmd::PruneDeadMcpSessions => self.handle_prune_dead_mcp_sessions(),
             HitCmd::RevokeMcpSession(handle) => self.handle_revoke_mcp_session(handle),
+            HitCmd::ClearRevokedMcpSessions => self.handle_clear_revoked_mcp_sessions(),
+            HitCmd::ReconnectAndRecoverMcp => self.handle_reconnect_and_recover_mcp(),
             HitCmd::OpenExternalUrl(url) => { std::thread::spawn(move || { let _ = open_external_url(&url); }); }
             c @ (HitCmd::CreateWorkspace
             | HitCmd::SelectWorkspace(_)
@@ -351,35 +373,7 @@ impl StudioWindow {
             | HitCmd::RemoveSavedAllowRule(_, _)
             | HitCmd::ClearSavedAllowRules(_)
             | HitCmd::CopyWorkspaceStarterPrompt) => self.dispatch_workspace_cmd(c),
-            HitCmd::AddRandCompanion => { let _ = self.action_tx.send(StudioAction::AddCompanion(None)); }
-            HitCmd::ClearCompanions => { let _ = self.action_tx.send(StudioAction::ClearCompanions); }
-            HitCmd::GatherCompanions => {
-                let _ = self.action_tx.send(StudioAction::GatherCompanions);
-                self.set_banner(
-                    self.tr("Đã triệu hồi các Pet về gần Main Pet!", "Gathered companions near Main Pet!", "已将副宠召集到主宠身边！"),
-                    true,
-                );
-            }
-            HitCmd::ShuffleSwarmModels => {
-                let _ = self.action_tx.send(StudioAction::ShuffleSwarmModels);
-                self.set_banner(
-                    self.tr("Đã đổi ngẫu nhiên nhân vật Swarm!", "Shuffled Swarm companion skins!", "已随机更换 Swarm 角色！"),
-                    true,
-                );
-            }
-            HitCmd::SetSwarmMax(n) => {
-                self.settings.swarm_max_companions = n;
-                self.patch_setting("swarmMaxCompanions", Value::from(n));
-            }
-            HitCmd::SetSocialFrequency(freq) => {
-                self.settings.social_frequency = freq.to_string();
-                self.patch_setting("socialFrequency", Value::from(freq));
-            }
-            HitCmd::RemoveCompanion(pid) => { let _ = self.action_tx.send(StudioAction::RemoveCompanion(pid)); }
-            HitCmd::ToggleSwarmCompanions => {
-                self.settings.swarm_companions = !self.settings.swarm_companions;
-                self.patch_setting("swarmCompanions", Value::from(self.settings.swarm_companions));
-            }
+
             HitCmd::ToggleSetting(k) => self.toggle_setting(k),
             HitCmd::ApplySettingsPreset(preset) => {
                 let patch = crate::ui::studio::tab_settings::apply_settings_preset(&mut self.settings, preset);
@@ -447,87 +441,7 @@ impl StudioWindow {
                 self.patch_setting("petOpacity", Value::from(v));
                 self.invalidate();
             }
-            HitCmd::ToggleSwarmFocus => {
-                let next = !(self.settings.swarm_stand_still_when_working
-                    && self.settings.swarm_lock_interact_when_working);
-                self.settings.swarm_stand_still_when_working = next;
-                self.settings.swarm_lock_interact_when_working = next;
-                self.settings.swarm_show_badges = true;
-                self.settings.swarm_sync_main_phase = next;
-                let mut patch = Map::new();
-                patch.insert("swarmStandStillWhenWorking".into(), Value::from(next));
-                patch.insert("swarmLockInteractWhenWorking".into(), Value::from(next));
-                patch.insert("swarmShowBadges".into(), Value::from(true));
-                patch.insert("swarmSyncMainPhase".into(), Value::from(next));
-                let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(patch));
-                self.invalidate();
-            }
-            HitCmd::ToggleSidebar => {
-                if self.win_w <= self.os_dpi_scale.dp(1000) && !self.settings.sidebar_collapsed {
-                    self.sidebar_auto_collapsed = !self.sidebar_auto_collapsed;
-                } else {
-                    let next = !self.settings.sidebar_collapsed;
-                    self.settings.sidebar_collapsed = next;
-                    self.sidebar_auto_collapsed = false;
-                    self.patch_setting("sidebarCollapsed", Value::from(next));
-                }
-                self.anim.set_sidebar_expanded(!self.is_sidebar_collapsed());
-                self.ensure_anim_timer();
-                self.sync_child_edits();
-                self.invalidate();
-            }
-            HitCmd::ToggleDevMode => {
-                let next = !self.settings.is_dev_mode();
-                self.settings.dev_mode = Some(next);
-                self.patch_setting("devMode", Value::from(next));
-                self.anim.set_dev_reveal(next);
-                self.ensure_anim_timer();
-                let fallback = Self::dev_mode_fallback_tab(next, self.tab);
-                if fallback != self.tab {
-                    self.tab = fallback;
-                    self.sync_child_edits();
-                }
-                self.invalidate();
-            }
-            HitCmd::ToggleThemeDropdown => {
-                self.theme_dropdown_open = !self.theme_dropdown_open;
-                if self.theme_dropdown_open {
-                    self.cmd_palette_open = false;
-                }
-                self.invalidate();
-            }
-            HitCmd::SetThemeMode(mode) => {
-                self.settings.ui_theme_mode = Some(mode);
-                if let Ok(v) = serde_json::to_value(mode) {
-                    self.patch_setting("uiThemeMode", v);
-                }
-                let resolved = self.settings.resolved_theme(self.os_dark_mode);
-                self.settings.ui_theme = resolved;
-                if let Ok(v) = serde_json::to_value(resolved) {
-                    self.patch_setting("uiTheme", v);
-                }
-                self.refresh_theme_resources();
-                self.invalidate();
-            }
-            HitCmd::SetThemeFlavor(flavor) => {
-                self.settings.ui_theme = flavor;
-                if let Ok(v) = serde_json::to_value(flavor) {
-                    self.patch_setting("uiTheme", v);
-                }
-                if flavor.is_dark() {
-                    self.settings.ui_dark_theme = Some(flavor);
-                    if let Ok(v) = serde_json::to_value(flavor) {
-                        self.patch_setting("uiDarkTheme", v);
-                    }
-                } else {
-                    self.settings.ui_light_theme = Some(flavor);
-                    if let Ok(v) = serde_json::to_value(flavor) {
-                        self.patch_setting("uiLightTheme", v);
-                    }
-                }
-                self.refresh_theme_resources();
-                self.invalidate();
-            }
+
             HitCmd::StartRenameWorkspace(id) => {
                 if let Some(ws) = self.assistant.list_workspaces().into_iter().find(|w| w.id == id) {
                     self.ws_rename_buf = ws.name;
@@ -593,35 +507,7 @@ impl StudioWindow {
                 };
                 self.set_banner(msg, added > 0);
             }
-            HitCmd::SetThemeAccent(accent) => {
-                self.settings.ui_accent = accent;
-                if let Ok(v) = serde_json::to_value(accent) {
-                    self.patch_setting("uiAccent", v);
-                }
-                self.refresh_theme_resources();
-                self.invalidate();
-            }
-            HitCmd::ToggleCmdPalette => {
-                self.cmd_palette_open = !self.cmd_palette_open;
-                self.cmd_palette_query.clear();
-                self.cmd_palette_sel = 0;
-                if self.cmd_palette_open {
-                    self.theme_dropdown_open = false;
-                    self.conv_popover_open = false;
-                    self.model_popover_open = false;
-                }
-                self.invalidate();
-            }
-            HitCmd::ExecCmdPalette(i) => {
-                let entries = self.cmd_palette_entries();
-                if let Some(entry) = entries.get(i) {
-                    let action = entry.action.clone();
-                    self.cmd_palette_open = false;
-                    self.cmd_palette_query.clear();
-                    self.cmd_palette_sel = 0;
-                    self.dispatch_cmd(action);
-                }
-            }
+
             HitCmd::JumpToSystemTab => self.dispatch_cmd(HitCmd::Tab(StudioTab::System)),
             HitCmd::EquipOutfit(id) => {
                 self.selected_variant_id = id;
@@ -630,29 +516,6 @@ impl StudioWindow {
                 self.invalidate();
             }
             HitCmd::Noop => {}
-            HitCmd::AdjustPetOpacity(delta) => {
-                let v = (self.settings.pet_opacity as i32 + delta).clamp(35, 100) as u8;
-                self.settings.pet_opacity = v;
-                self.patch_setting("petOpacity", Value::from(v));
-                self.invalidate();
-            }
-            HitCmd::AdjustTaskbarYOffset(delta) => {
-                let v = (self.settings.taskbar_y_offset + delta).clamp(-24, 24);
-                self.settings.taskbar_y_offset = v;
-                self.patch_setting("taskbarYOffset", Value::from(v));
-                self.invalidate();
-            }
-            HitCmd::AdjustCompanionScale(delta) => {
-                let v = (self.settings.companion_scale as i32 + delta).clamp(75, 100) as u8;
-                self.settings.companion_scale = v;
-                self.patch_setting("companionScale", Value::from(v));
-                self.invalidate();
-            }
-            HitCmd::SetHudStyle(st) => {
-                self.settings.desktop_hud_style = st.to_string();
-                self.patch_setting("desktopHudStyle", Value::from(st));
-                self.invalidate();
-            }
             HitCmd::SetSize(sz) => {
                 let resolved = if sz <= 0 {
                     let ratio = ((self.last_click_x - self.last_hit_rect.x) as f32
@@ -669,20 +532,29 @@ impl StudioWindow {
             HitCmd::SetApprovalMode(m) => {
                 self.settings.pet_approval_mode = m.to_string();
                 self.patch_setting("petApprovalMode", Value::from(m));
+                self.invalidate();
             }
             HitCmd::ToggleStartup => {
                 let _ = self.action_tx.send(StudioAction::SetWindowsStartup(!is_windows_startup_pointing_here()));
+                self.invalidate();
             }
             HitCmd::SetPetChatProvider(provider) => self.handle_set_pet_chat_provider(provider),
             HitCmd::CheckPetChatModels => self.trigger_check_pet_chat_models(),
             HitCmd::PastePetChatKey => self.handle_paste_pet_chat_key(),
             HitCmd::ClearPetChatKey => self.handle_clear_pet_chat_key(),
             HitCmd::TogglePetChatNotes => self.handle_toggle_pet_chat_notes(),
+            HitCmd::Squad(cmd) => self.handle_squad_cmd(cmd),
             HitCmd::System(cmd) => self.handle_sys_cmd(cmd),
+            HitCmd::SetWsSubtab(t) => { self.dismiss_all_overlays(); self.ws_subtab = t; self.ws_scroll = 0; self.invalidate(); }
+            HitCmd::SetAssistNoteFilter(f) => { self.assist_note_filter = f; self.assist_scroll = 0; self.invalidate(); }
+            HitCmd::SetAssistBridgeFilter(f) => { self.assist_bridge_filter = f; self.bridge_scroll = 0; self.invalidate(); }
+            HitCmd::SetQuotaSubtab(t) => { self.dismiss_all_overlays(); self.quota_subtab = t; self.quota_scroll = 0; self.invalidate(); }
+            HitCmd::McpSetup(cmd) => self.handle_mcp_setup_cmd(cmd),
+            HitCmd::SetSysSubtab(t) => { self.dismiss_all_overlays(); self.sys_tab.sys_subtab = t; self.sys_tab.scroll = 0; self.sys_tab.confirm_kill_exe = None; self.invalidate(); }
+            HitCmd::SysU4(k, a) => self.handle_sys_u4_cmd(k, a),
             other => {
                 self.dispatch_extended_cmd(other);
             }
         }
     }
-
 }

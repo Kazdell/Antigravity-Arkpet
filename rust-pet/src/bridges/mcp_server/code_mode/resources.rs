@@ -82,6 +82,8 @@ pub(super) fn read_resource(state: &McpState, uri: &str, scopes: &[String], sess
                 "lastPublicProbeOk": state.last_public_probe_ok.load(std::sync::atomic::Ordering::Acquire),
                 "lastPublicProbeMs": state.last_public_probe_ms.load(std::sync::atomic::Ordering::Acquire),
                 "consecutivePublicFails": state.consecutive_public_fails.load(std::sync::atomic::Ordering::Acquire),
+                "lastPublicProbeError": crate::bridges::mcp_server::lock_mutex(&state.last_public_probe_error).clone(),
+                "lastPublicProbeIp": crate::bridges::mcp_server::lock_mutex(&state.last_public_probe_ip).clone(),
                 "diagnostics": diags,
                 "recentRequests": recent,
                 "latencySummary": state.trace_summary_json(),

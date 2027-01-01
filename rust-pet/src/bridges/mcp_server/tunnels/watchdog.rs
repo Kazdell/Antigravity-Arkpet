@@ -148,10 +148,14 @@ pub(super) fn new_silent_command(exe: &str) -> Command {
     cmd
 }
 
-/// Execute a `tailscale` CLI command with an explicit wall-clock timeout,
-/// Windows Job Object orphan guard, and concurrent stdout/stderr pipe draining
-/// to avoid anonymous pipe deadlocks on Windows.
-fn run_ts_checked(exe: &str, args: &[&str], timeout: Duration) -> (i32, bool, String, String) {
+/// Execute a subprocess with an explicit wall-clock timeout, Windows Job Object orphan guard,
+/// and concurrent stdout/stderr pipe draining to avoid anonymous pipe deadlocks on Windows.
+pub(super) fn run_cmd_checked(
+    exe: &str,
+    args: &[&str],
+    timeout: Duration,
+    diag_label: Option<&str>,
+) -> (i32, bool, String, String) {
     let mut child = match new_silent_command(exe)
         .args(args)
         .stdout(Stdio::piped())
@@ -234,19 +238,21 @@ fn run_ts_checked(exe: &str, args: &[&str], timeout: Duration) -> (i32, bool, St
     let mut stderr = String::from_utf8_lossy(&err_bytes).into_owned();
 
     if timed_out {
-        let cmd_desc = args.join(" ");
-        let msg = format!(
-            "tailscale {} timed out after {}s",
-            cmd_desc,
-            timeout.as_secs()
-        );
-        crate::core::record_diagnostic("tunnel", &msg);
-        if stderr.is_empty() {
-            stderr = msg;
+        if let Some(label) = diag_label {
+            let cmd_desc = args.join(" ");
+            let msg = format!("{label} {cmd_desc} timed out after {}s", timeout.as_secs());
+            crate::core::record_diagnostic("tunnel", &msg);
+            if stderr.is_empty() {
+                stderr = msg;
+            }
         }
     }
 
     (exit_code, timed_out, stdout, stderr)
+}
+
+fn run_ts_checked(exe: &str, args: &[&str], timeout: Duration) -> (i32, bool, String, String) {
+    run_cmd_checked(exe, args, timeout, Some("tailscale"))
 }
 
 pub(super) fn run_ts(exe: &str, args: &[&str]) -> (i32, String, String) {

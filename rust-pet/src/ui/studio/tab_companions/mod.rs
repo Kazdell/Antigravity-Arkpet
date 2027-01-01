@@ -1,14 +1,32 @@
+use serde_json::{Map, Value};
+
+use crate::core::settings::squad::{sync_companion_configs, CompanionBehavior};
 use crate::platform::gfx::{
-    draw_divider_1px, draw_prts_panel, fill_circle, fill_rr, fill_rr_border, stroke_rr_dashed,
-    RectI,
+    draw_divider_1px, fill_circle, fill_rr, fill_rr_border, stroke_rr_dashed, RectI,
 };
 use crate::ui::icons::IconKind;
 use crate::ui::theme::{RAD_CARD, RAD_CTRL};
 
+use super::widgets::overlay_state::ActiveOverlay;
 use super::widgets::BtnTone;
-use super::{HitCmd, StudioWindow};
+use super::{HitCmd, StudioAction, StudioWindow};
 
 mod chemistry;
+pub(in crate::ui::studio) mod picker;
+pub(in crate::ui::studio) mod presets;
+
+#[derive(Debug, Clone)]
+pub(in crate::ui::studio) enum SquadCmd {
+    CycleSlotBehavior(usize),
+    PromoteSlotToMain(usize),
+    ToggleSquadPresetsDropdown,
+    SaveSquadPreset,
+    LoadSquadPreset(usize),
+    RequestDeleteSquadPreset(String),
+    OpenCompanionPicker(usize, RectI),
+    TogglePickerChemOnly,
+    AddSynergyPet(String),
+}
 
 impl StudioWindow {
 
@@ -34,12 +52,23 @@ impl StudioWindow {
         let btn_y = l.action_row.y + sc.dp(24);
         let btn_h = sc.dp(30).max(28);
         let gap = sc.dp(10);
-        let w_add = sc.dp(182);
-        let w_clr = sc.dp(118);
-        let w_gather = sc.dp(172);
+        let w_add = sc.dp(168);
+        let w_clr = sc.dp(106);
+        let w_gather = sc.dp(158);
+        let preset_name = self
+            .settings
+            .active_preset_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.tr("Mặc định", "Default", "默认"));
+        let preset_lbl = self.truncate(self.font_badge, &format!("{}: {preset_name} ▾", self.tr("Đội hình", "Squad", "队伍")), sc.dp(180));
+        let w_preset = (self.measure(self.font_badge, &preset_lbl).0 + sc.dp(20)).clamp(sc.dp(120), sc.dp(196));
         let b_add = RectI::new(l.action_row.x, btn_y, w_add, btn_h);
         let b_gather = RectI::new(b_add.x + w_add + gap, btn_y, w_gather, btn_h);
-        let clr_x = (l.action_row.x + l.action_row.w - w_clr).max(b_gather.x + w_gather + gap);
+        let b_preset = RectI::new(b_gather.x + w_gather + gap, btn_y, w_preset, btn_h);
+        self.overlay.squad_presets_btn_rect = b_preset;
+        let clr_x = (l.action_row.x + l.action_row.w - w_clr).max(b_preset.x + w_preset + gap);
         let b_clr = RectI::new(clr_x, btn_y, w_clr, btn_h);
         self.draw_pill_btn(
             &b_add,
@@ -59,9 +88,16 @@ impl StudioWindow {
             BtnTone::AccentOutline,
             Some(IconKind::Target),
         );
+        let preset_tone = if matches!(self.overlay.active, ActiveOverlay::SquadPresets { .. }) {
+            BtnTone::SoftActive
+        } else {
+            BtnTone::Secondary
+        };
+        self.draw_pill_btn(&b_preset, &preset_lbl, preset_tone, None);
         self.zone(b_add, HitCmd::AddRandCompanion);
         self.zone(b_clr, HitCmd::ClearCompanions);
         self.zone(b_gather, HitCmd::GatherCompanions);
+        self.zone(b_preset, HitCmd::Squad(SquadCmd::ToggleSquadPresetsDropdown));
 
         for (i, slot) in l.slots.iter().take(l.slot_count).enumerate() {
             let slot_hov = slot.contains(self.hover_pt.0, self.hover_pt.1);
@@ -73,16 +109,16 @@ impl StudioWindow {
                     .and_then(|c| c.by_id.get(&pid))
                     .cloned();
                 let (nm, series, rarity) = self.resolve_pet_display_and_persona(&pid);
-                let bar_col = if series.eq_ignore_ascii_case("ark-boss") || series.to_ascii_lowercase().contains("boss") {
-                    p.rarity_boss
+                let (rar_lbl, rar_col) = if series.eq_ignore_ascii_case("ark-boss") || series.to_ascii_lowercase().contains("boss") {
+                    ("BOSS", p.rarity_boss)
                 } else if rarity >= 6 {
-                    p.rarity_6
+                    ("6★", p.rarity_6)
                 } else if rarity == 5 {
-                    p.rarity_5
+                    ("5★", p.rarity_5)
                 } else if rarity == 4 {
-                    p.rarity_4
+                    ("4★", p.rarity_4)
                 } else {
-                    p.rarity_low
+                    ("", p.rarity_low)
                 };
                 self.with_pm(|pm| {
                     let sr = (slot.x as f32, slot.y as f32, slot.w as f32, slot.h as f32);
@@ -93,13 +129,9 @@ impl StudioWindow {
                         if slot_hov { p.bg_surface0 } else { p.bg_mantle },
                         if slot_hov { p.border_control } else { p.border_subtle },
                     );
-                    fill_rr(
-                        pm,
-                        (slot.x as f32, (slot.y + slot.h - sc.dp(3)) as f32, slot.w as f32, sc.dpf(3.0)),
-                        0.0,
-                        bar_col,
-                    );
-                    fill_circle(pm, slot.x as f32 + slot.w as f32 - sc.dpf(14.0), slot.y as f32 + sc.dpf(13.0), sc.dpf(3.0), p.status_ok);
+                    if !slot_hov {
+                        fill_circle(pm, slot.x as f32 + slot.w as f32 - sc.dpf(14.0), slot.y as f32 + sc.dpf(13.0), sc.dpf(3.0), p.status_ok);
+                    }
                 });
                 self.draw_text_clipped(
                     self.font_mono,
@@ -109,6 +141,15 @@ impl StudioWindow {
                     p.ink_muted,
                     *slot,
                 );
+                if !rar_lbl.is_empty() {
+                    self.draw_text_clipped(self.font_badge, rar_lbl, slot.x + sc.dp(32), slot.y + sc.dp(7), rar_col, *slot);
+                }
+                if slot_hov {
+                    let up_s = sc.dp(24).max(24);
+                    let up_r = RectI::new(slot.x + slot.w - up_s - sc.dp(6), slot.y + sc.dp(4), up_s, up_s);
+                    self.draw_pill_btn_clipped(&up_r, "↑", BtnTone::Secondary, None, Some(*slot));
+                    self.zone(up_r, HitCmd::Squad(SquadCmd::PromoteSlotToMain(i)));
+                }
 
                 let thumb_side = sc.dp(66).min((slot.w - sc.dp(24)).max(36));
                 let thumb_x = slot.x + (slot.w - thumb_side) / 2;
@@ -140,20 +181,27 @@ impl StudioWindow {
                 let name_y = thumb_y + thumb_side + sc.dp(8);
                 self.draw_text_clipped(self.font_h2, &tr, name_x, name_y, p.ink_primary, *slot);
 
-                let sub_st = self.tr("Follow", "Follow", "跟随");
-                let (sw, _) = self.measure(self.font_mono, sub_st);
-                self.draw_text_clipped(
-                    self.font_mono,
-                    sub_st,
-                    slot.x + ((slot.w - sw) / 2).max(sc.dp(6)),
-                    name_y + sc.dp(19),
-                    p.status_warn,
-                    *slot,
-                );
+                let cur_mode = self
+                    .settings
+                    .companion_configs
+                    .iter()
+                    .find(|c| c.pet_id == pid)
+                    .map(|c| c.mode)
+                    .unwrap_or(CompanionBehavior::Follow);
+                let mode_lbl = match cur_mode {
+                    CompanionBehavior::Follow => "Follow ▾",
+                    CompanionBehavior::Roam => "Roam ▾",
+                    CompanionBehavior::Guard => "Guard ▾",
+                    CompanionBehavior::Rest => "Rest ▾",
+                };
+                let mode_w = (self.measure(self.font_badge, mode_lbl).0 + sc.dp(16)).min(slot.w - sc.dp(16)).max(sc.dp(64));
+                let mode_r = RectI::new(slot.x + (slot.w - mode_w) / 2, name_y + sc.dp(18), mode_w, sc.dp(22));
+                self.draw_pill_btn_clipped(&mode_r, mode_lbl, BtnTone::Secondary, None, Some(*slot));
+                self.zone(mode_r, HitCmd::Squad(SquadCmd::CycleSlotBehavior(i)));
 
                 let btn_gap = sc.dp(6);
-                let slot_btn_h = sc.dp(24).max(22);
-                let by = slot.y + slot.h - slot_btn_h - sc.dp(9);
+                let slot_btn_h = sc.dp(26).max(26);
+                let by = slot.y + slot.h - slot_btn_h - sc.dp(8);
                 let inner_bw = slot.w - sc.dp(18);
                 let swap_w = ((inner_bw - btn_gap) / 2).max(40);
                 let rem_w = (inner_bw - btn_gap - swap_w).max(40);
@@ -171,7 +219,7 @@ impl StudioWindow {
                     BtnTone::StopAction,
                     None,
                 );
-                self.zone(swap_r, HitCmd::PickCompanionForSlot(i));
+                self.zone(swap_r, HitCmd::Squad(SquadCmd::OpenCompanionPicker(i, *slot)));
                 self.zone(rem_r, HitCmd::RemoveCompanion(pid));
             } else {
                 // Flat empty vertical Squad slot: dashed 1px border, zero inner nested card
@@ -208,7 +256,7 @@ impl StudioWindow {
                     if slot_hov { p.ink_primary } else { p.ink_secondary },
                     *slot,
                 );
-                self.zone(*slot, HitCmd::PickCompanionForSlot(i));
+                self.zone(*slot, HitCmd::Squad(SquadCmd::OpenCompanionPicker(i, *slot)));
             }
         }
 
@@ -231,14 +279,12 @@ impl StudioWindow {
         let sc = self.dpi_scale;
         let p = self.palette();
         self.with_pm(|pm| {
-            draw_prts_panel(
+            fill_rr_border(
                 pm,
                 (sw.x as f32, sw.y as f32, sw.w as f32, sw.h as f32),
                 sc.dpf(RAD_CARD),
-                sc,
                 p.bg_mantle,
                 p.border_subtle,
-                p.border_control,
             );
         });
         self.draw_text_clipped(
@@ -291,7 +337,7 @@ impl StudioWindow {
         };
         self.with_pm(|pm| {
             let bg = if swarm_on { p.ok_soft_bg } else { p.bg_base };
-            let br = if swarm_on { p.status_ok_border } else { p.border_subtle };
+            let br = p.border_subtle;
             crate::platform::gfx::fill_rr_border(pm, (st_r.x as f32, st_r.y as f32, st_r.w as f32, st_r.h as f32), sc.dpf(RAD_CTRL), bg, br);
             crate::platform::gfx::fill_circle(pm, st_r.x as f32 + sc.dpf(11.0), st_r.y as f32 + st_r.h as f32 * 0.5, sc.dpf(3.0), if swarm_on { p.status_ok } else { p.ink_muted });
         });
@@ -396,15 +442,83 @@ impl StudioWindow {
                     .collect::<Vec<_>>()
                     .join(" · ");
                 let line = format!("• {joined}");
-                let tr = self.truncate(self.font_small, &line, sw.w - sc.dp(32));
                 self.draw_text_clipped(
                     self.font_small,
-                    &tr,
+                    &line,
                     sw.x + sc.dp(16),
                     summary_y,
                     p.ink_secondary,
                     sw,
                 );
+            }
+        }
+    }
+
+    pub(in crate::ui::studio) fn handle_squad_cmd(&mut self, cmd: SquadCmd) {
+        match cmd {
+            SquadCmd::CycleSlotBehavior(idx) => {
+                let Some(pid) = self.settings.companion_pets.get(idx).cloned() else {
+                    return;
+                };
+                sync_companion_configs(&self.settings.pet_id, &self.settings.companion_pets, &mut self.settings.companion_configs);
+                if let Some(cfg) = self.settings.companion_configs.iter_mut().find(|c| c.pet_id == pid) {
+                    cfg.mode = cfg.mode.next();
+                }
+                let mut patch = Map::new();
+                if let Ok(v) = serde_json::to_value(&self.settings.companion_configs) {
+                    patch.insert("companion_configs".into(), v);
+                }
+                let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(patch));
+                self.invalidate();
+            }
+            SquadCmd::PromoteSlotToMain(idx) => {
+                let Some(new_main) = self.settings.companion_pets.get(idx).cloned() else {
+                    return;
+                };
+                let old_main = self.settings.pet_id.clone();
+                if new_main == old_main {
+                    return;
+                }
+                self.settings.companion_pets[idx] = old_main.clone();
+                self.settings.pet_id = new_main.clone();
+                sync_companion_configs(&self.settings.pet_id, &self.settings.companion_pets, &mut self.settings.companion_configs);
+                let mut patch = Map::new();
+                patch.insert("companionPets".into(), Value::from(self.settings.companion_pets.clone()));
+                if let Ok(v) = serde_json::to_value(&self.settings.companion_configs) {
+                    patch.insert("companion_configs".into(), v);
+                }
+                let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(patch));
+                let series = self.catalog.as_ref().and_then(|c| c.by_id.get(&new_main)).map(|v| v.series.clone()).unwrap_or_default();
+                let _ = self.action_tx.send(StudioAction::SelectPet(series, new_main));
+                self.set_banner(self.tr("Đã đôn lên Pet chính!", "Promoted to Main Pet!", "已晋升为主宠！"), true);
+                self.invalidate();
+            }
+            SquadCmd::ToggleSquadPresetsDropdown => {
+                let anchor = self.overlay.squad_presets_btn_rect;
+                Self::overlay_toggle(&mut self.overlay.active, ActiveOverlay::SquadPresets { anchor });
+                self.sync_child_edits();
+                self.invalidate();
+            }
+            SquadCmd::SaveSquadPreset => self.handle_save_squad_preset(),
+            SquadCmd::LoadSquadPreset(idx) => self.handle_load_squad_preset(idx),
+            SquadCmd::RequestDeleteSquadPreset(name) => self.handle_request_delete_squad_preset(name),
+            SquadCmd::OpenCompanionPicker(slot, anchor) => {
+                self.overlay.picker_query.clear();
+                self.overlay.picker_sel = 0;
+                self.rebuild_companion_picker_candidates();
+                self.overlay.active = ActiveOverlay::CompanionPicker { slot, anchor };
+                self.sync_child_edits();
+                self.invalidate();
+            }
+            SquadCmd::TogglePickerChemOnly => {
+                self.overlay.picker_chem_only = !self.overlay.picker_chem_only;
+                self.overlay.picker_sel = 0;
+                self.rebuild_companion_picker_candidates();
+                self.invalidate();
+            }
+            SquadCmd::AddSynergyPet(pid) => {
+                let _ = self.action_tx.send(StudioAction::AddCompanion(Some(pid)));
+                self.invalidate();
             }
         }
     }

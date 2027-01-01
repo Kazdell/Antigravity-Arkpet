@@ -13,7 +13,7 @@ use crate::platform::sys::{
     call_orig_wnd_proc, install_edit_subclass, restore_and_drop_edit_subclass,
 };
 
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW, SetWindowTextW, ShowWindow, SetWindowPos, SW_HIDE, SW_SHOW, SWP_NOZORDER, SWP_NOACTIVATE};
 use crate::ui::studio::{StudioTab, StudioWindow, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_EDIT_FOCUS, WM_APP_SEARCH_CHG};
 
@@ -128,32 +128,72 @@ impl StudioWindow {
         });
         eh
     }
+
+/// Pure visibility decision for all 5 native Win32 HWND edits.
+pub(in crate::ui::studio) fn should_show_native_edit(
+    on_tab: bool,
+    in_clip: bool,
+    blocking_overlay: bool,
+    focused_or_has_text: bool,
+) -> bool {
+    on_tab && in_clip && !blocking_overlay && focused_or_has_text
 }
 
-impl StudioWindow {
+/// Round logical/scaled edit coordinates to crisp physical pixels across 100%/125%/150% DPI.
+#[inline]
+pub(in crate::ui::studio) fn snap_edit_rect(r: RectI) -> RectI {
+    RectI::new(
+        (r.x as f32).round() as i32,
+        (r.y as f32).round() as i32,
+        (r.w.max(0) as f32).round() as i32,
+        (r.h.max(0) as f32).round() as i32,
+    )
+}
+
     pub(in crate::ui::studio) fn sync_child_edits(&mut self) {
         if self.hwnd.is_null() {
             return;
         }
         let layouts = self.layouts();
+        let shell_clip = layouts.shell.content;
         let cat_l = layouts.catalog;
         let ast_l = layouts.assistant;
         let ws_l = layouts.workspaces;
         let (_, ut_edit_r, _, _, ut_in_view) = self.settings_user_title_rects();
+        let blocking = Self::overlay_is_blocking(&self.overlay.active);
+        let in_shell = |r: RectI| {
+            r.w > 0
+                && r.h > 0
+                && r.y >= shell_clip.y
+                && r.y + r.h <= shell_clip.y + shell_clip.h
+        };
+        let specs = [
+            (self.edit_user_title, Self::snap_edit_rect(ut_edit_r), self.tab == StudioTab::Settings, ut_in_view && in_shell(ut_edit_r)),
+            (self.edit_search, Self::snap_edit_rect(cat_l.search_edit), self.tab == StudioTab::Catalog, in_shell(cat_l.search_edit)),
+            (self.edit_gemini, Self::snap_edit_rect(ast_l.gemini_edit), self.tab == StudioTab::Assistant, in_shell(ast_l.gemini_edit)),
+            (self.edit_note, Self::snap_edit_rect(ast_l.note_edit), self.tab == StudioTab::Assistant, in_shell(ast_l.note_edit)),
+            (self.edit_ws_name, Self::snap_edit_rect(ws_l.name_edit), self.tab == StudioTab::Workspaces, in_shell(ws_l.name_edit)),
+        ];
         unsafe {
             let focused = GetFocus();
-            for (eh, r, on_tab) in [
-                (self.edit_user_title, ut_edit_r, self.tab == StudioTab::Settings && ut_in_view),
-                (self.edit_search, cat_l.search_edit, self.tab == StudioTab::Catalog),
-                (self.edit_gemini, ast_l.gemini_edit, self.tab == StudioTab::Assistant),
-                (self.edit_note, ast_l.note_edit, self.tab == StudioTab::Assistant),
-                (self.edit_ws_name, ws_l.name_edit, self.tab == StudioTab::Workspaces),
-            ] {
-                if !eh.is_null() {
+            for (idx, (eh, r, on_tab, in_clip)) in specs.into_iter().enumerate() {
+                if eh.is_null() {
+                    continue;
+                }
+                let has_focus = focused == eh;
+                let has_content = has_focus || GetWindowTextLengthW(eh) > 0;
+                let show = Self::should_show_native_edit(on_tab, in_clip, blocking, has_content);
+                if !show && has_focus {
+                    SetFocus(self.hwnd);
+                }
+                let (prev_r, prev_show) = self.overlay.last_edit_state[idx];
+                if prev_r != r {
                     SetWindowPos(eh, std::ptr::null_mut(), r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_NOZORDER);
-                    let show = on_tab && (focused == eh || GetWindowTextLengthW(eh) > 0);
+                }
+                if prev_show != show || prev_r != r {
                     ShowWindow(eh, if show { SW_SHOW } else { SW_HIDE });
                 }
+                self.overlay.last_edit_state[idx] = (r, show);
             }
         }
     }
@@ -197,6 +237,21 @@ impl StudioWindow {
     pub(in crate::ui::studio) fn clear_edit(&self, eh: HWND) {
         if !eh.is_null() {
             unsafe { SetWindowTextW(eh, wide_null("").as_ptr()) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::StudioWindow;
+
+    #[test]
+    fn blocking_overlay_or_out_of_clip_hides_all_five_native_edits() {
+        for _slot in 0..5 {
+            assert!(!StudioWindow::should_show_native_edit(true, true, true, true));
+            assert!(!StudioWindow::should_show_native_edit(true, false, false, true));
+            assert!(!StudioWindow::should_show_native_edit(false, true, false, true));
+            assert!(StudioWindow::should_show_native_edit(true, true, false, true));
         }
     }
 }

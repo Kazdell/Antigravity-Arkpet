@@ -1,4 +1,10 @@
-//! Pure-Rust CSS Flexbox layouts for Pet Studio powered by `taffy`.
+//! Pure-Rust CSS Flexbox layouts for Pet Studio powered by taffy.
+
+mod cache;
+pub use cache::*;
+
+#[cfg(test)]
+mod tests;
 
 use taffy::prelude::*;
 
@@ -20,105 +26,6 @@ fn rect_of(tree: &TaffyTree, id: NodeId, ox: f32, oy: f32) -> RectI {
         l.size.height.round() as i32,
     )
 }
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ShellLayout {
-    pub sidebar: RectI,
-    pub header: RectI,
-    pub content: RectI,
-    pub statusbar: RectI,
-    pub btn_min: RectI,
-    pub btn_max: RectI,
-    pub btn_close: RectI,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CatalogLayout {
-    pub search_box: RectI,
-    pub search_edit: RectI,
-    pub import_btn: RectI,
-    pub filters_bar: RectI,
-    pub grid_area: RectI,
-    pub inspector: RectI,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AssistantLayout {
-    pub gemini_card: RectI,
-    pub gemini_box: RectI,
-    pub gemini_edit: RectI,
-    pub gemini_send: RectI,
-    pub note_card: RectI,
-    pub note_box: RectI,
-    pub note_edit: RectI,
-    pub note_add: RectI,
-    pub rem_add: RectI,
-    pub col_left: RectI,
-    pub col_right: RectI,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CompanionsLayout {
-    pub action_row: RectI,
-    pub slots: [RectI; 5],
-    pub slot_count: usize,
-    pub swarm_card: RectI,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct WorkspacesLayout {
-    pub left_col: RectI,
-    pub name_box: RectI,
-    pub name_edit: RectI,
-    pub create_btn: RectI,
-    pub list_area: RectI,
-    pub right_col: RectI,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StudioLayoutCache {
-    key: Option<(i32, i32, i32, u32, usize)>,
-    pub shell: ShellLayout,
-    pub catalog: CatalogLayout,
-    pub assistant: AssistantLayout,
-    pub companions: CompanionsLayout,
-    pub workspaces: WorkspacesLayout,
-}
-
-impl StudioLayoutCache {
-    /// Returns cached Flexbox layouts for `(win_w, win_h, sidebar_w, scale, comp_max)`,
-    /// recomputing Taffy trees only when window size, DPI scale, sidebar width, or companion cap changes.
-    pub fn resolve(
-        &mut self,
-        win_w: i32,
-        win_h: i32,
-        sidebar_w: i32,
-        scale: DpiScale,
-        comp_max: usize,
-    ) -> Self {
-        let comp_max = comp_max.clamp(1, 5);
-        let scale_bits = scale.0.to_bits();
-        let next_key = (win_w, win_h, sidebar_w, scale_bits, comp_max);
-        if self.key == Some(next_key) {
-            return *self;
-        }
-        let size_or_scale_changed =
-            self.key.is_none_or(|(w, h, sw, s, _)| w != win_w || h != win_h || sw != sidebar_w || s != scale_bits);
-        let comp_changed = self.key.is_none_or(|(_, _, _, _, c)| c != comp_max);
-        if size_or_scale_changed {
-            self.shell = compute_shell_with_sidebar_w(win_w, win_h, sidebar_w, scale);
-            self.assistant = compute_assistant(self.shell.content, scale);
-            self.workspaces = compute_workspaces(self.shell.content, scale);
-        }
-        if size_or_scale_changed || comp_changed {
-            self.companions = compute_companions(self.shell.content, scale, comp_max);
-        }
-        self.catalog = compute_catalog(self.shell.content, win_w, scale);
-        self.key = Some(next_key);
-        *self
-    }
-}
-
 fn try_compute_shell_w(win_w: i32, win_h: i32, sidebar_w_px: i32, scale: DpiScale) -> Option<ShellLayout> {
     let mut t: TaffyTree<()> = TaffyTree::new();
     let sidebar_w = sidebar_w_px.max(scale.dp(SIDEBAR_W_RAIL)) as f32;
@@ -588,21 +495,22 @@ impl StudioWindow {
     }
     pub(in crate::ui::studio) fn sidebar_tab_y(&self, target: StudioTab) -> f32 {
         let s = self.dpi_scale;
-        let ny0 = s.dp(168);
-        let item_step = s.dp(34);
-        let grp_hdr_h = s.dp(17);
-        let grp_gap = s.dp(8);
+        let ny0 = s.dp(68);
+        let item_step = s.dp(31);
+        let grp_hdr_h = s.dp(16);
+        let grp_gap = s.dp(6);
         let g1_y = ny0 + grp_hdr_h;
         let g2_y = g1_y + 2 * item_step + grp_gap + grp_hdr_h;
+        let g3_y = g2_y + 2 * item_step + grp_gap + grp_hdr_h;
         let y = match target {
             StudioTab::Catalog => g1_y,
             StudioTab::Companions => g1_y + item_step,
-            StudioTab::Quota => g2_y,
-            StudioTab::Assistant => g2_y + item_step,
-            StudioTab::Mcp => g2_y + 2 * item_step,
-            StudioTab::Workspaces => g2_y + 3 * item_step,
-            StudioTab::System => g2_y + 4 * item_step,
-            StudioTab::Settings => g2_y + 5 * item_step,
+            StudioTab::Assistant => g2_y,
+            StudioTab::System => g2_y + item_step,
+            StudioTab::Mcp => g3_y,
+            StudioTab::Workspaces => g3_y + item_step,
+            StudioTab::Quota => g3_y + 2 * item_step,
+            StudioTab::Settings => self.win_h - s.dp(STATUSBAR_H) - s.dp(40),
         };
         y as f32
     }
@@ -655,42 +563,3 @@ pub(in crate::ui::studio) fn compute_settings_card_heights(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::SIDEBAR_W_EXPANDED;
-    use super::*;
-
-    #[test]
-    fn test_studio_layout_cache_and_bounds() {
-        let mut cache = StudioLayoutCache::default();
-        let small = cache.resolve(80, 80, SIDEBAR_W_EXPANDED, DpiScale::DEFAULT, 3);
-        assert_eq!(small.shell.sidebar.w, SIDEBAR_W_EXPANDED);
-        assert!(small.catalog.search_edit.w >= 40);
-
-        let full = cache.resolve(1280, 800, SIDEBAR_W_EXPANDED, DpiScale::DEFAULT, 5);
-        assert!(full.shell.content.w > 800);
-        assert_eq!(full.catalog.inspector.w, 332);
-        assert_eq!(full.shell.statusbar.h, STATUSBAR_H);
-        assert_eq!(full.shell.statusbar.w, 1280);
-        assert_eq!(full.shell.statusbar.y + full.shell.statusbar.h, 800);
-        assert_eq!(full.shell.content.y + full.shell.content.h, full.shell.statusbar.y);
-        assert_eq!(full.shell.header.h, HEADER_H);
-        assert_eq!(full.catalog.filters_bar.h, 66);
-        assert!(full.assistant.col_left.w > 0);
-        assert!(full.workspaces.right_col.w > 0);
-        assert_eq!(full.companions.slot_count, 5);
-        assert!(full.companions.slots[4].w > 0);
-
-        let rail = cache.resolve(1280, 800, SIDEBAR_W_RAIL, DpiScale::DEFAULT, 5);
-        assert_eq!(rail.shell.sidebar.w, SIDEBAR_W_RAIL);
-        assert_eq!(rail.shell.content.x, SIDEBAR_W_RAIL);
-        let narrow = cache.resolve(1000, 700, SIDEBAR_W_RAIL, DpiScale::DEFAULT, 5);
-        assert_eq!(narrow.catalog.inspector.w, 288);
-        let wide = cache.resolve(1001, 700, SIDEBAR_W_RAIL, DpiScale::DEFAULT, 5);
-        assert_eq!(wide.catalog.inspector.w, 332);
-
-        let scaled = cache.resolve(1920, 1200, DpiScale(1.5).dp(SIDEBAR_W_EXPANDED), DpiScale(1.5), 3);
-        assert_eq!(scaled.shell.sidebar.w, DpiScale(1.5).dp(SIDEBAR_W_EXPANDED));
-        assert_eq!(scaled.catalog.filters_bar.h, DpiScale(1.5).dp(66));
-    }
-}

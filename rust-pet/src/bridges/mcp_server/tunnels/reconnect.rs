@@ -77,11 +77,13 @@ pub(crate) fn spawn_tunnel_self_heal(state: Arc<McpState>, eff_port: u16) -> boo
             let _guard = ReconnectOpGuard(Arc::clone(&st));
             let res = st.tunnel.force_reconnect(eff_port);
             if record_self_heal_outcome(eff_port, &res) {
-                st.consecutive_public_fails.store(0, Ordering::Release);
-                let hosts = st.allowed_public_hosts(eff_port);
-                let pub_ok = super::keep_warm::select_public_probe_host(&hosts)
-                    .is_some_and(|h| super::keep_warm::probe_public_health_https(&h).is_ok());
-                st.last_public_probe_ok.store(pub_ok, Ordering::Release);
+                if let Some((host, path)) = st.tunnel.public_probe_target(eff_port) {
+                    let probe_res = super::keep_warm::probe_public_health_path_detailed(&host, &path);
+                    record_post_heal_probe_outcome(&st, eff_port, &host, probe_res);
+                } else {
+                    st.consecutive_public_fails.store(0, Ordering::Release);
+                    st.last_public_probe_ok.store(false, Ordering::Release);
+                }
                 st.wake_keep_warm();
             }
         });
@@ -91,6 +93,40 @@ pub(crate) fn spawn_tunnel_self_heal(state: Arc<McpState>, eff_port: u16) -> boo
         return false;
     }
     true
+}
+
+pub(crate) fn record_post_heal_probe_outcome(
+    state: &McpState,
+    eff_port: u16,
+    host: &str,
+    probe_res: Result<super::external_probe::PublicProbeOutcome, super::external_probe::PublicProbeFailure>,
+) -> bool {
+    match probe_res {
+        Ok(outcome) => {
+            state.consecutive_public_fails.store(0, Ordering::Release);
+            state.last_public_probe_ok.store(true, Ordering::Release);
+            lock_mutex(&state.last_public_probe_error).clear();
+            if let Some(ip) = outcome.resolved_ip {
+                *lock_mutex(&state.last_public_probe_ip) = ip;
+            }
+            true
+        }
+        Err(failure) => {
+            state.last_public_probe_ok.store(false, Ordering::Release);
+            *lock_mutex(&state.last_public_probe_error) = format!("After reset: {}", failure.reason);
+            if let Some(ip) = failure.resolved_ip {
+                *lock_mutex(&state.last_public_probe_ip) = ip;
+            }
+            crate::core::record_diagnostic(
+                "tunnel",
+                &format!(
+                    "Public Funnel still DOWN after reset (Local MCP OK :{eff_port}, host={host}, reason={})",
+                    failure.reason
+                ),
+            );
+            false
+        }
+    }
 }
 
 /// P1-26: Record diagnostic only when self-heal fails (`!ok`), never emitting red DIAG on ok=true.
@@ -225,13 +261,20 @@ pub(crate) fn spawn_self_test(state: Arc<McpState>) -> Value {
             let (local_ok, local_ms) = probe_local_http(eff_port, &local_req);
             let s1 = if local_ok { format!("Local OK {local_ms}ms") } else { "Local FAIL".to_string() };
 
-            // Stage 2: Public HTTPS /health (if tunnel active)
-            let hosts = st.tunnel.allowed_public_hosts(eff_port);
-            let s2 = if let Some(host) = super::keep_warm::select_public_probe_host(&hosts) {
+            // Stage 2: Public HTTPS /health (or /u/<device_id>/health for ArkPet Relay)
+            let s2 = if let Some((host, path)) = st.tunnel.public_probe_target(eff_port) {
                 let t0 = std::time::Instant::now();
-                let pub_ok = super::keep_warm::probe_public_health_https(&host).is_ok();
-                let pub_ms = t0.elapsed().as_millis() as u64;
-                if pub_ok { format!("Public OK {pub_ms}ms") } else { format!("Public FAIL {pub_ms}ms") }
+                match super::keep_warm::probe_public_health_path_detailed(&host, &path) {
+                    Ok(out) => {
+                        let pub_ms = t0.elapsed().as_millis() as u64;
+                        if let Some(ip) = out.resolved_ip {
+                            format!("Public OK {pub_ms}ms ({ip})")
+                        } else {
+                            format!("Public OK {pub_ms}ms")
+                        }
+                    }
+                    Err(f) => format!("Public FAIL: {}", f.reason),
+                }
             } else {
                 "Public OFF".to_string()
             };
@@ -377,6 +420,40 @@ mod tests {
         let after = crate::core::diagnostic_logs();
         assert_eq!(after.len(), before);
         assert!(!after.iter().any(|l| l.contains(marker)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_heal_probe_failure_marks_public_down_without_touching_local_running() {
+        use super::super::external_probe::{PublicProbeErrorKind, PublicProbeFailure, PublicProbeOutcome};
+
+        let dir = std::env::temp_dir().join(format!("rust_pet_post_heal_{}", new_id("ph")));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(AssistantStore::load(&dir));
+        let (tx, _rx) = mpsc::channel();
+        let state = Arc::new(McpState::new_for_test(store, tx));
+        state.running.store(true, std::sync::atomic::Ordering::Release);
+
+        let fail = PublicProbeFailure {
+            kind: PublicProbeErrorKind::ConnectOrTlsFailed,
+            status_code: 0,
+            win_err: 0,
+            resolved_ip: Some("103.84.155.217".into()),
+            reason: "ph_tls_timeout".into(),
+        };
+        assert!(!super::record_post_heal_probe_outcome(&state, 37918, "laptop-1.tailbb7641.ts.net", Err(fail)));
+        assert!(state.running.load(std::sync::atomic::Ordering::Acquire), "local MCP must stay running");
+        assert!(!state.last_public_probe_ok.load(std::sync::atomic::Ordering::Acquire));
+        assert!(super::lock_mutex(&state.last_public_probe_error).contains("ph_tls_timeout"));
+        assert_eq!(super::lock_mutex(&state.last_public_probe_ip).as_str(), "103.84.155.217");
+        assert!(crate::core::diagnostic_logs().iter().any(|l| l.contains("Public Funnel still DOWN after reset")));
+
+        let ok = PublicProbeOutcome { status_code: 200, resolved_ip: Some("103.84.155.80".into()) };
+        assert!(super::record_post_heal_probe_outcome(&state, 37918, "laptop-1.tailbb7641.ts.net", Ok(ok)));
+        assert!(state.last_public_probe_ok.load(std::sync::atomic::Ordering::Acquire));
+        assert!(super::lock_mutex(&state.last_public_probe_error).is_empty());
+        assert_eq!(super::lock_mutex(&state.last_public_probe_ip).as_str(), "103.84.155.80");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -226,6 +226,39 @@ impl SessionStore {
         removed
     }
 
+    #[cfg(test)]
+    pub(super) fn unrevoke(&self, sid: &str) -> bool {
+        let sid_t = sid.trim();
+        if sid_t.is_empty() {
+            return false;
+        }
+        let r_snap = {
+            let mut g = lock_mutex(&self.revoked);
+            if g.remove(sid_t).is_none() {
+                return false;
+            }
+            g.clone()
+        };
+        let s_snap = lock_mutex(&self.sessions).clone();
+        self.flush_snapshots(s_snap, r_snap);
+        true
+    }
+
+    pub(super) fn clear_revoked(&self) -> usize {
+        let (count, r_snap) = {
+            let mut g = lock_mutex(&self.revoked);
+            let n = g.len();
+            if n == 0 {
+                return 0;
+            }
+            g.clear();
+            (n, g.clone())
+        };
+        let s_snap = lock_mutex(&self.sessions).clone();
+        self.flush_snapshots(s_snap, r_snap);
+        count
+    }
+
     pub(super) fn flush_all(&self) {
         let s_snap = lock_mutex(&self.sessions).clone();
         let r_snap = lock_mutex(&self.revoked).clone();
@@ -369,6 +402,136 @@ mod tests {
         assert!(store.load_revoked_mcp_sessions().is_empty());
         let reloaded = AssistantStore::load(&dir);
         assert!(reloaded.load_revoked_mcp_sessions().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unrevoke_and_clear_revoked_persist_across_reload() {
+        let dir = std::env::temp_dir().join(format!("rust_pet_16e_unrev_{}", new_id("u")));
+        let _ = fs::create_dir_all(&dir);
+        let store = AssistantStore::load(&dir);
+        store.record_revoked_mcp_session("sid_u1");
+        store.record_revoked_mcp_session("sid_u2");
+        assert!(store.unrevoke_mcp_session("sid_u1"));
+        assert!(!store.unrevoke_mcp_session("sid_u1"));
+
+        let reloaded1 = AssistantStore::load(&dir);
+        let rev1 = reloaded1.load_revoked_mcp_sessions();
+        assert!(!rev1.contains_key("sid_u1"));
+        assert!(rev1.contains_key("sid_u2"));
+
+        assert_eq!(reloaded1.clear_revoked_mcp_sessions(), 1);
+        assert_eq!(reloaded1.clear_revoked_mcp_sessions(), 0);
+        let reloaded2 = AssistantStore::load(&dir);
+        assert!(reloaded2.load_revoked_mcp_sessions().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_phase_b_session_store_state_machine_splitmix64() {
+        use std::collections::HashSet;
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                z ^ (z >> 31)
+            }
+        }
+        const DEAD_SECS: f64 = 21_600.0;
+        let dir = std::env::temp_dir().join(format!("rust_pet_p2_sm_{}", new_id("sm")));
+        let _ = fs::create_dir_all(&dir);
+        let mut store = SessionStore::load(&dir, None);
+        let mut rng = SplitMix64(0x5eed_cafe_16e0_0817);
+        let mut fake_now: f64 = 1_700_000_000.0;
+        let mut last_seen: HashMap<String, f64> = HashMap::new();
+        let mut model_revoked: HashSet<String> = HashSet::new();
+        let mut seq = 0u64;
+
+        for step in 0..80usize {
+            match rng.next() % 7 {
+                0 => {
+                    // Create on real SessionStore
+                    seq += 1;
+                    let sid = format!("sid_prop_{seq:04}");
+                    if !model_revoked.contains(&sid) {
+                        store.record(&sid);
+                        last_seen.insert(sid, fake_now);
+                    }
+                }
+                1 => {
+                    // Touch on real SessionStore
+                    if let Some(sid) = last_seen.keys().next().cloned() {
+                        store.record(&sid);
+                        if let Some(ts) = last_seen.get_mut(&sid) {
+                            *ts = fake_now;
+                        }
+                    }
+                }
+                2 => {
+                    // AdvanceClock (60s..18000s, pure fake clock — zero Instant::now/sleep)
+                    fake_now += 60.0 + (rng.next() % 18_000) as f64;
+                }
+                3 => {
+                    // PruneDead via real SessionStore::remove_batch — M4-3.2b MUST NEVER write revoked
+                    let rev_before = store.load_revoked();
+                    let dead: Vec<String> = last_seen
+                        .iter()
+                        .filter(|(_, &last)| fake_now - last >= DEAD_SECS)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    if !dead.is_empty() {
+                        let removed = store.remove_batch(&dead);
+                        assert_eq!(removed, dead.len());
+                        for sid in &dead {
+                            last_seen.remove(sid);
+                        }
+                    }
+                    assert_eq!(
+                        store.load_revoked().len(),
+                        rev_before.len(),
+                        "M4-3.2b: PruneDead must never add revoked"
+                    );
+                }
+                4 => {
+                    // Revoke via real SessionStore::record_revoked
+                    if let Some(sid) = last_seen.keys().next().cloned() {
+                        last_seen.remove(&sid);
+                        store.record_revoked(&sid);
+                        model_revoked.insert(sid);
+                    }
+                }
+                5 => {
+                    // Unrevoke via real SessionStore::unrevoke
+                    if let Some(sid) = model_revoked.iter().next().cloned() {
+                        assert!(store.unrevoke(&sid));
+                        model_revoked.remove(&sid);
+                    }
+                }
+                _ => {
+                    // ClearRevoked via real SessionStore::clear_revoked
+                    let expected = model_revoked.len();
+                    assert_eq!(store.clear_revoked(), expected);
+                    model_revoked.clear();
+                }
+            }
+            // Periodically reload SessionStore from disk to verify durable persistence.
+            if step % 10 == 9 {
+                store = SessionStore::load(&dir, None);
+            }
+            let active_disk = store.load_active();
+            let revoked_disk = store.load_revoked();
+            assert_eq!(active_disk.len(), last_seen.len(), "active mismatch at step {step}");
+            assert_eq!(revoked_disk.len(), model_revoked.len(), "revoked mismatch at step {step}");
+            for sid in &model_revoked {
+                assert!(!active_disk.contains_key(sid), "revoked session cannot remain active");
+                assert!(revoked_disk.contains_key(sid), "revoked session must persist on disk");
+                assert_ne!(format!("{}…", &sid[..8]), *sid);
+            }
+            assert!(revoked_disk.len() <= MAX_REVOKED_SESSIONS);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -419,6 +419,13 @@ impl QuickChatWindow {
         {
             return;
         }
+        if self.rects.retry_btn.is_some_and(|r| r.contains(x, y)) && !self.busy {
+            if let Some(last_u) = self.active_messages().iter().rev().find(|m| m.role == "user").map(|m| m.text.clone()) {
+                self.set_edit_text(&last_u);
+                self.submit_prompt();
+            }
+            return;
+        }
         if self.rects.send.contains(x, y) {
             if !self.busy {
                 self.submit_prompt();
@@ -463,7 +470,7 @@ impl QuickChatWindow {
 fn resolve_hover_rect(
     conv_open: bool,
     slash_open: bool,
-    rects: &super::render::HitRects,
+    rects: &super::render_blocks::HitRects,
     x: i32,
     y: i32,
 ) -> Option<(i32, i32, i32, i32)> {
@@ -509,7 +516,7 @@ fn resolve_hover_rect(
 mod tests {
     use super::{is_local_command, resolve_hover_rect};
     use crate::platform::gfx::RectI;
-    use crate::ui::quick_chat::render::HitRects;
+    use crate::ui::quick_chat::HitRects;
 
     #[test]
     fn test_resolve_hover_rect_popover_precedence() {

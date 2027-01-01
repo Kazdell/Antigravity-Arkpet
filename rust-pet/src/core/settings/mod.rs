@@ -1,9 +1,11 @@
 pub mod app_profiles;
 mod snapshot;
+pub mod squad;
 mod storage;
 mod theme_cfg;
 
 pub use snapshot::{parse_snapshot_value_merged, SnapshotMetrics};
+pub use squad::*;
 pub use storage::{load_settings, patch_settings_atomic, runtime_dir};
 pub use theme_cfg::{CatppuccinFlavor, ThemeMode, UiAccent};
 
@@ -186,9 +188,30 @@ pub struct PetSettings {
     pub dev_mode: Option<bool>,
     #[serde(default)]
     pub dev_admin_enabled: bool,
+    #[serde(default, alias = "snooze_alerts_until_epoch")]
+    pub snooze_alerts_until_epoch: u64,
+    #[serde(default, rename = "companion_configs", alias = "companionConfigs")]
+    pub companion_configs: Vec<CompanionSlotConfig>,
+    #[serde(default, rename = "formation_mode", alias = "formationMode")]
+    pub formation_mode: FormationMode,
+    #[serde(
+        default = "squad::default_formation_spacing_px",
+        rename = "formation_spacing_px",
+        alias = "formationSpacingPx",
+        deserialize_with = "squad::deserialize_formation_spacing"
+    )]
+    pub formation_spacing_px: f32,
+    #[serde(default, rename = "squad_presets", alias = "squadPresets")]
+    pub squad_presets: Vec<SquadPreset>,
+    #[serde(default, rename = "active_preset_name", alias = "activePresetName")]
+    pub active_preset_name: Option<String>,
 }
 
 impl PetSettings {
+    pub fn sync_companion_configs(&mut self) {
+        squad::sync_companion_configs(&self.pet_id, &self.companion_pets, &mut self.companion_configs);
+    }
+
     pub fn is_dev_mode(&self) -> bool {
         self.dev_mode.unwrap_or(false)
     }
@@ -461,6 +484,12 @@ impl Default for PetSettings {
             sidebar_collapsed: false,
             dev_mode: None,
             dev_admin_enabled: false,
+            snooze_alerts_until_epoch: 0,
+            companion_configs: Vec::new(),
+            formation_mode: FormationMode::Free,
+            formation_spacing_px: DEFAULT_FORMATION_SPACING_PX,
+            squad_presets: Vec::new(),
+            active_preset_name: None,
         }
     }
 }
@@ -701,4 +730,5 @@ mod tests {
         assert!(custom.ai_banter_enabled);
         assert_eq!(custom.banter_interval_mins, 25);
     }
+
 }

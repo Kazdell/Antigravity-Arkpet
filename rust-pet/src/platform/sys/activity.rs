@@ -1,13 +1,12 @@
 //! SP-5: Zero-lock `AppActivityState` (`AtomicU8`) shared across render timers & background workers.
 //! Encodes `STUDIO_OPEN`, `PET_IDLE`, `WINDOW_OCCLUDED`, and `ACTIVE_TAB` (0..=31) in 1 atomic byte.
 
-#![allow(dead_code)] // W0 shared primitive (SP-5); consumers wire in W1.
-
 use std::sync::atomic::{AtomicU8, Ordering};
 
 pub const FLAG_STUDIO_OPEN: u8 = 1 << 0;
 pub const FLAG_PET_IDLE: u8 = 1 << 1;
 pub const FLAG_WINDOW_OCCLUDED: u8 = 1 << 2;
+pub const TAB_SYSTEM_INDEX: u8 = 6; // Matches StudioTab::System as u8
 
 const FLAGS_MASK: u8 = FLAG_STUDIO_OPEN | FLAG_PET_IDLE | FLAG_WINDOW_OCCLUDED;
 const TAB_SHIFT: u32 = 3;
@@ -73,6 +72,7 @@ impl AppActivityState {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn has_flag(&self, bit: u8) -> bool {
         (self.bits.load(Ordering::Acquire) & (bit & FLAGS_MASK)) != 0
@@ -83,6 +83,7 @@ impl AppActivityState {
         self.set_flag(FLAG_STUDIO_OPEN, open);
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn is_studio_open(&self) -> bool {
         self.has_flag(FLAG_STUDIO_OPEN)
@@ -93,6 +94,7 @@ impl AppActivityState {
         self.set_flag(FLAG_PET_IDLE, idle);
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn is_pet_idle(&self) -> bool {
         self.has_flag(FLAG_PET_IDLE)
@@ -103,9 +105,17 @@ impl AppActivityState {
         self.set_flag(FLAG_WINDOW_OCCLUDED, occluded);
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn is_window_occluded(&self) -> bool {
         self.has_flag(FLAG_WINDOW_OCCLUDED)
+    }
+
+    /// Returns true when Studio is visible and the System tab is active.
+    #[inline]
+    pub fn is_system_tab_open(&self) -> bool {
+        let s = self.snapshot();
+        s.studio_open && s.active_tab == TAB_SYSTEM_INDEX
     }
 
     /// Updates the 5-bit active Studio tab index (clamped to `0..=31`) without disturbing flags.
@@ -118,6 +128,7 @@ impl AppActivityState {
             });
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn active_tab(&self) -> u8 {
         self.bits.load(Ordering::Acquire) >> TAB_SHIFT
@@ -156,5 +167,24 @@ mod tests {
         assert_eq!(st.active_tab(), 31);
         assert!(st.is_pet_idle());
         assert!(st.is_window_occluded());
+    }
+
+    #[test]
+    fn is_system_tab_open_requires_studio_open_and_system_tab() {
+        let st = AppActivityState::new();
+        assert!(!st.is_system_tab_open());
+
+        st.set_active_tab(TAB_SYSTEM_INDEX);
+        assert!(!st.is_system_tab_open());
+
+        st.set_studio_open(true);
+        assert!(st.is_system_tab_open());
+
+        st.set_active_tab(TAB_SYSTEM_INDEX.wrapping_sub(1));
+        assert!(!st.is_system_tab_open());
+
+        st.set_active_tab(TAB_SYSTEM_INDEX);
+        st.set_studio_open(false);
+        assert!(!st.is_system_tab_open());
     }
 }

@@ -373,3 +373,46 @@ fn test_desktop_headroom_prevents_all_edge_clipping() {
         }
     }
 }
+
+#[test]
+fn test_render_ex_bbox_and_premultiplied_alpha() {
+    let rig_data = repo_rig_data_dir();
+    let cache_buf = rig_data.join("ark-models").join("cache");
+    let cache = cache_buf.as_path();
+    let poses_buf = rig_data.join("spine").join("custom_poses.json");
+    let poses_path = poses_buf.as_path();
+    if !cache.join("002_amiya").exists() || !poses_path.exists() {
+        return;
+    }
+    let poses = CustomPoseStore::load(poses_path);
+    let mut sp = SpinePlayer::load(cache, "002_amiya", &poses).unwrap();
+    assert!(sp.last_render_bbox().is_none());
+
+    let mut buf = Vec::new();
+    let (w, h) = sp.step_and_render_desktop_rgba("idle", 0.016, false, true, 0, true, 160, 320, 240, &mut buf);
+    let (x0, y0, x1, y1) = sp.last_render_bbox().expect("expected non-empty render bbox");
+    assert!(x0 < x1 && y0 < y1 && x1 <= w && y1 <= h, "invalid bbox ({x0},{y0},{x1},{y1}) for {w}x{h}");
+
+    let mut non_zero_alpha = 0usize;
+    for y in 0..h {
+        let row = &buf[y * w * 4..(y + 1) * w * 4];
+        for x in 0..w {
+            let r = row[x * 4];
+            let g = row[x * 4 + 1];
+            let b = row[x * 4 + 2];
+            let a = row[x * 4 + 3];
+            assert!(
+                r <= a && g <= a && b <= a,
+                "premultiplied invariant violated at ({x},{y}): rgba=({r},{g},{b},{a})"
+            );
+            if a > 0 {
+                non_zero_alpha += 1;
+                assert!(
+                    x >= x0 && x < x1 && y >= y0 && y < y1,
+                    "pixel ({x},{y}) a={a} outside bbox ({x0},{y0},{x1},{y1})"
+                );
+            }
+        }
+    }
+    assert!(non_zero_alpha > 0, "expected rendered opaque pixels");
+}

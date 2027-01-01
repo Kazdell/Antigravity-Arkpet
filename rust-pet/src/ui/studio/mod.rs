@@ -48,10 +48,10 @@ use crate::ui::theme::DpiScale;
 
 const DEFAULT_STUDIO_W: i32 = 1220;
 const DEFAULT_STUDIO_H: i32 = 760;
-pub(in crate::ui::studio) const SIDEBAR_W_EXPANDED: i32 = 214;
-pub(in crate::ui::studio) const SIDEBAR_W_RAIL: i32 = 60;
-pub(in crate::ui::studio) const STATUSBAR_H: i32 = 26;
-const HEADER_H: i32 = 46;
+pub(in crate::ui::studio) const SIDEBAR_W_EXPANDED: i32 = layout::SIDEBAR_WIDE_DP;
+pub(in crate::ui::studio) const SIDEBAR_W_RAIL: i32 = layout::SIDEBAR_COMPACT_DP;
+pub(in crate::ui::studio) const STATUSBAR_H: i32 = layout::FOOTER_H_DP;
+const HEADER_H: i32 = layout::TOPBAR_H_DP;
 const TIMER_PREVIEW: usize = 91;
 
 const WM_APP_SEARCH_CHG: u32 = WM_APP + 61;
@@ -77,6 +77,8 @@ pub enum StudioAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudioTab { Catalog, Assistant, Mcp, Workspaces, Companions, Quota, System, Settings }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui::studio) enum ShellCmd { TogglePresetPopover, ApplyWorkspacePreset(u8), RescuePet, QuickToggleMochaLatte }
 
 pub(in crate::ui::studio) use widgets::TIMER_STUDIO_ANIM;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +101,7 @@ pub(in crate::ui::studio) enum HitCmd {
     PinNote(String), DelNote(String), DoneRem(String), DelRem(String),
     CopyBridgeTask(String), CloseBridgeTask(String), ClearDoneBridgeTasks, ToggleMcp,
     CopyMcpToken, CopyMcpUrl, CopyMcpConfig, RotateMcpToken, RevokeMcpOauth,
-    SelectTunnelProvider(&'static str), ToggleTunnel, ToggleWarmAlwaysOn, ForceReconnectMcp, CopyMcpDiagnostics, TestMcp, OpenExternalUrl(String),
+    SelectTunnelProvider(&'static str), ToggleTunnel, ToggleWarmAlwaysOn, ForceReconnectMcp, CopyMcpDiagnostics, TestMcp, PasteRelayUrl, ResetRelayUrl, OpenExternalUrl(String),
     CreateWorkspace, SelectWorkspace(String), ActivateWorkspace(String), DisableWorkspace,
     DeleteWorkspace(String), AddWorkspaceRoot(String), RemoveWorkspaceRoot(String, String),
     OpenWorkspaceFolder(String), ToggleWorkspaceWrite(String, bool), ToggleWorkspaceShell(String, bool),
@@ -141,6 +143,8 @@ pub(in crate::ui::studio) enum HitCmd {
     RefreshMcpSessions,
     PruneDeadMcpSessions,
     RevokeMcpSession(u64),
+    ClearRevokedMcpSessions,
+    ReconnectAndRecoverMcp,
     SetMouseMode(&'static str),
     SetPetOpacity(u8),
     ToggleSwarmFocus,
@@ -158,21 +162,26 @@ pub(in crate::ui::studio) enum HitCmd {
     ExecCmdPalette(usize),
     JumpToSystemTab,
     EquipOutfit(String),
+    SetWsSubtab(u8), SetAssistNoteFilter(u8), SetAssistBridgeFilter(u8), SetQuotaSubtab(u8), ToggleMcpGuide, McpSetup(tab_mcp::McpSetupCmd), Shell(ShellCmd), SetSysSubtab(u8), SysU4(u8, u8),
+    DismissOverlay,
+    DismissToast(usize),
+    RequestDeleteWorkspace(String),
     Noop,
+    Squad(tab_companions::SquadCmd),
     System(tab_system::SysCmd),
 }
 
 pub struct StudioWindow {
-    hwnd: HWND,
+    pub(in crate::ui::studio) hwnd: HWND,
     hinst: HINSTANCE,
     rig_data: PathBuf,
     cache_root: PathBuf,
-    pub(super) assistant: Arc<AssistantStore>,
-    pub(super) mcp: Arc<McpServerHandle>,
-    pub(super) affinity: Arc<AffinityStore>,
-    pub(super) personas: Arc<PersonaStore>,
-    action_tx: Sender<StudioAction>,
-    desktop_ctl: Option<Arc<DesktopController>>,
+    pub(in crate::ui::studio) assistant: Arc<AssistantStore>,
+    pub(in crate::ui::studio) mcp: Arc<McpServerHandle>,
+    pub(in crate::ui::studio) affinity: Arc<AffinityStore>,
+    pub(in crate::ui::studio) personas: Arc<PersonaStore>,
+    pub(in crate::ui::studio) action_tx: Sender<StudioAction>,
+    pub(in crate::ui::studio) desktop_ctl: Option<Arc<DesktopController>>,
 
     edit_search: HWND,
     edit_gemini: HWND,
@@ -203,6 +212,8 @@ pub struct StudioWindow {
     poses: Arc<CustomPoseStore>,
 
     pub(super) thumb_cache: HashMap<String, Option<Arc<[u8]>>>,
+    pub(in crate::ui::studio) thumb_cache_order: std::collections::VecDeque<String>,
+    pub(in crate::ui::studio) thumb_cache_bytes: usize,
     pub(super) pending_chibi: HashSet<String>,
     pub(super) chibi_tx: Option<Sender<(String, String)>>,
     pub(super) grid_scroll: i32,
@@ -221,11 +232,16 @@ pub struct StudioWindow {
     pub(super) selected_ws_id: String,
     pub(in crate::ui::studio) ws_renaming_id: Option<String>,
     pub(in crate::ui::studio) ws_rename_buf: String,
+    pub(super) ws_subtab: u8,
+    pub(super) assist_note_filter: u8,
+    pub(super) assist_bridge_filter: u8,
+    pub(super) quota_subtab: u8,
     pub(super) checking_pet_chat_models: bool,
     pet_chat_models_rx: Option<ModelsCheckRx>,
     pub(super) quota_scroll: i32,
     pub(super) metrics_rev: u64,
     pub(self) quota_vm: widgets::view_model::RevisionedViewModel<std::rc::Rc<tab_quota::vm::QuotaViewModel>>,
+    pub(self) pet_chat_cfg_vm: widgets::view_model::RevisionedViewModel<std::rc::Rc<crate::bridges::pet_chat::PetChatConfig>>,
     pub(super) quota_max_scroll: i32,
     pub(super) set_scroll: i32,
     pub(super) set_max_scroll: i32,
@@ -234,30 +250,20 @@ pub struct StudioWindow {
     assist_tick: u32,
     last_assist_fp: u64,
 
-    pub(super) settings: PetSettings,
-    pub(super) metrics: SnapshotMetrics,
+    pub(in crate::ui::studio) settings: PetSettings,
+    pub(in crate::ui::studio) metrics: SnapshotMetrics,
     pub(super) antigravity_open: bool,
-    pub(super) pet_visible: bool,
-    pub(super) banner_msg: Option<(String, bool, Instant)>,
-
+    pub(in crate::ui::studio) pet_visible: bool,
+    pub(in crate::ui::studio) overlay: widgets::overlay_state::OverlayUiState,
     pub(super) focused_edit: Option<u8>,
     pub(super) keyboard_card_focus: bool,
     pub(super) persona_filter: Option<PersonaArchetype>,
-    pub(super) picking_companion_slot: Option<usize>,
-    pub(super) ctx_menu: Option<(i32, i32, String, usize)>,
-    pub(super) model_popover_open: bool,
-    pub(super) conv_popover_open: bool,
-    pub(super) conv_popover_rect: RectI,
-    pub(super) model_popover_rect: RectI,
+    pub(in crate::ui::studio) picking_companion_slot: Option<usize>,
     pub(super) hotkey_capture_active: bool,
     pub(super) flash_card_until: Option<(usize, Instant)>,
     pub(super) inspector_reaction_msg: Option<(String, Instant)>,
     pub(super) inspector_particles: Vec<ReactionParticle>,
     pub(super) diag_expanded: bool,
-    pub(in crate::ui::studio) theme_dropdown_open: bool,
-    pub(in crate::ui::studio) cmd_palette_open: bool,
-    pub(in crate::ui::studio) cmd_palette_query: String,
-    pub(in crate::ui::studio) cmd_palette_sel: usize,
     pub(in crate::ui::studio) hover_outfit_idx: Option<usize>,
     pub(in crate::ui::studio) suppress_flank_hover: bool,
     pub(in crate::ui::studio) sidebar_auto_collapsed: bool,
@@ -284,6 +290,8 @@ pub struct StudioWindow {
     pub(super) canvas: Vec<u8>,
     pub(super) surf: DibSurface,
     pub(super) tmask: GdiTextMask,
+    pub(in crate::ui::studio) text_cache: std::cell::RefCell<TextCache>,
+    pub(in crate::ui::studio) preserve_zones_on_partial: bool,
     pub(in crate::ui::studio) sys_tab: tab_system::SystemTabState,
     pub(super) backdrop: BackdropKind,
     pub(in crate::ui::studio) anim: StudioAnimState,
@@ -355,21 +363,22 @@ impl StudioWindow {
             catalog: Some(catalog), filtered_groups: Vec::new(), selected_group_idx: 0, selected_variant_id: String::new(),
             preview_clip: "idle", preview_flip: false, preview_zoom: false, preview_key: String::new(),
             preview_player: None, preview_rgba: Vec::new(), preview_zoom_buf: Vec::new(), preview_center_cache: None, last_preview_t: Instant::now(), poses,
-            thumb_cache: HashMap::new(), pending_chibi: HashSet::new(), chibi_tx: None, grid_scroll: 0, grid_max_scroll: 0, assist_scroll: 0, assist_max_scroll: 0, bridge_scroll: 0, bridge_max_scroll: 0, mcp_log_scroll: 0, mcp_log_max_scroll: 0, mcp_sessions_ui: tab_mcp::sessions::McpSessionsUiState::default(), ws_scroll: 0, ws_max_scroll: 0, ws_list_scroll: 0, ws_list_max_scroll: 0, selected_ws_id: String::new(), ws_renaming_id: None, ws_rename_buf: String::new(), checking_pet_chat_models: false, pet_chat_models_rx: None, quota_scroll: 0, metrics_rev: 1, quota_vm: widgets::view_model::RevisionedViewModel::default(), quota_max_scroll: 0, set_scroll: 0, set_max_scroll: 0, settings_filter: SettingsFilter::default(), chem_scroll: 0, chem_max_scroll: 0, assist_tick: 0, last_assist_fp: 0,
-            settings: PetSettings::default(), metrics: SnapshotMetrics::default(), antigravity_open: false, pet_visible: true, banner_msg: None,
-            focused_edit: None, keyboard_card_focus: false, persona_filter: None, picking_companion_slot: None, ctx_menu: None,
-            model_popover_open: false, conv_popover_open: false, conv_popover_rect: RectI::default(), model_popover_rect: RectI::default(), hotkey_capture_active: false, flash_card_until: None,
+            thumb_cache: HashMap::new(), thumb_cache_order: std::collections::VecDeque::new(), thumb_cache_bytes: 0, pending_chibi: HashSet::new(), chibi_tx: None, grid_scroll: 0, grid_max_scroll: 0, assist_scroll: 0, assist_max_scroll: 0, bridge_scroll: 0, bridge_max_scroll: 0, mcp_log_scroll: 0, mcp_log_max_scroll: 0, mcp_sessions_ui: tab_mcp::sessions::McpSessionsUiState::default(), ws_scroll: 0, ws_max_scroll: 0, ws_list_scroll: 0, ws_list_max_scroll: 0, selected_ws_id: String::new(), ws_renaming_id: None, ws_rename_buf: String::new(), ws_subtab: 0, assist_note_filter: 0, assist_bridge_filter: 0, quota_subtab: 0, checking_pet_chat_models: false, pet_chat_models_rx: None, quota_scroll: 0, metrics_rev: 1, quota_vm: widgets::view_model::RevisionedViewModel::default(), pet_chat_cfg_vm: widgets::view_model::RevisionedViewModel::default(), quota_max_scroll: 0, set_scroll: 0, set_max_scroll: 0, settings_filter: SettingsFilter::default(), chem_scroll: 0, chem_max_scroll: 0, assist_tick: 0, last_assist_fp: 0,
+            settings: PetSettings::default(), metrics: SnapshotMetrics::default(), antigravity_open: false, pet_visible: true,
+            overlay: widgets::overlay_state::OverlayUiState::default(),
+            focused_edit: None, keyboard_card_focus: false, persona_filter: None, picking_companion_slot: None,
+            hotkey_capture_active: false, flash_card_until: None,
             inspector_reaction_msg: None, inspector_particles: Vec::new(), diag_expanded: false,
-            theme_dropdown_open: false,
-            cmd_palette_open: false, cmd_palette_query: String::new(), cmd_palette_sel: 0,
             hover_outfit_idx: None, suppress_flank_hover: false, sidebar_auto_collapsed: false,
             win_w: DEFAULT_STUDIO_W, win_h: DEFAULT_STUDIO_H, maximized: false,
             restore_rc: RECT { left: 160, top: 100, right: 160 + DEFAULT_STUDIO_W, bottom: 100 + DEFAULT_STUDIO_H },
             dragging: false, drag_off: POINT { x: 0, y: 0 }, scroll_drag: None, scrollbar_tracks: Vec::new(), layout_cache: layout::StudioLayoutCache::default(), hover_pt: (-1, -1), last_click_x: 0, last_hit_rect: RectI::default(), last_hover_sig: None, last_live_fp: 0, full_dirty: true, preview_dirty: false, has_full_frame: false, zones: Vec::new(),
             canvas: Vec::new(),
             surf: DibSurface::empty(), tmask: GdiTextMask::new(1120, 44),
+            text_cache: std::cell::RefCell::new(TextCache::new()),
+            preserve_zones_on_partial: false,
             sys_tab: tab_system::SystemTabState::new(ram_worker, ram_history),
-            backdrop: BackdropKind::OpaqueObsidian, anim: StudioAnimState::new(),
+            backdrop: BackdropKind::OpaqueObsidian, anim: Self::anim_new(),
             dpi_scale,
             os_dpi_scale: dpi_scale,
             os_dark_mode: crate::platform::gfx::backdrop::BackdropKind::is_windows_dark_mode(),
@@ -392,28 +401,12 @@ impl StudioWindow {
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.full_dirty = true;
+        self.full_dirty = true; self.layout_cache.clear_dirty_rect();
         if !self.hwnd.is_null() { unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 0) }; }
     }
 
-    /// P4-02: Partial dirty-rect invalidation (+4px border/shadow padding) avoiding full-window repaints.
     pub(super) fn invalidate_rect(&mut self, r: RectI) {
-        self.full_dirty = true;
-        if self.hwnd.is_null() {
-            return;
-        }
-        if r.w <= 0 || r.h <= 0 {
-            unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 0) };
-            return;
-        }
-        let pad = self.dpi_scale.dp(4).max(4);
-        let wr = windows_sys::Win32::Foundation::RECT {
-            left: (r.x - pad).max(0),
-            top: (r.y - pad).max(0),
-            right: (r.x + r.w + pad).min(self.win_w.max(1)),
-            bottom: (r.y + r.h + pad).min(self.win_h.max(1)),
-        };
-        unsafe { InvalidateRect(self.hwnd, &wr, 0) };
+        self.invalidate_rect_tracked(r);
     }
 
     pub(super) fn tr(&self, vi: &'static str, en: &'static str, zh: &'static str) -> &'static str {
@@ -446,16 +439,27 @@ impl StudioWindow {
     pub(in crate::ui::studio) fn animated_sidebar_w(&self) -> i32 {
         let rail = self.dpi_scale.dp(SIDEBAR_W_RAIL);
         let exp = self.dpi_scale.dp(SIDEBAR_W_EXPANDED);
-        let t = self.anim.sidebar_expand_factor(!self.is_sidebar_collapsed());
+        let t = self.anim_sidebar_expand_factor(!self.is_sidebar_collapsed());
         (rail as f32 + (exp - rail) as f32 * t).round() as i32
     }
 
     pub(in crate::ui::studio) fn has_active_overlay_popover(&self) -> bool {
-        self.theme_dropdown_open
-            || self.cmd_palette_open
-            || self.ctx_menu.is_some()
-            || self.model_popover_open
-            || self.conv_popover_open
+        Self::overlay_is_blocking(&self.overlay.active)
+    }
+
+    pub(in crate::ui::studio) fn dismiss_all_overlays(&mut self) {
+        self.overlay.active = widgets::overlay_state::ActiveOverlay::None;
+        self.overlay.last_overlay_rect = None;
+        self.overlay.cmd_palette_query.clear();
+        self.overlay.cmd_palette_sel = 0;
+        self.overlay.pending_delete_ws = None;
+        self.overlay.pending_delete_preset = None;
+        self.overlay.picker_query.clear();
+        self.overlay.picker_sel = 0;
+        self.picking_companion_slot = None;
+        self.sys_tab.u4.cleanup_drawer_open = false;
+        self.sys_tab.u4.inspected_spike = None;
+        self.sync_child_edits();
     }
 
     pub(in crate::ui::studio) fn visible_tabs_for(dev_mode: bool) -> Vec<StudioTab> {
@@ -485,7 +489,19 @@ impl StudioWindow {
         Self::visible_tabs_for(self.settings.is_dev_mode())
     }
 
+    pub(in crate::ui::studio) fn cached_pet_chat_config(&mut self) -> std::rc::Rc<crate::bridges::pet_chat::PetChatConfig> {
+        let rev = crate::bridges::pet_chat::pet_chat_config_rev();
+        let rt_dir = self.assistant.rt_dir();
+        let key = widgets::view_model::ViewCacheKey::new(rev, 0);
+        self.pet_chat_cfg_vm
+            .get_or_rebuild(key, |dst| {
+                *dst = std::rc::Rc::new(crate::bridges::pet_chat::load_pet_chat_config(&rt_dir));
+            })
+            .clone()
+    }
+
     pub(in crate::ui::studio) fn refresh_theme_resources(&mut self) {
+        self.text_cache.borrow_mut().clear();
         let pal = self.palette();
         unsafe {
             if !self.edit_brush.is_null() {
@@ -512,6 +528,7 @@ impl StudioWindow {
     }
 
     fn rebuild_fonts(&mut self) {
+        self.text_cache.borrow_mut().clear();
         let s = self.dpi_scale;
         unsafe {
             for f in [self.font_h1, self.font_h2, self.font_body, self.font_small, self.font_badge, self.font_mono] {
@@ -556,49 +573,12 @@ impl StudioWindow {
             "settings" => StudioTab::Settings,
             _ => StudioTab::Catalog,
         };
+        if self.tab != StudioTab::Catalog {
+            self.pending_chibi.clear();
+        }
         self.sync_child_edits();
         self.sync_preview_timer();
         self.invalidate();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn dump_tab_png_sized(
-        &mut self,
-        tab_name: &str,
-        settings: &PetSettings,
-        metrics: &SnapshotMetrics,
-        online: bool,
-        visible: bool,
-        size: (i32, i32),
-        out_path: &std::path::Path,
-    ) -> Result<(), String> {
-        self.ensure_window();
-        self.win_w = self.dpi_scale.dp(size.0).max(self.dpi_scale.dp(960));
-        self.win_h = self.dpi_scale.dp(size.1).max(self.dpi_scale.dp(620));
-        self.sidebar_auto_collapsed = self.win_w <= self.dpi_scale.dp(1000);
-        self.settings = settings.clone();
-        self.metrics = metrics.clone();
-        self.metrics_rev = self.metrics_rev.wrapping_add(1);
-        self.antigravity_open = online;
-        self.pet_visible = visible;
-        self.rebuild_filtered_groups();
-        self.inspect_current_pet();
-        self.set_tab_by_name(tab_name);
-        if self.tab == StudioTab::System {
-            self.sys_tab.refresh_sync_for_dump();
-        }
-        self.ensure_surface_buffers();
-        self.render_canvas();
-        let png = crate::platform::desktop_ctl::capture::encode_rgba_png(
-            &self.canvas,
-            self.win_w as u32,
-            self.win_h as u32,
-        )
-        .map_err(|e| e.to_string())?;
-        if let Some(p) = out_path.parent() {
-            let _ = std::fs::create_dir_all(p);
-        }
-        std::fs::write(out_path, png).map_err(|e| e.to_string())
     }
 
     pub fn open(&mut self, settings: &PetSettings, metrics: &SnapshotMetrics, online: bool, visible: bool) {
@@ -640,7 +620,7 @@ impl StudioWindow {
             return;
         }
         unsafe {
-            if self.visible && self.tab == StudioTab::Catalog {
+            if self.visible && self.tab == StudioTab::Catalog && IsIconic(self.hwnd) == 0 {
                 SetTimer(self.hwnd, TIMER_PREVIEW, 30, None);
             } else {
                 KillTimer(self.hwnd, TIMER_PREVIEW);
@@ -676,72 +656,104 @@ impl StudioWindow {
         }
     }
 
-    pub(super) fn set_banner(&mut self, msg: impl Into<String>, ok: bool) {
-        self.banner_msg = Some((msg.into(), ok, Instant::now() + std::time::Duration::from_secs(4)));
+    pub(in crate::ui::studio) fn patch_setting(&self, key: &str, val: serde_json::Value) {
+        let mut m = serde_json::Map::new();
+        m.insert(key.to_string(), val);
+        let _ = self.action_tx.send(StudioAction::ApplySettingsPatch(m));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dump_tab_png_sized(
+        &mut self,
+        tab_name: &str,
+        settings: &crate::core::settings::PetSettings,
+        metrics: &crate::core::settings::SnapshotMetrics,
+        online: bool,
+        visible: bool,
+        size: (i32, i32),
+        out_path: &std::path::Path,
+    ) -> Result<(), String> {
+        self.ensure_window();
+        self.win_w = self.dpi_scale.dp(size.0).max(self.dpi_scale.dp(960));
+        self.win_h = self.dpi_scale.dp(size.1).max(self.dpi_scale.dp(620));
+        self.sidebar_auto_collapsed = self.win_w < self.dpi_scale.dp(layout::SIDEBAR_AUTO_COMPACT_W_DP);
+        self.settings = settings.clone();
+        self.metrics = metrics.clone();
+        self.metrics_rev = self.metrics_rev.wrapping_add(1);
+        self.antigravity_open = online;
+        self.pet_visible = visible;
+        self.rebuild_filtered_groups();
+        self.inspect_current_pet();
+        self.set_tab_by_name(tab_name);
+        if self.tab == StudioTab::System {
+            self.sys_tab.refresh_sync_for_dump();
+        }
+        self.ensure_exact_surface_buffers();
+        self.render_canvas();
+        let png = crate::platform::desktop_ctl::capture::encode_rgba_png(
+            &self.canvas,
+            self.win_w as u32,
+            self.win_h as u32,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(p) = out_path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        std::fs::write(out_path, png).map_err(|e| e.to_string())
+    }
+
+    pub(in crate::ui::studio) fn set_banner(&mut self, msg: impl Into<String>, ok: bool) {
+        let tone = if ok { widgets::BadgeTone::Ok } else { widgets::BadgeTone::Danger };
+        Self::push_toast(&mut self.overlay.toasts, tone, msg.into());
         self.invalidate();
     }
 }
 
 
-#[derive(Debug, Clone, Copy)]
-pub(in crate::ui::studio) struct Tween {
-    pub(in crate::ui::studio) start: f32,
-    pub(in crate::ui::studio) target: f32,
-    pub(in crate::ui::studio) elapsed: f32,
-    pub(in crate::ui::studio) duration: f32,
-    pub(in crate::ui::studio) active: bool,
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TextMeasureKey { font_id: u8, len: u32, hash: u64 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TextTruncateKey { font_id: u8, max_w: i32, len: u32, hash: u64 }
+#[inline]
+fn hash_text_key(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+#[derive(Debug, Default)]
+pub(in crate::ui::studio) struct TextCache {
+    measure: std::collections::HashMap<TextMeasureKey, (i32, i32)>,
+    truncate: std::collections::HashMap<TextTruncateKey, String>,
+}
+impl TextCache {
+    pub(in crate::ui::studio) fn new() -> Self {
+        Self { measure: std::collections::HashMap::with_capacity(128), truncate: std::collections::HashMap::with_capacity(64) }
+    }
+    pub(in crate::ui::studio) fn clear(&mut self) { self.measure.clear(); self.truncate.clear(); }
+    pub(in crate::ui::studio) fn measure_or_insert(&mut self, font_id: u8, text: &str, compute: impl FnOnce() -> (i32, i32)) -> (i32, i32) {
+        if font_id == u8::MAX || text.len() > 512 { return compute(); }
+        let key = TextMeasureKey { font_id, len: text.len() as u32, hash: hash_text_key(text) };
+        if let Some(&dims) = self.measure.get(&key) { return dims; }
+        let dims = compute();
+        if self.measure.len() >= 512 { self.measure.clear(); }
+        self.measure.insert(key, dims);
+        dims
+    }
+    pub(in crate::ui::studio) fn truncate_or_insert(&mut self, font_id: u8, max_w: i32, text: &str, compute: impl FnOnce() -> String) -> String {
+        if font_id == u8::MAX || text.len() > 512 { return compute(); }
+        let key = TextTruncateKey { font_id, max_w, len: text.len() as u32, hash: hash_text_key(text) };
+        if let Some(hit) = self.truncate.get(&key) { return hit.clone(); }
+        let out = compute();
+        if self.truncate.len() >= 256 { self.truncate.clear(); }
+        self.truncate.insert(key, out.clone());
+        out
+    }
 }
 
-pub(in crate::ui::studio) struct StudioAnimState {
-    pub(in crate::ui::studio) reduced_motion: bool,
-    pub(in crate::ui::studio) timer_running: bool,
-    pub(in crate::ui::studio) tab_y: Option<Tween>,
-    pub(in crate::ui::studio) hover_rect: Option<(i32, i32, i32, i32)>,
-    pub(in crate::ui::studio) hover_alpha: Tween,
-    pub(in crate::ui::studio) toggles: HashMap<String, Tween>,
-    pub(in crate::ui::studio) scroll_target: Option<ScrollTarget>,
-    pub(in crate::ui::studio) scroll_tween: Tween,
-    pub(in crate::ui::studio) dev_reveal: Option<Tween>,
-    pub(in crate::ui::studio) sidebar_expand: Option<Tween>,
-    pub(in crate::ui::studio) last_tick: Instant,
-}
-
-#[derive(Debug, Clone)]
-pub(in crate::ui::studio) struct HitZone {
-    pub rect: RectI,
-    pub cmd: HitCmd,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::ui::studio) enum ScrollTarget {
-    CatalogGrid,
-    Assistant,
-    BridgeRelay,
-    McpLogs,
-    WorkspaceList,
-    WorkspaceRight,
-    Quota,
-    System,
-    Settings,
-    SquadChem,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(in crate::ui::studio) struct ScrollbarHit {
-    pub target: ScrollTarget,
-    pub track: RectI,
-    pub thumb: RectI,
-    pub max_scroll: i32,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(in crate::ui::studio) struct ScrollDrag {
-    pub target: ScrollTarget,
-    pub track: RectI,
-    pub thumb_h: i32,
-    pub grab_off_y: i32,
-    pub max_scroll: i32,
-}
+pub(in crate::ui::studio) use widgets::anim::StudioAnimState;
+pub(in crate::ui::studio) use widgets::overlay_state::{HitZone, ScrollDrag, ScrollTarget, ScrollbarHit};
 
 impl StudioWindow {
     pub(in crate::ui::studio) fn resolve_pet_display_and_persona(

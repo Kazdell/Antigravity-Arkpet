@@ -9,14 +9,18 @@ use std::time::{Duration, Instant};
 
 use crate::core::assistant::now_epoch_f64;
 
-use super::super::McpState;
+use super::super::{lock_mutex, McpState};
+use super::external_probe::EXTERNAL_TS_MIN_TIMEOUT_MS;
+#[cfg(test)]
+use super::external_probe::PublicProbeFailure;
 use super::heal_policy::{
-    can_run_self_heal_with_cooldown, debounce_ms_for_transition, detect_sleep_resume_jump_mono,
-    should_coalesce_power_display_ms, should_hold_system_awake,
-    should_trigger_watchdog_heal_with_min, ReachabilityProbe, WinHttpHeadHealthProbe,
-    FAST_PROBE_TIMEOUT_MS, NORMAL_PROBE_TIMEOUT_MS, SLEEP_RESUME_CLOCK_JUMP_SECS,
+    debounce_ms_for_transition, detect_sleep_resume_jump_mono, should_coalesce_power_display_ms,
+    should_hold_system_awake, should_skip_heal_for_probe_failure,
+    should_trigger_watchdog_heal_with_min, AutoHealBackoff, ReachabilityProbe,
+    WinHttpHeadHealthProbe, FAST_PROBE_TIMEOUT_MS, NORMAL_PROBE_TIMEOUT_MS,
+    SLEEP_RESUME_CLOCK_JUMP_SECS,
 };
-pub(super) use super::heal_policy::probe_public_health_https;
+pub(super) use super::heal_policy::{probe_public_health_detailed, probe_public_health_path_detailed};
 #[cfg(test)]
 pub(crate) use super::heal_policy::{is_http_success_status, should_trigger_watchdog_heal};
 use super::net_context::{BasicRouteContextProvider, NetworkContextProvider};
@@ -134,6 +138,7 @@ pub(in crate::bridges::mcp_server) fn detect_sleep_resume_jump(
 pub(crate) fn spawn_keep_warm_watchdog(
     state: Arc<McpState>,
     on_self_heal: fn(Arc<McpState>, u16) -> bool,
+    on_auto_prune: fn(&McpState),
 ) -> Option<JoinHandle<()>> {
     thread::Builder::new()
         .name("PetMcpKeepWarm".into())
@@ -156,7 +161,7 @@ pub(crate) fn spawn_keep_warm_watchdog(
             let mut pending_ev_since: Option<Instant> = None;
             let mut last_fast_heal_at: Option<Instant> = None;
             let mut fast_heal_armed = false;
-            let mut last_self_heal_at: Option<u64> = None;
+            let mut heal_backoff = AutoHealBackoff::new();
 
             let mut prev_snap = ctx_provider.snapshot();
             let mut resume_burst = PostResumeBurst::new();
@@ -166,8 +171,10 @@ pub(crate) fn spawn_keep_warm_watchdog(
             let mut last_fail_local_ok = false;
             let mut watchdog_cb = WatchdogCircuitBreaker::new();
 
+            const AUTO_PRUNE_DEAD_INTERVAL_SECS: u64 = 900;
             let mut last_wall_secs: u64 = now_epoch_f64().max(0.0) as u64;
             let mut last_mono_instant = Instant::now();
+            let mut last_auto_prune = Instant::now();
             let mut poll_tick: u64 = 0;
 
             loop {
@@ -175,6 +182,10 @@ pub(crate) fn spawn_keep_warm_watchdog(
                     break;
                 }
                 state.spill_store.prune_expired();
+                if last_auto_prune.elapsed().as_secs() >= AUTO_PRUNE_DEAD_INTERVAL_SECS {
+                    last_auto_prune = Instant::now();
+                    on_auto_prune(&state);
+                }
                 if poll_tick.is_multiple_of(6) {
                     let _ = crate::platform::desktop_ctl::dxgi_capture::evict_idle_dxgi_cache(90);
                 }
@@ -302,52 +313,103 @@ pub(crate) fn spawn_keep_warm_watchdog(
                         last_probe = Some(Instant::now());
                         let port = state.bound_port.load(Ordering::Relaxed);
                         if port > 0 {
-                            let hosts = state.allowed_public_hosts(port);
-                            if let Some(host) = select_public_probe_host(&hosts) {
+                            if let Some((host, probe_path)) = state.tunnel.public_probe_target(port) {
                                 let timeout_ms = if fast_heal_armed {
                                     FAST_PROBE_TIMEOUT_MS
                                 } else {
                                     NORMAL_PROBE_TIMEOUT_MS
                                 };
                                 let t0 = Instant::now();
-                                let probe_res = probe.probe_public(&host, timeout_ms);
+                                let probe_res = probe.probe_public_path_detailed(&host, &probe_path, timeout_ms);
                                 let ok = probe_res.is_ok();
                                 let elapsed_ms = t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                                state.last_public_probe_ok.store(ok, Ordering::Release);
+                                let prev_ok = state.last_public_probe_ok.swap(ok, Ordering::Release);
                                 state.last_public_probe_ms.store(elapsed_ms, Ordering::Release);
+                                let eff_timeout = if host.ends_with(".ts.net") {
+                                    timeout_ms.max(EXTERNAL_TS_MIN_TIMEOUT_MS)
+                                } else {
+                                    timeout_ms
+                                };
+                                let slow_threshold = (eff_timeout.max(1) as u64).saturating_mul(2);
+                                if elapsed_ms > slow_threshold {
+                                    crate::core::record_diagnostic(
+                                        "tunnel",
+                                        &format!(
+                                            "keep_warm: slow public probe {host}/health took {elapsed_ms}ms (> 2x timeout {eff_timeout}ms, ok={ok})"
+                                        ),
+                                    );
+                                }
                                 match probe_res {
-                                    Ok(_) => {
+                                    Ok(outcome) => {
                                         fast_heal_armed = false;
                                         consecutive_public_fails = 0;
                                         last_fail_local_ok = false;
                                         state.consecutive_public_fails.store(0, Ordering::Release);
+                                        if let Some(ip) = outcome.resolved_ip {
+                                            *lock_mutex(&state.last_public_probe_ip) = ip;
+                                        }
+                                        let had_err = {
+                                            let mut g = lock_mutex(&state.last_public_probe_error);
+                                            let was = !g.is_empty();
+                                            g.clear();
+                                            was
+                                        };
+                                        if !prev_ok || had_err {
+                                            state.bump_status_seq();
+                                        }
+                                        heal_backoff.on_probe_healthy();
                                         watchdog_cb.on_probe_healthy();
                                         resume_burst.reset();
                                         fast_step = 2;
                                     }
-                                    Err((status_code, win_err)) => {
+                                    Err(failure) => {
                                         consecutive_public_fails = consecutive_public_fails.saturating_add(1);
                                         state.consecutive_public_fails.store(consecutive_public_fails, Ordering::Release);
+                                        if let Some(ip) = failure.resolved_ip.as_ref() {
+                                            *lock_mutex(&state.last_public_probe_ip) = ip.clone();
+                                        }
+                                        let skip_offline = should_skip_heal_for_probe_failure(&failure, curr_snap.is_offline());
+                                        if consecutive_public_fails >= 2 || fast_heal_armed || skip_offline {
+                                            let mut err_g = lock_mutex(&state.last_public_probe_error);
+                                            if *err_g != failure.reason {
+                                                *err_g = failure.reason.clone();
+                                                drop(err_g);
+                                                state.bump_status_seq();
+                                            }
+                                        }
                                         let local_ok = probe_local_health(port);
                                         last_fail_local_ok = local_ok;
-                                        if consecutive_public_fails == 1 && local_ok && !fast_heal_armed {
+                                        if consecutive_public_fails == 1 && local_ok && !fast_heal_armed && !skip_offline {
                                             probe.reset_transport();
                                         }
                                         let min_fails = if fast_heal_armed { 1 } else { 2 };
-                                        if should_trigger_watchdog_heal_with_min(&host, consecutive_public_fails, local_ok, min_fails) {
-                                            let heal_now = now_epoch_f64().max(0.0) as u64;
-                                            if can_run_self_heal_with_cooldown(last_self_heal_at, heal_now, curr_snap.is_offline()) {
+                                        if skip_offline {
+                                            if consecutive_public_fails == 1 || consecutive_public_fails.is_multiple_of(5) {
                                                 crate::core::record_diagnostic(
                                                     "tunnel",
                                                     &format!(
-                                                        "keep_warm: public probe {host}/health failed {consecutive_public_fails}x (status={status_code}, winerr={win_err}, {elapsed_ms}ms, fast={fast_heal_armed}); waking heal"
+                                                        "keep_warm: skipping funnel heal (offline/DoH unreachable, fails={consecutive_public_fails}, reason={})",
+                                                        failure.reason
+                                                    ),
+                                                );
+                                            }
+                                            fast_heal_armed = false;
+                                            fast_step = fast_step.saturating_add(1).min(2);
+                                        } else if should_trigger_watchdog_heal_with_min(&host, consecutive_public_fails, local_ok, min_fails) {
+                                            let heal_now = now_epoch_f64().max(0.0) as u64;
+                                            if heal_backoff.can_heal(heal_now, curr_snap.is_offline()) {
+                                                crate::core::record_diagnostic(
+                                                    "tunnel",
+                                                    &format!(
+                                                        "keep_warm: public probe {host}/health failed {consecutive_public_fails}x ({}, {elapsed_ms}ms, fast={fast_heal_armed}); waking heal",
+                                                        failure.reason
                                                     ),
                                                 );
                                                 let (should_wake, next_fails) = decide_watchdog_heal(&mut watchdog_cb, heal_now, consecutive_public_fails);
                                                 if should_wake {
                                                     last_fail_local_ok = false;
                                                     if on_self_heal(Arc::clone(&state), port) {
-                                                        last_self_heal_at = Some(heal_now);
+                                                        heal_backoff.record_heal(heal_now);
                                                     } else {
                                                         state.tunnel.wake_watchdog();
                                                     }
@@ -458,6 +520,40 @@ pub(crate) fn decide_watchdog_heal(
     } else {
         (false, consecutive_fails)
     }
+}
+
+/// Pure step simulator for auto-heal policy (unit-tested without network or sleeps).
+#[cfg(test)]
+pub(crate) struct HealSimState {
+    pub(crate) fails: u32,
+    pub(crate) backoff: AutoHealBackoff,
+    pub(crate) cb: WatchdogCircuitBreaker,
+}
+
+#[cfg(test)]
+pub(crate) fn evaluate_probe_failure_heal(
+    host: &str,
+    failure: &PublicProbeFailure,
+    sim: &mut HealSimState,
+    local_ok: bool,
+    offline: bool,
+    now_secs: u64,
+) -> bool {
+    sim.fails = sim.fails.saturating_add(1);
+    if should_skip_heal_for_probe_failure(failure, offline) {
+        return false;
+    }
+    if should_trigger_watchdog_heal_with_min(host, sim.fails, local_ok, 2)
+        && sim.backoff.can_heal(now_secs, offline)
+    {
+        let (should_wake, next_fails) = decide_watchdog_heal(&mut sim.cb, now_secs, sim.fails);
+        sim.fails = next_fails;
+        if should_wake {
+            sim.backoff.record_heal(now_secs);
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Default)]
@@ -622,5 +718,63 @@ mod tests {
         cb.on_probe_healthy();
         assert_eq!(cb.recent_count(T0 + 200), 0);
         assert!(cb.allow_reset(T0 + 200));
+    }
+
+    #[test]
+    fn external_probe_failure_triggers_single_heal_with_backoff_and_skips_offline() {
+        use super::super::external_probe::PublicProbeErrorKind;
+
+        let mk_fail = |kind| PublicProbeFailure {
+            kind,
+            status_code: 0,
+            win_err: 0,
+            resolved_ip: None,
+            reason: "sim".into(),
+        };
+        let host = "laptop-1.tailbb7641.ts.net";
+        let mut sim = HealSimState {
+            fails: 0,
+            backoff: AutoHealBackoff::new(),
+            cb: WatchdogCircuitBreaker::new(),
+        };
+
+        // 1st failure does NOT trigger heal.
+        assert!(!evaluate_probe_failure_heal(
+            host, &mk_fail(PublicProbeErrorKind::ConnectOrTlsFailed), &mut sim, true, false, 100
+        ));
+        assert_eq!(sim.fails, 1);
+
+        // 2nd consecutive failure triggers EXACTLY 1 reset/re-bind.
+        assert!(evaluate_probe_failure_heal(
+            host, &mk_fail(PublicProbeErrorKind::ConnectOrTlsFailed), &mut sim, true, false, 105
+        ));
+        assert_eq!(sim.fails, 0);
+        assert_eq!(sim.backoff.consecutive_heals(), 1);
+
+        // Subsequent failures inside the 15s backoff window do NOT spam reset.
+        assert!(!evaluate_probe_failure_heal(
+            host, &mk_fail(PublicProbeErrorKind::ConnectOrTlsFailed), &mut sim, true, false, 110
+        ));
+        assert!(!evaluate_probe_failure_heal(
+            host, &mk_fail(PublicProbeErrorKind::ConnectOrTlsFailed), &mut sim, true, false, 119
+        ));
+        // After 15s cooldown (105 + 15 = 120), 1 more heal is allowed (backoff becomes 30s).
+        assert!(evaluate_probe_failure_heal(
+            host, &mk_fail(PublicProbeErrorKind::ConnectOrTlsFailed), &mut sim, true, false, 120
+        ));
+        assert_eq!(sim.backoff.required_cooldown_secs(), 30);
+
+        // True Internet outage (DohUnreachable) triggers 0 heals.
+        let mut off_sim = HealSimState {
+            fails: 0,
+            backoff: AutoHealBackoff::new(),
+            cb: WatchdogCircuitBreaker::new(),
+        };
+        for step in 0..5u64 {
+            assert!(!evaluate_probe_failure_heal(
+                host, &mk_fail(PublicProbeErrorKind::DohUnreachable), &mut off_sim, true, false, 200 + step * 60
+            ));
+        }
+        assert_eq!(off_sim.backoff.consecutive_heals(), 0);
     }
 }

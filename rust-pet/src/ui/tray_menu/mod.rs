@@ -1,5 +1,6 @@
 mod pages;
 mod render;
+mod render_parts;
 mod system_page;
 mod tray_icon;
 
@@ -125,7 +126,7 @@ pub(super) fn compute_menu_raw_height(page: MenuPage, snap: &TrayMenuSnapshot) -
             let dnd_h = if snap.dnd_remaining_min.is_some() { 44 } else { 40 };
             let dev_h = if snap.dev_mode { 32 } else { 0 };
             let ctl_h = if snap.desktop_ctl_state.is_some() { 74 } else { 0 };
-            100 + dnd_h + 32 + 32 + 6 + 32 + 32 + 32 + dev_h + ctl_h + 48
+            126 + dnd_h + 32 + 32 + 6 + 32 + 32 + 32 + dev_h + ctl_h + 38 + 48
         }
         MenuPage::MeetingDnd => {
             let rows = if snap.dnd_remaining_min.is_some() { 4 } else { 3 };
@@ -137,7 +138,7 @@ pub(super) fn compute_menu_raw_height(page: MenuPage, snap: &TrayMenuSnapshot) -
         MenuPage::System => {
             let rows = snap.sys_top_procs.len().clamp(1, 5) as i32;
             let admin_h = if snap.is_elevated { 34 } else { 0 };
-            50 + 58 + 36 + 78 + admin_h + 22 + rows * 22 + 12
+            50 + 78 + 58 + 36 + 78 + admin_h + 22 + rows * 22 + 12
         }
     }
 }

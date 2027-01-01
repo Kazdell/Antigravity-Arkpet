@@ -157,6 +157,13 @@ typedef struct Spine38Instance {
     int worldVertsCap;
     int premultiplied;
     int owns_asset;
+    uint8_t* last_buf;
+    int last_w;
+    int last_h;
+    int last_x0;
+    int last_y0;
+    int last_x1;
+    int last_y1;
 } Spine38Instance;
 
 static int ensure_verts(Spine38Instance* inst, int count) {
@@ -212,6 +219,41 @@ static inline int sample_bilinear_rgba(
     return 1;
 }
 
+static inline uint32_t div255_u32(uint32_t x) {
+    return (x + 1u + (x >> 8)) >> 8;
+}
+
+static inline void clip_edge_k(float w, float dy, int* k_lo, int* k_hi) {
+    if (dy > 0.0f) {
+        float t = -w / dy;
+        if (t > (float)(*k_hi)) {
+            *k_lo = 1;
+            *k_hi = 0;
+            return;
+        }
+        if (t > (float)(*k_lo)) {
+            int lo = (int)ceilf(t);
+            if (w + (float)lo * dy < 0.0f && lo <= *k_hi) lo++;
+            if (lo > *k_lo) *k_lo = lo;
+        }
+    } else if (dy < 0.0f) {
+        float t = -w / dy;
+        if (t < (float)(*k_lo)) {
+            *k_lo = 1;
+            *k_hi = 0;
+            return;
+        }
+        if (t < (float)(*k_hi)) {
+            int hi = (int)floorf(t);
+            if (w + (float)hi * dy < 0.0f && hi >= *k_lo) hi--;
+            if (hi < *k_hi) *k_hi = hi;
+        }
+    } else if (w < 0.0f) {
+        *k_lo = 1;
+        *k_hi = 0;
+    }
+}
+
 /* High-speed bilinear textured triangle rasterizer (premultiplied RGBA8888 output) */
 static void rasterize_triangle(
     uint8_t* dst, int dst_w, int dst_h,
@@ -221,7 +263,8 @@ static void rasterize_triangle(
     float x2, float y2, float u2, float v2,
     float lr, float lg, float lb, float la,
     int has_dark, float drk_r, float drk_g, float drk_b,
-        spBlendMode blend, int pma
+    spBlendMode blend, int pma,
+    int* out_bbox
 ) {
     if (!tex || !tex->rgba || tex->w <= 0 || tex->h <= 0 || la <= 0.001f) return;
 
@@ -253,66 +296,137 @@ static void rasterize_triangle(
     float w1_row = (x0 - x2) * (py0 - y2) - (y0 - y2) * (px0 - x2);
     float w2_row = (x1 - x0) * (py0 - y0) - (y1 - y0) * (px0 - x0);
 
+    const float du_dx = (dy12 * u0 + dy20 * u1 + dy01 * u2) * inv_area;
+    const float dv_dx = (dy12 * v0 + dy20 * v1 + dy01 * v2) * inv_area;
+
     const float tex_w_f = (float)(tex->w - 1);
     const float tex_h_f = (float)(tex->h - 1);
     const int tw = tex->w;
     const int th = tex->h;
     const uint8_t* trgb = tex->rgba;
     const float inv255 = 1.0f / 255.0f;
+    const int max_k = max_x - min_x;
 
     if (blend == SP_BLEND_MODE_NORMAL && pma && !has_dark) {
-        const float lra = lr * la;
-        const float lga = lg * la;
-        const float lba = lb * la;
+        const uint32_t lra_q8 = (uint32_t)(clampf01(lr * la) * 256.0f + 0.5f);
+        const uint32_t lga_q8 = (uint32_t)(clampf01(lg * la) * 256.0f + 0.5f);
+        const uint32_t lba_q8 = (uint32_t)(clampf01(lb * la) * 256.0f + 0.5f);
+        const uint32_t la_q8 = (uint32_t)(clampf01(la) * 256.0f + 0.5f);
+        const int untinted = (lra_q8 == 256u && lga_q8 == 256u && lba_q8 == 256u && la_q8 == 256u);
+
+        const int64_t u_max_q8 = ((int64_t)(tw - 1)) << 8;
+        const int64_t v_max_q8 = ((int64_t)(th - 1)) << 8;
+        const double u_scale_q8 = (double)u_max_q8;
+        const double v_scale_q8 = (double)v_max_q8;
+        const int64_t du_q8 = (int64_t)((double)du_dx * u_scale_q8);
+        const int64_t dv_q8 = (int64_t)((double)dv_dx * v_scale_q8);
+
         for (int py = min_y; py <= max_y; py++) {
-            float w0 = w0_row;
-            float w1 = w1_row;
-            float w2 = w2_row;
-            uint8_t* row_ptr = dst + (size_t)py * (size_t)dst_w * 4 + (size_t)min_x * 4;
+            int k_lo = 0;
+            int k_hi = max_k;
+            clip_edge_k(w0_row, dy12, &k_lo, &k_hi);
+            clip_edge_k(w1_row, dy20, &k_lo, &k_hi);
+            clip_edge_k(w2_row, dy01, &k_lo, &k_hi);
 
-            for (int px = min_x; px <= max_x; px++, row_ptr += 4) {
-                if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                    const float b0 = w0 * inv_area;
-                    const float b1 = w1 * inv_area;
-                    const float b2 = w2 * inv_area;
+            if (k_lo <= k_hi) {
+                if (out_bbox) {
+                    const int rx0 = min_x + k_lo;
+                    const int rx1 = min_x + k_hi;
+                    if (rx0 < out_bbox[0]) out_bbox[0] = rx0;
+                    if (py < out_bbox[1]) out_bbox[1] = py;
+                    if (rx1 > out_bbox[2]) out_bbox[2] = rx1;
+                    if (py > out_bbox[3]) out_bbox[3] = py;
+                }
 
-                    const float u = clampf01(b0 * u0 + b1 * u1 + b2 * u2);
-                    const float v = clampf01(b0 * v0 + b1 * v1 + b2 * v2);
+                const float kf = (float)k_lo;
+                const float w0_s = w0_row + kf * dy12;
+                const float w1_s = w1_row + kf * dy20;
+                const float w2_s = w2_row + kf * dy01;
+                const double u_start = (double)((w0_s * u0 + w1_s * u1 + w2_s * u2) * inv_area);
+                const double v_start = (double)((w0_s * v0 + w1_s * v1 + w2_s * v2) * inv_area);
+                int64_t u_q8 = (int64_t)(u_start * u_scale_q8);
+                int64_t v_q8 = (int64_t)(v_start * v_scale_q8);
 
-                    float tr, tg, tb, ta;
-                    if (sample_bilinear_rgba(trgb, tw, th, tex_w_f, tex_h_f, inv255, u, v, &tr, &tg, &tb, &ta) && ta > 0.002f) {
-                        const float sa = ta * la;
-                        const float sr = tr * lra;
-                        const float sg = tg * lga;
-                        const float sb = tb * lba;
-                        if (row_ptr[3] == 0) {
-                            const float out_a = clampf01(sa);
-                            row_ptr[0] = (uint8_t)(fminf(clampf01(sr), out_a) * 255.0f + 0.5f);
-                            row_ptr[1] = (uint8_t)(fminf(clampf01(sg), out_a) * 255.0f + 0.5f);
-                            row_ptr[2] = (uint8_t)(fminf(clampf01(sb), out_a) * 255.0f + 0.5f);
-                            row_ptr[3] = (uint8_t)(out_a * 255.0f + 0.5f);
-                        } else {
-                            const float dr = row_ptr[0] * inv255;
-                            const float dg = row_ptr[1] * inv255;
-                            const float db = row_ptr[2] * inv255;
-                            const float da = row_ptr[3] * inv255;
-                            const float inv_sa = 1.0f - sa;
+                uint8_t* row_ptr = dst + ((size_t)py * (size_t)dst_w + (size_t)(min_x + k_lo)) * 4;
+                for (int k = k_lo; k <= k_hi; k++, row_ptr += 4, u_q8 += du_q8, v_q8 += dv_q8) {
+                    const int uq = (int)(u_q8 < 0 ? 0 : (u_q8 > u_max_q8 ? u_max_q8 : u_q8));
+                    const int vq = (int)(v_q8 < 0 ? 0 : (v_q8 > v_max_q8 ? v_max_q8 : v_q8));
+                    const int ix0 = uq >> 8;
+                    const int iy0 = vq >> 8;
+                    const int ix1 = (ix0 + 1 < tw) ? (ix0 + 1) : ix0;
+                    const int iy1 = (iy0 + 1 < th) ? (iy0 + 1) : iy0;
 
-                            float out_a = clampf01(sa + da * inv_sa);
-                            float out_r = fminf(clampf01(sr + dr * inv_sa), out_a);
-                            float out_g = fminf(clampf01(sg + dg * inv_sa), out_a);
-                            float out_b = fminf(clampf01(sb + db * inv_sa), out_a);
+                    const uint8_t* c00 = trgb + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
+                    const uint8_t* c10 = trgb + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
+                    const uint8_t* c01 = trgb + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
+                    const uint8_t* c11 = trgb + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
+                    uint32_t p00, p10, p01, p11;
+                    memcpy(&p00, c00, 4);
+                    memcpy(&p10, c10, 4);
+                    memcpy(&p01, c01, 4);
+                    memcpy(&p11, c11, 4);
+                    if (((p00 | p10 | p01 | p11) & 0xFF000000u) == 0u) continue;
 
-                            row_ptr[0] = (uint8_t)(out_r * 255.0f + 0.5f);
-                            row_ptr[1] = (uint8_t)(out_g * 255.0f + 0.5f);
-                            row_ptr[2] = (uint8_t)(out_b * 255.0f + 0.5f);
-                            row_ptr[3] = (uint8_t)(out_a * 255.0f + 0.5f);
-                        }
+                    const uint32_t sx = (uint32_t)(uq & 255);
+                    const uint32_t sy = (uint32_t)(vq & 255);
+                    const uint32_t isx = 256u - sx;
+                    const uint32_t isy = 256u - sy;
+                    const uint32_t w00 = (isx * isy) >> 8;
+                    const uint32_t w10 = (sx * isy) >> 8;
+                    const uint32_t w01 = (isx * sy) >> 8;
+                    const uint32_t w11 = 256u - w00 - w10 - w01;
+
+                    const uint32_t rb = (p00 & 0x00FF00FFu) * w00 + (p10 & 0x00FF00FFu) * w10
+                        + (p01 & 0x00FF00FFu) * w01 + (p11 & 0x00FF00FFu) * w11 + 0x00800080u;
+                    const uint32_t ga = ((p00 >> 8) & 0x00FF00FFu) * w00 + ((p10 >> 8) & 0x00FF00FFu) * w10
+                        + ((p01 >> 8) & 0x00FF00FFu) * w01 + ((p11 >> 8) & 0x00FF00FFu) * w11 + 0x00800080u;
+                    const uint32_t ta = (ga >> 24) & 0xFFu;
+                    if (ta == 0u) continue;
+                    const uint32_t tr = (rb >> 8) & 0xFFu;
+                    const uint32_t tg = (ga >> 8) & 0xFFu;
+                    const uint32_t tb = (rb >> 24) & 0xFFu;
+
+                    uint32_t sr, sg, sb, sa;
+                    if (untinted) {
+                        sa = ta;
+                        sr = tr;
+                        sg = tg;
+                        sb = tb;
+                    } else {
+                        sa = (ta * la_q8 + 128u) >> 8;
+                        if (sa == 0u) continue;
+                        sr = (tr * lra_q8 + 128u) >> 8;
+                        sg = (tg * lga_q8 + 128u) >> 8;
+                        sb = (tb * lba_q8 + 128u) >> 8;
+                    }
+
+                    if (sa >= 255u || row_ptr[3] == 0) {
+                        const uint32_t out_a = sa > 255u ? 255u : sa;
+                        const uint32_t out_r = sr > out_a ? out_a : sr;
+                        const uint32_t out_g = sg > out_a ? out_a : sg;
+                        const uint32_t out_b = sb > out_a ? out_a : sb;
+                        const uint32_t out_px = out_r | (out_g << 8) | (out_b << 16) | (out_a << 24);
+                        memcpy(row_ptr, &out_px, 4);
+                    } else {
+                        uint32_t dst_px;
+                        memcpy(&dst_px, row_ptr, 4);
+                        const uint32_t inv_sa = 255u - sa;
+                        uint32_t drb = (dst_px & 0x00FF00FFu) * inv_sa + 0x00800080u;
+                        drb = ((drb + ((drb >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+                        uint32_t dga = ((dst_px >> 8) & 0x00FF00FFu) * inv_sa + 0x00800080u;
+                        dga = ((dga + ((dga >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+                        uint32_t out_a = sa + (dga >> 16);
+                        if (out_a > 255u) out_a = 255u;
+                        uint32_t out_r = sr + (drb & 0xFFu);
+                        if (out_r > out_a) out_r = out_a;
+                        uint32_t out_g = sg + (dga & 0xFFu);
+                        if (out_g > out_a) out_g = out_a;
+                        uint32_t out_b = sb + (drb >> 16);
+                        if (out_b > out_a) out_b = out_a;
+                        const uint32_t out_px = out_r | (out_g << 8) | (out_b << 16) | (out_a << 24);
+                        memcpy(row_ptr, &out_px, 4);
                     }
                 }
-                w0 += dy12;
-                w1 += dy20;
-                w2 += dy01;
             }
             w0_row += dx21;
             w1_row += dx02;
@@ -322,19 +436,33 @@ static void rasterize_triangle(
     }
 
     for (int py = min_y; py <= max_y; py++) {
-        float w0 = w0_row;
-        float w1 = w1_row;
-        float w2 = w2_row;
-        uint8_t* row_ptr = dst + (size_t)py * (size_t)dst_w * 4 + (size_t)min_x * 4;
+        int k_lo = 0;
+        int k_hi = max_k;
+        clip_edge_k(w0_row, dy12, &k_lo, &k_hi);
+        clip_edge_k(w1_row, dy20, &k_lo, &k_hi);
+        clip_edge_k(w2_row, dy01, &k_lo, &k_hi);
 
-        for (int px = min_x; px <= max_x; px++, row_ptr += 4) {
-            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                const float b0 = w0 * inv_area;
-                const float b1 = w1 * inv_area;
-                const float b2 = w2 * inv_area;
+        if (k_lo <= k_hi) {
+            if (out_bbox) {
+                const int rx0 = min_x + k_lo;
+                const int rx1 = min_x + k_hi;
+                if (rx0 < out_bbox[0]) out_bbox[0] = rx0;
+                if (py < out_bbox[1]) out_bbox[1] = py;
+                if (rx1 > out_bbox[2]) out_bbox[2] = rx1;
+                if (py > out_bbox[3]) out_bbox[3] = py;
+            }
 
-                const float u = clampf01(b0 * u0 + b1 * u1 + b2 * u2);
-                const float v = clampf01(b0 * v0 + b1 * v1 + b2 * v2);
+            const float kf = (float)k_lo;
+            const float w0_s = w0_row + kf * dy12;
+            const float w1_s = w1_row + kf * dy20;
+            const float w2_s = w2_row + kf * dy01;
+            float u_cur = (w0_s * u0 + w1_s * u1 + w2_s * u2) * inv_area;
+            float v_cur = (w0_s * v0 + w1_s * v1 + w2_s * v2) * inv_area;
+            uint8_t* row_ptr = dst + ((size_t)py * (size_t)dst_w + (size_t)(min_x + k_lo)) * 4;
+
+            for (int k = k_lo; k <= k_hi; k++, row_ptr += 4, u_cur += du_dx, v_cur += dv_dx) {
+                const float u = clampf01(u_cur);
+                const float v = clampf01(v_cur);
 
                 float tr, tg, tb, ta;
                 if (sample_bilinear_rgba(trgb, tw, th, tex_w_f, tex_h_f, inv255, u, v, &tr, &tg, &tb, &ta)
@@ -402,9 +530,6 @@ static void rasterize_triangle(
                     row_ptr[3] = (uint8_t)(out_a * 255.0f + 0.5f);
                 }
             }
-            w0 += dy12;
-            w1 += dy20;
-            w2 += dy01;
         }
         w0_row += dx21;
         w1_row += dx02;
@@ -523,6 +648,7 @@ EXPORT_API void* sp38_create_from_asset(void* asset_handle, int premultiplied) {
         return NULL;
     }
     inst->premultiplied = premultiplied ? 1 : 0;
+    inst->last_x1 = -1;
 
     spSkeleton_setToSetupPose(inst->skeleton);
     spSkeleton_updateWorldTransform(inst->skeleton);
@@ -731,22 +857,44 @@ EXPORT_API void sp38_get_bounds(void* handle, float* out_xywh) {
 
 static const unsigned short QUAD_TRIS[6] = { 0, 1, 2, 2, 3, 0 };
 
-EXPORT_API int sp38_render(
+EXPORT_API int sp38_render_ex(
     void* handle,
     uint8_t* rgba_buf, int width, int height,
-    float cx, float cy, float view_size, int flip_x
+    float cx, float cy, float view_size, int flip_x,
+    int* out_bbox
 ) {
+    if (out_bbox) {
+        out_bbox[0] = 0;
+        out_bbox[1] = 0;
+        out_bbox[2] = -1;
+        out_bbox[3] = -1;
+    }
     if (!handle || !rgba_buf || width <= 0 || height <= 0 || view_size <= 1.0f) return 0;
     Spine38Instance* inst = (Spine38Instance*)handle;
     spSkeleton* sk = inst->skeleton;
 
-    memset(rgba_buf, 0, (size_t)width * (size_t)height * 4);
+    if (rgba_buf == inst->last_buf && width == inst->last_w && height == inst->last_h) {
+        if (inst->last_x1 >= inst->last_x0 && inst->last_y1 >= inst->last_y0) {
+            const int x0 = clampi(inst->last_x0, 0, width - 1);
+            const int y0 = clampi(inst->last_y0, 0, height - 1);
+            const int x1 = clampi(inst->last_x1, 0, width - 1);
+            const int y1 = clampi(inst->last_y1, 0, height - 1);
+            const size_t span_bytes = (size_t)(x1 - x0 + 1) * 4;
+            for (int py = y0; py <= y1; py++) {
+                memset(rgba_buf + ((size_t)py * (size_t)width + (size_t)x0) * 4, 0, span_bytes);
+            }
+        }
+    } else {
+        memset(rgba_buf, 0, (size_t)width * (size_t)height * 4);
+    }
 
     const float scale = (float)(width < height ? width : height) / view_size;
     const float sx = flip_x ? -scale : scale;
     const float half_w = (float)width * 0.5f;
     const float half_h = (float)height * 0.5f;
     int tris_drawn = 0;
+    int bbox[4] = { width, height, -1, -1 };
+    int* bbox_ptr = bbox;
 
     for (int i = 0; i < sk->slotsCount; i++) {
         spSlot* slot = sk->drawOrder[i];
@@ -855,7 +1003,8 @@ EXPORT_API int sp38_render(
                 px2, py2, draw_uvs[i2], draw_uvs[i2 + 1],
                 lr, lg, lb, la,
                 has_dark, drk_r, drk_g, drk_b,
-                blend, inst->premultiplied
+                blend, inst->premultiplied,
+                bbox_ptr
             );
             tris_drawn++;
         }
@@ -864,5 +1013,33 @@ EXPORT_API int sp38_render(
     }
 
     spSkeletonClipping_clipEnd2(inst->clipper);
+    inst->last_buf = rgba_buf;
+    inst->last_w = width;
+    inst->last_h = height;
+    if (bbox[2] >= bbox[0] && bbox[3] >= bbox[1]) {
+        inst->last_x0 = bbox[0];
+        inst->last_y0 = bbox[1];
+        inst->last_x1 = bbox[2];
+        inst->last_y1 = bbox[3];
+        if (out_bbox) {
+            out_bbox[0] = bbox[0];
+            out_bbox[1] = bbox[1];
+            out_bbox[2] = bbox[2];
+            out_bbox[3] = bbox[3];
+        }
+    } else {
+        inst->last_x0 = 0;
+        inst->last_y0 = 0;
+        inst->last_x1 = -1;
+        inst->last_y1 = -1;
+    }
     return tris_drawn;
+}
+
+EXPORT_API int sp38_render(
+    void* handle,
+    uint8_t* rgba_buf, int width, int height,
+    float cx, float cy, float view_size, int flip_x
+) {
+    return sp38_render_ex(handle, rgba_buf, width, height, cx, cy, view_size, flip_x, NULL);
 }

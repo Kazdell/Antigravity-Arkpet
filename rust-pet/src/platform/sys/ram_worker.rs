@@ -21,6 +21,20 @@ pub const SLOW_RAM_INTERVAL_MS: u64 = 15_000;
 const MIN_INTERVAL_MS: u64 = 2_000;
 const MAX_INTERVAL_MS: u64 = 60_000;
 const STARTUP_REFRESH_MS: u64 = 30_000;
+const PROC_SCAN_IDLE_FALLBACK_MS: u64 = 30_000;
+const RAM_HIGH_PRESSURE_PCT: u8 = 82;
+
+pub(crate) fn should_scan_top_procs(
+    system_tab_open: bool,
+    ram_load_pct: u8,
+    force_wake: bool,
+    elapsed_since_proc_scan_ms: Option<u64>,
+) -> bool {
+    system_tab_open
+        || force_wake
+        || ram_load_pct >= RAM_HIGH_PRESSURE_PCT
+        || elapsed_since_proc_scan_ms.is_none_or(|ms| ms >= PROC_SCAN_IDLE_FALLBACK_MS)
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SystemPowerInfo {
@@ -158,23 +172,37 @@ pub(crate) fn publish_snapshot(slot: &Mutex<Arc<SysSnapshot>>, next: SysSnapshot
 fn collect_snapshot(
     prev_seq: u64,
     prev_startup: &Arc<[StartupEntry]>,
+    prev_top_procs: &[TopProcessGroup],
+    prev_wsl: (bool, u64),
     include_startup: bool,
-) -> SysSnapshot {
+    include_procs: bool,
+) -> (SysSnapshot, bool) {
     let mut ram = read_ram_snapshot();
-    let scan = scan_top_process_groups(10);
-    ram.wsl_running = scan.wsl_running;
-    ram.wsl_mb = scan.wsl_mb;
+    let should_scan_procs = include_procs || ram.load_pct >= RAM_HIGH_PRESSURE_PCT;
+    let top_procs = if should_scan_procs {
+        let scan = scan_top_process_groups(10);
+        ram.wsl_running = scan.wsl_running;
+        ram.wsl_mb = scan.wsl_mb;
+        scan.groups
+    } else {
+        ram.wsl_running = prev_wsl.0;
+        ram.wsl_mb = prev_wsl.1;
+        prev_top_procs.to_vec()
+    };
     let startup_entries = if include_startup {
         Arc::from(list_hkcu_startup_entries())
     } else {
         Arc::clone(prev_startup)
     };
-    SysSnapshot {
-        seq: prev_seq.saturating_add(1),
-        ram,
-        top_procs: scan.groups,
-        startup_entries,
-    }
+    (
+        SysSnapshot {
+            seq: prev_seq.saturating_add(1),
+            ram,
+            top_procs,
+            startup_entries,
+        },
+        should_scan_procs,
+    )
 }
 
 const RAM_HISTORY_CAP: usize = 120;
@@ -217,9 +245,20 @@ impl RamHistorySample {
     }
 }
 
+pub const MAX_HISTORY_TOP_EXE_CHARS: usize = 32;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RamHistoryPoint {
+    pub ram_pct: u8,
+    pub commit_pct: u8,
+    pub top_exe: String,
+    pub top_mb: u32,
+}
+
 struct HistoryInner {
     rev: u64,
     samples: VecDeque<RamHistorySample>,
+    points: VecDeque<RamHistoryPoint>,
     published: Arc<[RamHistorySample]>,
 }
 
@@ -243,6 +282,7 @@ impl RevisionedRamHistory {
             inner: Mutex::new(HistoryInner {
                 rev: 0,
                 samples: VecDeque::with_capacity(RAM_HISTORY_CAP),
+                points: VecDeque::with_capacity(RAM_HISTORY_CAP),
                 published: Arc::from([]),
             }),
         }
@@ -254,19 +294,46 @@ impl RevisionedRamHistory {
     }
 
     /// Pushes a snapshot and batch-publishes the updated `Arc<[RamHistorySample]>` once per tick.
+    #[allow(dead_code)] // Backward-compat API
     pub fn push_snapshot(&self, snap: &RamSnapshot) -> u64 {
+        self.push_snapshot_with_top(snap, "", 0)
+    }
+
+    pub fn push_snapshot_with_top(&self, snap: &RamSnapshot, top_exe: &str, top_mb: u32) -> u64 {
         if snap.total_mb == 0 {
             return self.revision();
         }
-        self.push_sample(RamHistorySample::from_snapshot(snap))
+        let sample = RamHistorySample::from_snapshot(snap);
+        let point = RamHistoryPoint {
+            ram_pct: sample.load_pct,
+            commit_pct: sample.commit_pct,
+            top_exe: top_exe.trim().chars().take(MAX_HISTORY_TOP_EXE_CHARS).collect(),
+            top_mb,
+        };
+        self.push_sample_and_point(sample, point)
     }
 
+    #[allow(dead_code)] // Backward-compat API
     pub fn push_sample(&self, sample: RamHistorySample) -> u64 {
+        let point = RamHistoryPoint {
+            ram_pct: sample.load_pct,
+            commit_pct: sample.commit_pct,
+            top_exe: String::new(),
+            top_mb: 0,
+        };
+        self.push_sample_and_point(sample, point)
+    }
+
+    fn push_sample_and_point(&self, sample: RamHistorySample, point: RamHistoryPoint) -> u64 {
         if let Ok(mut g) = self.inner.lock() {
             if g.samples.len() >= RAM_HISTORY_CAP {
                 g.samples.pop_front();
             }
             g.samples.push_back(sample);
+            if g.points.len() >= RAM_HISTORY_CAP {
+                g.points.pop_front();
+            }
+            g.points.push_back(point);
             g.published = g.samples.iter().copied().collect::<Vec<_>>().into();
             g.rev = g.rev.saturating_add(1);
             let next_rev = g.rev;
@@ -274,6 +341,14 @@ impl RevisionedRamHistory {
             return next_rev;
         }
         self.revision()
+    }
+
+    #[allow(dead_code)] // Wave B FE API (Sprint 1.7)
+    pub fn recent_points(&self) -> Vec<RamHistoryPoint> {
+        self.inner
+            .lock()
+            .map(|g| g.points.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Single atomic load fast-path: returns `None` without locking when `last_rev` is current;
@@ -387,10 +462,13 @@ fn worker_loop(
 ) {
     let mut seq = 0u64;
     let mut cached_startup: Arc<[StartupEntry]> = Arc::from([]);
+    let mut cached_top_procs: Vec<TopProcessGroup> = Vec::new();
+    let mut cached_wsl: (bool, u64) = (false, 0);
     let mut last_startup_t: Option<Instant> = None;
+    let mut last_proc_scan_t: Option<Instant> = None;
 
     loop {
-        let include_startup = {
+        let (include_startup, force_wake) = {
             let (lock, _) = &*ctl_pair;
             let Ok(mut ctl) = lock.lock() else {
                 break;
@@ -399,20 +477,43 @@ fn worker_loop(
                 break;
             }
             let scan_enabled = ctl.startup_scan_enabled;
+            let woke = ctl.wake_now;
             let requested = ctl.take_cycle_flags();
-            requested
+            let inc_startup = requested
                 || (scan_enabled
                     && last_startup_t
-                        .is_none_or(|t| t.elapsed().as_millis() as u64 >= STARTUP_REFRESH_MS))
+                        .is_none_or(|t| t.elapsed().as_millis() as u64 >= STARTUP_REFRESH_MS));
+            (inc_startup, woke)
         };
 
-        let snap = collect_snapshot(seq, &cached_startup, include_startup);
+        let system_tab_open = crate::platform::sys::activity::app_activity().is_system_tab_open();
+        let elapsed_ms = last_proc_scan_t.map(|t| t.elapsed().as_millis() as u64);
+        let include_procs = should_scan_top_procs(system_tab_open, 0, force_wake, elapsed_ms);
+
+        let (snap, scanned_procs) = collect_snapshot(
+            seq,
+            &cached_startup,
+            &cached_top_procs,
+            cached_wsl,
+            include_startup,
+            include_procs,
+        );
         seq = snap.seq;
+        if scanned_procs {
+            cached_top_procs = snap.top_procs.clone();
+            cached_wsl = (snap.ram.wsl_running, snap.ram.wsl_mb);
+            last_proc_scan_t = Some(Instant::now());
+        }
         if include_startup {
             cached_startup = Arc::clone(&snap.startup_entries);
             last_startup_t = Some(Instant::now());
         }
-        history.push_snapshot(&snap.ram);
+        let (top_exe, top_mb) = snap
+            .top_procs
+            .first()
+            .map(|p| (p.exe_name.as_str(), p.working_set_mb.min(u32::MAX as u64) as u32))
+            .unwrap_or(("", 0));
+        history.push_snapshot_with_top(&snap.ram, top_exe, top_mb);
         publish_snapshot(&slot, snap);
 
         let (lock, cvar) = &*ctl_pair;
@@ -576,5 +677,16 @@ mod tests {
         assert_eq!(samples2.len(), 2);
         assert_eq!(samples2[1].load_pct, 62);
         assert!(!Arc::ptr_eq(&samples1, &samples2));
+    }
+
+    #[test]
+    fn test_should_scan_top_procs_gating() {
+        assert!(should_scan_top_procs(false, 40, false, None));
+        assert!(!should_scan_top_procs(false, 40, false, Some(5_000)));
+        assert!(!should_scan_top_procs(false, RAM_HIGH_PRESSURE_PCT - 1, false, Some(29_999)));
+        assert!(should_scan_top_procs(true, 40, false, Some(5_000)));
+        assert!(should_scan_top_procs(false, 40, true, Some(5_000)));
+        assert!(should_scan_top_procs(false, RAM_HIGH_PRESSURE_PCT, false, Some(5_000)));
+        assert!(should_scan_top_procs(false, 40, false, Some(PROC_SCAN_IDLE_FALLBACK_MS)));
     }
 }

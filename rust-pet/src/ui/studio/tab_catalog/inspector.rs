@@ -439,7 +439,7 @@ impl StudioWindow {
         if !self.inspector_particles.is_empty() {
             draw_reaction_particles(
                 &mut self.canvas,
-                (self.win_w as usize, self.win_h as usize),
+                (self.surf.w.max(self.win_w) as usize, self.surf.h.max(self.win_h) as usize),
                 &self.inspector_particles,
             );
         }
@@ -472,8 +472,8 @@ impl StudioWindow {
 
         let r_badge = super::format_rarity_badge(&g.series, g.rarity);
         let r_col = super::rarity_accent_color(&p, &g.series, g.rarity);
-        let (rb_w, _) = self.measure(self.font_small, &r_badge);
-        self.draw_text(self.font_small, &r_badge, insp.x + pad_x, info_y + sc.dp(25), r_col);
+        let (rb_w, _) = self.measure(self.font_small, r_badge);
+        self.draw_text(self.font_small, r_badge, insp.x + pad_x, info_y + sc.dp(25), r_col);
         let sub_raw = format!(" · {}", g.series);
         let sub = self.truncate(self.font_small, &sub_raw, (inner_w - rb_w).max(sc.dp(20)));
         self.draw_text(self.font_small, &sub, insp.x + pad_x + rb_w, info_y + sc.dp(25), p.ink_secondary);

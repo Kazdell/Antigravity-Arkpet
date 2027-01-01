@@ -444,4 +444,63 @@ mod workspace_tests {
 
         let _ = fs::remove_dir_all(&rt);
     }
+
+    #[test]
+    fn test_sp5a_warm_window_default_120_and_one_time_migration() {
+        assert_eq!(DEFAULT_WARM_WINDOW_MINS, 120);
+
+        // New user gets 120 and warmWindowMigrated = true; explicit set back to 30 is preserved.
+        let rt_new = temp_dir("warm_new");
+        let st_new = AssistantStore::load(&rt_new);
+        assert_eq!(st_new.warm_window_mins(), 120);
+        st_new.update_mcp_config(&json!({ "warmWindowMins": 30 }));
+        drop(st_new);
+        let st_new2 = AssistantStore::load(&rt_new);
+        assert_eq!(st_new2.warm_window_mins(), 30);
+        let _ = fs::remove_dir_all(&rt_new);
+
+        // Existing user with warmWindowMins = 30 and no warmWindowMigrated flag migrates 30 -> 120 once.
+        let rt_old = temp_dir("warm_old");
+        let raw = json!({ "mcp": { "warmWindowMins": 30 } });
+        fs::write(rt_old.join("assistant.json"), serde_json::to_string(&raw).unwrap()).unwrap();
+        let st_old = AssistantStore::load(&rt_old);
+        assert_eq!(st_old.warm_window_mins(), 120);
+        // Preserves user's explicit 0 (always-on) during migration.
+        let rt_zero = temp_dir("warm_zero");
+        let raw_z = json!({ "mcp": { "warmWindowMins": 0 } });
+        fs::write(rt_zero.join("assistant.json"), serde_json::to_string(&raw_z).unwrap()).unwrap();
+        let st_zero = AssistantStore::load(&rt_zero);
+        assert_eq!(st_zero.warm_window_mins(), 0);
+
+        let _ = fs::remove_dir_all(&rt_old);
+        let _ = fs::remove_dir_all(&rt_zero);
+    }
+
+    #[test]
+    fn relay_provider_url_validation_and_dpapi_credentials_persist() {
+        let dir = temp_dir("relay_creds");
+        let st = AssistantStore::load(&dir);
+        st.update_mcp_config(&json!({ "tunnelProvider": "relay" }));
+        assert_eq!(st.get_mcp_config()["tunnelProvider"], "relay");
+
+        assert!(st.set_relay_url("http://insecure.example.com").is_err());
+        assert!(st.set_relay_url("https://relay.example.com/extra").is_err());
+        assert_eq!(
+            st.set_relay_url("https://arkpet-relay.example.workers.dev/").unwrap(),
+            "https://arkpet-relay.example.workers.dev"
+        );
+        let (id1, sec1) = st.ensure_relay_credentials().expect("generate relay creds");
+        assert_eq!(id1.len(), 22);
+        assert!(id1.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert!(sec1.len() >= 16);
+        assert_eq!(st.get_mcp_config()["relaySecretConfigured"], true);
+        drop(st);
+
+        let st2 = AssistantStore::load(&dir);
+        assert_eq!(st2.get_mcp_config()["tunnelProvider"], "relay");
+        assert_eq!(st2.get_relay_url(), "https://arkpet-relay.example.workers.dev");
+        let (id2, sec2) = st2.ensure_relay_credentials().expect("reload relay creds");
+        assert_eq!((id1, sec1), (id2, sec2));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

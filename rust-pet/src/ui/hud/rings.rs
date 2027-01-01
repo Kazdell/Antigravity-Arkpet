@@ -51,12 +51,6 @@ impl HudRenderer {
                 [p.bg_mantle[0], p.bg_mantle[1], p.bg_mantle[2], 238],
                 p.border_control,
             );
-            crate::platform::gfx::fill_rr(
-                &mut pm,
-                (bx, by + scale.dpf(5.0), scale.dpf(2.0), (bh - scale.dpf(10.0)).max(6.0)),
-                0.0,
-                p.accent,
-            );
             for (i, r) in rows.iter().enumerate() {
                 let ry = by + pad_y + (i as f32 + 0.5) * line_h;
                 fill_circle(&mut pm, bx + pad_x + 2.5, ry, scale.dpf(2.3), [r.dot[0], r.dot[1], r.dot[2], 235]);
@@ -438,9 +432,9 @@ impl HudRenderer {
         };
         if let Some(mut pm) = PixmapMut::from_bytes(rgba, w, h) {
             let bg = [p.bg_mantle[0], p.bg_mantle[1], p.bg_mantle[2], 240];
-            let br = [dot[0], dot[1], dot[2], 185];
+            let br = [p.border_subtle[0], p.border_subtle[1], p.border_subtle[2], 220];
             let accent = [dot[0], dot[1], dot[2], 255];
-            crate::platform::gfx::draw_prts_panel(&mut pm, (bx, by, bw, bh), scale.dpf(crate::ui::theme::RAD_CTRL), scale, bg, br, accent);
+            crate::platform::gfx::fill_rr_border(&mut pm, (bx, by, bw, bh), scale.dpf(crate::ui::theme::RAD_CTRL), bg, br);
             fill_circle(&mut pm, bx + scale.dpf(11.0), by + bh * 0.5, dot_r, accent);
         }
         let tx = (bx + scale.dpf(19.0)).round() as i32;

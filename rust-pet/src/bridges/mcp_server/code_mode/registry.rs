@@ -536,6 +536,34 @@ pub(super) fn tool_signature_hint(tool_name: &str) -> Option<String> {
         .map(|d| format!("api.{}.{}", d.ns, d.sig))
 }
 
+/// Returns the required OAuth scope for a dotted SDK method name (e.g. `"ws.read"` -> `Some("ws:read")`).
+/// Returns `None` for unknown tools so callers can default safely to Write/Unknown.
+#[allow(dead_code)] // Wave B FE API (Sprint 1.3)
+pub(crate) fn tool_required_scope(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    let trimmed = trimmed.strip_prefix("api.").unwrap_or(trimmed);
+    let (ns, tool) = trimmed.split_once('.')?;
+    if let Some(entry) = CATALOG.iter().find(|m| m.ns == ns && m.name == tool) {
+        return Some(match entry.scope {
+            ScopeRule::PetRead => "pet:read",
+            ScopeRule::WriteOr(s) => s,
+        });
+    }
+    if ns == "desktop" {
+        if let Some(d) = super::desktop_sdk::DESKTOP_METHODS.iter().find(|m| m.name == tool) {
+            return Some(d.scope_extra);
+        }
+    }
+    None
+}
+
+/// True iff the tool is registered and its required scope ends with `":read"`.
+/// Unknown tools return `false` (never misclassified as Read).
+#[allow(dead_code)] // Wave B FE API (Sprint 1.3)
+pub(crate) fn is_read_only_tool(name: &str) -> bool {
+    tool_required_scope(name).is_some_and(|s| s.ends_with(":read"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,5 +692,72 @@ mod tests {
         ] {
             assert!(!ro_dts.contains(m), "pet:read must not expose {m}");
         }
+    }
+
+    #[test]
+    fn validate_tools_preflight() {
+        use std::collections::HashSet;
+        let mut seen_catalog: HashSet<(&str, &str)> = HashSet::new();
+        for entry in CATALOG {
+            assert!(!entry.ns.trim().is_empty(), "empty namespace");
+            assert!(NAMESPACE_ORDER.contains(&entry.ns), "unknown namespace: {}", entry.ns);
+            assert!(!entry.name.trim().is_empty(), "empty method name in {}", entry.ns);
+            assert!(entry.sig.contains(entry.name), "sig missing name: {}", entry.sig);
+            assert!(!entry.keywords.trim().is_empty(), "empty keywords for {}.{}", entry.ns, entry.name);
+            assert!(
+                seen_catalog.insert((entry.ns, entry.name)),
+                "duplicate api.{}.{} in CATALOG",
+                entry.ns,
+                entry.name
+            );
+        }
+        let mut seen_desktop: HashSet<&str> = HashSet::new();
+        for entry in super::super::desktop_sdk::DESKTOP_METHODS {
+            assert!(!entry.name.trim().is_empty(), "empty desktop method name");
+            assert!(entry.sig.contains(entry.name), "desktop sig missing name: {}", entry.sig);
+            assert!(
+                seen_desktop.insert(entry.name),
+                "duplicate api.desktop.{}",
+                entry.name
+            );
+        }
+        // Validate top-level MCP Code Mode tool schemas (name, description, JSON Object inputSchema).
+        let schemas = super::super::super::tools::mcp_code_mode_tools_schema();
+        let arr = schemas.as_array().expect("tools schema must be array");
+        assert!(!arr.is_empty(), "tools schema must not be empty");
+        let mut seen_tools: HashSet<&str> = HashSet::new();
+        for item in arr {
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = item.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(!name.trim().is_empty(), "tool missing name");
+            assert!(!desc.trim().is_empty(), "tool {name} missing description");
+            assert!(seen_tools.insert(name), "duplicate MCP tool schema: {name}");
+            let input_schema = item
+                .get("inputSchema")
+                .and_then(|v| v.as_object())
+                .expect("tool inputSchema must be JSON object");
+            assert_eq!(
+                input_schema.get("type").and_then(|v| v.as_str()),
+                Some("object"),
+                "tool {name} inputSchema.type must be 'object'"
+            );
+            assert!(
+                input_schema.get("properties").and_then(|v| v.as_object()).is_some(),
+                "tool {name} inputSchema.properties must be JSON object"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tool_required_scope_and_read_classification() {
+        assert_eq!(tool_required_scope("pet.status"), Some("pet:read"));
+        assert!(is_read_only_tool("pet.status"));
+        assert_eq!(tool_required_scope("ws.read"), Some("ws:read"));
+        assert!(is_read_only_tool("ws.read"));
+        assert_eq!(tool_required_scope("ws.write"), Some("ws:write"));
+        assert!(!is_read_only_tool("ws.write"));
+        assert_eq!(tool_required_scope("unknown.nope"), None);
+        assert!(!is_read_only_tool("unknown.nope"));
+        assert!(!is_read_only_tool("bare_name"));
     }
 }

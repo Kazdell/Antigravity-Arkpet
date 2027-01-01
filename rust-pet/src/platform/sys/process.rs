@@ -223,6 +223,71 @@ pub(super) unsafe fn window_covers_monitor(fg: HWND) -> bool {
 /// Detects true fullscreen video/games/presentations while NEVER hiding on
 /// Antigravity, VS Code, Explorer desktop, or normal maximized windows
 /// (including when Windows Auto-Hide Taskbar expands work area to full monitor).
+/// Cooldown window (ms) for caching fullscreen detection results (Sprint 1.8 M-UI-02).
+pub const FULLSCREEN_CACHE_COOLDOWN_MS: u64 = 1_500;
+
+static FULLSCREEN_STATE_CACHE: std::sync::Mutex<Option<(std::time::Instant, usize, bool)>> =
+    std::sync::Mutex::new(None);
+
+/// Pure classification helper for fullscreen detection (testable without Win32 handles).
+///
+/// - `QUNS_RUNNING_D3D_FULL_SCREEN` (3) or `QUNS_PRESENTATION_MODE` (4) -> hide immediately.
+/// - `QUNS_BUSY` (2) -> hide only when the foreground window covers the full monitor rect.
+/// - Otherwise, normal maximized windows with `WS_CAPTION` or `WS_THICKFRAME` stay visible;
+///   borderless windows covering the full monitor rect hide the pet.
+#[inline]
+pub(crate) fn classify_fullscreen_state(
+    quns_ok: bool,
+    quns: i32,
+    has_window_chrome: bool,
+    covers_monitor: bool,
+) -> bool {
+    if quns_ok && (quns == 3 || quns == 4) {
+        return true;
+    }
+    if quns_ok && quns == 2 {
+        return covers_monitor;
+    }
+    if has_window_chrome {
+        return false;
+    }
+    covers_monitor
+}
+
+#[inline]
+pub(crate) fn should_reuse_fullscreen_cache(
+    elapsed_ms: u128,
+    cached_hwnd: usize,
+    req_hwnd: usize,
+) -> bool {
+    cached_hwnd == req_hwnd && elapsed_ms < u128::from(FULLSCREEN_CACHE_COOLDOWN_MS)
+}
+
+/// Clears the cached fullscreen detection result so the next query probes Win32 immediately.
+pub fn invalidate_fullscreen_cache() {
+    if let Ok(mut guard) = FULLSCREEN_STATE_CACHE.lock() {
+        *guard = None;
+    }
+}
+
+/// Cached wrapper around `is_fullscreen_app_active` with a 1.5s cooldown window.
+pub fn cached_fullscreen_app_active(self_hwnd: HWND) -> bool {
+    let key = self_hwnd as usize;
+    let now = std::time::Instant::now();
+    if let Ok(guard) = FULLSCREEN_STATE_CACHE.lock() {
+        if let Some((ts, cached_key, active)) = *guard {
+            if should_reuse_fullscreen_cache(now.duration_since(ts).as_millis(), cached_key, key) {
+                return active;
+            }
+        }
+    }
+    let active = is_fullscreen_app_active(self_hwnd);
+    if let Ok(mut guard) = FULLSCREEN_STATE_CACHE.lock() {
+        *guard = Some((now, key, active));
+    }
+    active
+}
+
 pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -245,20 +310,20 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
             return false;
         }
 
-        // True exclusive D3D fullscreen game (3) or Windows Presentation Mode (4)
         let mut quns: i32 = 0;
-        if SHQueryUserNotificationState(&mut quns) == 0 && (quns == 3 || quns == 4) {
+        let quns_ok = SHQueryUserNotificationState(&mut quns) == 0;
+        if quns_ok && (quns == 3 || quns == 4) {
             return true;
         }
 
-        // Normal maximized desktop windows (Edge, Chrome, Discord, Terminal...) keep
-        // WS_CAPTION or WS_THICKFRAME even with Taskbar Auto-Hide enabled; true fullscreen strips them.
         let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-        if (style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME) != 0 {
+        let has_chrome = (style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME) != 0;
+        if !(quns_ok && quns == 2) && has_chrome {
             return false;
         }
 
-        window_covers_monitor(fg)
+        let covers = window_covers_monitor(fg);
+        classify_fullscreen_state(quns_ok, quns, has_chrome, covers)
     }
 }
 
@@ -306,3 +371,39 @@ pub fn wait_pid_exit(pid: u32, timeout_ms: u32) -> bool {
     }
 }
 
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::*;
+
+    #[test]
+    fn quns_d3d_and_presentation_always_trigger_fullscreen() {
+        assert!(classify_fullscreen_state(true, 3, true, false));
+        assert!(classify_fullscreen_state(true, 4, true, false));
+    }
+
+    #[test]
+    fn quns_busy_requires_monitor_coverage() {
+        assert!(classify_fullscreen_state(true, 2, true, true));
+        assert!(!classify_fullscreen_state(true, 2, false, false));
+    }
+
+    #[test]
+    fn normal_maximized_window_with_chrome_never_hides_pet() {
+        assert!(!classify_fullscreen_state(true, 5, true, true));
+        assert!(!classify_fullscreen_state(false, 0, true, true));
+    }
+
+    #[test]
+    fn borderless_fullscreen_without_chrome_triggers_when_covering_monitor() {
+        assert!(classify_fullscreen_state(true, 5, false, true));
+        assert!(!classify_fullscreen_state(true, 5, false, false));
+    }
+
+    #[test]
+    fn fullscreen_cache_cooldown_respects_hwnd_and_1500ms_window() {
+        assert!(should_reuse_fullscreen_cache(0, 42, 42));
+        assert!(should_reuse_fullscreen_cache(1_499, 42, 42));
+        assert!(!should_reuse_fullscreen_cache(1_500, 42, 42));
+        assert!(!should_reuse_fullscreen_cache(100, 42, 99));
+    }
+}

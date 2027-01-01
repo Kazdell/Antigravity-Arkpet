@@ -115,6 +115,13 @@ impl PetPlayer {
         }
     }
 
+    pub fn last_render_bbox(&self) -> Option<(usize, usize, usize, usize)> {
+        match self {
+            Self::Spine(p) => p.last_render_bbox(),
+            Self::None => None,
+        }
+    }
+
     pub fn desktop_canvas_dims(&mut self, clip: &str, base_h: usize, max_w: usize, max_h: usize) -> (usize, usize) {
         match self {
             Self::Spine(p) => p.desktop_canvas_dims(clip, base_h, max_w, max_h),

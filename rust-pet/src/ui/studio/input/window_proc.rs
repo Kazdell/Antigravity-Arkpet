@@ -13,6 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LR_DEFAULTCOLOR, MINMAXINFO, NCCALCSIZE_PARAMS, SIZE_MINIMIZED, SM_CXPADDEDBORDER,
     SM_CXSIZEFRAME, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
     WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN,
@@ -244,8 +245,8 @@ impl StudioWindow {
                 this.os_dark_mode = crate::platform::gfx::backdrop::BackdropKind::is_windows_dark_mode();
                 this.backdrop = apply_studio_backdrop(hwnd, this.palette().is_dark());
                 this.refresh_theme_resources();
-                this.anim.refresh_reduced_motion();
-                if !this.anim.is_active() {
+                this.anim_refresh_reduced_motion();
+                if !this.anim_is_active() {
                     this.stop_anim_timer();
                 }
                 this.invalidate();
@@ -262,8 +263,20 @@ impl StudioWindow {
                 this.ensure_surface_buffers();
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
+                let rc_paint = RectI::new(
+                    ps.rcPaint.left,
+                    ps.rcPaint.top,
+                    (ps.rcPaint.right - ps.rcPaint.left).max(0),
+                    (ps.rcPaint.bottom - ps.rcPaint.top).max(0),
+                );
+                let paint_clamped = super::super::layout::clamp_rect_to_viewport(
+                    rc_paint,
+                    this.win_w,
+                    this.win_h,
+                );
                 let only_preview = this.has_full_frame
                     && !this.full_dirty
+                    && !this.layout_cache.has_dirty_rect()
                     && this.preview_dirty
                     && this.tab == StudioTab::Catalog
                     && !this.has_active_overlay_popover();
@@ -276,23 +289,34 @@ impl StudioWindow {
                         && prc.right <= box_r.x + box_r.w
                         && prc.bottom <= box_r.y + box_r.h;
                     if inside_box {
-                        BitBlt(
-                            hdc,
-                            box_r.x,
-                            box_r.y,
-                            box_r.w,
-                            box_r.h,
-                            this.surf.hdc,
-                            box_r.x,
-                            box_r.y,
-                            SRCCOPY,
-                        );
+                        BitBlt(hdc, box_r.x, box_r.y, box_r.w, box_r.h, this.surf.hdc, box_r.x, box_r.y, SRCCOPY);
                     } else {
                         BitBlt(hdc, 0, 0, this.win_w, this.win_h, this.surf.hdc, 0, 0, SRCCOPY);
                     }
-                } else if !this.full_dirty && !this.preview_dirty && this.has_full_frame {
-                    BitBlt(hdc, 0, 0, this.win_w, this.win_h, this.surf.hdc, 0, 0, SRCCOPY);
+                } else if !this.full_dirty && !this.layout_cache.has_dirty_rect() && !this.preview_dirty && this.has_full_frame {
+                    if let Some(r) = paint_clamped {
+                        BitBlt(hdc, r.x, r.y, r.w, r.h, this.surf.hdc, r.x, r.y, SRCCOPY);
+                    } else {
+                        BitBlt(hdc, 0, 0, this.win_w, this.win_h, this.surf.hdc, 0, 0, SRCCOPY);
+                    }
+                } else if !this.full_dirty && this.layout_cache.has_dirty_rect() && this.has_full_frame {
+                    let effective = this.layout_cache.resolve_effective_dirty(
+                        paint_clamped,
+                        this.win_w,
+                        this.win_h,
+                    );
+                    this.preserve_zones_on_partial = effective.is_some();
+                    this.render_canvas_no_present();
+                    this.preserve_zones_on_partial = false;
+                    this.surf.present_rgba_dirty(&this.canvas, effective);
+                    this.preview_dirty = false;
+                    if let Some(r) = effective {
+                        BitBlt(hdc, r.x, r.y, r.w, r.h, this.surf.hdc, r.x, r.y, SRCCOPY);
+                    } else {
+                        BitBlt(hdc, 0, 0, this.win_w, this.win_h, this.surf.hdc, 0, 0, SRCCOPY);
+                    }
                 } else {
+                    this.layout_cache.clear_dirty_rect();
                     this.render_canvas();
                     this.full_dirty = false;
                     this.preview_dirty = false;
@@ -305,7 +329,7 @@ impl StudioWindow {
             WM_SIZE => {
                 if wparam == SIZE_MINIMIZED as usize {
                     this.stop_anim_timer();
-                    this.anim.snap_all();
+                    this.anim_snap_all();
                     return 0;
                 }
                 let (nw, nh) = (
@@ -313,16 +337,21 @@ impl StudioWindow {
                     ((lparam >> 16) & 0xFFFF) as i16 as i32,
                 );
                 if nw > 0 && nh > 0 {
-                    let was_narrow = this.win_w <= this.os_dpi_scale.dp(1000);
-                    let is_narrow = nw <= this.os_dpi_scale.dp(1000);
+                    let bp = this.os_dpi_scale.dp(super::super::layout::SIDEBAR_AUTO_COMPACT_W_DP);
+                    let was_narrow = this.win_w < bp;
+                    let is_narrow = nw < bp;
                     if is_narrow != was_narrow {
                         this.sidebar_auto_collapsed = is_narrow && !this.settings.sidebar_collapsed;
-                        this.anim.set_sidebar_expanded(!this.is_sidebar_collapsed());
+                        this.anim_set_sidebar_expanded(!this.is_sidebar_collapsed());
                         this.ensure_anim_timer();
                     }
                     this.resize_buffers(nw, nh);
                     this.sync_effective_scale();
                 }
+                0
+            }
+            WM_EXITSIZEMOVE => {
+                this.shrink_buffers_if_excess();
                 0
             }
             WM_DPICHANGED => {
@@ -332,7 +361,8 @@ impl StudioWindow {
                     this.dpi_scale = new_scale;
                     this.rebuild_fonts();
                     this.tmask.clear_cache();
-                    this.anim.snap_all();
+                this.text_cache.borrow_mut().clear();
+                    this.anim_snap_all();
                     let sug = &*(lparam as *const RECT);
                     let nw = (sug.right - sug.left).max(new_scale.dp(960));
                     let nh = (sug.bottom - sug.top).max(new_scale.dp(620));
@@ -377,7 +407,7 @@ impl StudioWindow {
                 } else {
                     false
                 };
-                let handled = (this.cmd_palette_open && this.handle_palette_char(wparam as u32))
+                let handled = (matches!(this.overlay.active, super::super::widgets::overlay_state::ActiveOverlay::CmdPalette) && this.handle_palette_char(wparam as u32)) || (matches!(this.overlay.active, super::super::widgets::overlay_state::ActiveOverlay::CompanionPicker { .. }) && this.handle_companion_picker_char(wparam as u32))
                     || (this.tab == StudioTab::System
                         && this.sys_tab.editing_field.is_some()
                         && this.handle_sys_numeric_char(wparam as u32))
@@ -462,8 +492,16 @@ impl StudioWindow {
                 0
             }
             WM_APP_THUMB_READY => {
-                this.thumb_cache.retain(|_, v| v.is_some());
-                this.invalidate();
+                if this.tab == StudioTab::Catalog {
+                    this.thumb_cache.retain(|_, v| v.is_some());
+                    this.thumb_cache_bytes = StudioWindow::recompute_thumb_bytes(
+                        &this.thumb_cache,
+                        &mut this.thumb_cache_order,
+                    );
+                    this.invalidate();
+                } else {
+                    this.pending_chibi.clear();
+                }
                 0
             }
             WM_APP_MODELS_READY => {
@@ -476,8 +514,9 @@ impl StudioWindow {
             }
             WM_DESTROY => {
                 KillTimer(hwnd, TIMER_PREVIEW);
-                this.anim.reset_on_close(hwnd);
+                this.anim_reset_on_close(hwnd);
                 this.tmask.clear_cache();
+                this.text_cache.borrow_mut().clear();
                 this.hwnd = std::ptr::null_mut();
                 this.visible = false;
                 crate::platform::sys::activity::app_activity().set_studio_open(false);

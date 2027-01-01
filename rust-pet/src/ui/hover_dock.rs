@@ -14,11 +14,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::engine::physics::ScreenMetrics;
 use crate::platform::gfx::{
-    draw_prts_panel, fill_rr, fill_rr_border, make_role_font, present_layered_surface, wide_null,
+    fill_rr, fill_rr_border, make_role_font, present_layered_surface, wide_null,
     window_dpi_scale, DibSurface, FontRole, GdiTextMask, RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
-use crate::ui::theme::{CatppuccinFlavor, DpiScale, ThemePalette, UiAccent, RAD_CARD, RAD_CTRL};
+use crate::ui::theme::{CatppuccinFlavor, DpiScale, ThemePalette, UiAccent, RAD_CTRL};
 
 const DOCK_PILL_W_DP: i32 = 140;
 const DOCK_PILL_W_COMPANION_DP: i32 = 172;
@@ -34,6 +34,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 pub enum HoverDockCmd {
     QuickChat,
     ToggleGhost,
+    ToggleFocusMode,
+    RescuePet,
     OpenStudio,
 }
 
@@ -47,6 +49,7 @@ struct HoverDockInner {
     ghost_mode: bool,
     has_companions: bool,
     pomodoro_active: bool,
+    focus_mode_active: bool,
     encounter_requested: bool,
     pomodoro_toggle_requested: bool,
     throw_prop_requested: bool,
@@ -95,11 +98,11 @@ impl HoverDockInner {
     fn tooltip_label(&self, idx: usize) -> &'static str {
         let lang = &self.language;
         match idx {
-            0 => crate::core::i18n::tr(lang, "Chat nhanh", "Quick Chat", "快捷对话"),
-            1 => crate::core::i18n::tr(lang, "Ghost / Xuyên chuột", "Ghost / Click-through", "幽灵 / 穿透"),
-            2 => crate::core::i18n::tr(lang, "Pomodoro 25p", "Pomodoro 25m", "番茄钟 25分"),
-            3 => crate::core::i18n::tr(lang, "Pet Studio", "Pet Studio", "宠物工坊"),
-            4 => crate::core::i18n::tr(lang, "Tương tác đàn", "Squad Interact", "小队互动"),
+            0 => crate::core::i18n::tr(lang, "Talk · Chat nhanh", "Talk · Quick Chat", "对话 · 快捷聊天"),
+            1 => crate::core::i18n::tr(lang, "Click-through · Xuyên chuột", "Click-through", "穿透模式"),
+            2 => crate::core::i18n::tr(lang, "Boss / Focus Mode · Pose", "Boss / Focus Mode", "专注 / 老板模式"),
+            3 => crate::core::i18n::tr(lang, "Mở Studio", "Open Studio", "打开工坊"),
+            4 => crate::core::i18n::tr(lang, "Cứu Pet · Tương tác đàn", "Rescue Pet · Squad", "召回宠物 · 互动"),
             _ => "",
         }
     }
@@ -159,6 +162,7 @@ impl HoverDockOverlay {
                 ghost_mode: false,
                 has_companions: false,
                 pomodoro_active: false,
+                focus_mode_active: false,
                 encounter_requested: false,
                 pomodoro_toggle_requested: false,
                 throw_prop_requested: false,
@@ -222,6 +226,13 @@ impl HoverDockOverlay {
     pub fn set_pomodoro_active(&mut self, active: bool) {
         if self.inner.pomodoro_active != active {
             self.inner.pomodoro_active = active;
+            self.inner.dirty = true;
+        }
+    }
+
+    pub fn set_focus_mode_active(&mut self, active: bool) {
+        if self.inner.focus_mode_active != active {
+            self.inner.focus_mode_active = active;
             self.inner.dirty = true;
         }
     }
@@ -414,6 +425,7 @@ impl HoverDockOverlay {
             ghost_mode: false,
             has_companions: self.inner.has_companions,
             pomodoro_active: true,
+            focus_mode_active: self.inner.focus_mode_active,
             encounter_requested: false,
             pomodoro_toggle_requested: false,
             throw_prop_requested: false,
@@ -487,7 +499,8 @@ fn render_dock_rgba(
         }
 
         let pill_rect = (pad, tip_h + pad, pill_w, pill_h);
-        draw_prts_panel(&mut pm, pill_rect, scale.dpf(RAD_CARD), scale, p.bg_mantle, p.border_control, p.accent);
+        // U2.1: Zero Colored Borders (RAD_CTRL = 4px + 1px neutral border_subtle).
+        fill_rr_border(&mut pm, pill_rect, scale.dpf(RAD_CTRL), p.bg_mantle, p.border_subtle);
 
         let mut icons = vec![
             IconKind::Chat,
@@ -504,14 +517,15 @@ fn render_dock_rgba(
             let cx = bx + bw * 0.5;
             let cy = by + bh * 0.5;
             let hovered = inner.hover_idx == Some(i);
-            let active = (i == 1 && inner.ghost_mode) || (i == 2 && inner.pomodoro_active);
+            let active = (i == 1 && inner.ghost_mode)
+                || (i == 2 && (inner.focus_mode_active || inner.pomodoro_active));
             let brect = (bx, by, bw, bh);
             let brad = scale.dpf(RAD_CTRL);
 
             if hovered {
                 fill_rr(&mut pm, brect, brad, p.bg_surface1);
             } else if active {
-                fill_rr_border(&mut pm, brect, brad, p.accent_soft_bg, p.accent_ring);
+                fill_rr_border(&mut pm, brect, brad, p.bg_surface0, p.border_subtle);
             }
             let fg = if hovered || active { p.accent_soft_fg } else { p.ink_secondary };
             draw_icon(&mut pm, *kind, cx, cy, icon_sz, fg);
@@ -623,9 +637,15 @@ unsafe extern "system" fn hover_dock_wnd_proc(
                 match idx {
                     0 => inner.cmds.push(HoverDockCmd::QuickChat),
                     1 => inner.cmds.push(HoverDockCmd::ToggleGhost),
-                    2 => inner.pomodoro_toggle_requested = true,
+                    2 => {
+                        inner.pomodoro_toggle_requested = true;
+                        inner.cmds.push(HoverDockCmd::ToggleFocusMode);
+                    }
                     3 => inner.cmds.push(HoverDockCmd::OpenStudio),
-                    4 if inner.has_companions => inner.encounter_requested = true,
+                    4 if inner.has_companions => {
+                        inner.encounter_requested = true;
+                        inner.cmds.push(HoverDockCmd::RescuePet);
+                    }
                     _ => {}
                 }
             }
@@ -682,13 +702,13 @@ mod tests {
     fn test_hover_dock_tooltip_labels_follow_i18n_language() {
         let mut dock = super::HoverDockOverlay::new(std::ptr::null_mut(), true);
         dock.set_language("en");
-        assert_eq!(dock.inner.tooltip_label(0), "Quick Chat");
-        assert_eq!(dock.inner.tooltip_label(4), "Squad Interact");
+        assert_eq!(dock.inner.tooltip_label(0), "Talk · Quick Chat");
+        assert_eq!(dock.inner.tooltip_label(4), "Rescue Pet · Squad");
         dock.set_language("zh");
-        assert_eq!(dock.inner.tooltip_label(0), "快捷对话");
-        assert_eq!(dock.inner.tooltip_label(2), "番茄钟 25分");
+        assert_eq!(dock.inner.tooltip_label(0), "对话 · 快捷聊天");
+        assert_eq!(dock.inner.tooltip_label(2), "专注 / 老板模式");
         dock.set_language("vi");
-        assert_eq!(dock.inner.tooltip_label(0), "Chat nhanh");
+        assert_eq!(dock.inner.tooltip_label(0), "Talk · Chat nhanh");
     }
 
     #[test]

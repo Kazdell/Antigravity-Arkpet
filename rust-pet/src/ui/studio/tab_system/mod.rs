@@ -1,5 +1,8 @@
+pub(in crate::ui::studio) mod automation_ui;
 mod cleaners_ui;
 pub(in crate::ui::studio) mod controls;
+mod controls_ops;
+mod proc_table;
 mod render;
 mod sparkline;
 
@@ -14,7 +17,7 @@ use crate::platform::sys::cleanup::{
     TempCleanupItem, TempCleanupPreview, TempCleanupReport,
 };
 use crate::platform::sys::memory::{read_ram_snapshot, FlushReport};
-use crate::core::sys_health::{RamHistoryRing, RamSample};
+use crate::core::sys_health::{RamHistoryPoint, RamHistoryRing, RamSample};
 use crate::platform::sys::ram_worker::{RamSnapshotWorker, SysSnapshot};
 
 pub(in crate::ui::studio) use controls::SysCmd;
@@ -47,44 +50,46 @@ fn temp_item_category(item: &TempCleanupItem) -> usize {
     }
 }
 
-fn filter_app_cache_preview(
-    prev: &AppCachePreview,
-    selected: &HashSet<String>,
-) -> AppCachePreview {
-    let groups: Vec<_> = prev
-        .groups
-        .iter()
-        .filter(|g| selected.contains(&g.app_name))
-        .cloned()
-        .collect();
-    let total_bytes = groups.iter().map(|g| g.bytes).fold(0u64, u64::saturating_add);
-    let file_count = groups.iter().map(|g| g.file_count).sum();
-    AppCachePreview {
-        groups,
-        total_bytes,
-        file_count,
+impl super::StudioWindow {
+    pub(super) fn filter_app_cache_preview(
+        prev: &AppCachePreview,
+        selected: &HashSet<String>,
+    ) -> AppCachePreview {
+        let groups: Vec<_> = prev
+            .groups
+            .iter()
+            .filter(|g| selected.contains(&g.app_name))
+            .cloned()
+            .collect();
+        let total_bytes = groups.iter().map(|g| g.bytes).fold(0u64, u64::saturating_add);
+        let file_count = groups.iter().map(|g| g.file_count).sum();
+        AppCachePreview {
+            groups,
+            total_bytes,
+            file_count,
+        }
     }
-}
 
-fn filter_temp_preview(
-    prev: &TempCleanupPreview,
-    cats: [bool; 3],
-) -> TempCleanupPreview {
-    let mut out = TempCleanupPreview::default();
-    for item in &prev.items {
-        let cat = temp_item_category(item);
-        if !cats[cat] {
-            continue;
+    pub(super) fn filter_temp_preview(
+        prev: &TempCleanupPreview,
+        cats: [bool; 3],
+    ) -> TempCleanupPreview {
+        let mut out = TempCleanupPreview::default();
+        for item in &prev.items {
+            let cat = temp_item_category(item);
+            if !cats[cat] {
+                continue;
+            }
+            out.total_bytes = out.total_bytes.saturating_add(item.bytes);
+            if item.is_dir {
+                out.dir_count += 1;
+            } else {
+                out.file_count += 1;
+            }
+            out.items.push(item.clone());
         }
-        out.total_bytes = out.total_bytes.saturating_add(item.bytes);
-        if item.is_dir {
-            out.dir_count += 1;
-        } else {
-            out.file_count += 1;
-        }
-        out.items.push(item.clone());
+        out
     }
-    out
 }
 
 
@@ -179,6 +184,16 @@ impl SysJobRunner {
     }
 }
 
+#[derive(Debug, Default)]
+pub(in crate::ui::studio) struct SysU4State {
+    pub inspected_spike: Option<u8>,
+    pub cleanup_drawer_open: bool,
+    pub proc_sort_col: u8,
+    pub proc_sort_asc: bool,
+    pub auto_expanded: bool,
+    pub log_level_filter: u8,
+}
+
 pub(in crate::ui::studio) struct SystemTabState {
     pub ram_worker: Arc<RamSnapshotWorker>,
     pub ram_history: Arc<Mutex<RamHistoryRing>>,
@@ -186,6 +201,7 @@ pub(in crate::ui::studio) struct SystemTabState {
     pub last_history_rev: u64,
     pub snapshot: Arc<SysSnapshot>,
     pub history: Vec<RamSample>,
+    pub history_points: Vec<RamHistoryPoint>,
     pub runner: SysJobRunner,
     pub temp_preview: Option<TempCleanupPreview>,
     pub(self) temp_cat_counts: [usize; 3],
@@ -210,6 +226,8 @@ pub(in crate::ui::studio) struct SystemTabState {
     pub edit_replace_on_type: bool,
     pub selected_app_caches: HashSet<String>,
     pub selected_temp_cats: [bool; 3],
+    pub sys_subtab: u8,
+    pub u4: SysU4State,
     pub scroll: i32,
     pub max_scroll: i32,
 }
@@ -220,7 +238,10 @@ impl SystemTabState {
         ram_history: Arc<Mutex<RamHistoryRing>>,
     ) -> Self {
         let snapshot = ram_worker.latest();
-        let history = ram_history.lock().map(|g| g.to_vec()).unwrap_or_default();
+        let (history, history_points) = ram_history
+            .lock()
+            .map(|g| (g.to_vec(), g.recent_points()))
+            .unwrap_or_default();
         let last_seq = snapshot.seq;
         Self {
             ram_worker,
@@ -229,6 +250,7 @@ impl SystemTabState {
             last_history_rev: 0,
             snapshot,
             history,
+            history_points,
             runner: SysJobRunner::new(),
             temp_preview: None,
             temp_cat_counts: [0; 3],
@@ -253,6 +275,8 @@ impl SystemTabState {
             edit_replace_on_type: false,
             selected_app_caches: HashSet::new(),
             selected_temp_cats: [true, true, true],
+            sys_subtab: 0,
+            u4: SysU4State::default(),
             scroll: 0,
             max_scroll: 0,
         }
@@ -264,6 +288,8 @@ impl SystemTabState {
         self.snapshot = Arc::new(SysSnapshot::default());
         self.history.clear();
         self.history.shrink_to_fit();
+        self.history_points.clear();
+        self.history_points.shrink_to_fit();
         self.last_seq = 0;
         self.last_history_rev = 0;
         self.reset_runner_and_cleaners();
@@ -276,6 +302,7 @@ impl SystemTabState {
         self.edit_replace_on_type = false;
         self.selected_app_caches.clear();
         self.selected_temp_cats = [true, true, true];
+        self.sys_subtab = 0;
         self.scroll = 0;
         self.max_scroll = 0;
     }
@@ -297,11 +324,24 @@ impl SystemTabState {
             self.last_history_rev = rev;
             self.history.clear();
             self.history.extend(samples.iter().map(Self::map_ram_sample));
+            self.history_points = self
+                .ram_worker
+                .history()
+                .recent_points()
+                .into_iter()
+                .map(|pt| RamHistoryPoint {
+                    ram_pct: pt.ram_pct,
+                    commit_pct: pt.commit_pct,
+                    top_exe: pt.top_exe,
+                    top_mb: pt.top_mb,
+                })
+                .collect();
             return true;
         }
         if snap_changed && self.history.is_empty() {
             if let Ok(g) = self.ram_history.lock() {
                 self.history.extend(g.to_vec());
+                self.history_points = g.recent_points();
             }
         }
         false
@@ -568,13 +608,13 @@ mod tests {
         };
         let mut sel = HashSet::new();
         sel.insert("VS Code".to_string());
-        let out = filter_app_cache_preview(&prev, &sel);
+        let out = super::super::StudioWindow::filter_app_cache_preview(&prev, &sel);
         assert_eq!(out.groups.len(), 1);
         assert_eq!(out.groups[0].app_name, "VS Code");
         assert_eq!(out.total_bytes, 500);
         assert_eq!(out.file_count, 5);
 
-        let empty = filter_app_cache_preview(&prev, &HashSet::new());
+        let empty = super::super::StudioWindow::filter_app_cache_preview(&prev, &HashSet::new());
         assert!(empty.groups.is_empty());
         assert_eq!(empty.total_bytes, 0);
         assert_eq!(empty.file_count, 0);
@@ -593,13 +633,13 @@ mod tests {
                 TempCleanupItem { path: PathBuf::from("scoped_dir_1"), bytes: 300, is_dir: true },
             ],
         };
-        let only_dmp = filter_temp_preview(&prev, [false, true, false]);
+        let only_dmp = super::super::StudioWindow::filter_temp_preview(&prev, [false, true, false]);
         assert_eq!(only_dmp.items.len(), 1);
         assert_eq!(only_dmp.file_count, 1);
         assert_eq!(only_dmp.dir_count, 0);
         assert_eq!(only_dmp.total_bytes, 200);
 
-        let tmp_and_dir = filter_temp_preview(&prev, [true, false, true]);
+        let tmp_and_dir = super::super::StudioWindow::filter_temp_preview(&prev, [true, false, true]);
         assert_eq!(tmp_and_dir.items.len(), 2);
         assert_eq!(tmp_and_dir.file_count, 1);
         assert_eq!(tmp_and_dir.dir_count, 1);

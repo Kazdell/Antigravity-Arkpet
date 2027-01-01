@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
-use super::slot::{phase_for_swarm_status, CompanionInputState, CompanionRole, CompanionSlot};
+use super::formation::phase_for_swarm_status;
+use super::slot::{CompanionInputState, CompanionRole, CompanionSlot};
 use super::{compute_desired_slots};
 use crate::core::settings::{ActiveAgentInfo, PetSettings, SnapshotMetrics};
 use crate::engine::physics::{query_screen_metrics, PetPhysics, StepCtx};
@@ -120,6 +121,7 @@ fn test_swarm_stand_still_and_lock_interact_when_working() {
         ghost_now: false,
         hover_translucent_now: false,
         companion_scale: 90,
+        idle_render_accum: 0.0,
         capture_excluded_now: false,
         cached_badge: None,
         cached_scr: scr,

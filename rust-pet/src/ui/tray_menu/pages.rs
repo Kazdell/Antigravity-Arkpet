@@ -2,7 +2,17 @@ use tiny_skia::PixmapMut;
 
 use super::render::rgb;
 use super::{HitAction, MenuInner, MenuPage, TrayAction, TrayMenuSnapshot};
-use crate::platform::gfx::{fill_circle, fill_rr_border, RectI};
+use crate::platform::gfx::{fill_circle, fill_rr, fill_rr_border, RectI};
+
+pub(super) fn natural_health_label(load_pct: u32, lang: &str) -> &'static str {
+    if load_pct >= 85 {
+        crate::core::i18n::tr(lang, "Căng thẳng", "Heavy Load", "高负载")
+    } else if load_pct >= 70 {
+        crate::core::i18n::tr(lang, "Trung bình", "Moderate", "中等负载")
+    } else {
+        crate::core::i18n::tr(lang, "Ổn định", "Healthy", "稳定")
+    }
+}
 use crate::ui::icons::IconKind;
 use crate::ui::theme::{with_alpha, RAD_CARD};
 
@@ -49,7 +59,7 @@ impl MenuInner {
                 sc.dpf(10.0),
                 sc.dpf(10.0),
                 win_w as f32 - sc.dpf(20.0),
-                sc.dpf(82.0),
+                sc.dpf(108.0),
             );
             fill_rr_border(
                 &mut pm,
@@ -83,27 +93,43 @@ impl MenuInner {
             .truncate(c.fonts.title, &snap.pet_display_name, win_w - sc.dp(82));
         c.draw_text(c.fonts.title, &name, (sc.dp(59), sc.dp(17)), p.ink_primary);
 
-        let status_line = if snap.visible {
-            Self::tr(
-                snap,
-                "Đang hiện trên Desktop",
-                "Shown on Desktop",
-                "桌面显示中",
-            )
+        let health_lbl = natural_health_label(u32::from(snap.sys_ram.load_pct), &snap.lang);
+        let vis_word = if snap.visible {
+            Self::tr(snap, "Desktop", "Desktop", "桌面")
         } else {
-            Self::tr(
-                snap,
-                "Đang ẩn xuống khay",
-                "Hidden in Tray",
-                "已隐藏到托盘",
-            )
+            Self::tr(snap, "Khay", "Tray", "托盘")
         };
+        let status_line = format!("{health_lbl} · {vis_word}");
         c.draw_text(
             c.fonts.sub,
-            status_line,
+            &status_line,
             (sc.dp(59), sc.dp(35)),
             with_alpha(p.ink_secondary, 240),
         );
+        // U2.3: Segmented RAM bar (OS · Apps · Free) + 'tnum' caption
+        let bar_x = sc.dp(18);
+        let bar_y = sc.dp(92);
+        let bar_w = win_w - sc.dp(36);
+        let bar_h = sc.dp(6);
+        let tot = snap.sys_ram.total_mb.max(1) as f32;
+        let used_f = (snap.sys_ram.in_use_mb as f32 / tot).clamp(0.0, 1.0);
+        let os_f = (used_f * 0.32).clamp(0.0, used_f);
+        let apps_f = (used_f - os_f).max(0.0);
+        if let Some(mut pm) = PixmapMut::from_bytes(c.canvas, win_w as u32, win_h as u32) {
+            fill_rr(&mut pm, (bar_x as f32, bar_y as f32, bar_w as f32, bar_h as f32), sc.dpf(3.0), p.bg_surface1);
+            let os_w = (bar_w as f32 * os_f).round();
+            let apps_w = (bar_w as f32 * apps_f).round();
+            if os_w > 1.0 {
+                fill_rr(&mut pm, (bar_x as f32, bar_y as f32, os_w, bar_h as f32), sc.dpf(2.0), p.accent);
+            }
+            if apps_w > 1.0 {
+                fill_rr(&mut pm, (bar_x as f32 + os_w, bar_y as f32, apps_w, bar_h as f32), sc.dpf(2.0), p.status_ok);
+            }
+        }
+        let used_g = snap.sys_ram.in_use_mb as f64 / 1024.0;
+        let free_g = snap.sys_ram.avail_mb as f64 / 1024.0;
+        let ram_cap = format!("OS·Apps {used_g:.1}G · Free {free_g:.1}G");
+        c.draw_text(c.fonts.mono, &ram_cap, (bar_x, sc.dp(101)), p.ink_muted);
 
         let half_w = (win_w - sc.dp(42)) / 2;
         let vis_lbl = if snap.visible {
@@ -131,7 +157,7 @@ impl MenuInner {
         let sc = self.scale;
         let p = self.palette;
         let mut c = self.ctx();
-        let mut y = sc.dp(100);
+        let mut y = sc.dp(126);
         let row_ink = rgb(p.ink_secondary);
 
         if let Some(rem) = snap.dnd_remaining_min {
@@ -294,6 +320,10 @@ impl MenuInner {
             y += sc.dp(36);
         }
 
+        c.draw_separator(y);
+        y += sc.dp(6);
+        c.draw_quick_action_footer_3(y, snap);
+        y += sc.dp(34);
         c.draw_separator(y);
         y += sc.dp(6);
         c.draw_danger_row(

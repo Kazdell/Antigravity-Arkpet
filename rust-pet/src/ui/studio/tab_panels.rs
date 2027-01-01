@@ -1,54 +1,57 @@
+#[cfg(feature = "perf_probe")]
 use std::time::Instant;
 
 use crate::platform::gfx::{
     draw_divider_1px, fill_rr, fill_rr_border, stroke_rr, RectI,
 };
 use crate::ui::icons::{draw_icon, IconKind};
-use crate::ui::theme::{DpiScale, RAD_CARD, RAD_CTRL};
+use crate::ui::theme::RAD_CTRL;
 
 use super::layout::ShellLayout;
-use super::widgets::BtnTone;
-use super::{HitCmd, SettingsPreset, StudioTab, StudioWindow};
+use super::widgets::{BadgeTone, BtnTone};
+use super::{HitCmd, SettingsPreset, ShellCmd, StudioTab, StudioWindow};
 
-#[derive(Debug, Clone, Copy)]
-struct SidebarNavLayout {
-    pet_card_y: i32,
-    pet_card_h: i32,
-    nav_start_y: i32,
-    grp_hdr_h: i32,
-    grp_gap: i32,
-    item_h: i32,
-    item_step: i32,
-    #[cfg_attr(not(test), allow(dead_code))]
-    nav_bottom: i32,
-    footer_top: i32,
-}
+const STUDIO_DISPLAY_VERSION: &str = "v0.8.17";
 
-fn compute_sidebar_nav_layout(win_h: i32, dev_mode: bool, collapsed: bool, s: DpiScale) -> SidebarNavLayout {
-    let usable_bottom = win_h - s.dp(super::STATUSBAR_H);
-    let footer_h = if collapsed { s.dp(96) } else { s.dp(40) };
-    let footer_top = usable_bottom - footer_h;
-    let pet_card_y = s.dp(10);
-    let pet_card_h = s.dp(if collapsed { 44 } else { 54 });
-    let nav_start_y = pet_card_y + pet_card_h + s.dp(12);
-    let grp_hdr_h = if collapsed { 0 } else { s.dp(16) };
-    let grp_gap = s.dp(8);
-    let item_h = s.dp(if collapsed { 32 } else { 29 });
-    let item_step = s.dp(if collapsed { 36 } else { 32 });
-    let group_counts: &[i32] = if dev_mode { &[2, 2, 3] } else { &[2, 2] };
-    let mut ny = nav_start_y;
-    for (gi, count) in group_counts.iter().enumerate() {
-        if gi > 0 { ny += grp_gap; }
-        ny += grp_hdr_h + count * item_step;
+/// Pure formatter for the minimal footer bar's ArkPet process metrics (U1.6).
+/// Reads only from the cached background snapshot — zero Win32 I/O on render thread.
+pub(in crate::ui::studio) fn format_footer_proc_metrics(
+    top_procs: &[crate::platform::sys::cleanup::TopProcessGroup],
+    sys_used_mb: u64,
+    sys_total_mb: u64,
+) -> String {
+    if let Some(proc_grp) = top_procs.iter().find(|p| {
+        let lo = p.exe_name.to_ascii_lowercase();
+        lo.contains("rust-pet") || lo.contains("arkpet")
+    }) {
+        return format!("ArkPet {} MB · CPU —", proc_grp.working_set_mb);
     }
-    SidebarNavLayout { pet_card_y, pet_card_h, nav_start_y, grp_hdr_h, grp_gap, item_h, item_step, nav_bottom: ny, footer_top }
+    if sys_total_mb > 0 {
+        let used_g = sys_used_mb as f32 / 1024.0;
+        let total_g = sys_total_mb as f32 / 1024.0;
+        format!("RAM {used_g:.1}/{total_g:.0}G · CPU —")
+    } else {
+        "ArkPet — MB · CPU —".to_string()
+    }
 }
 
 impl StudioWindow {
     pub(super) fn render_canvas(&mut self) {
-        self.canvas.fill(0);
-        self.zones.clear();
-        self.scrollbar_tracks.clear();
+        self.render_canvas_no_present();
+        self.surf.present_rgba_rect(&self.canvas, RectI::new(0, 0, self.win_w, self.win_h));
+    }
+
+    pub(super) fn render_canvas_no_present(&mut self) {
+        let clear_bytes = (self.surf.w.max(self.win_w) as usize)
+            .saturating_mul(self.win_h.max(0) as usize)
+            .saturating_mul(4)
+            .min(self.canvas.len());
+        self.canvas[..clear_bytes].fill(0);
+        if !self.preserve_zones_on_partial {
+            self.zones.clear();
+            self.scrollbar_tracks.clear();
+            self.overlay.sidebar_tooltip = None;
+        }
         let (ww, wh) = (self.win_w, self.win_h);
         let shell = self.layouts().shell;
         let p = self.palette();
@@ -65,7 +68,9 @@ impl StudioWindow {
         });
 
         self.draw_sidebar(&shell);
-        let theme_btn_rect = self.draw_header(&shell);
+        let (theme_btn_rect, preset_btn_rect) = self.draw_header(&shell);
+        self.overlay.theme_btn_rect = theme_btn_rect;
+        self.overlay.preset_btn_rect = preset_btn_rect;
 
         match self.tab {
             StudioTab::Catalog => self.draw_tab_catalog(shell.content),
@@ -80,36 +85,66 @@ impl StudioWindow {
 
         self.draw_statusbar(&shell);
 
-        if let Some((msg, ok, until)) = self.banner_msg.clone() {
-            if Instant::now() < until {
-                let s = self.dpi_scale;
-                let bx = shell.content.x + s.dp(20);
-                let bh = s.dp(32);
-                let by = shell.statusbar.y - s.dp(10) - bh;
-                let bw = (shell.content.w - s.dp(40)).max(s.dp(80));
-                let bg = if ok { p.success_banner_bg } else { p.err_bg };
-                let bbrd = if ok { p.status_ok_border } else { p.danger_border };
-                let fg = if ok { p.status_ok } else { p.err_fg };
-                self.with_pm(|pm| {
-                    fill_rr_border(pm, (bx as f32, by as f32, bw as f32, bh as f32), s.dpf(RAD_CTRL), bg, bbrd);
-                });
-                self.draw_text_clipped(self.font_small, &msg, bx + s.dp(14), by + s.dp(8), fg, RectI::new(bx, by, bw, bh));
-            } else {
-                self.banner_msg = None;
-            }
-        }
-
         self.with_pm(|pm| {
             stroke_rr(pm, (0.5, 0.5, ww as f32 - 1.0, wh as f32 - 1.0), 0.0, 1.0, p.border_subtle);
         });
 
-        // Overlay popovers rendered last so they sit above content & win hit-testing.
-        self.draw_theme_dropdown(theme_btn_rect);
-        let entries = self.cmd_palette_entries();
-        self.draw_cmd_palette(&entries);
+        // Deferred compact-sidebar tooltip rendered on top of the right-hand workspace pane.
+        if !Self::overlay_is_blocking(&self.overlay.active) {
+            if let Some((anchor, lbl)) = self.overlay.sidebar_tooltip.clone() {
+                self.draw_sidebar_compact_tooltip(anchor, &lbl);
+            }
+        }
 
-        self.surf.present_rgba(&self.canvas);
+        // Layer 2 & 3: Unified Top-Layer Pass (exclusive ActiveOverlay + backdrop occlusion).
+        use super::widgets::overlay_state::ActiveOverlay;
+        self.overlay.last_overlay_rect = None;
+        if Self::overlay_is_blocking(&self.overlay.active) {
+            self.zone(RectI::new(0, 0, self.win_w, self.win_h), HitCmd::DismissOverlay);
+        }
+        let vp = RectI::new(0, 0, self.win_w, self.win_h);
+        match self.overlay.active.clone() {
+            ActiveOverlay::ThemeDropdown { .. } => self.draw_theme_dropdown(theme_btn_rect),
+            ActiveOverlay::PresetPopover { .. } => self.draw_preset_popover(preset_btn_rect),
+            ActiveOverlay::CmdPalette => {
+                let entries = self.cmd_palette_entries();
+                self.draw_cmd_palette(&entries);
+            }
+            ActiveOverlay::QuotaConvPopover { .. } => {
+                self.draw_conv_popover_overlay(vp, p);
+            }
+            ActiveOverlay::ModelPopover { .. } => {
+                self.draw_model_popover_overlay(vp);
+            }
+            ActiveOverlay::ContextMenu { anchor, pet_id, group_idx } => {
+                self.draw_catalog_context_menu(anchor, &pet_id, group_idx);
+            }
+            ActiveOverlay::CompanionPicker { slot, anchor } => {
+                self.draw_companion_picker_overlay(slot, anchor);
+            }
+            ActiveOverlay::SquadPresets { anchor } => {
+                self.draw_squad_presets_overlay(anchor);
+            }
+            ActiveOverlay::None => {}
+        }
+
+        // Layer 4: ToastHost bottom-right above footer (0px layout shift).
+        self.draw_toast_host();
+        if Self::is_layout_debug_enabled() {
+            use super::layout::StudioShellRects;
+            use super::widgets::debug_overlay::DebugBox;
+            let r = StudioShellRects::compute(self.win_w, self.win_h, self.is_sidebar_collapsed(), self.dpi_scale);
+            let boxes = [
+                DebugBox { rect: r.sidebar, tag: "sidebar" },
+                DebugBox { rect: r.topbar, tag: "topbar" },
+                DebugBox { rect: r.workspace, tag: "workspace" },
+                DebugBox { rect: r.footer, tag: "footer" },
+            ];
+            self.draw_layout_debug_overlay(&boxes);
+        }
     }
+
+
 
     pub(super) fn render_preview_only(&mut self) -> RectI {
         let l = self.layouts().catalog;
@@ -118,40 +153,7 @@ impl StudioWindow {
         box_r
     }
 
-    fn active_preset_match(&self) -> Option<SettingsPreset> {
-        let s = &self.settings;
-        if !s.static_idle
-            && s.fps_mode.eq_ignore_ascii_case("eco")
-            && s.pet_opacity == 85
-            && !s.show_shadow
-            && s.companion_scale == 80
-        {
-            return Some(SettingsPreset::EcoLaptop);
-        }
-        if !s.static_idle
-            && s.translucent_on_hover
-            && !s.ghost_mode
-            && s.fps_mode.eq_ignore_ascii_case("eco")
-            && s.auto_hide_fullscreen
-            && s.social_frequency.eq_ignore_ascii_case("calm")
-            && !s.sound_alert
-        {
-            return Some(SettingsPreset::FocusGaming);
-        }
-        if !s.static_idle
-            && !s.translucent_on_hover
-            && !s.ghost_mode
-            && s.fps_mode.eq_ignore_ascii_case("60")
-            && s.free_roam
-            && s.window_physics
-            && s.social_frequency.eq_ignore_ascii_case("lively")
-        {
-            return Some(SettingsPreset::LivelySquad);
-        }
-        None
-    }
-
-    fn draw_header(&mut self, shell: &ShellLayout) -> RectI {
+    fn draw_header(&mut self, shell: &ShellLayout) -> (RectI, RectI) {
         let s = self.dpi_scale;
         let p = self.palette();
         let hdr_y = shell.header.y;
@@ -171,9 +173,8 @@ impl StudioWindow {
         };
         // Left: screen title (sidebar expand/collapse is handled by clicking the pet avatar).
         let tx = shell.header.x + s.dp(16);
-        let (_, th) = self.measure(self.font_h1, title);
+        let (tw, th) = self.measure(self.font_h1, title);
         self.draw_text(self.font_h1, title, tx, hdr_y + (hdr_h - th) / 2, p.ink_primary);
-        let (tw, _) = self.measure(self.font_h1, title);
         let left_end = self.draw_admin_header_badge(tx + tw + s.dp(10), hdr_y, hdr_h, p);
 
         // Window controls (right edge)
@@ -195,8 +196,8 @@ impl StudioWindow {
         self.zone(max_r, HitCmd::ToggleMaximize);
         self.zone(cls_r, HitCmd::Close);
 
-        // Right cluster laid out right-to-left (truncate-safe at 960dp):
-        // [Focus|Lively|Eco] [Ghost] [<Flavor> ▾] [min max close]
+        // U1.4 Right cluster laid out right-to-left (truncate-safe at 860dp+):
+        // [Cứu Pet] [StatusBadge MCP] [Preset ▾] [<Flavor> ▾] [min max close]
         let ctrl_h = s.dp(26);
         let ctrl_y = hdr_y + (hdr_h - ctrl_h) / 2;
         let gap = s.dp(6);
@@ -204,66 +205,62 @@ impl StudioWindow {
 
         let flavor_lbl = format!("{} ▾", self.effective_theme().short_label());
         let (fw, _) = self.measure(self.font_small, &flavor_lbl);
-        let theme_w = (fw + s.dp(18)).max(s.dp(74));
+        let theme_w = (fw + s.dp(18)).max(s.dp(72));
         let theme_btn = RectI::new(rx - theme_w, ctrl_y, theme_w, ctrl_h);
         if theme_btn.x >= left_end {
-            let tone = if self.theme_dropdown_open { BtnTone::SoftActive } else { BtnTone::Secondary };
+            let tone = if matches!(self.overlay.active, super::widgets::overlay_state::ActiveOverlay::ThemeDropdown { .. }) { BtnTone::SoftActive } else { BtnTone::Secondary };
             self.draw_pill_btn(&theme_btn, &flavor_lbl, tone, None);
             self.zone(theme_btn, HitCmd::ToggleThemeDropdown);
             rx = theme_btn.x - gap;
         }
 
-        let ghost_lbl = self.tr("Ghost", "Ghost", "穿透");
-        let (gw, _) = self.measure(self.font_small, ghost_lbl);
-        let ghost_w = (gw + s.dp(18)).max(s.dp(52));
-        let ghost_r = RectI::new(rx - ghost_w, ctrl_y, ghost_w, ctrl_h);
-        if ghost_r.x >= left_end {
-            let tone = if self.settings.ghost_mode { BtnTone::SoftActive } else { BtnTone::Secondary };
-            self.draw_pill_btn(&ghost_r, ghost_lbl, tone, None);
-            self.zone(ghost_r, HitCmd::ToggleSetting("ghostMode"));
-            rx = ghost_r.x - gap;
+        // Preset 1 chạm trigger
+        let preset_lbl = self.tr("Preset ▾", "Preset ▾", "预设 ▾");
+        let (pw, _) = self.measure(self.font_small, preset_lbl);
+        let preset_w = (pw + s.dp(18)).max(s.dp(68));
+        let preset_btn = RectI::new(rx - preset_w, ctrl_y, preset_w, ctrl_h);
+        if preset_btn.x >= left_end {
+            let tone = if matches!(self.overlay.active, super::widgets::overlay_state::ActiveOverlay::PresetPopover { .. }) || Self::active_workspace_preset_idx(&self.settings).is_some() {
+                BtnTone::SoftActive
+            } else {
+                BtnTone::Secondary
+            };
+            self.draw_pill_btn(&preset_btn, preset_lbl, tone, None);
+            self.zone(preset_btn, HitCmd::Shell(ShellCmd::TogglePresetPopover));
+            rx = preset_btn.x - gap;
         }
 
-        let active_preset = self.active_preset_match();
-        let presets = [
-            (SettingsPreset::FocusGaming, "Focus"),
-            (SettingsPreset::LivelySquad, "Lively"),
-            (SettingsPreset::EcoLaptop, "Eco"),
-        ];
-        let seg_pad = s.dp(14);
-        let seg_ws: [i32; 3] = [
-            self.measure(self.font_small, presets[0].1).0 + seg_pad,
-            self.measure(self.font_small, presets[1].1).0 + seg_pad,
-            self.measure(self.font_small, presets[2].1).0 + seg_pad,
-        ];
-        let seg_total = seg_ws[0] + seg_ws[1] + seg_ws[2] + s.dp(8);
-        let seg_x = rx - seg_total;
-        if seg_x >= left_end {
-            let track = RectI::new(seg_x, ctrl_y, seg_total, ctrl_h);
-            self.with_pm(|pm| {
-                fill_rr_border(pm, (track.x as f32, track.y as f32, track.w as f32, track.h as f32), rad, p.bg_base, p.border_subtle);
-            });
-            let mut sx = seg_x + s.dp(2);
-            for (i, (preset, lbl)) in presets.iter().enumerate() {
-                let pr = RectI::new(sx, ctrl_y + s.dp(2), seg_ws[i], ctrl_h - s.dp(4));
-                let is_act = active_preset == Some(*preset);
-                let hov = pr.contains(self.hover_pt.0, self.hover_pt.1);
-                if is_act || hov {
-                    self.with_pm(|pm| {
-                        fill_rr(
-                            pm,
-                            (pr.x as f32, pr.y as f32, pr.w as f32, pr.h as f32),
-                            s.dpf(RAD_CTRL - 2.0),
-                            if is_act { p.accent_soft_bg } else { p.bg_surface0 },
-                        );
-                    });
-                }
-                let (lw, lh) = self.measure(self.font_small, lbl);
-                self.draw_text_clipped(self.font_small, lbl, pr.x + (pr.w - lw) / 2, pr.y + (pr.h - lh) / 2, if is_act { p.accent_soft_fg } else { p.ink_secondary }, pr);
-                self.zone(pr, HitCmd::ApplySettingsPreset(*preset));
-                sx += seg_ws[i] + s.dp(2);
-            }
-            rx = seg_x - s.dp(10);
+        // StatusBadge MCP tổng (zero-alloc AtomicBool check; clickable -> MCP tab)
+        let mcp_on = self.mcp.is_running();
+        let (mcp_tone, mcp_lbl) = if mcp_on {
+            (BadgeTone::Ok, self.tr("MCP Bật", "MCP On", "MCP 开"))
+        } else {
+            (BadgeTone::Muted, self.tr("MCP Tắt", "MCP Off", "MCP 关"))
+        };
+        let (mtw, mth) = self.measure(self.font_badge, mcp_lbl);
+        let badge_h = (mth + s.dp(6)).max(s.dp(20));
+        let badge_w = s.dp(8) + s.dp(6) + s.dp(6) + mtw + s.dp(8);
+        let mcp_r = RectI::new(rx - badge_w, hdr_y + (hdr_h - badge_h) / 2, badge_w, badge_h);
+        if mcp_r.x >= left_end {
+            self.draw_status_badge(mcp_r.x, mcp_r.y, mcp_tone, mcp_lbl);
+            self.zone(mcp_r, HitCmd::Tab(StudioTab::Mcp));
+            rx = mcp_r.x - gap;
+        }
+
+        // Cứu Pet (rescue off-screen/hidden/click-through pet in 1 click)
+        let rescue_lbl = self.tr("Cứu Pet", "Rescue Pet", "召回宠物");
+        let (rw_btn, _) = self.measure(self.font_small, rescue_lbl);
+        let rescue_w = (rw_btn + s.dp(18)).max(s.dp(66));
+        let rescue_r = RectI::new(rx - rescue_w, ctrl_y, rescue_w, ctrl_h);
+        if rescue_r.x >= left_end {
+            let tone = if !self.pet_visible || self.settings.ghost_mode {
+                BtnTone::SoftActive
+            } else {
+                BtnTone::Secondary
+            };
+            self.draw_pill_btn(&rescue_r, rescue_lbl, tone, None);
+            self.zone(rescue_r, HitCmd::Shell(ShellCmd::RescuePet));
+            rx = rescue_r.x - s.dp(8);
         }
 
         // Center: RustCast-style Command Palette trigger
@@ -274,7 +271,7 @@ impl StudioWindow {
         if trigger_w >= kw + s.dp(24) {
             let trig_h = s.dp(28);
             let trig_r = RectI::new((left_end + (avail_w - trigger_w) / 2).max(left_end), hdr_y + (hdr_h - trig_h) / 2, trigger_w, trig_h);
-            let thov = trig_r.contains(self.hover_pt.0, self.hover_pt.1) || self.cmd_palette_open;
+            let thov = trig_r.contains(self.hover_pt.0, self.hover_pt.1) || matches!(self.overlay.active, super::widgets::overlay_state::ActiveOverlay::CmdPalette);
             self.with_pm(|pm| {
                 fill_rr_border(pm, (trig_r.x as f32, trig_r.y as f32, trig_r.w as f32, trig_r.h as f32), rad, if thov { p.bg_surface0 } else { p.bg_base }, if thov { p.border_control } else { p.border_subtle });
             });
@@ -297,371 +294,7 @@ impl StudioWindow {
             self.zone(trig_r, HitCmd::ToggleCmdPalette);
         }
 
-        theme_btn
-    }
-
-    fn draw_sidebar(&mut self, shell: &ShellLayout) {
-        let collapsed = self.is_sidebar_collapsed();
-        let sw = shell.sidebar.w;
-        let nav = compute_sidebar_nav_layout(self.win_h, self.settings.is_dev_mode(), collapsed, self.dpi_scale);
-        self.draw_sidebar_active_card(sw, collapsed, &nav);
-        self.draw_sidebar_nav(sw, collapsed, &nav);
-        self.draw_sidebar_footer(sw, collapsed, &nav);
-    }
-
-    fn active_pet_and_outfit(&self) -> (String, String) {
-        let av = self.catalog.as_ref().and_then(|c| c.by_id.get(&self.settings.pet_id));
-        let pet_name = av
-            .map(|v| v.name.clone())
-            .unwrap_or_else(|| self.settings.pet_id.strip_prefix("ark:").unwrap_or(&self.settings.pet_id).to_string());
-        let outfit = av
-            .map(|v| if v.skin_label.is_empty() { v.name.clone() } else { v.skin_label.clone() })
-            .unwrap_or_else(|| self.tr("Mặc định", "Default", "默认").to_string());
-        (pet_name, outfit)
-    }
-
-    fn draw_sidebar_active_card(&mut self, sw: i32, collapsed: bool, nav: &SidebarNavLayout) {
-        let s = self.dpi_scale;
-        let p = self.palette();
-        let (active_name, outfit_name) = self.active_pet_and_outfit();
-        let active_variant = self
-            .catalog
-            .as_ref()
-            .and_then(|c| c.by_id.get(&self.settings.pet_id))
-            .cloned();
-
-        if collapsed {
-            let av_side = s.dp(38);
-            let av_r = RectI::new((sw - av_side) / 2, nav.pet_card_y + (nav.pet_card_h - av_side) / 2, av_side, av_side);
-            let av_hov = av_r.contains(self.hover_pt.0, self.hover_pt.1);
-            self.with_pm(|pm| {
-                fill_rr_border(pm, (av_r.x as f32, av_r.y as f32, av_r.w as f32, av_r.h as f32), s.dpf(RAD_CTRL), p.bg_base, if av_hov { p.accent } else { p.border_control });
-            });
-            self.blit_pet_avatar(&active_variant, &active_name, av_r);
-            if av_hov {
-                let bd = s.dp(14);
-                let br = RectI::new(av_r.x + av_r.w - bd + s.dp(3), av_r.y + av_r.h - bd + s.dp(3), bd, bd);
-                self.with_pm(|pm| {
-                    fill_rr_border(pm, (br.x as f32, br.y as f32, br.w as f32, br.h as f32), bd as f32 * 0.5, p.accent, p.bg_mantle);
-                });
-                let (_, ch) = self.measure(self.font_badge, "›");
-                self.draw_text_clipped(self.font_badge, "›", br.x + s.dp(4), br.y + (br.h - ch) / 2 - 1, p.ink_on_accent, br);
-            }
-            self.zone(av_r, HitCmd::ToggleSidebar);
-            return;
-        }
-
-        let card_x = s.dp(10);
-        let card_w = sw - s.dp(20);
-        let card_y = nav.pet_card_y;
-        let card_h = nav.pet_card_h;
-        let surf = p.bg_surface(self.mica_active());
-        self.with_pm(|pm| {
-            fill_rr_border(pm, (card_x as f32, card_y as f32, card_w as f32, card_h as f32), s.dpf(RAD_CARD), surf, p.border_subtle);
-        });
-
-        let av_side = s.dp(36);
-        let av_r = RectI::new(card_x + s.dp(8), card_y + (card_h - av_side) / 2, av_side, av_side);
-        let av_hov = av_r.contains(self.hover_pt.0, self.hover_pt.1);
-        self.with_pm(|pm| {
-            fill_rr_border(pm, (av_r.x as f32, av_r.y as f32, av_r.w as f32, av_r.h as f32), s.dpf(RAD_CTRL), p.bg_base, if av_hov { p.accent } else { p.border_control });
-        });
-        self.blit_pet_avatar(&active_variant, &active_name, av_r);
-        if av_hov {
-            let bd = s.dp(14);
-            let br = RectI::new(av_r.x + av_r.w - bd + s.dp(3), av_r.y + av_r.h - bd + s.dp(3), bd, bd);
-            self.with_pm(|pm| {
-                fill_rr_border(pm, (br.x as f32, br.y as f32, br.w as f32, br.h as f32), bd as f32 * 0.5, p.accent, p.bg_mantle);
-            });
-            let (_, ch) = self.measure(self.font_badge, "‹");
-            self.draw_text_clipped(self.font_badge, "‹", br.x + s.dp(4), br.y + (br.h - ch) / 2 - 1, p.ink_on_accent, br);
-        }
-        self.zone(av_r, HitCmd::ToggleSidebar);
-
-        let eye_sz = s.dp(26);
-        let eye_r = RectI::new(card_x + card_w - eye_sz - s.dp(6), card_y + (card_h - eye_sz) / 2, eye_sz, eye_sz);
-        let ehov = eye_r.contains(self.hover_pt.0, self.hover_pt.1);
-        let pet_vis = self.pet_visible;
-        self.with_pm(|pm| {
-            if ehov {
-                fill_rr(pm, (eye_r.x as f32, eye_r.y as f32, eye_r.w as f32, eye_r.h as f32), s.dpf(RAD_CTRL), p.bg_surface0);
-            }
-            draw_icon(
-                pm,
-                IconKind::Eye(pet_vis),
-                eye_r.x as f32 + eye_r.w as f32 * 0.5,
-                eye_r.y as f32 + eye_r.h as f32 * 0.5,
-                s.dpf(14.0),
-                if pet_vis { p.ink_secondary } else { p.ink_muted },
-            );
-        });
-        self.zone(eye_r, HitCmd::ToggleVisible);
-
-        let meta_x = av_r.x + av_r.w + s.dp(8);
-        let meta_w = (eye_r.x - meta_x - s.dp(4)).max(30);
-        let name_tr = self.truncate(self.font_h2, &active_name, meta_w);
-        self.draw_text_clipped(self.font_h2, &name_tr, meta_x, card_y + s.dp(9), p.ink_primary, RectI::new(meta_x, card_y, meta_w, s.dp(22)));
-
-        let sub = if self.pet_visible {
-            outfit_name
-        } else {
-            self.tr("Đang ẩn", "Hidden", "已隐藏").to_string()
-        };
-        let sub_tr = self.truncate(self.font_small, &sub, meta_w);
-        self.draw_text_clipped(self.font_small, &sub_tr, meta_x, card_y + s.dp(29), p.ink_muted, RectI::new(meta_x, card_y + s.dp(26), meta_w, s.dp(20)));
-    }
-
-    fn blit_pet_avatar(
-        &mut self,
-        variant: &Option<std::sync::Arc<crate::engine::catalog::CatalogVariant>>,
-        name: &str,
-        av_r: RectI,
-    ) {
-        let inner = (av_r.w - 4).max(16) as usize;
-        let thumb = variant.as_ref().and_then(|v| self.load_catalog_thumb(v, inner));
-        if let Some(th) = thumb {
-            let sw_img = inner;
-            let sh_img = th.len() / (sw_img * 4).max(1);
-            if sw_img > 0 && sh_img > 0 && th.len() >= sw_img * sh_img * 4 {
-                self.blit_rgba_clipped(
-                    &th,
-                    sw_img,
-                    sh_img,
-                    av_r.x + (av_r.w - sw_img as i32) / 2,
-                    av_r.y + (av_r.h - sh_img as i32) / 2,
-                    RectI::new(av_r.x + 1, av_r.y + 1, av_r.w - 2, av_r.h - 2),
-                );
-                return;
-            }
-        }
-        let p = self.palette();
-        let init: String = name.chars().take(2).collect();
-        let (iw, ih) = self.measure(self.font_mono, &init);
-        self.draw_text_clipped(self.font_mono, &init, av_r.x + (av_r.w - iw) / 2, av_r.y + (av_r.h - ih) / 2, p.accent, av_r);
-    }
-
-    fn draw_sidebar_nav_item(&mut self, r: RectI, tab: StudioTab, ico: IconKind, lbl: &str, collapsed: bool) {
-        let s = self.dpi_scale;
-        let p = self.palette();
-        let active = self.tab == tab;
-        let hov = r.contains(self.hover_pt.0, self.hover_pt.1);
-        let rad = s.dpf(RAD_CTRL);
-        self.with_pm(|pm| {
-            if active {
-                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, p.bg_surface0);
-                fill_rr(
-                    pm,
-                    (r.x as f32, r.y as f32 + s.dpf(5.0), s.dpf(3.0), r.h as f32 - s.dpf(10.0)),
-                    s.dpf(1.5),
-                    p.accent,
-                );
-            } else if hov {
-                fill_rr(pm, (r.x as f32, r.y as f32, r.w as f32, r.h as f32), rad, p.hover_row_bg);
-            }
-            let ic_x = if collapsed { r.x as f32 + r.w as f32 * 0.5 } else { r.x as f32 + s.dpf(18.0) };
-            let icol = if active { p.accent } else { p.ink_secondary };
-            draw_icon(pm, ico, ic_x, r.y as f32 + r.h as f32 * 0.5, s.dpf(15.0), icol);
-        });
-        if !collapsed {
-            let txt = self.truncate(self.font_body, lbl, r.w - s.dp(40));
-            let (_, lh) = self.measure(self.font_body, &txt);
-            self.draw_text_clipped(
-                self.font_body,
-                &txt,
-                r.x + s.dp(34),
-                r.y + ((r.h - lh) / 2).max(2),
-                if active { p.ink_primary } else { p.ink_secondary },
-                r,
-            );
-        }
-        self.zone(r, HitCmd::Tab(tab));
-    }
-
-    fn draw_sidebar_nav(&mut self, sw: i32, collapsed: bool, nav: &SidebarNavLayout) {
-        let s = self.dpi_scale;
-        let p = self.palette();
-        let g1 = [
-            (StudioTab::Catalog, IconKind::Grid, self.tr("Kho Nhân Vật", "Catalog", "角色库")),
-            (StudioTab::Companions, IconKind::Users, self.tr("Đội Hình", "Companions", "队形")),
-        ];
-        let g2 = [
-            (StudioTab::Assistant, IconKind::Bot, self.tr("Trợ Lý & Ghi Chú", "Assistant & Notes", "助手与笔记")),
-            (StudioTab::System, IconKind::Activity, self.tr("Hệ Thống & RAM", "System & RAM", "系统与内存")),
-        ];
-        let g3 = [
-            (StudioTab::Mcp, IconKind::Target, self.tr("MCP & Công Cụ", "MCP & Tools", "MCP 与工具")),
-            (StudioTab::Workspaces, IconKind::FolderPlus, self.tr("Workspaces", "Workspaces", "工作区")),
-            (StudioTab::Quota, IconKind::Code, self.tr("Quota & Bảo Vệ", "Quota & Guard", "配额与保护")),
-        ];
-        type NavGroup<'a> = (&'a str, &'a [(StudioTab, IconKind, &'a str)]);
-        let dev_t = self.anim.dev_reveal_factor(self.settings.is_dev_mode());
-        let groups: [NavGroup<'_>; 2] = [
-            (self.tr("ĐỒNG HÀNH", "COMPANIONS", "伙伴"), &g1),
-            (self.tr("TIỆN ÍCH", "UTILITIES", "实用工具"), &g2),
-        ];
-
-        let mut ny = nav.nav_start_y;
-        let ix = if collapsed { s.dp(8) } else { s.dp(10) };
-        let iw = sw - ix * 2;
-        for (gi, (grp_lbl, items)) in groups.iter().enumerate() {
-            if gi > 0 {
-                if collapsed {
-                    let dy = (ny + nav.grp_gap / 2) as f32;
-                    self.with_pm(|pm| {
-                        draw_divider_1px(pm, (s.dpf(14.0), dy), (sw as f32 - s.dpf(14.0), dy), p.border_subtle);
-                    });
-                }
-                ny += nav.grp_gap;
-            }
-            if !collapsed {
-                self.draw_text(self.font_badge, grp_lbl, s.dp(14), ny, p.ink_muted);
-                ny += nav.grp_hdr_h;
-            }
-            for (tab, ico, lbl) in *items {
-                self.draw_sidebar_nav_item(RectI::new(ix, ny, iw, nav.item_h), *tab, *ico, lbl, collapsed);
-                ny += nav.item_step;
-            }
-        }
-
-        if dev_t > 0.01 {
-            let full_h = nav.grp_gap + (if collapsed { 0 } else { nav.grp_hdr_h }) + g3.len() as i32 * nav.item_step;
-            let vis_h = ((full_h as f32) * dev_t).round() as i32;
-            let slide_y = -((1.0 - dev_t) * s.dpf(10.0)).round() as i32;
-            let clip_y = ny;
-            let max_y = (nav.footer_top - s.dp(6)).min(clip_y + vis_h);
-            let mut dy_cur = ny + slide_y;
-            if collapsed && dy_cur + nav.grp_gap / 2 >= clip_y && dy_cur + nav.grp_gap / 2 <= max_y {
-                let div_y = (dy_cur + nav.grp_gap / 2) as f32;
-                self.with_pm(|pm| {
-                    draw_divider_1px(pm, (s.dpf(14.0), div_y), (sw as f32 - s.dpf(14.0), div_y), p.border_subtle);
-                });
-            }
-            dy_cur += nav.grp_gap;
-            if !collapsed {
-                if dy_cur + nav.grp_hdr_h <= max_y && dy_cur >= clip_y - nav.grp_hdr_h {
-                    self.draw_text_clipped(
-                        self.font_badge,
-                        self.tr("AI & DEV", "AI & DEV", "AI 与开发"),
-                        s.dp(14),
-                        dy_cur,
-                        p.ink_muted,
-                        RectI::new(0, clip_y, sw, (max_y - clip_y).max(0)),
-                    );
-                }
-                dy_cur += nav.grp_hdr_h;
-            }
-            for (tab, ico, lbl) in g3 {
-                if dy_cur + nav.item_h > clip_y && dy_cur < max_y {
-                    let item_r = RectI::new(ix, dy_cur, iw, nav.item_h);
-                    let prev_zones_len = self.zones.len();
-                    self.draw_sidebar_nav_item(item_r, tab, ico, lbl, collapsed);
-                    if dev_t < 0.5 {
-                        self.zones.truncate(prev_zones_len);
-                    }
-                }
-                dy_cur += nav.item_step;
-            }
-        }
-    }
-
-    fn draw_sidebar_footer(&mut self, sw: i32, collapsed: bool, nav: &SidebarNavLayout) {
-        let s = self.dpi_scale;
-        let p = self.palette();
-        let dev_on = self.settings.is_dev_mode();
-        let div_y = (nav.footer_top - s.dp(5)) as f32;
-        self.with_pm(|pm| {
-            draw_divider_1px(pm, (s.dpf(10.0), div_y), (sw as f32 - s.dpf(10.0), div_y), p.border_subtle);
-        });
-
-        let (dev_r, lang_r, set_r) = if collapsed {
-            let dw = s.dp(38);
-            let dh = s.dp(22);
-            let dr = RectI::new((sw - dw) / 2, nav.footer_top, dw, dh);
-            let lr = RectI::new((sw - dw) / 2, dr.y + dr.h + s.dp(4), dw, dh);
-            let sr = RectI::new(s.dp(8), lr.y + lr.h + s.dp(6), sw - s.dp(16), s.dp(30));
-            (dr, lr, sr)
-        } else {
-            let dw = s.dp(38);
-            let lw = s.dp(34);
-            let dh = s.dp(22);
-            let fy = nav.footer_top;
-            let dr = RectI::new(s.dp(10), fy + (s.dp(30) - dh) / 2, dw, dh);
-            let lr = RectI::new(dr.x + dr.w + s.dp(6), fy + (s.dp(30) - dh) / 2, lw, dh);
-            let sx = lr.x + lr.w + s.dp(6);
-            let sr = RectI::new(sx, fy, (sw - s.dp(10) - sx).max(s.dp(60)), s.dp(30));
-            (dr, lr, sr)
-        };
-
-        // Monospace DEV chip 38x22dp
-        let dhov = dev_r.contains(self.hover_pt.0, self.hover_pt.1);
-        self.with_pm(|pm| {
-            let (bg, brd) = if dev_on {
-                (if dhov { p.accent_hov } else { p.accent }, p.accent)
-            } else {
-                (if dhov { p.bg_surface0 } else { p.bg_base }, p.border_control)
-            };
-            fill_rr_border(pm, (dev_r.x as f32, dev_r.y as f32, dev_r.w as f32, dev_r.h as f32), s.dpf(4.0), bg, brd);
-        });
-        let (lw, lh) = self.measure(self.font_mono, "DEV");
-        self.draw_text(
-            self.font_mono,
-            "DEV",
-            dev_r.x + (dev_r.w - lw) / 2,
-            dev_r.y + (dev_r.h - lh) / 2,
-            if dev_on { p.ink_on_accent } else { p.ink_secondary },
-        );
-        self.zone(dev_r, HitCmd::ToggleDevMode);
-
-        // Quick language switch chip (VI / EN / ZH)
-        let cur_lang = self.lang_code();
-        let lang_lbl = cur_lang.to_ascii_uppercase();
-        let lhov = lang_r.contains(self.hover_pt.0, self.hover_pt.1);
-        self.with_pm(|pm| {
-            let bg = if lhov { p.bg_surface0 } else { p.bg_base };
-            fill_rr_border(pm, (lang_r.x as f32, lang_r.y as f32, lang_r.w as f32, lang_r.h as f32), s.dpf(4.0), bg, p.border_control);
-        });
-        let (lgw, lgh) = self.measure(self.font_mono, &lang_lbl);
-        self.draw_text(
-            self.font_mono,
-            &lang_lbl,
-            lang_r.x + (lang_r.w - lgw) / 2,
-            lang_r.y + (lang_r.h - lgh) / 2,
-            if lhov { p.ink_primary } else { p.ink_secondary },
-        );
-        self.zone(lang_r, HitCmd::Lang(Self::next_language_code(cur_lang).to_string()));
-
-        // Settings button
-        let set_active = self.tab == StudioTab::Settings;
-        let shov = set_r.contains(self.hover_pt.0, self.hover_pt.1);
-        self.with_pm(|pm| {
-            if set_active {
-                fill_rr(pm, (set_r.x as f32, set_r.y as f32, set_r.w as f32, set_r.h as f32), s.dpf(RAD_CTRL), p.bg_surface0);
-            } else if shov {
-                fill_rr(pm, (set_r.x as f32, set_r.y as f32, set_r.w as f32, set_r.h as f32), s.dpf(RAD_CTRL), p.hover_row_bg);
-            }
-            let ic_x = if collapsed { set_r.x as f32 + set_r.w as f32 * 0.5 } else { set_r.x as f32 + s.dpf(14.0) };
-            draw_icon(
-                pm,
-                IconKind::Sliders,
-                ic_x,
-                set_r.y as f32 + set_r.h as f32 * 0.5,
-                s.dpf(14.5),
-                if set_active { p.accent } else { p.ink_secondary },
-            );
-        });
-        if !collapsed {
-            let lbl = self.tr("Cài Đặt", "Settings", "设置");
-            let (_, th) = self.measure(self.font_small, lbl);
-            self.draw_text_clipped(
-                self.font_small,
-                lbl,
-                set_r.x + s.dp(28),
-                set_r.y + (set_r.h - th) / 2,
-                if set_active { p.ink_primary } else { p.ink_secondary },
-                set_r,
-            );
-        }
-        self.zone(set_r, HitCmd::Tab(StudioTab::Settings));
+        (theme_btn, preset_btn)
     }
 
     fn draw_statusbar(&mut self, shell: &ShellLayout) {
@@ -673,41 +306,65 @@ impl StudioWindow {
             draw_divider_1px(pm, (sb.x as f32, sb.y as f32), ((sb.x + sb.w) as f32, sb.y as f32), p.border_subtle);
         });
 
-        let (pet_name, outfit_name) = self.active_pet_and_outfit();
-        let mode_lbl = if self.settings.ghost_mode {
-            "Ghost"
-        } else {
-            match self.active_preset_match() {
-                Some(SettingsPreset::FocusGaming) => "Focus",
-                Some(SettingsPreset::LivelySquad) => "Lively",
-                Some(SettingsPreset::EcoLaptop) => "Eco",
-                None => self.tr("Chuẩn", "Normal", "标准"),
-            }
-        };
-        let left_txt = if outfit_name == pet_name {
-            format!("{pet_name} · {mode_lbl}")
-        } else {
-            format!("{pet_name} · {outfit_name} · {mode_lbl}")
-        };
+        // U1.6 Right cluster: [DEMO] (if mock active) · [Mocha/Latte toggle] · [v0.8.17]
+        let mut rx = sb.x + sb.w - s.dp(10);
+        let (vw, vh) = self.measure(self.font_mono, STUDIO_DISPLAY_VERSION);
+        let ver_x = rx - vw;
+        self.draw_text_clipped(
+            self.font_mono,
+            STUDIO_DISPLAY_VERSION,
+            ver_x,
+            sb.y + (sb.h - vh) / 2,
+            p.ink_muted,
+            sb,
+        );
+        rx = ver_x - s.dp(10);
 
-        let ram = &self.sys_tab.snapshot.ram;
-        let right_txt = if ram.total_mb > 0 {
-            let used_g = ram.in_use_mb as f32 / 1024.0;
-            let total_g = ram.total_mb as f32 / 1024.0;
-            format!("CPU — · RAM {used_g:.1}/{total_g:.0}G")
-        } else {
-            "CPU — · RAM —".to_string()
-        };
-        let (rw, rh) = self.measure(self.font_mono, &right_txt);
-        let right_r = RectI::new(sb.x + sb.w - rw - s.dp(20), sb.y, rw + s.dp(16), sb.h);
-        let rhov = right_r.contains(self.hover_pt.0, self.hover_pt.1);
-        self.draw_text_clipped(self.font_mono, &right_txt, right_r.x + s.dp(6), sb.y + (sb.h - rh) / 2, if rhov { p.accent } else { p.ink_secondary }, right_r);
-        self.zone(right_r, HitCmd::JumpToSystemTab);
+        let is_dark = self.effective_theme().is_dark();
+        let theme_lbl = if is_dark { "Mocha" } else { "Latte" };
+        let (tw, th) = self.measure(self.font_badge, theme_lbl);
+        let toggle_w = tw + s.dp(14);
+        let toggle_h = (sb.h - s.dp(6)).max(s.dp(18));
+        let toggle_r = RectI::new(rx - toggle_w, sb.y + (sb.h - toggle_h) / 2, toggle_w, toggle_h);
+        let thov = toggle_r.contains(self.hover_pt.0, self.hover_pt.1);
+        self.with_pm(|pm| {
+            fill_rr_border(
+                pm,
+                (toggle_r.x as f32, toggle_r.y as f32, toggle_r.w as f32, toggle_r.h as f32),
+                s.dpf(3.0),
+                if thov { p.bg_surface0 } else { p.bg_base },
+                p.border_subtle,
+            );
+        });
+        self.draw_text_clipped(
+            self.font_badge,
+            theme_lbl,
+            toggle_r.x + (toggle_r.w - tw) / 2,
+            toggle_r.y + (toggle_r.h - th) / 2,
+            if thov { p.accent } else { p.ink_secondary },
+            toggle_r,
+        );
+        self.zone(toggle_r, HitCmd::Shell(ShellCmd::QuickToggleMochaLatte));
+        rx = toggle_r.x - s.dp(8);
 
-        let left_max = (right_r.x - sb.x - s.dp(24)).max(60);
-        let left_tr = self.truncate(self.font_badge, &left_txt, left_max);
-        let (_, lh) = self.measure(self.font_badge, &left_tr);
-        self.draw_text_clipped(self.font_badge, &left_tr, sb.x + s.dp(12), sb.y + (sb.h - lh) / 2, p.ink_secondary, RectI::new(sb.x, sb.y, left_max + s.dp(12), sb.h));
+
+        // U1.6 Left: real ArkPet process RAM/CPU from cached background snapshot (font_mono, tabular numbers).
+        let snap = &self.sys_tab.snapshot;
+        let left_txt = format_footer_proc_metrics(&snap.top_procs, snap.ram.in_use_mb, snap.ram.total_mb);
+        let left_max = (rx - sb.x - s.dp(20)).max(s.dp(60));
+        let left_tr = self.truncate(self.font_mono, &left_txt, left_max);
+        let (lw, lh) = self.measure(self.font_mono, &left_tr);
+        let left_r = RectI::new(sb.x + s.dp(8), sb.y, (lw + s.dp(12)).min(left_max + s.dp(8)), sb.h);
+        let lhov = left_r.contains(self.hover_pt.0, self.hover_pt.1);
+        self.draw_text_clipped(
+            self.font_mono,
+            &left_tr,
+            sb.x + s.dp(12),
+            sb.y + (sb.h - lh) / 2,
+            if lhov { p.accent } else { p.ink_secondary },
+            left_r,
+        );
+        self.zone(left_r, HitCmd::JumpToSystemTab);
     }
 
     pub(in crate::ui::studio) fn cmd_palette_entries(&self) -> Vec<super::widgets::CmdPaletteEntry> {
@@ -774,25 +431,106 @@ impl StudioWindow {
             self.tr("Bật chế độ DEV (AI & DEV)", "Enable DEV Mode (AI & DEV)", "开启 DEV 模式")
         };
         entries.push(CmdPaletteEntry { label: dev_lbl.to_string(), action: HitCmd::ToggleDevMode });
-        super::widgets::filter_cmd_entries(entries, &self.cmd_palette_query)
+        // U3.7: MCP lifecycle & destructive commands (Logout / Remove require confirmation)
+        let mcp_pwr = if self.mcp.is_running() {
+            self.tr("MCP: Stop (Tắt máy chủ)", "MCP: Stop Server", "MCP：停止服务器")
+        } else {
+            self.tr("MCP: Start (Bật máy chủ)", "MCP: Start Server", "MCP：启动服务器")
+        };
+        entries.push(CmdPaletteEntry { label: mcp_pwr.to_string(), action: HitCmd::ToggleMcp });
+        entries.push(CmdPaletteEntry {
+            label: self.tr("MCP: Restart / Reconnect", "MCP: Restart / Reconnect", "MCP：重启 / 重连").to_string(),
+            action: HitCmd::ReconnectAndRecoverMcp,
+        });
+        entries.push(CmdPaletteEntry {
+            label: self.tr("MCP: Logout OAuth (Xác nhận)", "MCP: Logout OAuth (Confirm)", "MCP：注销 OAuth（需确认）").to_string(),
+            action: HitCmd::McpSetup(super::tab_mcp::McpSetupCmd::RequestDestructiveConfirm(1)),
+        });
+        entries.push(CmdPaletteEntry {
+            label: self.tr("MCP: Gỡ server cục bộ (Xác nhận)", "MCP: Remove Local Server (Confirm)", "MCP：移除本地服务器（需确认）").to_string(),
+            action: HitCmd::McpSetup(super::tab_mcp::McpSetupCmd::RequestDestructiveConfirm(2)),
+        });
+        Self::filter_cmd_entries(entries, &self.overlay.cmd_palette_query)
+    }
+
+    #[cfg(feature = "perf_probe")]
+    pub fn perf_probe_prepare(
+        &mut self,
+        w: i32,
+        h: i32,
+        tab_name: &str,
+        settings: &crate::core::settings::PetSettings,
+        metrics: &crate::core::settings::SnapshotMetrics,
+    ) {
+        self.win_w = w;
+        self.win_h = h;
+        self.settings = settings.clone();
+        self.metrics = metrics.clone();
+        self.metrics_rev = self.metrics_rev.wrapping_add(1);
+        self.rebuild_filtered_groups();
+        self.set_tab_by_name(tab_name);
+        if self.tab == StudioTab::System {
+            self.sys_tab.refresh_sync_for_dump();
+        }
+        self.ensure_exact_surface_buffers();
+        assert_eq!(self.surf.w, w, "P0-3: surface width must match viewport");
+        assert!(self.surf.is_valid(), "P0-3: DibSurface must be valid before measuring");
+    }
+
+    #[cfg(feature = "perf_probe")]
+    pub fn perf_probe_render_frame(&mut self) -> (f64, f64, f64, f64) {
+        let t_all = Instant::now();
+        let t_lay = Instant::now();
+        let _ = self.layouts();
+        let lay_ms = t_lay.elapsed().as_secs_f64() * 1000.0;
+        let t_draw = Instant::now();
+        self.render_canvas_no_present();
+        let draw_ms = t_draw.elapsed().as_secs_f64() * 1000.0;
+        let t_swz = Instant::now();
+        self.surf.present_rgba(&self.canvas);
+        let swz_ms = t_swz.elapsed().as_secs_f64() * 1000.0;
+        let tot_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        (lay_ms, draw_ms, swz_ms, tot_ms)
+    }
+
+    #[cfg(feature = "perf_probe")]
+    pub fn perf_probe_hover_step(&mut self, mx: i32, my: i32) {
+        self.hover_pt = (mx, my);
+        let sig = self.hover_sig(mx, my);
+        if sig != self.last_hover_sig {
+            self.last_hover_sig = sig;
+            self.render_canvas();
+        }
+    }
+
+    #[cfg(feature = "perf_probe")]
+    pub fn perf_probe_scroll_step(&mut self, scroll: i32) {
+        self.grid_scroll = scroll.clamp(0, self.grid_max_scroll.max(1));
+        self.render_canvas();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::compute_sidebar_nav_layout;
-    use crate::ui::theme::DpiScale;
+    use super::format_footer_proc_metrics;
+    use crate::platform::sys::cleanup::TopProcessGroup;
 
     #[test]
-    fn sidebar_nav_fits_above_footer_at_960x620() {
-        for dpi in [1.0_f32, 1.25] {
-            let s = DpiScale(dpi);
-            for dev_mode in [false, true] {
-                for collapsed in [false, true] {
-                    let lay = compute_sidebar_nav_layout(620, dev_mode, collapsed, s);
-                    assert!(lay.nav_bottom <= lay.footer_top - s.dp(8), "overflow dpi={dpi} dev={dev_mode} col={collapsed}");
-                }
-            }
-        }
+    fn test_u1_footer_proc_metrics_prefers_arkpet_and_falls_back() {
+        let procs = vec![TopProcessGroup {
+            exe_name: "rust-pet.exe".to_string(),
+            count: 1,
+            working_set_mb: 74,
+            private_mb: 58,
+            pids: vec![1234],
+            user_killable: false,
+            root_pid: Some(1234),
+            child_count: 0,
+            tree_label: "rust-pet.exe".to_string(),
+        }];
+        assert_eq!(format_footer_proc_metrics(&procs, 8192, 16384), "ArkPet 74 MB · CPU —");
+        assert_eq!(format_footer_proc_metrics(&[], 8192, 16384), "RAM 8.0/16G · CPU —");
+        assert_eq!(format_footer_proc_metrics(&[], 0, 0), "ArkPet — MB · CPU —");
     }
 }
+

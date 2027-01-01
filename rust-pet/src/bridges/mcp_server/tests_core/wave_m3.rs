@@ -365,3 +365,70 @@ fn test_m3_keep_alive_midchain_hardening_and_status_seq_throttle() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_sprint1_3_rpc_latency_ring_sse_exclusion_and_tool_activity_serde() {
+    use super::super::http_transport::classify_mcp_latency_bucket;
+    use super::super::{ToolActivityEntry, MAX_RPC_LATENCY_SAMPLES};
+
+    assert_eq!(classify_mcp_latency_bucket("POST", "/mcp"), Some("rpc_post"));
+    assert_eq!(classify_mcp_latency_bucket("POST", "/"), Some("rpc_post"));
+    assert_eq!(classify_mcp_latency_bucket("GET", "/mcp"), Some("sse_stream"));
+    assert_eq!(classify_mcp_latency_bucket("GET", "/health"), None);
+
+    let (state, dir) = make_state("rpc_lat");
+    for i in 1..=20u64 {
+        state.record_rpc_latency_ms(i * 10);
+    }
+    let samples = state.recent_rpc_latencies_ms();
+    assert_eq!(samples.len(), MAX_RPC_LATENCY_SAMPLES);
+    assert_eq!(samples.first().copied(), Some(90));
+    assert_eq!(samples.last().copied(), Some(200));
+
+    // Backward-compat ToolActivityEntry deserialization without durationMs
+    let legacy: ToolActivityEntry =
+        serde_json::from_str(r#"{"ts":"12:00","tool":"mcp_execute","target":"ok","verdict":"ok","status":"ok"}"#)
+            .expect("legacy ToolActivityEntry");
+    assert_eq!(legacy.duration_ms, 0);
+    assert_eq!(legacy.tool, "mcp_execute");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_sprint3_2_wait_for_ui_element_fail_fast_on_invalid_hwnd() {
+    use crate::core::desktop_control::compound::{wait_for_ui_element, UiSelector};
+    use crate::core::desktop_control::{ApprovalPrompter, ControlConfig, OverlayShape, OverlaySink, Win32Backend};
+    use crate::platform::desktop_ctl::CaptureRect;
+
+    struct NoOverlay;
+    impl OverlaySink for NoOverlay {
+        fn show(&self, _: CaptureRect, _: &[OverlayShape], _: u64) {}
+        fn clear(&self) {}
+        fn set_hidden_for_capture(&self, _: bool) {}
+    }
+    struct NoPrompt;
+    impl ApprovalPrompter for NoPrompt {
+        fn request_approval(&self, _: &str, _: &str, _: &str, _: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let ctrl = DesktopController::new(
+        Box::new(Win32Backend::default()),
+        Arc::new(NoOverlay),
+        Arc::new(NoPrompt),
+        ControlConfig::default(),
+    );
+    let res = wait_for_ui_element(
+        &ctrl,
+        0,
+        CaptureRect::new(0, 0, 1920, 1080),
+        &UiSelector::default(),
+        5_000,
+        None,
+        None,
+    );
+    assert!(!res.found);
+    assert_eq!(res.aborted_reason.as_deref(), Some("target_missing"));
+    assert!(res.elapsed_ms < 1_000);
+}

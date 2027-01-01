@@ -44,7 +44,7 @@ const ADAPTIVE_POLL_THRESHOLD: usize = 6;
 const ADAPTIVE_POLL_CAP_SECS: u64 = 3;
 pub(super) const JOB_RING_BYTES: usize = 256 * 1024;
 const JOB_HISTORY_TTL: Duration = Duration::from_secs(15 * 60);
-const MAX_JOB_HISTORY: usize = 32;
+const MAX_JOB_HISTORY: usize = 64;
 const MIN_POLL_WAIT_SECS: u64 = 1;
 
 /// Pure helper for P21 adaptive poll shrinking: when >6 polls are active, clamp wait_secs to 3s.
@@ -503,6 +503,7 @@ impl JobManager {
         json!({ "ok": true, "count": jobs.len(), "jobs": jobs })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn active_jobs_snapshot(&self) -> Vec<super::super::ActiveJobSnapshot> {
         self.prune_expired();
         let entries: Vec<Arc<JobEntry>> = self

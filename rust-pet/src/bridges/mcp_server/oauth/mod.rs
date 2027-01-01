@@ -1,5 +1,6 @@
 //! OAuth 2.1 + PKCE S256 (RFC 9728, RFC 8414, RFC 7591) Endpoints & HTML Consent.
 
+mod auth_ops;
 use std::collections::HashMap;
 use std::net::TcpStream;
 

@@ -1,4 +1,14 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
+
+static PET_CHAT_CFG_REV: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic revision bumped whenever `save_pet_chat_config()` persists to disk.
+#[inline]
+pub fn pet_chat_config_rev() -> u64 {
+    PET_CHAT_CFG_REV.load(Ordering::Acquire)
+}
 
 pub fn config_path(rt_dir: &Path) -> PathBuf {
     rt_dir.join(PET_CHAT_FILE)
@@ -16,7 +26,11 @@ pub fn save_pet_chat_config(rt_dir: &Path, cfg: &PetChatConfig) -> bool {
     let Ok(val) = serde_json::to_value(cfg) else {
         return false;
     };
-    write_json_atomic(&config_path(rt_dir), &val, true)
+    let ok = write_json_atomic(&config_path(rt_dir), &val, true);
+    if ok {
+        PET_CHAT_CFG_REV.fetch_add(1, Ordering::Release);
+    }
+    ok
 }
 
 pub fn set_gemini_api_key(rt_dir: &Path, plain_key: &str) -> Result<PetChatConfig, String> {
@@ -98,3 +112,18 @@ pub fn masked_gemini_key_label(cfg: &PetChatConfig) -> String {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pet_chat_config_rev_bumps_on_save() {
+        let dir = std::env::temp_dir().join(format!("arkpet_pchat_rev_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let before = pet_chat_config_rev();
+        let ok = save_pet_chat_config(&dir, &PetChatConfig::default());
+        assert!(ok);
+        assert!(pet_chat_config_rev() > before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

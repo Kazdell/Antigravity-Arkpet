@@ -21,9 +21,12 @@ mod tools;
 mod tunnels;
 mod workspace_tools;
 
-pub use http_router::sessions::{format_relative_age, McpSessionSnapshot, McpSessionStatus};
-pub use lifecycle::{active_jobs, request_cancel_job, McpServerHandle};
-use http_transport::HttpRequest;
+pub use http_router::sessions::{
+    build_session_display_name, format_relative_age, McpSessionSnapshot, McpSessionStatus,
+};
+#[allow(unused_imports)] // Exported for Wave B FE (tab_mcp/dive_and_logs.rs)
+pub(crate) use code_mode::registry::{is_read_only_tool, tool_required_scope};
+pub use lifecycle::{request_cancel_job, McpServerHandle};
 use rate_limit::ToolRateLimiter;
 use tools::mcp_code_mode_tools_schema;
 use tunnels::PublicTunnelManager;
@@ -35,9 +38,7 @@ use std::thread::JoinHandle;
 
 use serde_json::{json, Value};
 
-#[cfg(test)]
-use crate::core::assistant::DEFAULT_MCP_PORT;
-use crate::core::assistant::{format_epoch_hm_dm, now_epoch_f64, random_urlsafe_token, AssistantStore};
+use crate::core::assistant::{format_epoch_hm_dm, now_epoch_f64, AssistantStore};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -53,12 +54,14 @@ pub(super) fn is_pure_loopback_request(
     forwarded: &str,
     cf_ip: &str,
     funnel_hdr: &str,
+    relay_hdr: &str,
 ) -> bool {
     peer_ip.is_some_and(|ip| ip.is_loopback())
         && xff.trim().is_empty()
         && forwarded.trim().is_empty()
         && cf_ip.trim().is_empty()
         && funnel_hdr.trim().is_empty()
+        && relay_hdr.trim().is_empty()
 }
 const OAUTH_CSRF_TTL_SEC: f64 = 600.0;
 const WORKER_POOL_SIZE: usize = 48;
@@ -82,9 +85,11 @@ pub(crate) fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------- Core Server State ----------
 
 pub const MAX_RECENT_LOGS: usize = 64;
+pub const MAX_RPC_LATENCY_SAMPLES: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
 pub struct ActiveJobSnapshot {
     pub job_id: String,
     pub command_preview: String,
@@ -92,13 +97,14 @@ pub struct ActiveJobSnapshot {
     pub status: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ToolActivityEntry {
     pub ts: String,
     pub tool: String,
     pub target: String,
     pub verdict: String,
+    #[serde(default)]
     pub duration_ms: u64,
     pub api_calls: u32,
     pub truncated_bytes: usize,
@@ -124,11 +130,13 @@ pub(super) fn monotonic_origin() -> std::time::Instant {
 pub(super) struct SessionMeta {
     pub(super) session_handle: u64,
     pub(super) client_label: String,
+    pub(super) workspace_label: String,
     pub(super) created_at: f64,
     pub(super) last_seen: f64,
     pub(super) call_count: u64,
     pub(super) last_tool: String,
     pub(super) via_funnel: bool,
+    pub(super) via_relay: bool,
     pub(super) live_sse_count: usize,
 }
 
@@ -156,11 +164,13 @@ impl SessionSecurityState {
                 SessionMeta {
                     session_handle: next_handle,
                     client_label: http_router::sessions::FALLBACK_CLIENT_LABEL.to_string(),
+                    workspace_label: String::new(),
                     created_at: approx_ts,
                     last_seen: approx_ts,
                     call_count: 0,
                     last_tool: String::new(),
                     via_funnel: false,
+                    via_relay: false,
                     live_sse_count: 0,
                 },
             );
@@ -187,11 +197,13 @@ impl SessionSecurityState {
             SessionMeta {
                 session_handle: handle,
                 client_label: http_router::sessions::FALLBACK_CLIENT_LABEL.to_string(),
+                workspace_label: String::new(),
                 created_at: now,
                 last_seen: now,
                 call_count: 0,
                 last_tool: String::new(),
                 via_funnel: false,
+                via_relay: false,
                 live_sse_count: 0,
             },
         );
@@ -230,6 +242,7 @@ pub(super) struct McpState {
     desktop_ctl: Mutex<Option<Arc<crate::core::desktop_control::DesktopController>>>,
     access_logs: Mutex<VecDeque<String>>,
     tool_logs: Mutex<VecDeque<ToolActivityEntry>>,
+    pub(crate) rpc_latency_ms: Mutex<VecDeque<u64>>,
     bound_port: AtomicU16,
     running: AtomicBool,
     pub(super) status_seq: Arc<AtomicU64>,
@@ -253,6 +266,8 @@ pub(super) struct McpState {
     pub(super) last_public_probe_ok: Arc<AtomicBool>,
     pub(super) last_public_probe_ms: AtomicU64,
     pub(super) consecutive_public_fails: AtomicU32,
+    pub(super) last_public_probe_error: Mutex<String>,
+    pub(super) last_public_probe_ip: Mutex<String>,
     pub(super) fast_probe_gen: AtomicU64,
     pub(super) req_id_seq: AtomicU64,
     pub(super) structured_logs: Mutex<VecDeque<http_transport::StructuredRequestLog>>,
@@ -267,7 +282,11 @@ pub(super) struct McpState {
 }
 
 
-fn normalize_activity_status(verdict: &str) -> &'static str {
+pub(super) fn should_bump_log_seq(last_ms: u64, now_ms: u64, min_interval_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= min_interval_ms
+}
+
+pub(super) fn normalize_activity_status(verdict: &str) -> &'static str {
     match verdict.trim().to_ascii_lowercase().as_str() {
         "ok" | "allowed" | "auto" | "approved" => "ok",
         "approval_required" => "approval_required",
@@ -279,9 +298,6 @@ fn normalize_activity_status(verdict: &str) -> &'static str {
     }
 }
 
-pub(super) fn should_bump_log_seq(last_ms: u64, now_ms: u64, min_interval_ms: u64) -> bool {
-    last_ms == 0 || now_ms.saturating_sub(last_ms) >= min_interval_ms
-}
 
 fn strip_verbatim_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
     let trimmed = raw.trim();
@@ -296,33 +312,9 @@ fn strip_verbatim_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+
+
 impl McpState {
-    pub(super) fn issue_csrf(&self) -> String {
-        const MAX_CSRF_NONCES: usize = 256;
-        let now = now_epoch_f64();
-        let nonce = random_urlsafe_token(20);
-        let mut g = lock_mutex(&self.csrf_nonces);
-        g.retain(|_, exp| *exp > now);
-        while g.len() >= MAX_CSRF_NONCES {
-            if let Some(oldest_key) = g
-                .iter()
-                .min_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map(|(k, _)| k.clone())
-            {
-                g.remove(&oldest_key);
-            } else {
-                break;
-            }
-        }
-        g.insert(nonce.clone(), now + OAUTH_CSRF_TTL_SEC);
-        nonce
-    }
-
-    pub(super) fn consume_csrf(&self, nonce: &str) -> bool {
-        let now = now_epoch_f64();
-        lock_mutex(&self.csrf_nonces).remove(nonce.trim()).is_some_and(|exp| exp > now)
-    }
-
     pub(super) fn mark_request_cancelled(&self, req_id: &str) {
         let id = req_id.trim();
         if id.is_empty() { return; }
@@ -406,128 +398,6 @@ impl McpState {
         tunnels::keep_warm::warm_remaining_secs(last_mono, now_mono, window_secs)
     }
 
-    /// M1 (`L5-01`): Stable non-reversible principal key derived from caller credential.
-    fn request_principal_id(&self, req: &HttpRequest) -> String {
-        use sha2::{Digest, Sha256};
-        let pure_loopback = is_pure_loopback_request(
-            req.peer_ip(),
-            &req.header("X-Forwarded-For"),
-            &req.header("Forwarded"),
-            &req.header("CF-Connecting-IP"),
-            &req.header("Tailscale-Funnel-Request"),
-        );
-        let mut raw = String::new();
-        for (k, v) in req.headers() {
-            if k.eq_ignore_ascii_case("Authorization") {
-                let val = v.trim();
-                if val.len() > 7 && val[..7].eq_ignore_ascii_case("bearer ") {
-                    raw = val[7..].trim().to_string();
-                    break;
-                }
-            } else if k.eq_ignore_ascii_case("X-API-Key") && pure_loopback && raw.is_empty() {
-                raw = v.trim().to_string();
-            }
-        }
-        if !raw.is_empty() {
-            if let Some(stable) = self.store.resolve_bearer_principal(&raw) {
-                return stable;
-            }
-        }
-        let digest = Sha256::digest(raw.as_bytes());
-        format!("{:x}", digest)[..16].to_string()
-    }
-
-    /// M1 (`L5-01`): Composite `(principal_id, session_id)` binding prevents cross-principal hijacking.
-    pub(super) fn verify_or_bind_session_principal(&self, session_id: &str, principal_id: &str) -> bool {
-        let sid = session_id.trim();
-        if sid.is_empty() || principal_id.is_empty() {
-            return true;
-        }
-        {
-            let sec = read_rwlock(&self.session_security);
-            if let Some(owner) = sec.session_principals.get(sid) {
-                return owner == principal_id;
-            }
-        }
-        let mut sec = write_rwlock(&self.session_security);
-        if let Some(owner) = sec.session_principals.get(sid) {
-            return owner == principal_id;
-        }
-        if sec.session_principals.len() >= 1024 {
-            let now = now_epoch_f64();
-            let SessionSecurityState {
-                ref active_sessions,
-                ref mut session_principals,
-                ..
-            } = *sec;
-            session_principals.retain(|k, _| active_sessions.get(k).is_some_and(|exp| *exp > now));
-        }
-        sec.session_principals.insert(sid.to_string(), principal_id.to_string());
-        true
-    }
-
-    /// Read-only check verifying `principal_id` owns an already-bound session without binding.
-    /// Allows unbound sessions (e.g., restored from disk after restart before first POST/GET)
-    /// while still rejecting mismatched bound principals (`403`).
-    pub(super) fn verify_existing_session_principal(&self, session_id: &str, principal_id: &str) -> bool {
-        let sid = session_id.trim();
-        if sid.is_empty() || principal_id.is_empty() {
-            return false;
-        }
-        let now = now_epoch_f64();
-        let sec = read_rwlock(&self.session_security);
-        match sec.session_principals.get(sid) {
-            Some(owner) => owner == principal_id,
-            None => sec.active_sessions.contains_key(sid)
-                || !sec.revoked_sessions.get(sid).is_some_and(|&exp| exp > now),
-        }
-    }
-
-    pub(in crate::bridges::mcp_server) fn verify_request_token(&self, req: &HttpRequest) -> RequestAuth {
-        let mut bearer_cand: Option<String> = None;
-        let mut api_key_cand: Option<String> = None;
-        for (k, v) in req.headers() {
-            if k.eq_ignore_ascii_case("Authorization") {
-                let val = v.trim();
-                if val.len() > 7 && val[..7].eq_ignore_ascii_case("bearer ") {
-                    let tok = val[7..].trim();
-                    if !tok.is_empty() {
-                        bearer_cand = Some(tok.to_string());
-                        break;
-                    }
-                }
-            } else if k.eq_ignore_ascii_case("X-API-Key") && api_key_cand.is_none() {
-                let tok = v.trim();
-                if !tok.is_empty() {
-                    api_key_cand = Some(tok.to_string());
-                }
-            }
-        }
-        if let Some(cand) = bearer_cand {
-            return match self.store.verify_bearer_token(&cand) {
-                Some(scopes) => RequestAuth::Authorized(scopes),
-                None => RequestAuth::InvalidToken,
-            };
-        }
-        if let Some(api_key) = api_key_cand {
-            let pure_loopback = is_pure_loopback_request(
-                req.peer_ip(),
-                &req.header("X-Forwarded-For"),
-                &req.header("Forwarded"),
-                &req.header("CF-Connecting-IP"),
-                &req.header("Tailscale-Funnel-Request"),
-            );
-            if !pure_loopback {
-                return RequestAuth::InvalidToken;
-            }
-            return match self.store.verify_bearer_token(&api_key) {
-                Some(scopes) => RequestAuth::Authorized(scopes),
-                None => RequestAuth::InvalidToken,
-            };
-        }
-        RequestAuth::MissingToken
-    }
-
     #[cfg(test)]
     pub(super) fn record_access_log(&self, method: &str, raw_url: &str, status: u16) {
         self.record_access_log_with_ms(method, raw_url, status, None);
@@ -583,6 +453,18 @@ impl McpState {
         }
         g.push_back(line);
         self.bump_status_seq_throttled();
+    }
+
+    pub(crate) fn record_rpc_latency_ms(&self, ms: u64) {
+        let mut q = lock_mutex(&self.rpc_latency_ms);
+        if q.len() >= MAX_RPC_LATENCY_SAMPLES {
+            q.pop_front();
+        }
+        q.push_back(ms);
+    }
+
+    pub(crate) fn recent_rpc_latencies_ms(&self) -> Vec<u64> {
+        lock_mutex(&self.rpc_latency_ms).iter().copied().collect()
     }
 
     pub(super) fn record_tool_log(&self, tool: &str, target: &str, verdict: &str) {
@@ -665,73 +547,14 @@ impl McpState {
         self.tunnel.allowed_public_hosts(port)
     }
 
+    pub(super) fn active_relay_device_id(&self) -> Option<String> {
+        self.tunnel.active_relay_device_id()
+    }
+
     pub(super) fn desktop_ctrl(&self) -> Option<Arc<crate::core::desktop_control::DesktopController>> {
         lock_mutex(&self.desktop_ctl).clone()
     }
 
-    #[cfg(test)]
-    pub(super) fn new_for_test(store: Arc<AssistantStore>, cmd_tx: mpsc::Sender<McpPetCommand>) -> Self {
-        let status_seq = Arc::new(AtomicU64::new(1));
-        let last_public_probe_ok = Arc::new(AtomicBool::new(false));
-        Self {
-            tunnel: PublicTunnelManager::new(Arc::clone(&store), Arc::clone(&status_seq), Arc::clone(&last_public_probe_ok)),
-            store,
-            cmd_tx,
-            pet_status: Mutex::new(json!({ "petId": "amiya" })),
-            pet_catalog: Mutex::new(Arc::new(json!([]))),
-            csrf_nonces: Mutex::new(HashMap::new()),
-            session_security: RwLock::new(SessionSecurityState::new(HashMap::new(), HashMap::new())),
-            auth_fail_state: Mutex::new(HashMap::new()),
-            register_timestamps: Mutex::new(VecDeque::new()),
-            authorize_timestamps: Mutex::new(VecDeque::new()),
-            token_timestamps: Mutex::new(VecDeque::new()),
-            tool_rate_limiter: Mutex::new(ToolRateLimiter::default()),
-            session_inflight: Mutex::new(HashMap::new()),
-            sse_streams: AtomicUsize::new(0),
-            sse_wake_lock: Mutex::new(()),
-            sse_wake_cv: Condvar::new(),
-            connectivity_signal: tunnels::net_watch::ConnectivitySignal::new(),
-            sse_events: Mutex::new(VecDeque::new()),
-            sse_event_seq: AtomicU64::new(0),
-            desktop_ctl: Mutex::new(None),
-            access_logs: Mutex::new(VecDeque::with_capacity(40)),
-            tool_logs: Mutex::new(VecDeque::with_capacity(40)),
-            bound_port: AtomicU16::new(DEFAULT_MCP_PORT),
-            running: AtomicBool::new(false),
-            status_seq,
-            last_log_seq_bump_ms: AtomicU64::new(0),
-            call_count: AtomicU64::new(0),
-            agy_ask_inflight: AtomicUsize::new(0),
-            ws_cmd_inflight: Arc::new(AtomicUsize::new(0)),
-            code_exec_inflight: Arc::new(AtomicUsize::new(0)),
-            code_exec_write_inflight: Arc::new(AtomicUsize::new(0)),
-            rejected_busy_total: AtomicU64::new(0),
-            spill_store: code_mode::spill::SpillStore::new(),
-            ws_search_inflight: AtomicUsize::new(0),
-            job_manager: Arc::new(workspace_tools::JobManager::new()),
-            approval_broker: Arc::new(workspace_tools::approval_broker::ApprovalBroker::new()),
-            cancelled_requests: Mutex::new(VecDeque::new()),
-            last_tool_name: Mutex::new(String::new()),
-            last_call_at: Mutex::new(0.0),
-            last_activity_secs: AtomicU64::new(0),
-            started_at: monotonic_origin(),
-            last_activity_mono_secs: AtomicU64::new(0),
-            last_public_probe_ok,
-            last_public_probe_ms: AtomicU64::new(0),
-            consecutive_public_fails: AtomicU32::new(0),
-            fast_probe_gen: AtomicU64::new(1),
-            req_id_seq: AtomicU64::new(0),
-            structured_logs: Mutex::new(VecDeque::with_capacity(http_transport::MAX_STRUCTURED_LOGS)),
-            trace_ring: Mutex::new(http_transport::TraceRing::new()),
-            last_self_test: Mutex::new(String::new()),
-            self_test_inflight: AtomicBool::new(false),
-            bound_addr: Mutex::new(None),
-            worker_pool: Mutex::new(None),
-            acceptor_thread: Mutex::new(None),
-            stop_flag: AtomicBool::new(false),
-            threads: Mutex::new(Vec::new()),
-        }
-    }
 }
 
 pub(super) const SESSION_DISK_REFRESH_THROTTLE_SECS: f64 = 300.0;

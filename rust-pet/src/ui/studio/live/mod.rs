@@ -15,6 +15,7 @@ use super::{HitCmd, StudioAction, StudioTab, StudioWindow};
 impl StudioWindow {
 
 
+
     pub(super) fn compute_live_fingerprint(
         settings: &PetSettings,
         metrics: &SnapshotMetrics,
@@ -293,17 +294,22 @@ impl StudioWindow {
                 true
             }
             HitCmd::ToggleModelPopover => {
-                self.model_popover_open = !self.model_popover_open;
+                let anchor = self.overlay.model_popover_rect;
+                Self::overlay_toggle(&mut self.overlay.active, super::widgets::overlay_state::ActiveOverlay::ModelPopover { anchor });
+                self.sync_child_edits();
                 self.invalidate();
                 true
             }
             HitCmd::ToggleConvPopover => {
-                self.conv_popover_open = !self.conv_popover_open;
+                let anchor = self.overlay.conv_popover_rect;
+                Self::overlay_toggle(&mut self.overlay.active, super::widgets::overlay_state::ActiveOverlay::QuotaConvPopover { anchor });
+                self.sync_child_edits();
                 self.invalidate();
                 true
             }
             HitCmd::SelectPinnedConv(id) => {
-                self.conv_popover_open = false;
+                self.overlay.active = super::widgets::overlay_state::ActiveOverlay::None;
+                self.sync_child_edits();
                 self.settings.pinned_conversation_id = id.clone();
                 let pinned = !id.is_empty();
                 let _ = self.action_tx.send(StudioAction::SetPinnedConversation(id));
@@ -324,7 +330,8 @@ impl StudioWindow {
                     PetChatProvider::GeminiApi => cfg.gemini_model = model.clone(),
                     PetChatProvider::Ollama => cfg.ollama_model = model.clone(),
                 }
-                self.model_popover_open = false;
+                self.overlay.active = super::widgets::overlay_state::ActiveOverlay::None;
+                self.sync_child_edits();
                 if save_pet_chat_config(&rt_dir, &cfg) {
                     let msg = match self.lang_code() {
                         "en" => format!("Pet Chat Model: {model}"),
@@ -346,7 +353,7 @@ impl StudioWindow {
             }
             HitCmd::StartHotkeyCapture => {
                 self.hotkey_capture_active = true;
-                self.model_popover_open = false;
+                self.dismiss_all_overlays();
                 self.invalidate();
                 true
             }

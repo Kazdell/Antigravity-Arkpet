@@ -13,7 +13,7 @@ pub(super) mod guard;
 pub(super) use self::guard::ScriptExecutionPermit;
 mod pipeline;
 mod preflight;
-pub(super) mod registry;
+pub(crate) mod registry;
 pub(super) mod resources;
 pub(super) mod rpc;
 pub(super) use self::rpc::handle_jsonrpc_with_session;
@@ -77,7 +77,12 @@ pub(super) fn tool_mcp_execute_with_rate_mode(
         };
         let Some(_slot) = ScriptExecutionPermit::try_acquire(&state.code_exec_inflight, guard::MAX_INFLIGHT_SCRIPTS) else {
             state.rejected_busy_total.fetch_add(1, Ordering::Relaxed);
-            state.record_tool_log("mcp_execute", "busy", "rate_limited");
+            let busy = format!(
+                "busy {}/{}",
+                state.code_exec_inflight.load(Ordering::Relaxed),
+                guard::MAX_INFLIGHT_SCRIPTS
+            );
+            state.record_tool_log("mcp_execute", &busy, "rate_limited");
             return guard::busy_retry_tool_payload();
         };
         let res = pipeline::run_pipeline(state, steps_val, scopes, session_id, timeout_secs, outer_precharged);
@@ -90,7 +95,14 @@ pub(super) fn tool_mcp_execute_with_rate_mode(
         };
         let calls = res.get("apiCalls").and_then(|v| v.as_u64()).unwrap_or(0);
         let dur = res.get("durationMs").and_then(|v| v.as_u64()).unwrap_or(0);
-        state.record_tool_log("mcp_execute", &format!("pipe {calls} calls · {dur}ms"), verdict);
+        state.record_tool_activity(
+            "mcp_execute",
+            &format!("pipe {calls} calls · {dur}ms"),
+            verdict,
+            dur,
+            calls.min(u32::MAX as u64) as u32,
+            0,
+        );
         return res;
     }
 
@@ -109,7 +121,12 @@ pub(super) fn tool_mcp_execute_with_rate_mode(
     // P21 (QA-hardened): Acquire Read-lane slot (24) first; Write/Shell lane (12) is acquired lazily in bindings.rs.
     let Some(_slot) = ScriptExecutionPermit::try_acquire(&state.code_exec_inflight, guard::MAX_INFLIGHT_SCRIPTS) else {
         state.rejected_busy_total.fetch_add(1, Ordering::Relaxed);
-        state.record_tool_log("mcp_execute", "busy", "rate_limited");
+        let busy = format!(
+            "busy {}/{}",
+            state.code_exec_inflight.load(Ordering::Relaxed),
+            guard::MAX_INFLIGHT_SCRIPTS
+        );
+        state.record_tool_log("mcp_execute", &busy, "rate_limited");
         return guard::busy_retry_tool_payload();
     };
 
@@ -123,7 +140,14 @@ pub(super) fn tool_mcp_execute_with_rate_mode(
     };
     let calls = res.get("apiCalls").and_then(|v| v.as_u64()).unwrap_or(0);
     let dur = res.get("durationMs").and_then(|v| v.as_u64()).unwrap_or(0);
-    state.record_tool_log("mcp_execute", &format!("{calls} calls · {dur}ms"), verdict);
+    state.record_tool_activity(
+        "mcp_execute",
+        &format!("{calls} calls · {dur}ms"),
+        verdict,
+        dur,
+        calls.min(u32::MAX as u64) as u32,
+        0,
+    );
     res
 }
 

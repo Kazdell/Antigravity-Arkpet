@@ -2,7 +2,7 @@ use tiny_skia::PixmapMut;
 
 use super::render::rgb;
 use super::{HitAction, HitZone, MenuInner, TrayAction, TrayMenuSnapshot};
-use crate::platform::gfx::{fill_rr, fill_rr_border, RectI};
+use crate::platform::gfx::{fill_circle, fill_rr, fill_rr_border, RectI};
 use crate::platform::sys::memory::FlushMode;
 use crate::ui::icons::IconKind;
 use crate::ui::theme::{with_alpha, RAD_CARD, RAD_CTRL};
@@ -26,6 +26,33 @@ impl MenuInner {
         let title = Self::tr(snap, "Hệ thống & RAM", "System & RAM", "系统与内存");
         c.draw_subpage_header(title);
         let mut y = sc.dp(50);
+
+        // U2.4: Compact 2x2 health grid (CPU, RAM, MCP, Pet FPS — single flat surface, 'tnum')
+        let g_gap = sc.dp(6);
+        let tile_w = (win_w - sc.dp(20) - g_gap) / 2;
+        let tile_h = sc.dp(34);
+        let ram_val = format!("{}%", snap.sys_ram.load_pct);
+        let mcp_val = if snap.online { "ON" } else { "OFF" };
+        let tiles: [(&str, String, [u8; 4]); 4] = [
+            ("CPU", "—".to_string(), p.ink_muted),
+            ("RAM", ram_val, if snap.sys_ram.load_pct >= 85 { p.status_warn } else { p.status_ok }),
+            ("MCP", mcp_val.to_string(), if snap.online { p.status_ok } else { p.ink_muted }),
+            ("Pet FPS", if snap.visible { "60".to_string() } else { "0".to_string() }, p.accent),
+        ];
+        for (idx, (lbl, val, dot_col)) in tiles.iter().enumerate() {
+            let col_i = (idx % 2) as i32;
+            let row_i = (idx / 2) as i32;
+            let tx = sc.dp(10) + col_i * (tile_w + g_gap);
+            let ty = y + row_i * (tile_h + g_gap);
+            if let Some(mut pm) = PixmapMut::from_bytes(c.canvas, win_w as u32, win_h as u32) {
+                fill_rr_border(&mut pm, (tx as f32, ty as f32, tile_w as f32, tile_h as f32), sc.dpf(RAD_CTRL), p.bg_surface0, p.border_subtle);
+                fill_circle(&mut pm, tx as f32 + sc.dpf(10.0), ty as f32 + tile_h as f32 * 0.5, sc.dpf(3.0), *dot_col);
+            }
+            c.draw_text(c.fonts.badge, lbl, (tx + sc.dp(18), ty + sc.dp(9)), p.ink_secondary);
+            let (vw, _) = c.tmask.measure(c.fonts.mono, val);
+            c.draw_text(c.fonts.mono, val, (tx + tile_w - vw - sc.dp(8), ty + sc.dp(9)), p.ink_primary);
+        }
+        y += tile_h * 2 + g_gap + sc.dp(8);
 
         let card_x = sc.dp(10);
         let card_w = win_w - sc.dp(20);

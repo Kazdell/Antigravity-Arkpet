@@ -21,8 +21,8 @@ use windows_sys::Win32::Graphics::Gdi::{GetObjectW, HFONT, LOGFONTW};
 
 use super::{to_wide, wide_null};
 
-pub const MAX_CACHE_ENTRIES: usize = 256;
-pub const MAX_CACHE_BYTES: usize = 3 * 1024 * 1024;
+pub const MAX_CACHE_ENTRIES: usize = 768;
+pub const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct CachedGlyphMask {

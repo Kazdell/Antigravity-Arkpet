@@ -1,7 +1,7 @@
 use super::*;
 
 impl StudioWindow {
-    pub(super) fn effective_mcp_url(st: &Value) -> (String, bool) {
+    pub(in crate::ui::studio) fn effective_mcp_url(st: &Value) -> (String, bool) {
         let public_mcp = st
             .get("tunnel")
             .and_then(|t| t.get("mcpUrl"))
@@ -98,12 +98,247 @@ impl StudioWindow {
 
     pub(in crate::ui::studio) fn handle_select_tunnel_provider(&mut self, prov: &'static str) {
         self.mcp.set_tunnel_provider(prov);
-        let lbl = if prov == "cloudflared" {
-            self.tr("Đã chọn Cloudflare Quick Tunnel (không cần tài khoản).", "Selected Cloudflare Quick Tunnel (no account required).", "已选择 Cloudflare Quick Tunnel（无需账号）。")
-        } else {
-            self.tr("Đã chọn Tailscale Funnel (URL cố định).", "Selected Tailscale Funnel (fixed URL).", "已选择 Tailscale Funnel（固定域名）。")
+        let lbl = match prov {
+            "relay" => self.tr(
+                "Đã chọn ArkPet Relay — URL cố định, không cần cài thêm phần mềm.",
+                "Selected ArkPet Relay — fixed URL, zero external tools required.",
+                "已选择 ArkPet Relay — 固定域名，无需安装外部工具。",
+            ),
+            "cloudflared" => self.tr(
+                "Đã chọn Cloudflare Quick Tunnel (không cần tài khoản).",
+                "Selected Cloudflare Quick Tunnel (no account required).",
+                "已选择 Cloudflare Quick Tunnel（无需账号）。",
+            ),
+            _ => self.tr(
+                "Đã chọn Tailscale Funnel (URL cố định).",
+                "Selected Tailscale Funnel (fixed URL).",
+                "已选择 Tailscale Funnel（固定域名）。",
+            ),
         };
         self.set_banner(lbl, true);
+    }
+
+    pub(in crate::ui::studio) fn handle_paste_relay_url(&mut self) {
+        let Some(txt) = crate::platform::sys::read_clipboard_text() else {
+            self.set_banner(
+                self.tr("Clipboard trống.", "Clipboard is empty.", "剪贴板为空。"),
+                false,
+            );
+            return;
+        };
+        match self.assistant.set_relay_url(&txt) {
+            Ok(url) => {
+                let msg = if url.is_empty() {
+                    self.tr("Đã đặt lại ArkPet Relay URL mặc định.", "Reset ArkPet Relay URL to default.", "已重置 ArkPet Relay URL 为默认值。").to_string()
+                } else {
+                    format!("ArkPet Relay URL: {url}")
+                };
+                self.set_banner(msg, true);
+            }
+            Err(e) => self.set_banner(e, false),
+        }
+    }
+
+    pub(in crate::ui::studio) fn handle_reset_relay_url(&mut self) {
+        let _ = self.assistant.set_relay_url("");
+        self.set_banner(
+            self.tr("Đã đặt lại ArkPet Relay URL về mặc định.", "Reset ArkPet Relay URL to default.", "已将 ArkPet Relay URL 重置为默认值。"),
+            true,
+        );
+    }
+
+    pub(in crate::ui::studio) fn handle_mcp_setup_cmd(&mut self, cmd: crate::ui::studio::tab_mcp::McpSetupCmd) {
+        use crate::ui::studio::tab_mcp::{self, McpSetupCmd};
+        use crate::core::assistant::mcp_setup::{install_ide_config, IdeSetupPayload, SetupMode};
+        match cmd {
+            McpSetupCmd::SetGuideTrack(t) => {
+                self.layout_cache.set_mcp_guide_track(t);
+                self.invalidate();
+            }
+            McpSetupCmd::InstallIde(target) => {
+                let st = self.mcp.status_json();
+                let (mcp_url, _) = Self::effective_mcp_url(&st);
+                let app_root = if self.rig_data.file_name().and_then(|s| s.to_str()) == Some("rig-data") {
+                    self.rig_data.parent().unwrap_or(&self.rig_data).to_path_buf()
+                } else {
+                    self.rig_data.clone()
+                };
+                let payload = IdeSetupPayload { app_root, mcp_url };
+                match install_ide_config(target, SetupMode::Stdio, &payload) {
+                    Ok(res) => {
+                        self.mcp_sessions_ui.cached_ides = None;
+                        let name = target.display_name();
+                        let msg = match self.lang_code() {
+                            "en" => format!("Installed MCP config for {name} ({})", res.path),
+                            "zh" => format!("已为 {name} 安装 MCP 配置 ({})", res.path),
+                            _ => format!("Đã cài cấu hình MCP cho {name} ({})", res.path),
+                        };
+                        self.set_banner(msg, true);
+                    }
+                    Err(e) => self.set_banner(e, false),
+                }
+            }
+            McpSetupCmd::CopyAiSetupPrompt => {
+                let exe = std::env::current_exe()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "rust-pet.exe".to_string());
+                let prompt = tab_mcp::build_ai_setup_prompt(&exe);
+                if write_clipboard_text(&prompt) {
+                    self.set_banner(
+                        self.tr("Đã copy Prompt cài đặt tự động cho AI Agent!", "Copied AI Agent Auto-Setup Prompt!", "已复制 AI Agent 自动配置提示词！"),
+                        true,
+                    );
+                }
+            }
+            McpSetupCmd::CopyPostConnectPrompt => {
+                let prompt = tab_mcp::build_post_connect_prompt();
+                if write_clipboard_text(&prompt) {
+                    self.set_banner(
+                        self.tr("Đã copy Prompt kiểm tra kết nối Web AI!", "Copied Web AI Post-Connect Prompt!", "已复制 Web AI 连接验证提示词！"),
+                        true,
+                    );
+                }
+            }
+            McpSetupCmd::SetDetailSubtab(t) => {
+                self.mcp_sessions_ui.detail_subtab = t.min(3);
+                if t == 3 { self.refresh_mcp_sessions_cache(true); }
+                self.invalidate();
+            }
+            McpSetupCmd::SetLogsSourceTab(t) => {
+                self.mcp_sessions_ui.logs_source_tab = t.min(1);
+                self.mcp_log_scroll = 0;
+                if t == 1 {
+                    self.mcp_sessions_ui.last_seen_diag_len = crate::core::diagnostic_logs().len();
+                }
+                self.invalidate();
+            }
+            McpSetupCmd::SetToolVerdictFilter(f) => {
+                self.mcp_sessions_ui.tool_verdict_filter = f.min(4);
+                self.mcp_log_scroll = 0;
+                self.invalidate();
+            }
+            McpSetupCmd::SelectDiagIdx(idx) => {
+                self.mcp_sessions_ui.selected_diag_idx = Some(idx);
+                self.invalidate();
+            }
+            McpSetupCmd::StepDiag(delta) => {
+                let all = crate::core::diagnostic_logs();
+                let skip = self.mcp_sessions_ui.logs_cleared_before_len.min(all.len());
+                let vis_len = all.len().saturating_sub(skip);
+                self.mcp_sessions_ui.selected_diag_idx =
+                    tab_mcp::diag_inspector::step_diag_index(self.mcp_sessions_ui.selected_diag_idx, vis_len, delta);
+                self.invalidate();
+            }
+            McpSetupCmd::SelectToolLogIdx(idx) => {
+                self.mcp_sessions_ui.selected_tool_log_idx = if self.mcp_sessions_ui.selected_tool_log_idx == Some(idx) {
+                    None
+                } else {
+                    Some(idx)
+                };
+                self.invalidate();
+            }
+            McpSetupCmd::CopySelectedDiag => {
+                let all = crate::core::diagnostic_logs();
+                let skip = self.mcp_sessions_ui.logs_cleared_before_len.min(all.len());
+                let vis = &all[skip..];
+                if !vis.is_empty() {
+                    let idx = self.mcp_sessions_ui.selected_diag_idx.unwrap_or(vis.len() - 1).min(vis.len() - 1);
+                    if let Some(msg) = vis.get(idx) {
+                        if write_clipboard_text(msg) {
+                            self.mcp_sessions_ui.diag_copied_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                            self.set_banner(self.tr("Đã copy lỗi chẩn đoán.", "Copied diagnostic error.", "已复制诊断错误。"), true);
+                        }
+                    }
+                }
+                self.invalidate();
+            }
+            McpSetupCmd::CopySelectedToolLog => {
+                if let Some(idx) = self.mcp_sessions_ui.selected_tool_log_idx {
+                    let logs = self.mcp.tool_logs();
+                    if let Some(e) = logs.get(idx) {
+                        let txt = format!("[{}] {} ({}, {}ms) {}", e.ts, e.tool, e.verdict, e.duration_ms, e.target);
+                        if write_clipboard_text(&txt) {
+                            self.set_banner(self.tr("Đã copy dòng Tool Call.", "Copied Tool Call entry.", "已复制工具调用记录。"), true);
+                        }
+                    }
+                }
+                self.invalidate();
+            }
+            McpSetupCmd::SetLogLevelFilter(f) => {
+                self.mcp_sessions_ui.log_level_filter = f.min(3);
+                self.invalidate();
+            }
+            McpSetupCmd::ClearLogsDisplay => {
+                self.mcp_sessions_ui.logs_cleared_before_len = crate::core::diagnostic_logs().len();
+                self.mcp_sessions_ui.selected_diag_idx = None;
+                self.mcp_sessions_ui.selected_tool_log_idx = None;
+                self.mcp_log_scroll = 0;
+                self.invalidate();
+            }
+            McpSetupCmd::ToggleTokenReveal => {
+                self.mcp_sessions_ui.reveal_token = !self.mcp_sessions_ui.reveal_token;
+                self.invalidate();
+            }
+            McpSetupCmd::ToggleConfigExpanded => {
+                self.mcp_sessions_ui.config_expanded = !self.mcp_sessions_ui.config_expanded;
+                self.invalidate();
+            }
+            McpSetupCmd::SelectWizardPath(p) => {
+                self.mcp_sessions_ui.wizard_path = p.min(2);
+                self.invalidate();
+            }
+            McpSetupCmd::ApplyPolicyPreset(idx) => {
+                let Some(ws) = self.assistant.active_workspace() else {
+                    self.set_banner(
+                        self.tr(
+                            "Chưa có Workspace đang bật — hãy kích hoạt 1 Workspace trước.",
+                            "No active Workspace — activate a Workspace first.",
+                            "未激活工作区 — 请先启用一个工作区。",
+                        ),
+                        false,
+                    );
+                    return;
+                };
+                let (w, sh, dc, label) = match idx {
+                    0 => (false, false, false, "Read-only"),
+                    1 => (true, false, false, "Workspace Safe"),
+                    2 => (true, true, true, "Full Dev"),
+                    _ => return,
+                };
+                if !self.assistant.update_workspace_flags(&ws.id, Some(w), Some(sh)) {
+                    self.set_banner(
+                        self.tr("Không thể cập nhật chính sách Workspace.", "Failed to update Workspace policy.", "更新工作区策略失败。"),
+                        false,
+                    );
+                    return;
+                }
+                self.settings.desktop_control_enabled = dc;
+                self.patch_setting("desktopControlEnabled", serde_json::Value::from(dc));
+                self.refresh_mcp_sessions_cache(true);
+                self.set_banner(format!("MCP Policy: {label}"), true);
+                self.invalidate();
+            }
+            McpSetupCmd::RequestDestructiveConfirm(kind) => {
+                self.tab = crate::ui::studio::StudioTab::Mcp;
+                self.mcp_sessions_ui.pending_destructive = Some(kind);
+                self.invalidate();
+            }
+            McpSetupCmd::ConfirmDestructive => {
+                if let Some(kind) = self.mcp_sessions_ui.pending_destructive.take() {
+                    if kind == 1 {
+                        self.dispatch_cmd(crate::ui::studio::HitCmd::RevokeMcpOauth);
+                    } else if self.mcp.is_running() {
+                        self.dispatch_cmd(crate::ui::studio::HitCmd::ToggleMcp);
+                    }
+                }
+                self.invalidate();
+            }
+            McpSetupCmd::CancelDestructive => {
+                self.mcp_sessions_ui.pending_destructive = None;
+                self.invalidate();
+            }
+        }
     }
 
     pub(in crate::ui::studio) fn handle_create_workspace(&mut self) {

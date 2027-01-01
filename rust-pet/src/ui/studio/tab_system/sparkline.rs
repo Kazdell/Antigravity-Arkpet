@@ -2,32 +2,32 @@
 
 use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Stroke, StrokeDash, Transform};
 
-use crate::core::sys_health::{compute_commit_pct, history_min_max_latest};
+use crate::core::sys_health::{compute_commit_pct, history_min_max_latest, RamHistoryPoint};
 use crate::platform::gfx::{fill_circle, fill_rr_border, RectI};
 use crate::ui::studio::StudioWindow;
 use crate::ui::theme::ThemePalette;
 
-fn compute_sparkline_y_range(points: &[(u8, u8)], cur_load: u8, cur_commit: u8) -> (u8, u8) {
-    let (mut min_v, mut max_v) = (cur_load.min(cur_commit), cur_load.max(cur_commit));
-    for &(l, c) in points {
-        min_v = min_v.min(l).min(c);
-        max_v = max_v.max(l).max(c);
-    }
-    let mut lo = (min_v.saturating_sub(10) / 10) * 10;
-    let mut hi = (max_v.saturating_add(10).min(100).div_ceil(10)) * 10;
-    if hi.saturating_sub(lo) < 20 {
-        let mid = ((lo as u16 + hi as u16) / 2).clamp(10, 90) as u8;
-        lo = mid.saturating_sub(10);
-        hi = (mid.saturating_add(10)).min(100);
-    }
-    (lo, hi.max(lo.saturating_add(10)))
-}
-
 impl StudioWindow {
+    fn compute_sparkline_y_range(points: &[RamHistoryPoint], cur_load: u8, cur_commit: u8) -> (u8, u8) {
+        let (mut min_v, mut max_v) = (cur_load.min(cur_commit), cur_load.max(cur_commit));
+        for pt in points {
+            min_v = min_v.min(pt.ram_pct).min(pt.commit_pct);
+            max_v = max_v.max(pt.ram_pct).max(pt.commit_pct);
+        }
+        let mut lo = (min_v.saturating_sub(10) / 10) * 10;
+        let mut hi = (max_v.saturating_add(10).min(100).div_ceil(10)) * 10;
+        if hi.saturating_sub(lo) < 20 {
+            let mid = ((lo as u16 + hi as u16) / 2).clamp(10, 90) as u8;
+            lo = mid.saturating_sub(10);
+            hi = (mid.saturating_add(10)).min(100);
+        }
+        (lo, hi.max(lo.saturating_add(10)))
+    }
+
     /// Draws the RAM load + commit pressure sparkline (auto Y-axis, area fill, live dots) inside Card 1.
-    pub(super) fn draw_sys_sparkline(&mut self, x: i32, y: i32, w: i32, clip: RectI, p: ThemePalette) {
+    pub(super) fn draw_sys_sparkline(&mut self, x: i32, y: i32, w: i32, plot_h: i32, clip: RectI, p: ThemePalette) {
         let s = self.dpi_scale;
-        let plot = RectI::new(x, y, w, s.dp(140));
+        let plot = RectI::new(x, y, w, plot_h.max(s.dp(72)));
         let used_thresh = self.settings.ram_alert_used_pct.clamp(50, 95);
         let commit_thresh = self.settings.ram_alert_commit_pct.clamp(60, 98);
         let commit_used_mb = self.sys_tab.snapshot.ram.commit_used_mb;
@@ -38,13 +38,22 @@ impl StudioWindow {
             Some((lo, hi, now_p)) => format!("Min {lo}% · Now {now_p}% · Peak {hi}%"),
             None => format!("Min {cur_load}% · Now {cur_load}% · Peak {cur_load}%"),
         };
-        let points: Vec<(u8, u8)> = self
-            .sys_tab
-            .history
-            .iter()
-            .map(|r| (r.load_pct, r.commit_pct))
-            .collect();
-        let (y_lo, y_hi) = compute_sparkline_y_range(&points, cur_load, commit_pct);
+        let hist_pts: Vec<RamHistoryPoint> = if !self.sys_tab.history_points.is_empty() {
+            self.sys_tab.history_points.clone()
+        } else {
+            self.sys_tab
+                .history
+                .iter()
+                .map(|r| RamHistoryPoint {
+                    ram_pct: r.load_pct,
+                    commit_pct: r.commit_pct,
+                    top_exe: String::new(),
+                    top_mb: 0,
+                })
+                .collect()
+        };
+        let points: Vec<(u8, u8)> = hist_pts.iter().map(|pt| (pt.ram_pct, pt.commit_pct)).collect();
+        let (y_lo, y_hi) = Self::compute_sparkline_y_range(&hist_pts, cur_load, commit_pct);
         let y_span = (y_hi - y_lo).max(1) as f32;
 
         let intersects = plot.y + plot.h > clip.y
@@ -242,12 +251,6 @@ impl StudioWindow {
         }
 
         let stats_y = y + plot.h + s.dp(5);
-        self.with_pm(|pm| {
-            fill_circle(pm, x as f32 + s.dpf(4.0), stats_y as f32 + s.dpf(7.0), s.dpf(3.0), p.accent);
-        });
-        let legend_left = format!("RAM % · {left_txt}");
-        self.draw_text_clipped(self.font_mono, &legend_left, x + s.dp(12), stats_y, p.ink_secondary, clip);
-
         let c_used_g = commit_used_mb as f64 / 1024.0;
         let c_lim_g = commit_limit_mb as f64 / 1024.0;
         let right_txt = format!("Commit {c_used_g:.1} / {c_lim_g:.1} GB ({commit_pct}%)");
@@ -258,26 +261,86 @@ impl StudioWindow {
             p.status_warn
         };
         let rx_txt = x + w - rw;
+        let legend_left = format!("RAM % · {left_txt}");
+        let left_max = (rx_txt - s.dp(18) - (x + s.dp(12))).max(s.dp(40));
+        let left_tr = self.truncate(self.font_mono, &legend_left, left_max);
         self.with_pm(|pm| {
+            fill_circle(pm, x as f32 + s.dpf(4.0), stats_y as f32 + s.dpf(7.0), s.dpf(3.0), p.accent);
             fill_circle(pm, rx_txt as f32 - s.dpf(8.0), stats_y as f32 + s.dpf(7.0), s.dpf(3.0), r_col);
         });
+        self.draw_text_clipped(self.font_mono, &left_tr, x + s.dp(12), stats_y, p.ink_secondary, clip);
         self.draw_text_clipped(self.font_mono, &right_txt, rx_txt, stats_y, r_col, clip);
+
+        // U4.2: Spike click-to-inspect hit-zones (6 slices across timeline) + M-UI-06 snapshot popover
+        if intersects {
+            let slices = 6i32;
+            let sw = (plot.w - s.dp(36)).max(slices) / slices;
+            for si in 0..slices {
+                let sr = RectI::new(plot.x + s.dp(36) + si * sw, plot.y, sw, plot.h);
+                if let Some(hit) = Self::intersect_rect(sr, clip) {
+                    self.zone(hit, crate::ui::studio::HitCmd::SysU4(1, si as u8));
+                }
+            }
+            if let Some(idx) = self.sys_tab.u4.inspected_spike {
+                // Vertical hairline at selected slice (zero occlusion over curve)
+                let hx = (plot.x + s.dp(36) + (idx as i32) * sw + sw / 2) as f32;
+                self.with_pm(|pm| {
+                    crate::platform::gfx::draw_divider_1px(
+                        pm,
+                        (hx, (plot.y + s.dp(4)) as f32),
+                        (hx, (plot.y + plot.h - s.dp(4)) as f32),
+                        p.border_control,
+                    );
+                });
+                // Inline 32dp strip directly below legend (never overlaps plot)
+                let strip_r = RectI::new(x, stats_y + s.dp(18), w, s.dp(32));
+                if let Some(vis) = Self::intersect_rect(strip_r, clip) {
+                    self.with_pm(|pm| {
+                        fill_rr_border(pm, (vis.x as f32, vis.y as f32, vis.w as f32, vis.h as f32), s.dpf(4.0), p.bg_base, p.border_subtle);
+                    });
+                    let pt_idx = (idx as usize * hist_pts.len()) / 6;
+                    let hist_pt = hist_pts.get(pt_idx);
+                    let sample_pct = hist_pt.map(|pt| pt.ram_pct).unwrap_or(cur_load);
+                    let top_txt = match hist_pt {
+                        Some(pt) if !pt.top_exe.is_empty() => format!("{} ({} MB)", pt.top_exe, pt.top_mb),
+                        _ => "—".to_string(),
+                    };
+                    let close_w = s.dp(26);
+                    let close_h = s.dp(24);
+                    let close_r = RectI::new(strip_r.x + strip_r.w - close_w - s.dp(4), strip_r.y + (strip_r.h - close_h) / 2, close_w, close_h);
+                    self.draw_pill_btn_clipped(&close_r, "×", crate::ui::studio::widgets::BtnTone::Secondary, None, Some(clip));
+                    if let Some(chit) = Self::intersect_rect(close_r, clip) {
+                        self.zone(chit, crate::ui::studio::HitCmd::SysU4(1, idx));
+                    }
+                    let info = format!("Spike #{} · RAM {sample_pct}% · Top: {top_txt}", idx + 1);
+                    let max_tw = (close_r.x - strip_r.x - s.dp(14)).max(s.dp(60));
+                    let info_tr = self.truncate(self.font_mono, &info, max_tw);
+                    let (_, th) = self.measure(self.font_mono, &info_tr);
+                    self.draw_text_clipped(self.font_mono, &info_tr, strip_r.x + s.dp(8), strip_r.y + (strip_r.h - th) / 2, p.ink_primary, vis);
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::compute_sparkline_y_range;
+    use super::super::super::StudioWindow;
+    use crate::core::sys_health::RamHistoryPoint;
+
+    fn pt(ram_pct: u8, commit_pct: u8) -> RamHistoryPoint {
+        RamHistoryPoint { ram_pct, commit_pct, top_exe: String::new(), top_mb: 0 }
+    }
 
     #[test]
     fn sparkline_y_range_zooms_tightly_for_small_fluctuations() {
-        let pts = vec![(54, 57), (58, 56), (62, 59)];
-        assert_eq!(compute_sparkline_y_range(&pts, 62, 59), (40, 80));
+        let pts = vec![pt(54, 57), pt(58, 56), pt(62, 59)];
+        assert_eq!(StudioWindow::compute_sparkline_y_range(&pts, 62, 59), (40, 80));
     }
 
     #[test]
     fn sparkline_y_range_spans_full_for_wide_swings() {
-        let pts = vec![(5, 10), (95, 88)];
-        assert_eq!(compute_sparkline_y_range(&pts, 95, 88), (0, 100));
+        let pts = vec![pt(5, 10), pt(95, 88)];
+        assert_eq!(StudioWindow::compute_sparkline_y_range(&pts, 95, 88), (0, 100));
     }
 }

@@ -40,3 +40,8 @@ docs/
 AGENTS.md
 dist/
 Microsoft/Windows/PowerShell/ModuleAnalysisCache
+
+# Cloudflare Wrangler local artifacts & source maps
+.wrangler/
+*.js.map
+*.sqlite*

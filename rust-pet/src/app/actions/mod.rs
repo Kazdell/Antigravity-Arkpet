@@ -242,8 +242,11 @@ impl AppState {
     }
 
     fn save_companions(&mut self) {
+        self.settings.sync_companion_configs();
         let val = serde_json::to_value(&self.settings.companion_pets).unwrap_or(Value::Array(vec![]));
         self.patch_setting("companionPets", val);
+        let cfg_val = serde_json::to_value(&self.settings.companion_configs).unwrap_or(Value::Array(vec![]));
+        self.patch_setting("companion_configs", cfg_val);
         self.companions.sync_desired(
             &self.settings,
             &self.metrics,

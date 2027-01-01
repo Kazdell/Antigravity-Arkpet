@@ -13,6 +13,10 @@ impl SpinePlayer {
         }
     }
 
+    pub fn last_render_bbox(&self) -> Option<(usize, usize, usize, usize)> {
+        self.last_render_bbox
+    }
+
     fn grab_tilt_deg(&self) -> f32 {
         if self.handle.is_null() {
             0.0
@@ -542,6 +546,7 @@ impl SpinePlayer {
                 rgba_out.resize(need, 0);
             }
             rgba_out.fill(0);
+            self.last_render_bbox = None;
             return (base_h, base_h);
         };
         let bounds = self.get_clip_world_bounds(&_act_clip, &act_anim, is_custom);
@@ -600,8 +605,9 @@ impl SpinePlayer {
         if rgba_out.len() != need {
             rgba_out.resize(need, 0);
         }
+        let mut bbox = [0 as c_int, 0 as c_int, -1 as c_int, -1 as c_int];
         unsafe {
-            sp38_render(
+            sp38_render_ex(
                 self.handle,
                 rgba_out.as_mut_ptr(),
                 out_w as c_int,
@@ -610,6 +616,7 @@ impl SpinePlayer {
                 cam.1,
                 cam.2,
                 c_int::from(flip_x),
+                bbox.as_mut_ptr(),
             );
             if applied_root_tilt_deg != 0.0 || applied_root_dx != 0.0 {
                 sp38_mod_bone(
@@ -629,6 +636,15 @@ impl SpinePlayer {
                 sp38_update_world(self.handle);
             }
         }
+        self.last_render_bbox = if bbox[2] >= bbox[0] && bbox[3] >= bbox[1] {
+            let x0 = (bbox[0].max(0) as usize).min(out_w);
+            let y0 = (bbox[1].max(0) as usize).min(out_h);
+            let x1 = (bbox[2].max(0) as usize).saturating_add(1).min(out_w);
+            let y1 = (bbox[3].max(0) as usize).saturating_add(1).min(out_h);
+            (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+        } else {
+            None
+        };
         (out_w, out_h)
     }
 }

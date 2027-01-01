@@ -5,7 +5,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA
 
 use crate::core::persona::ReactionParticle;
 use crate::platform::gfx::{
-    blit_rgba_premul, ellipse, fill_circle, fill_rr, stroke_rr, DibSurface, GdiTextMask,
+    blit_rgba_premul, compute_alpha_bbox, ellipse, fill_circle, fill_rr, stroke_rr, DibSurface,
+    GdiTextMask,
 };
 use crate::ui::theme::{CatppuccinFlavor, ThemePalette, UiAccent};
 
@@ -73,10 +74,17 @@ fn draw_sprite_halo(
         alpha_val as u8,
     ];
     let (sw, sh) = ssize;
+    let Some(bbox) = compute_alpha_bbox(sprite, sw, sh) else {
+        return;
+    };
+    let x0 = bbox.x.max(0) as usize;
+    let y0 = bbox.y.max(0) as usize;
+    let x1 = ((bbox.x + bbox.w) as usize).min(sw);
+    let y1 = ((bbox.y + bbox.h) as usize).min(sh);
     let row_stride = sw * 4;
-    for sy in 0..sh {
+    for sy in y0..y1 {
         let row_off = sy * row_stride;
-        for sx in 0..sw {
+        for sx in x0..x1 {
             if sprite[row_off + sx * 4 + 3] < 64 {
                 continue;
             }

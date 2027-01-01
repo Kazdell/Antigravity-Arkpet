@@ -1,5 +1,6 @@
 mod input;
 mod render;
+mod render_blocks;
 mod stream;
 
 use std::cell::Cell;
@@ -37,7 +38,7 @@ use input::{
     edit_subclass_proc, EditSubclassState, WM_APP_EDIT_CHANGED, WM_APP_EDIT_ESC,
     WM_APP_EDIT_FOCUS, WM_APP_EDIT_NAV, WM_APP_EDIT_SUBMIT, WM_APP_EDIT_TAB,
 };
-use render::HitRects;
+use render_blocks::HitRects;
 
 pub(super) const DRAWER_W: i32 = 414;
 pub(super) const DRAWER_H: i32 = 520;
@@ -153,6 +154,7 @@ pub struct QuickChatWindow {
     pub(super) feed_scroll: i32,
     pub(super) hover_pt: (i32, i32),
     pub(super) last_hover_sig: Option<(i32, i32, i32, i32)>,
+    pub(super) last_stream_paint: Option<std::time::Instant>,
     win_pos: (i32, i32),
     saved_pos: Option<(i32, i32)>,
     last_anchor: (i32, i32, i32, i32),
@@ -224,6 +226,7 @@ impl QuickChatWindow {
             feed_scroll: 0,
             hover_pt: (-1, -1),
             last_hover_sig: None,
+            last_stream_paint: None,
             win_pos: (100, 100),
             saved_pos: None,
             last_anchor: (100, 100, 152, 152),

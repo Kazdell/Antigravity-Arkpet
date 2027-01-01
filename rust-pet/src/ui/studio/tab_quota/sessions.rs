@@ -1,11 +1,10 @@
-//! Quota tab: session picker (Auto / pinned), recent-session history and popover.
+//! Quota tab: unified SSOT top session picker, recent-session list and popover.
 
 use crate::platform::gfx::{fill_circle, fill_rr, fill_rr_border, fill_rr_shadow, RectI};
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::studio::widgets::BtnTone;
 use crate::ui::studio::{HitCmd, StudioWindow};
 use crate::ui::theme::{ThemePalette, RAD_CARD, RAD_CTRL};
-
 
 /// `diff_sec` seconds ago -> "vừa xong" / "5m trước" / "2h trước" / "3d trước".
 pub(super) fn age_label(diff_sec: i64, lang: &str) -> String {
@@ -34,139 +33,141 @@ fn inside(r: RectI, vc: RectI) -> bool {
 }
 
 impl StudioWindow {
-    /// Auto/Unpin pill + clickable session selector inside the Context Window detail card.
-    pub(super) fn draw_session_controls(&mut self, card: RectI, x0: i32, w_in: i32, vc: RectI, p: ThemePalette) {
+    /// Unified SSOT top strip: left session picker (+ unpin when pinned), right Pet Activity pill.
+    pub(super) fn draw_quota_top_session_bar(&mut self, bar: RectI, clip: RectI, p: ThemePalette) {
         let sc = self.dpi_scale;
         let pinned = self.metrics.is_conv_pinned;
-        let pill = RectI::new(x0 + w_in - sc.dp(104), card.y + sc.dp(36), sc.dp(104), sc.dp(22));
-        if inside(pill, vc) {
-            if pinned {
-                let lbl = self.tr("↺ Bỏ ghim", "↺ Unpin", "↺ 取消固定");
-                self.draw_pill_btn(&pill, lbl, BtnTone::AccentOutline, None);
-                self.zone(pill, HitCmd::SelectPinnedConv(String::new()));
-            } else {
-                let lbl = self.tr("● Tự động", "● Auto", "● 自动");
-                self.draw_pill_btn(&pill, lbl, BtnTone::Secondary, None);
-                self.zone(pill, HitCmd::ToggleConvPopover);
-            }
+
+        // Right: compact Pet Activity pill
+        let pats = self.settings.pet_count;
+        let rems = self.assistant.pending_count();
+        let sws = self.active_swarm_workers().len();
+        let act_txt = match self.lang_code() {
+            "en" => format!("Headpats: {pats} · Rem: {rems} · Swarm: {sws}"),
+            "zh" => format!("摸头: {pats} · 提醒: {rems} · Swarm: {sws}"),
+            _ => format!("Vỗ đầu: {pats} · Nhắc: {rems} · Swarm: {sws}"),
+        };
+        let (aw, ah) = self.measure(self.font_mono, &act_txt);
+        let act_w = aw + sc.dp(20);
+        let act_r = RectI::new(bar.x + bar.w - act_w, bar.y + sc.dp(4), act_w, sc.dp(24));
+        if act_r.x > bar.x + sc.dp(260) {
+            self.with_pm(|pm| fill_rr(pm, (act_r.x as f32, act_r.y as f32, act_r.w as f32, act_r.h as f32), sc.dpf(RAD_CTRL), p.bg_surface0));
+            self.draw_text_clipped(self.font_mono, &act_txt, act_r.x + sc.dp(10), act_r.y + (act_r.h - ah) / 2, p.ink_secondary, clip);
         }
 
-        let sel = RectI::new(x0, card.y + sc.dp(58), w_in, sc.dp(21));
-        if !inside(sel, vc) {
-            return;
-        }
+        // Left: unified session picker pill + optional Unpin button
+        let unpin_w = if pinned { sc.dp(88) } else { 0 };
+        let avail_left = (if act_r.x > bar.x + sc.dp(260) { act_r.x - bar.x - sc.dp(12) } else { bar.w } - unpin_w).max(sc.dp(180));
+        let sel_w = avail_left.min(sc.dp(460));
+        let sel = RectI::new(bar.x, bar.y, sel_w, bar.h);
         let hov = sel.contains(self.hover_pt.0, self.hover_pt.1);
-        let border = if self.conv_popover_open || hov { p.accent } else { p.border_control };
+        let bg = if pinned || hov { p.bg_surface0 } else { p.bg_mantle };
+        let conv_open = matches!(self.overlay.active, super::super::widgets::overlay_state::ActiveOverlay::QuotaConvPopover { .. });
+        let border = if conv_open || hov { p.border_control } else { p.border_subtle };
         self.with_pm(|pm| {
-            fill_rr_border(
-                pm,
-                (sel.x as f32, sel.y as f32, sel.w as f32, sel.h as f32),
-                sc.dpf(RAD_CTRL),
-                p.bg_base,
-                border,
-            )
+            fill_rr_border(pm, (sel.x as f32, sel.y as f32, sel.w as f32, sel.h as f32), sc.dpf(RAD_CTRL), bg, border);
+            let dot_col = if pinned { p.status_warn } else { p.status_ok };
+            fill_circle(pm, sel.x as f32 + sc.dpf(12.0), sel.y as f32 + sel.h as f32 * 0.5, sc.dpf(3.0), dot_col);
         });
-        let sess = self.tr("Phiên", "Session", "会话");
-        let tag = if pinned { self.tr(" [GHIM]", " [PIN]", " [固定]") } else { "" };
+        let mode_lbl = if pinned {
+            self.tr("Đã ghim", "Pinned", "已固定")
+        } else {
+            self.tr("Tự động", "Auto", "自动")
+        };
         let title = if self.metrics.active_conv_title.is_empty() {
             self.tr("Chưa có phiên", "No session yet", "暂无会话").to_string()
         } else {
             self.metrics.active_conv_title.clone()
         };
-        let txt = self.truncate(self.font_badge, &format!("{sess}{tag}: {title}"), sel.w - sc.dp(30));
-        let (_, th) = self.measure(self.font_badge, &txt);
-        let fg = if pinned { p.status_warn } else { p.ink_secondary };
-        self.draw_text_clipped(self.font_badge, &txt, sel.x + sc.dp(8), sel.y + ((sel.h - th) / 2).max(1), fg, vc);
-        let is_open = self.conv_popover_open;
-        let chev_col = if is_open || hov { p.accent } else { p.ink_muted };
+        let txt = self.truncate(self.font_small, &format!("{mode_lbl} · {title}"), sel.w - sc.dp(42));
+        let (_, th) = self.measure(self.font_small, &txt);
+        self.draw_text_clipped(self.font_small, &txt, sel.x + sc.dp(22), sel.y + ((sel.h - th) / 2).max(1), p.ink_primary, clip);
+        let is_open = conv_open;
+        let chev_col = if is_open || hov { p.ink_primary } else { p.ink_muted };
         self.with_pm(|pm| {
             draw_icon(
                 pm,
                 IconKind::Chevron(is_open),
-                (sel.x + sel.w) as f32 - sc.dpf(11.0),
+                (sel.x + sel.w) as f32 - sc.dpf(12.0),
                 sel.y as f32 + sel.h as f32 * 0.5,
                 sc.dpf(11.0),
                 chev_col,
             );
         });
         self.zone(sel, HitCmd::ToggleConvPopover);
-        self.conv_popover_rect = sel;
+        self.overlay.conv_popover_rect = sel;
+
+        if pinned {
+            let unpin_r = RectI::new(sel.x + sel.w + sc.dp(8), bar.y + sc.dp(3), sc.dp(80), sc.dp(26));
+            self.draw_pill_btn(&unpin_r, self.tr("↺ Bỏ ghim", "↺ Unpin", "↺ 取消固定"), BtnTone::SoftActive, None);
+            self.zone(unpin_r, HitCmd::SelectPinnedConv(String::new()));
+        }
     }
 
     pub(super) fn draw_recent_sessions_card(&mut self, card: RectI, clip: RectI, p: ThemePalette) {
         let Some(vc) = self.draw_card_box_clipped(card, clip, p) else { return };
         let sc = self.dpi_scale;
-        let pats = self.settings.pet_count;
-        let rems = self.assistant.pending_count();
-        let sws = self.active_swarm_workers().len();
-        let summary = match self.lang_code() {
-            "en" => format!("Headpats: {pats}   ·   Reminders: {rems}   ·   Active Swarms: {sws}"),
-            "zh" => format!("摸头次数: {pats}   ·   待办提醒: {rems}   ·   运行中 Swarm: {sws}"),
-            _ => format!("Lượt vỗ đầu: {pats}   ·   Nhắc nhở chờ: {rems}   ·   Swarm đang chạy: {sws}"),
-        };
-        self.draw_text_clipped(self.font_mono, &summary, card.x + sc.dp(16), card.y + sc.dp(14), p.ink_primary, vc);
         self.draw_text_clipped(
-            self.font_badge,
-            self.tr("PHIÊN LÀM VIỆC GẦN ĐÂY", "RECENT SESSIONS", "近期会话"),
+            self.font_h2,
+            self.tr("PHIÊN ANTIGRAVITY GẦN ĐÂY", "RECENT ANTIGRAVITY SESSIONS", "近期 Antigravity 会话"),
             card.x + sc.dp(16),
-            card.y + sc.dp(44),
-            p.ink_muted,
+            card.y + sc.dp(14),
+            p.ink_primary,
             vc,
         );
+        let hint_txt = self.tr("Bấm để ghim theo dõi", "Click to pin", "点击固定");
+        let (hw, _) = self.measure(self.font_badge, hint_txt);
+        self.draw_text_clipped(self.font_badge, hint_txt, card.x + card.w - sc.dp(16) - hw, card.y + sc.dp(16), p.ink_muted, vc);
 
         let pinned_id = self.settings.pinned_conversation_id.clone();
         let is_pinned = self.metrics.is_conv_pinned;
-        if is_pinned {
-            let pill = RectI::new(card.x + card.w - sc.dp(16) - sc.dp(160), card.y + sc.dp(40), sc.dp(160), sc.dp(22));
-            if inside(pill, vc) {
-                let lbl = self.tr("↺ Bỏ ghim → Tự động", "↺ Unpin → Auto", "↺ 取消固定 → 自动");
-                self.draw_pill_btn(&pill, lbl, BtnTone::AccentOutline, None);
-                self.zone(pill, HitCmd::SelectPinnedConv(String::new()));
-            }
-        } else {
-            let status_txt = self.tr("Tự động theo dõi", "Auto-following", "自动跟随");
-            let (tw, th) = self.measure(self.font_badge, status_txt);
-            let right_x = card.x + card.w - sc.dp(16);
-            let txt_x = right_x - tw;
-            let row_r = RectI::new(txt_x - sc.dp(14), card.y + sc.dp(40), tw + sc.dp(14), sc.dp(22));
-            if inside(row_r, vc) {
-                let dot_cx = (txt_x - sc.dp(7)) as f32;
-                let dot_cy = (card.y + sc.dp(51)) as f32;
-                self.with_pm(|pm| fill_circle(pm, dot_cx, dot_cy, sc.dpf(3.0), p.status_ok));
-                self.draw_text_clipped(self.font_badge, status_txt, txt_x, card.y + sc.dp(40) + (sc.dp(22) - th) / 2, p.ink_muted, vc);
-            }
-        }
-
         let convs = self.quota_vm.get().conv_rows.clone();
-        let (live_tag, pin_tag) = (self.tr("[LIVE] ", "[LIVE] ", "[实时] "), self.tr("[GHIM] ", "[PIN] ", "[固定] "));
-        let mut cy = card.y + sc.dp(68);
+        let list_top = card.y + sc.dp(44);
+        let list_h = (card.y + card.h - list_top - sc.dp(12)).max(sc.dp(40));
+        let list_clip = RectI::new(card.x + sc.dp(14), list_top, card.w - sc.dp(28), list_h);
+
+        let row_h = sc.dp(32);
+        let step = sc.dp(38);
+        let total_h = (convs.len() as i32 * step - sc.dp(6)).max(0);
+        self.quota_max_scroll = (total_h - list_clip.h).max(0);
+        self.quota_scroll = self.quota_scroll.clamp(0, self.quota_max_scroll);
+
+        let (live_tag, pin_tag) = (self.tr("LIVE", "LIVE", "实时"), self.tr("GHIM", "PIN", "固定"));
+        let mut cy = list_clip.y - self.quota_scroll;
         for c in &convs {
-            let row = RectI::new(card.x + sc.dp(10), cy, card.w - sc.dp(20), sc.dp(26));
-            cy += sc.dp(28);
-            if !inside(row, vc) {
+            let row = RectI::new(list_clip.x, cy, list_clip.w, row_h);
+            cy += step;
+            if !inside(row, list_clip) {
                 continue;
             }
             let active = c.active;
             let hov = row.contains(self.hover_pt.0, self.hover_pt.1);
-            if active || hov {
-                let bg = if active { p.bg_surface0 } else { p.hover_row_bg };
-                self.with_pm(|pm| fill_rr(pm, (row.x as f32, row.y as f32, row.w as f32, row.h as f32), sc.dpf(RAD_CTRL), bg));
-            }
-            if active {
-                let bar = if is_pinned { p.status_warn } else { p.accent };
-                self.with_pm(|pm| fill_rr(pm, (row.x as f32, (row.y + sc.dp(4)) as f32, sc.dpf(2.0), (row.h - sc.dp(8)) as f32), 0.0, bar));
-            }
+            let bg = if active { p.bg_surface0 } else if hov { p.hover_row_bg } else { p.bg_base };
+            let br = if active { p.border_control } else { p.border_subtle };
+            self.with_pm(|pm| {
+                fill_rr_border(pm, (row.x as f32, row.y as f32, row.w as f32, row.h as f32), sc.dpf(RAD_CTRL), bg, br);
+            });
+
             let (tw, th) = self.measure(self.font_mono, &c.stats_list);
             let ty = row.y + ((row.h - th) / 2).max(1);
-            self.draw_text_clipped(self.font_mono, &c.stats_list, row.x + row.w - sc.dp(10) - tw, ty, p.ink_muted, vc);
-            let prefix = if !active { "" } else if is_pinned { pin_tag } else { live_tag };
-            let title = if prefix.is_empty() {
-                self.truncate(self.font_small, &c.title, row.w - tw - sc.dp(36))
-            } else {
-                self.truncate(self.font_small, &format!("{prefix}{}", c.title), row.w - tw - sc.dp(36))
-            };
+            self.draw_text_clipped(self.font_mono, &c.stats_list, row.x + row.w - sc.dp(10) - tw, ty, p.ink_muted, list_clip);
+
+            let mut tx = row.x + sc.dp(10);
+            if active {
+                let tag = if is_pinned { pin_tag } else { live_tag };
+                let (tbg, tfg) = if is_pinned { (p.warn_soft_bg, p.status_warn) } else { (p.accent_soft_bg, p.accent_soft_fg) };
+                let pw = self.measure(self.font_badge, tag).0 + sc.dp(12);
+                let pr = RectI::new(tx, row.y + sc.dp(7), pw, sc.dp(18));
+                self.with_pm(|pm| fill_rr(pm, (pr.x as f32, pr.y as f32, pr.w as f32, pr.h as f32), sc.dpf(RAD_CTRL), tbg));
+                self.draw_text_clipped(self.font_badge, tag, pr.x + sc.dp(6), pr.y + sc.dp(2), tfg, pr);
+                tx = pr.x + pr.w + sc.dp(8);
+            }
+            let max_w = (row.x + row.w - sc.dp(18) - tw - tx).max(sc.dp(60));
+            let title = self.truncate(self.font_small, &c.title, max_w);
+            let (_, sth) = self.measure(self.font_small, &title);
             let fg = if active { p.ink_primary } else { p.ink_secondary };
-            self.draw_text_clipped(self.font_small, &title, row.x + sc.dp(12), row.y + ((row.h - th) / 2).max(1), fg, vc);
+            self.draw_text_clipped(self.font_small, &title, tx, row.y + ((row.h - sth) / 2).max(1), fg, list_clip);
+
             let cmd = if !pinned_id.is_empty() && pinned_id == c.id {
                 HitCmd::SelectPinnedConv(String::new())
             } else {
@@ -177,43 +178,33 @@ impl StudioWindow {
         if convs.is_empty() {
             self.draw_text_clipped(
                 self.font_small,
-                self.tr(
-                    "Chưa tìm thấy phiên Antigravity nào.",
-                    "No Antigravity sessions found yet.",
-                    "尚未发现 Antigravity 会话。",
-                ),
-                card.x + sc.dp(16),
-                cy,
+                self.tr("Chưa tìm thấy phiên Antigravity nào.", "No Antigravity sessions found yet.", "尚未发现 Antigravity 会话。"),
+                list_clip.x + sc.dp(2),
+                list_clip.y + sc.dp(6),
                 p.ink_muted,
-                vc,
+                list_clip,
             );
         }
     }
 
-    pub(super) fn draw_conv_popover_overlay(&mut self, bounds: RectI, p: ThemePalette) {
-        let anchor = self.conv_popover_rect;
-        if !self.conv_popover_open || anchor.w <= 0 {
+    pub(in crate::ui::studio) fn draw_conv_popover_overlay(&mut self, bounds: RectI, p: ThemePalette) {
+        let anchor = self.overlay.conv_popover_rect;
+        if anchor.w <= 0 {
             return;
         }
         let sc = self.dpi_scale;
         let convs = self.quota_vm.get().conv_rows.clone();
         let (item_h, pad) = (sc.dp(28), sc.dp(6));
-        let pop_w = anchor.w.max(sc.dp(280)).min((bounds.w - sc.dp(16)).max(200));
+        let pop_w = anchor.w.max(sc.dp(300)).min((bounds.w - sc.dp(16)).max(200));
         let pop_h = (convs.len() as i32 + 1) * item_h + pad * 2;
-        let min_x = bounds.x + sc.dp(6);
-        let pop_x = anchor.x.clamp(min_x, (bounds.x + bounds.w - pop_w - sc.dp(6)).max(min_x));
-        let below = anchor.y + anchor.h + sc.dp(4);
-        let pop_y = if below + pop_h <= bounds.y + bounds.h - sc.dp(6) {
-            below
-        } else {
-            (anchor.y - pop_h - sc.dp(4)).max(bounds.y + sc.dp(6))
-        };
-        let pop = RectI::new(pop_x, pop_y, pop_w, pop_h);
+        let pop = Self::clamp_popover(anchor, pop_w, pop_h, bounds, sc.dp(6));
+        self.overlay.last_overlay_rect = Some(pop);
         self.with_pm(|pm| {
             let rf = (pop.x as f32, pop.y as f32, pop.w as f32, pop.h as f32);
             fill_rr_shadow(pm, rf, sc.dpf(RAD_CARD), 96);
-            fill_rr_border(pm, rf, sc.dpf(RAD_CARD), p.bg_surface0, p.accent_ring);
+            fill_rr_border(pm, rf, sc.dpf(RAD_CARD), p.bg_surface0, p.border_control);
         });
+        self.zone(pop, HitCmd::Noop);
         let is_pinned = self.metrics.is_conv_pinned;
         let mut entries: Vec<(String, String, String, bool)> = Vec::with_capacity(convs.len() + 1);
         entries.push((
@@ -229,7 +220,7 @@ impl StudioWindow {
             let ir = RectI::new(pop.x + pad, pop.y + pad + idx as i32 * item_h, pop.w - pad * 2, item_h);
             let hov = ir.contains(self.hover_pt.0, self.hover_pt.1);
             if selected || hov {
-                let bg = if selected { p.bg_surface0 } else { p.hover_row_bg };
+                let bg = if selected { p.accent_soft_bg } else { p.hover_row_bg };
                 self.with_pm(|pm| fill_rr(pm, (ir.x as f32, ir.y as f32, ir.w as f32, ir.h as f32), sc.dpf(RAD_CTRL), bg));
             }
             let (tw, th) = self.measure(self.font_mono, &stats);
@@ -239,8 +230,9 @@ impl StudioWindow {
             }
             let prefix = if selected && !id.is_empty() { "✓ " } else { "" };
             let txt = self.truncate(self.font_small, &format!("{prefix}{title}"), ir.w - tw - sc.dp(28));
+            let (_, sth) = self.measure(self.font_small, &txt);
             let fg = if selected { p.ink_primary } else { p.ink_secondary };
-            self.draw_text_clipped(self.font_small, &txt, ir.x + sc.dp(8), ir.y + ((ir.h - th) / 2).max(1), fg, bounds);
+            self.draw_text_clipped(self.font_small, &txt, ir.x + sc.dp(8), ir.y + ((ir.h - sth) / 2).max(1), fg, bounds);
             self.zone(ir, HitCmd::SelectPinnedConv(id));
         }
     }

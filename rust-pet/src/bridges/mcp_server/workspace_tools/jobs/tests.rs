@@ -356,3 +356,51 @@ fn test_14p5_b5_b6_i2_i4_session_ownership_target_dir_and_cancelling_state() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_ws_job_poll_busy_retry_and_not_found_verdicts() {
+    let (base, _ws_dir, state) = setup_job_test();
+    let mut nf_args = Map::new();
+    nf_args.insert("job_id".into(), json!("job_missing_5c"));
+    nf_args.insert("_sessionId".into(), json!("sess_5c"));
+    let (nf_val, _tgt, nf_verdict) = super::tool_ws_job_poll(&state, &nf_args);
+    assert_eq!(nf_val["ok"], false);
+    assert_eq!(nf_val["code"], "NOT_FOUND");
+    assert_eq!(nf_verdict, "not_found");
+
+    state.job_manager.active_polls.store(MAX_CONCURRENT_POLLS, Ordering::Release);
+    let _e = insert_synthetic_job_with_session(&state.job_manager, "job_busy_5c", "sess_5c", "echo hi");
+    let mut busy_args = Map::new();
+    busy_args.insert("job_id".into(), json!("job_busy_5c"));
+    busy_args.insert("_sessionId".into(), json!("sess_5c"));
+    let (busy_val, _tgt2, busy_verdict) = super::tool_ws_job_poll(&state, &busy_args);
+    state.job_manager.active_polls.store(0, Ordering::Release);
+    assert_eq!(busy_val["ok"], false);
+    assert_eq!(busy_val["code"], "BUSY_RETRY");
+    assert_eq!(busy_verdict, "busy_retry");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_l4_26_poll_and_list_jobs_strict_session_isolation_preserved() {
+    let (base, _ws_dir, state) = setup_job_test();
+    let _e = insert_synthetic_job_with_session(&state.job_manager, "job_l4_a", "sess_owner_a", "echo a");
+    let err = state.job_manager.poll_job("job_l4_a", Some("sess_other_b"), 1, Some(0), 20, 1024).unwrap_err();
+    assert!(err.starts_with("NOT_FOUND:"));
+    let listed_b = state.job_manager.list_jobs_for_session("sess_other_b");
+    assert_eq!(listed_b["count"], 0);
+    let listed_a = state.job_manager.list_jobs_for_session("sess_owner_a");
+    assert_eq!(listed_a["count"], 1);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_job_history_retains_up_to_64_finished_jobs() {
+    let mgr = JobManager::new();
+    for i in 0..64 {
+        let e = insert_synthetic_job(&mgr, &format!("job_hist_{i}"), "echo ok");
+        e.mark_terminal_if_running(JobStatus::Exited, Some(0), true);
+    }
+    let listed = mgr.list_jobs();
+    assert_eq!(listed["count"], 64);
+}

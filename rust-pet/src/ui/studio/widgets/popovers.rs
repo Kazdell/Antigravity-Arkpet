@@ -15,13 +15,8 @@ pub(in crate::ui::studio) struct CmdPaletteEntry {
 
 impl StudioWindow {
     pub(in crate::ui::studio) fn draw_theme_dropdown(&mut self, anchor: RectI) {
-        if !self.theme_dropdown_open {
-            return;
-        }
         let s = self.dpi_scale;
         let p = self.palette();
-        // Click-outside backdrop zone first so inner zones (checked in reverse) win.
-        self.zone(RectI::new(0, 0, self.win_w, self.win_h), HitCmd::ToggleThemeDropdown);
 
         let cur_mode = self.settings.effective_theme_mode();
         let active_theme = self.effective_theme();
@@ -45,9 +40,10 @@ impl StudioWindow {
             + s.dp(6) + 1 + s.dp(6)
             + sec_h + s.dp(4) + chip_h
             + pad;
-        let dx = (anchor.x + anchor.w - drop_w).clamp(s.dp(8), (self.win_w - drop_w - s.dp(8)).max(s.dp(8)));
-        let dy = (anchor.y + anchor.h + s.dp(4)).min((self.win_h - drop_h - s.dp(8)).max(s.dp(8)));
-        let drop_r = RectI::new(dx, dy, drop_w, drop_h);
+        let align_anchor = RectI::new(anchor.x + anchor.w - drop_w, anchor.y, drop_w, anchor.h);
+        let drop_r = Self::clamp_popover(align_anchor, drop_w, drop_h, RectI::new(0, 0, self.win_w, self.win_h), s.dp(8));
+        let (dx, dy) = (drop_r.x, drop_r.y);
+        self.overlay.last_overlay_rect = Some(drop_r);
 
         self.with_pm(|pm| {
             fill_rr_border(
@@ -80,7 +76,7 @@ impl StudioWindow {
             let hov = mr.contains(self.hover_pt.0, self.hover_pt.1);
             self.with_pm(|pm| {
                 let bg = if act { p.accent_soft_bg } else if hov { p.bg_surface0 } else { p.bg_base };
-                let brd = if act { p.accent } else { p.border_subtle };
+                let brd = if act { p.border_control } else { p.border_subtle };
                 fill_rr_border(pm, (mr.x as f32, mr.y as f32, mr.w as f32, mr.h as f32), s.dpf(RAD_CTRL), bg, brd);
             });
             let (lw, lh) = self.measure(self.font_badge, lbl);
@@ -172,8 +168,8 @@ impl StudioWindow {
             let hov = cr.contains(self.hover_pt.0, self.hover_pt.1);
             let sw_col = ThemePalette::for_theme(active_theme, *accent).accent;
             self.with_pm(|pm| {
-                let bg = if active || hov { p.bg_surface0 } else { p.bg_base };
-                let brd = if active { p.accent } else { p.border_subtle };
+                let bg = if active { p.accent_soft_bg } else if hov { p.bg_surface0 } else { p.bg_base };
+                let brd = if active { p.border_control } else { p.border_subtle };
                 fill_rr_border(pm, (cr.x as f32, cr.y as f32, cr.w as f32, cr.h as f32), s.dpf(RAD_CTRL), bg, brd);
                 fill_circle(pm, cr.x as f32 + s.dpf(9.0), cr.y as f32 + cr.h as f32 * 0.5, s.dpf(3.8), sw_col);
             });
@@ -193,18 +189,13 @@ impl StudioWindow {
     }
 
     pub(in crate::ui::studio) fn draw_cmd_palette(&mut self, entries: &[CmdPaletteEntry]) {
-        if !self.cmd_palette_open {
-            return;
-        }
         let s = self.dpi_scale;
         let p = self.palette();
-        // Scrim & click-outside backdrop first so inner zones win hit testing.
         let scrim = [p.bg_crust[0], p.bg_crust[1], p.bg_crust[2], 110];
         let (ww, wh) = (self.win_w, self.win_h);
         self.with_pm(|pm| {
             fill_rr(pm, (0.0, 0.0, ww as f32, wh as f32), 0.0, scrim);
         });
-        self.zone(RectI::new(0, 0, self.win_w, self.win_h), HitCmd::ToggleCmdPalette);
 
         let vis_count = entries.len().min(CMD_PALETTE_MAX_ROWS);
         let row_h = s.dp(34);
@@ -215,6 +206,7 @@ impl StudioWindow {
         let cx = (self.win_w - cw) / 2;
         let cy = s.dp(64);
         let card_r = RectI::new(cx, cy, cw, ch);
+        self.overlay.last_overlay_rect = Some(card_r);
 
         self.with_pm(|pm| {
             fill_rr_border(
@@ -251,12 +243,12 @@ impl StudioWindow {
         self.draw_text(self.font_mono, esc_lbl, esc_r.x + s.dp(5), esc_r.y + s.dp(2), p.ink_muted);
 
         let q_area = RectI::new(cx + s.dp(34), cy, (esc_r.x - (cx + s.dp(40))).max(40), input_h);
-        if self.cmd_palette_query.is_empty() {
+        if self.overlay.cmd_palette_query.is_empty() {
             let ph = self.tr("Gõ lệnh, tab hoặc chủ đề...", "Type a command, tab, or theme...", "输入命令、标签页或主题...");
             let (_, th) = self.measure(self.font_body, ph);
             self.draw_text_clipped(self.font_body, ph, q_area.x, cy + (input_h - th) / 2, p.ink_muted, q_area);
         } else {
-            let q_disp = format!("{}|", self.cmd_palette_query);
+            let q_disp = format!("{}|", self.overlay.cmd_palette_query);
             let (_, th) = self.measure(self.font_body, &q_disp);
             self.draw_text_clipped(self.font_body, &q_disp, q_area.x, cy + (input_h - th) / 2, p.ink_primary, q_area);
         }
@@ -275,7 +267,7 @@ impl StudioWindow {
             return;
         }
 
-        let sel = self.cmd_palette_sel.min(entries.len() - 1);
+        let sel = self.overlay.cmd_palette_sel.min(entries.len() - 1);
         let start = if sel >= CMD_PALETTE_MAX_ROWS {
             sel + 1 - CMD_PALETTE_MAX_ROWS
         } else {
@@ -287,16 +279,11 @@ impl StudioWindow {
             let is_sel = idx == sel;
             let hov = rr.contains(self.hover_pt.0, self.hover_pt.1);
             self.with_pm(|pm| {
-                if is_sel || hov {
-                    fill_rr(pm, (rr.x as f32, rr.y as f32, rr.w as f32, rr.h as f32), s.dpf(RAD_CTRL), p.bg_surface0);
-                }
+                let r_f = (rr.x as f32, rr.y as f32, rr.w as f32, rr.h as f32);
                 if is_sel {
-                    fill_rr(
-                        pm,
-                        (rr.x as f32, rr.y as f32 + s.dpf(6.0), s.dpf(3.0), rr.h as f32 - s.dpf(12.0)),
-                        s.dpf(1.5),
-                        p.accent,
-                    );
+                    fill_rr_border(pm, r_f, s.dpf(RAD_CTRL), p.accent_soft_bg, p.border_subtle);
+                } else if hov {
+                    fill_rr(pm, r_f, s.dpf(RAD_CTRL), p.bg_surface0);
                 }
             });
             let lbl_tr = self.truncate(self.font_body, &entry.label, rr.w - s.dp(24));
@@ -314,6 +301,76 @@ impl StudioWindow {
     }
 }
 
+impl StudioWindow {
+pub(in crate::ui::studio) fn active_workspace_preset_idx(
+    s: &crate::core::settings::PetSettings,
+) -> Option<u8> {
+    if s.ghost_mode && s.desktop_hud_style == "off" && !s.ram_alert_enabled {
+        Some(0)
+    } else if s.ghost_mode && s.desktop_size <= 112 && s.ram_alert_enabled && s.ram_alert_used_pct == 85 {
+        Some(2)
+    } else if !s.ghost_mode && s.ram_alert_enabled && s.desktop_hud_style != "off" {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+    /// 1-Click Workspace Preset Popover wired to real `PetSettings` (M-UI-01).
+    pub(in crate::ui::studio) fn draw_preset_popover(&mut self, anchor: RectI) {
+        use super::super::ShellCmd;
+        let s = self.dpi_scale;
+        let p = self.palette();
+        let drop_w = s.dp(248);
+        let pad = s.dp(10);
+        let hdr_h = s.dp(24);
+        let row_h = s.dp(42);
+        let drop_h = pad + hdr_h + s.dp(6) + row_h * 3 + s.dp(4) * 2 + pad;
+        let align_anchor = RectI::new(anchor.x + anchor.w - drop_w, anchor.y, drop_w, anchor.h);
+        let drop_r = Self::clamp_popover(align_anchor, drop_w, drop_h, RectI::new(0, 0, self.win_w, self.win_h), s.dp(8));
+        let (dx, dy) = (drop_r.x, drop_r.y);
+        self.overlay.last_overlay_rect = Some(drop_r);
+        self.with_pm(|pm| {
+            fill_rr_border(pm, (drop_r.x as f32, drop_r.y as f32, drop_r.w as f32, drop_r.h as f32), s.dpf(RAD_CARD), p.bg_mantle, p.border_control);
+        });
+        self.zone(drop_r, HitCmd::Noop);
+
+        let title = self.tr("Preset 1 chạm", "1-Click Presets", "一键预设");
+        let (_, th) = self.measure(self.font_h2, title);
+        self.draw_text_clipped(self.font_h2, title, dx + pad, dy + pad + (hdr_h - th) / 2, p.ink_primary, drop_r);
+
+        let active_idx = Self::active_workspace_preset_idx(&self.settings);
+        let presets = [
+            (
+                self.tr("Yên tĩnh", "Quiet Focus", "安静专注"),
+                self.tr("Ghost Mode, tắt HUD & cảnh báo RAM", "Ghost Mode, HUD & RAM alerts off", "穿透模式，关闭 HUD 与内存提醒"),
+            ),
+            (
+                self.tr("AI Hub", "AI Hub", "AI 中心"),
+                self.tr("Hiện Pet, bật cảnh báo RAM & HUD", "Show Pet, enable RAM alerts & HUD", "显示宠物，启用内存提醒与 HUD"),
+            ),
+            (
+                self.tr("Game nhẹ", "Game Light", "轻量游戏"),
+                self.tr("Ghost Mode, Pet 112px, cảnh báo 85%", "Ghost Mode, 112px Pet, 85% alert", "穿透模式、112px 宠物、85% 提醒"),
+            ),
+        ];
+        let mut cy = dy + pad + hdr_h + s.dp(6);
+        for (i, (name, desc)) in presets.iter().enumerate() {
+            let rr = RectI::new(dx + pad, cy, drop_w - pad * 2, row_h);
+            let is_act = active_idx == Some(i as u8);
+            let hov = rr.contains(self.hover_pt.0, self.hover_pt.1);
+            self.with_pm(|pm| {
+                let bg = if is_act { p.bg_surface0 } else if hov { p.hover_row_bg } else { p.bg_base };
+                fill_rr_border(pm, (rr.x as f32, rr.y as f32, rr.w as f32, rr.h as f32), s.dpf(RAD_CTRL), bg, p.border_subtle);
+            });
+            self.draw_text_clipped(self.font_body, name, rr.x + s.dp(10), rr.y + s.dp(5), if is_act { p.accent } else { p.ink_primary }, rr);
+            let d_tr = self.truncate(self.font_small, desc, rr.w - s.dp(20));
+            self.draw_text_clipped(self.font_small, &d_tr, rr.x + s.dp(10), rr.y + s.dp(22), p.ink_muted, rr);
+            self.zone(rr, HitCmd::Shell(ShellCmd::ApplyWorkspacePreset(i as u8)));
+            cy += row_h + s.dp(4);
+        }
+    }
+
 pub(in crate::ui::studio) fn filter_cmd_entries(
     entries: Vec<CmdPaletteEntry>,
     query: &str,
@@ -328,7 +385,6 @@ pub(in crate::ui::studio) fn filter_cmd_entries(
         .collect()
 }
 
-impl StudioWindow {
     pub(in crate::ui::studio) fn next_language_code(cur: &str) -> &'static str {
         match cur {
             "vi" => "en",
@@ -340,7 +396,7 @@ impl StudioWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_cmd_entries, CmdPaletteEntry};
+    use super::CmdPaletteEntry;
     use crate::ui::studio::StudioWindow;
     use crate::ui::studio::HitCmd;
 
@@ -355,24 +411,24 @@ mod tests {
 
     #[test]
     fn cmd_palette_filter_empty_returns_all() {
-        let out = filter_cmd_entries(sample_entries(), "   ");
+        let out = StudioWindow::filter_cmd_entries(sample_entries(), "   ");
         assert_eq!(out.len(), 4);
     }
 
     #[test]
     fn cmd_palette_filter_case_insensitive_substring() {
-        let out = filter_cmd_entries(sample_entries(), "lAtTe");
+        let out = StudioWindow::filter_cmd_entries(sample_entries(), "lAtTe");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].label, "Theme: Latte");
 
-        let dev = filter_cmd_entries(sample_entries(), "dev");
+        let dev = StudioWindow::filter_cmd_entries(sample_entries(), "dev");
         assert_eq!(dev.len(), 1);
         assert!(matches!(dev[0].action, HitCmd::ToggleDevMode));
     }
 
     #[test]
     fn cmd_palette_filter_no_match_is_empty() {
-        let out = filter_cmd_entries(sample_entries(), "nonexistent-xyz");
+        let out = StudioWindow::filter_cmd_entries(sample_entries(), "nonexistent-xyz");
         assert!(out.is_empty());
     }
 

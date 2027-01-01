@@ -76,7 +76,7 @@ impl DibSurface {
         }
     }
 
-    fn is_valid(&self) -> bool {
+    pub fn is_valid(&self) -> bool {
         !self.hdc.is_null() && !self.bits.is_null() && self.w > 0 && self.h > 0
     }
 
@@ -118,9 +118,7 @@ impl DibSurface {
             return;
         }
         let bgra = self.as_mut_slice();
-        for (dst, src) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
-            *dst = swizzle_rgba_to_bgra(*src);
-        }
+        swizzle_rgba_slice_to_bgra(bgra, rgba);
         self.surface_gen = self.surface_gen.wrapping_add(1);
     }
 
@@ -131,18 +129,26 @@ impl DibSurface {
         let Some((x0, y0, x1, y1)) = clamp_rect_bounds(rect, self.w, self.h) else {
             return false;
         };
-        let stride = self.w.max(0) as usize * 4;
+        let w_u = self.w.max(0) as usize;
+        let stride = w_u * 4;
         let expected_len = stride * (self.h.max(0) as usize);
         let bgra = self.as_mut_slice();
-        if bgra.len() < expected_len || rgba.len() < bgra.len() {
+        if bgra.len() < expected_len || rgba.len() < expected_len {
             return false;
         }
-        for y in y0..y1 {
-            let row_off = y * stride;
-            for x in x0..x1 {
-                let s = row_off + x * 4;
-                let px = swizzle_rgba_to_bgra([rgba[s], rgba[s + 1], rgba[s + 2], rgba[s + 3]]);
-                bgra[s..s + 4].copy_from_slice(&px);
+        if x0 == 0 && x1 == w_u {
+            let start = y0 * stride;
+            let end = y1 * stride;
+            swizzle_rgba_slice_to_bgra(&mut bgra[start..end], &rgba[start..end]);
+        } else {
+            let row_start = x0 * 4;
+            let row_end = x1 * 4;
+            for y in y0..y1 {
+                let base = y * stride;
+                swizzle_rgba_slice_to_bgra(
+                    &mut bgra[base + row_start..base + row_end],
+                    &rgba[base + row_start..base + row_end],
+                );
             }
         }
         self.surface_gen = self.surface_gen.wrapping_add(1);
@@ -193,7 +199,9 @@ pub fn blend_premul_pixel(dst_px: &mut [u8], src_px: &[u8]) {
     }
     let inv = 255 - sa as u32;
     for i in 0..4 {
-        dst_px[i] = (src_px[i] as u32 + (dst_px[i] as u32 * inv + 127) / 255).min(255) as u8;
+        let v = dst_px[i] as u32 * inv + 127;
+        let mul = (v + 1 + (v >> 8)) >> 8;
+        dst_px[i] = (src_px[i] as u32 + mul).min(255) as u8;
     }
 }
 
@@ -210,7 +218,112 @@ fn make_dib_bmi(w: i32, h: i32) -> BITMAPINFO {
 
 #[inline]
 fn swizzle_rgba_to_bgra(src: [u8; 4]) -> [u8; 4] {
-    [src[2], src[1], src[0], src[3]]
+    let px = u32::from_le_bytes(src);
+    let swapped = (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
+    swapped.to_le_bytes()
+}
+
+#[inline]
+pub(crate) fn swizzle_rgba_slice_to_bgra(dst: &mut [u8], src: &[u8]) {
+    let len = dst.len().min(src.len()) & !3;
+    let (d_chunks, d_rem) = dst[..len].as_chunks_mut::<32>();
+    let (s_chunks, s_rem) = src[..len].as_chunks::<32>();
+    for (dc, sc) in d_chunks.iter_mut().zip(s_chunks.iter()) {
+        for i in 0..8 {
+            let off = i * 4;
+            let px = [sc[off], sc[off + 1], sc[off + 2], sc[off + 3]];
+            let out = swizzle_rgba_to_bgra(px);
+            dc[off..off + 4].copy_from_slice(&out);
+        }
+    }
+    for (d, s) in d_rem.as_chunks_mut::<4>().0.iter_mut().zip(s_rem.as_chunks::<4>().0.iter()) {
+        *d = swizzle_rgba_to_bgra(*s);
+    }
+}
+
+pub fn union_opt_rect(a: Option<RectI>, b: Option<RectI>) -> Option<RectI> {
+    let valid = |r: RectI| (r.w > 0 && r.h > 0).then_some(r);
+    match (a.and_then(valid), b.and_then(valid)) {
+        (None, None) => None,
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (Some(r1), Some(r2)) => {
+            let x0 = r1.x.min(r2.x);
+            let y0 = r1.y.min(r2.y);
+            let x1 = r1.x.saturating_add(r1.w).max(r2.x.saturating_add(r2.w));
+            let y1 = r1.y.saturating_add(r1.h).max(r2.y.saturating_add(r2.h));
+            Some(RectI::new(x0, y0, x1 - x0, y1 - y0))
+        }
+    }
+}
+
+pub fn zero_rgba_rect(buf: &mut [u8], w: usize, h: usize, rect: RectI) {
+    let Some(stride) = w.checked_mul(4) else {
+        return;
+    };
+    let Some(expected_len) = stride.checked_mul(h) else {
+        return;
+    };
+    if buf.len() < expected_len {
+        return;
+    }
+    let Some((x0, y0, x1, y1)) = clamp_rect_bounds(rect, w as i32, h as i32) else {
+        return;
+    };
+    if x0 == 0 && x1 == w {
+        buf[y0 * stride..y1 * stride].fill(0);
+    } else {
+        let row_start = x0 * 4;
+        let row_end = x1 * 4;
+        for y in y0..y1 {
+            let base = y * stride;
+            buf[base + row_start..base + row_end].fill(0);
+        }
+    }
+}
+
+pub fn compute_alpha_bbox(rgba: &[u8], w: usize, h: usize) -> Option<RectI> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let stride = w.checked_mul(4)?;
+    let expected_len = stride.checked_mul(h)?;
+    if rgba.len() < expected_len {
+        return None;
+    }
+    let mut min_x = w;
+    let mut max_x = 0usize;
+    let mut min_y = h;
+    let mut max_y = 0usize;
+    let mut found = false;
+    for y in 0..h {
+        let pixels = rgba[y * stride..(y + 1) * stride].as_chunks::<4>().0;
+        let Some(row_min) = pixels.iter().position(|px| (u32::from_le_bytes(*px) & 0xFF00_0000) != 0) else {
+            continue;
+        };
+        let row_max = pixels
+            .iter()
+            .rposition(|px| (u32::from_le_bytes(*px) & 0xFF00_0000) != 0)
+            .unwrap_or(row_min);
+        if !found {
+            min_y = y;
+            found = true;
+        }
+        max_y = y;
+        if row_min < min_x {
+            min_x = row_min;
+        }
+        if row_max > max_x {
+            max_x = row_max;
+        }
+    }
+    found.then(|| {
+        RectI::new(
+            min_x as i32,
+            min_y as i32,
+            (max_x - min_x + 1) as i32,
+            (max_y - min_y + 1) as i32,
+        )
+    })
 }
 
 fn clamp_rect_bounds(rect: RectI, w: i32, h: i32) -> Option<(usize, usize, usize, usize)> {
@@ -219,9 +332,9 @@ fn clamp_rect_bounds(rect: RectI, w: i32, h: i32) -> Option<(usize, usize, usize
         return None;
     }
     let x0 = rect.x.clamp(0, cw) as usize;
-    let x1 = (rect.x + rect.w).clamp(0, cw) as usize;
+    let x1 = rect.x.saturating_add(rect.w).clamp(0, cw) as usize;
     let y0 = rect.y.clamp(0, ch) as usize;
-    let y1 = (rect.y + rect.h).clamp(0, ch) as usize;
+    let y1 = rect.y.saturating_add(rect.h).clamp(0, ch) as usize;
     (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
 }
 
@@ -254,6 +367,44 @@ pub fn compute_visible_vbounds(rgba: &[u8], w: usize, h: usize) -> (usize, usize
         }
     }
     scan_alpha_vbounds(rgba, w, h, 24).unwrap_or((0, h))
+}
+
+fn scan_alpha_vbounds_bbox(
+    rgba: &[u8],
+    w: usize,
+    (x0, y0, x1, y1): (usize, usize, usize, usize),
+    thresh: u8,
+) -> Option<(usize, usize)> {
+    let stride = w * 4;
+    let row_hit = |y: usize| {
+        let row = &rgba[y * stride..y * stride + x1 * 4];
+        (x0 * 4 + 3..x1 * 4).step_by(4).any(|i| row[i] >= thresh)
+    };
+    let top = (y0..y1).position(row_hit).map(|o| y0 + o)?;
+    let bot = (top..y1).rposition(row_hit).map_or(top + 1, |o| top + o + 1);
+    Some((top, bot))
+}
+
+/// Restricts visible vertical alpha scan to exclusive `bbox` `(x0, y0, x1, y1)` when valid.
+pub fn compute_visible_vbounds_in_bbox(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    bbox: Option<(usize, usize, usize, usize)>,
+) -> (usize, usize) {
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return (0, h);
+    }
+    if let Some((rx0, ry0, rx1, ry1)) = bbox {
+        let (x0, y0, x1, y1) = (rx0.min(w), ry0.min(h), rx1.min(w), ry1.min(h));
+        if x1 > x0 && y1 > y0 {
+            if let Some((top, bot)) = scan_alpha_vbounds_bbox(rgba, w, (x0, y0, x1, y1), 96) {
+                if bot - top >= h / 4 { return (top, bot); }
+            }
+            return scan_alpha_vbounds_bbox(rgba, w, (x0, y0, x1, y1), 24).unwrap_or((0, h));
+        }
+    }
+    compute_visible_vbounds(rgba, w, h)
 }
 
 /// Dirty-gate for `UpdateLayeredWindow`: skips redundant DWM commits when surface content,
@@ -477,5 +628,158 @@ mod tests {
         // Dirty rect clipping
         assert_eq!(clamp_rect_bounds(RectI::new(-5, -5, 20, 20), 100, 100), Some((0, 0, 15, 15)));
         assert_eq!(clamp_rect_bounds(RectI::new(100, 0, 10, 10), 100, 100), None);
+    }
+
+    #[test]
+    fn test_p2_present_rgba_rect_matches_scalar_swizzle() {
+        use super::{DibSurface, RectI};
+        let (w, h) = (128, 96);
+        let mut rgba = vec![0u8; w * h * 4];
+        for (i, b) in rgba.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) ^ (i >> 3)) & 0xFF) as u8;
+        }
+        let mut surf = DibSurface::new(w as i32, h as i32);
+        assert!(surf.is_valid());
+        surf.as_mut_slice().fill(0xAA);
+        let rect = RectI::new(13, 17, 71, 49);
+        assert!(surf.present_rgba_rect(&rgba, rect));
+        let out = surf.as_mut_slice();
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                let inside = (13..84).contains(&x) && (17..66).contains(&y);
+                if inside {
+                    assert_eq!(&out[off..off + 4], &[rgba[off + 2], rgba[off + 1], rgba[off], rgba[off + 3]]);
+                } else {
+                    assert_eq!(&out[off..off + 4], &[0xAA, 0xAA, 0xAA, 0xAA]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_union_opt_rect_cases() {
+        use super::{union_opt_rect, RectI};
+        assert_eq!(union_opt_rect(None, None), None);
+        assert_eq!(union_opt_rect(Some(RectI::new(0, 0, 0, 10)), None), None);
+        assert_eq!(union_opt_rect(None, Some(RectI::new(5, 5, 10, -2))), None);
+        let a = RectI::new(10, 20, 30, 40);
+        let b = RectI::new(25, 5, 50, 100);
+        assert_eq!(union_opt_rect(Some(a), None), Some(a));
+        assert_eq!(union_opt_rect(None, Some(b)), Some(b));
+        assert_eq!(union_opt_rect(Some(a), Some(b)), Some(RectI::new(10, 5, 65, 100)));
+        assert_eq!(union_opt_rect(Some(a), Some(RectI::new(0, 0, 0, 0))), Some(a));
+    }
+
+    #[test]
+    fn test_zero_rgba_rect_partial_and_clipped() {
+        use super::{zero_rgba_rect, RectI};
+        let (w, h) = (8usize, 6usize);
+        let mut buf = vec![0x7Fu8; w * h * 4];
+        zero_rgba_rect(&mut buf, w, h, RectI::new(2, 1, 3, 2));
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                let inside = (2..5).contains(&x) && (1..3).contains(&y);
+                let expect = if inside { [0, 0, 0, 0] } else { [0x7F; 4] };
+                assert_eq!(&buf[off..off + 4], &expect);
+            }
+        }
+        // Negative / out-of-bounds rects clamp safely and never panic.
+        zero_rgba_rect(&mut buf, w, h, RectI::new(-10, -10, 5, 5));
+        zero_rgba_rect(&mut buf, w, h, RectI::new(100, 100, 5, 5));
+        // Full-width row fast path.
+        zero_rgba_rect(&mut buf, w, h, RectI::new(0, 4, w as i32, 2));
+        assert!(buf[4 * w * 4..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_compute_alpha_bbox_tight_and_empty() {
+        use super::{compute_alpha_bbox, RectI};
+        let (w, h) = (16usize, 12usize);
+        let mut buf = vec![0u8; w * h * 4];
+        assert_eq!(compute_alpha_bbox(&buf, w, h), None);
+        assert_eq!(compute_alpha_bbox(&[], 0, 10), None);
+        assert_eq!(compute_alpha_bbox(&buf[..4], w, h), None);
+        // Set RGB non-zero with alpha 0 — must be ignored.
+        buf[(2 * w + 3) * 4] = 255;
+        assert_eq!(compute_alpha_bbox(&buf, w, h), None);
+        // Set two pixels with non-zero alpha.
+        buf[(3 * w + 4) * 4 + 3] = 1;
+        buf[(9 * w + 11) * 4 + 3] = 255;
+        assert_eq!(compute_alpha_bbox(&buf, w, h), Some(RectI::new(4, 3, 8, 7)));
+    }
+
+    #[test]
+    fn test_blit_rgba_premul_clipped_parity_with_div255() {
+        use super::{blit_rgba_premul_clipped, RectI};
+        let (w, h) = (16usize, 16usize);
+        let mut dst = vec![0u8; w * h * 4];
+        let mut src = vec![0u8; w * h * 4];
+        let mut expected = vec![0u8; w * h * 4];
+        for i in 0..(w * h) {
+            let off = i * 4;
+            dst[off..off + 4].copy_from_slice(&[
+                ((i * 17) & 0xFF) as u8,
+                ((i * 31) & 0xFF) as u8,
+                ((i * 53) & 0xFF) as u8,
+                ((i * 29) & 0xFF) as u8,
+            ]);
+            src[off..off + 4].copy_from_slice(&[
+                ((i * 41) & 0xFF) as u8,
+                ((i * 19) & 0xFF) as u8,
+                ((i * 73) & 0xFF) as u8,
+                ((i * 37) & 0xFF) as u8,
+            ]);
+            expected[off..off + 4].copy_from_slice(&dst[off..off + 4]);
+            let sa = src[off + 3];
+            if sa == 255 || (sa > 0 && expected[off + 3] == 0) {
+                expected[off..off + 4].copy_from_slice(&src[off..off + 4]);
+            } else if sa > 0 {
+                let inv = 255 - sa as u32;
+                for c in 0..4 {
+                    expected[off + c] =
+                        (src[off + c] as u32 + (expected[off + c] as u32 * inv + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+        let clip = RectI::new(0, 0, w as i32, h as i32);
+        blit_rgba_premul_clipped(&mut dst, (w, h), &src, (w, h), (0, 0), clip);
+        assert_eq!(dst, expected);
+    }
+
+    #[test]
+    fn test_swizzle_rgba_slice_to_bgra_non_multiple_of_8() {
+        use super::swizzle_rgba_slice_to_bgra;
+        let pixels = 13usize;
+        let mut src = vec![0u8; pixels * 4];
+        for i in 0..pixels {
+            let off = i * 4;
+            src[off] = (i * 13 + 1) as u8;
+            src[off + 1] = (i * 23 + 2) as u8;
+            src[off + 2] = (i * 37 + 3) as u8;
+            src[off + 3] = (i * 47 + 4) as u8;
+        }
+        let mut dst = vec![0u8; pixels * 4];
+        swizzle_rgba_slice_to_bgra(&mut dst, &src);
+        for i in 0..pixels {
+            let off = i * 4;
+            assert_eq!(&dst[off..off + 4], &[src[off + 2], src[off + 1], src[off], src[off + 3]]);
+        }
+    }
+
+    #[test]
+    fn test_compute_visible_vbounds_in_bbox_matches_full_scan() {
+        use super::{compute_visible_vbounds, compute_visible_vbounds_in_bbox};
+        let (w, h) = (32, 80);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 18..62 {
+            rgba[(y * w + 14) * 4 + 3] = 220;
+        }
+        let full = compute_visible_vbounds(&rgba, w, h);
+        assert_eq!(full, (18, 62));
+        assert_eq!(compute_visible_vbounds_in_bbox(&rgba, w, h, Some((10, 15, 20, 68))), full);
+        assert_eq!(compute_visible_vbounds_in_bbox(&rgba, w, h, None), full);
+        assert_eq!(compute_visible_vbounds_in_bbox(&rgba, w, h, Some((0, 0, 5, 10))), (0, h));
     }
 }

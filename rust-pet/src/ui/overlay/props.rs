@@ -218,23 +218,24 @@ fn draw_originite_prime(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, angle: f32
         pb.close();
         pb.finish()
     };
+    let pal = crate::ui::theme::ThemePalette::for_theme(
+        crate::ui::theme::CatppuccinFlavor::Mocha,
+        crate::ui::theme::UiAccent::Auto,
+    );
     if let Some(outer) = poly(r * 0.85, r) {
         let mut fill = Paint::default();
-        // Intentional Arknights Originite Prime semantic prop colors
-        fill.set_color(Color::from_rgba8(245, 166, 35, 245));
+        fill.set_color(Color::from_rgba8(pal.rarity_6[0], pal.rarity_6[1], pal.rarity_6[2], 245));
         fill.anti_alias = true;
         pm.fill_path(&outer, &fill, FillRule::Winding, Transform::identity(), None);
         let mut edge = Paint::default();
-        // Intentional Arknights Originite Prime semantic prop colors
-        edge.set_color(Color::from_rgba8(255, 244, 214, 240));
+        edge.set_color(Color::from_rgba8(pal.status_warn[0], pal.status_warn[1], pal.status_warn[2], 240));
         edge.anti_alias = true;
         let st = Stroke { width: 1.4, ..Default::default() };
         pm.stroke_path(&outer, &edge, &st, Transform::identity(), None);
     }
     if let Some(inner) = poly(r * 0.45, r * 0.56) {
         let mut core = Paint::default();
-        // Intentional Arknights Originite Prime semantic prop colors
-        core.set_color(Color::from_rgba8(255, 224, 130, 235));
+        core.set_color(Color::from_rgba8(pal.rarity_5[0], pal.rarity_5[1], pal.rarity_5[2], 235));
         core.anti_alias = true;
         pm.fill_path(&inner, &core, FillRule::Winding, Transform::identity(), None);
     }

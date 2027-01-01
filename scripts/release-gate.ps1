@@ -130,6 +130,12 @@ try {
         exit $LASTEXITCODE
     }
 
+    cargo clippy --all-targets --features perf_probe -- -D warnings
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "cargo clippy (perf_probe) failed with exit code $LASTEXITCODE"
+        exit $LASTEXITCODE
+    }
+
     Write-Host '=== [4/6] Running cargo test -- --quiet ===' -ForegroundColor Cyan
     cargo test -- --quiet
     if ($LASTEXITCODE -ne 0) {
@@ -234,6 +240,16 @@ function Copy-SafeTree {
 
 foreach ($sub in @('app', 'rig-data')) {
     Copy-SafeTree -CurrentDir (Join-Path $RepoRoot $sub)
+}
+
+$LeakedArtifacts = Get-ChildItem -Path $StageDir -Recurse -Force | Where-Object {
+    ($_.PSIsContainer -and $_.Name -ieq '.wrangler') -or
+    (-not $_.PSIsContainer -and ($_.Name -like '*.map' -or $_.Name -like '*.sqlite*'))
+}
+if ($LeakedArtifacts) {
+    $badArtifacts = ($LeakedArtifacts | ForEach-Object { "  $($_.FullName.Substring($StageDir.Length + 1))" }) -join [Environment]::NewLine
+    Write-Error ("Staging guard FAILED: forbidden artifacts detected in dist stage:" + [Environment]::NewLine + $badArtifacts)
+    exit 1
 }
 
 Compress-Archive -Path (Join-Path $StageDir '*') -DestinationPath $ZipPath -Force

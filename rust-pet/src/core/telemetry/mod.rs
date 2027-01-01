@@ -49,8 +49,25 @@ const HOOK_FRESH_MS: i64 = 120_000;
 const AGENT_FRESH_MS: i64 = 120_000;
 const CACHE_TTL_SEC: i64 = 300;
 const REFRESH_EVERY: Duration = Duration::from_millis(2500);
+const REFRESH_IDLE_EVERY: Duration = Duration::from_millis(5000);
+const REFRESH_OCCLUDED_EVERY: Duration = Duration::from_millis(10_000);
 const QUOTA_EVERY: Duration = Duration::from_secs(60);
 const QUOTA_RETRY: Duration = Duration::from_secs(15);
+
+pub(super) fn telemetry_refresh_interval(
+    pet_idle: bool,
+    studio_open: bool,
+    window_occluded: bool,
+    hook_fresh: bool,
+) -> Duration {
+    if window_occluded && !studio_open {
+        REFRESH_OCCLUDED_EVERY
+    } else if pet_idle && !studio_open && !hook_fresh {
+        REFRESH_IDLE_EVERY
+    } else {
+        REFRESH_EVERY
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TelemetryPrefs {
@@ -162,6 +179,7 @@ pub struct TelemetryCollector {
     cached_dirs: Vec<(String, PathBuf, i64)>,
     /// P3-02: Cached `hook-state.json` keyed by `(mtime_ms, len)`.
     hook_cache: Option<(i64, u64, HookState)>,
+    last_hook_fresh: bool,
 }
 
 impl TelemetryCollector {
@@ -178,6 +196,7 @@ impl TelemetryCollector {
             brain_dir_mtime: None,
             cached_dirs: Vec::new(),
             hook_cache: None,
+            last_hook_fresh: false,
         }
     }
 
@@ -267,6 +286,7 @@ impl TelemetryCollector {
         }
         user_convs.sort_by_key(|a| std::cmp::Reverse(a.last_activity_ms));
         let hook = self.read_fresh_hook(now);
+        self.last_hook_fresh = hook.is_some();
 
         let mut clear_stale_pin = false;
         let mut is_pinned = false;
@@ -575,12 +595,20 @@ impl TelemetryHandle {
                 let quota = sc.quota.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let now = now_ms();
                 let out = collector.collect(&prefs, now, local_day_start_ms(now), quota.as_ref());
+                let hook_fresh = collector.last_hook_fresh;
                 if tx.send(out).is_err() {
                     break;
                 }
+                let act = crate::platform::sys::activity::app_activity().snapshot();
+                let wait_dur = telemetry_refresh_interval(
+                    act.pet_idle,
+                    act.studio_open,
+                    act.window_occluded,
+                    hook_fresh,
+                );
                 let guard = sc.prefs.lock().unwrap_or_else(|e| e.into_inner());
                 if !guard.1 && !sc.stop.load(Ordering::Relaxed) {
-                    let _ = sc.cv.wait_timeout(guard, REFRESH_EVERY);
+                    let _ = sc.cv.wait_timeout(guard, wait_dur);
                 }
             }
         });
@@ -699,5 +727,16 @@ mod tests {
         let local_equiv_ms = transcript::parse_iso8601_ms("2026-12-19T00:00:00.001Z").unwrap();
         let expected_start = transcript::parse_iso8601_ms("2026-12-17T17:00:00.000Z").unwrap();
         assert_eq!(local_day_start_from_sample(utc_now_ms, local_equiv_ms), expected_start);
+    }
+
+    #[test]
+    fn test_telemetry_refresh_interval_backoff() {
+        assert_eq!(telemetry_refresh_interval(false, false, false, false), REFRESH_EVERY);
+        assert_eq!(telemetry_refresh_interval(true, false, false, false), REFRESH_IDLE_EVERY);
+        assert_eq!(telemetry_refresh_interval(true, false, false, true), REFRESH_EVERY);
+        assert_eq!(telemetry_refresh_interval(true, true, false, false), REFRESH_EVERY);
+        assert_eq!(telemetry_refresh_interval(false, false, true, true), REFRESH_OCCLUDED_EVERY);
+        assert_eq!(telemetry_refresh_interval(true, false, true, false), REFRESH_OCCLUDED_EVERY);
+        assert_eq!(telemetry_refresh_interval(true, true, true, false), REFRESH_EVERY);
     }
 }

@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "rust-pet"
-version = "0.8.15"
+version = "0.8.17"
 dependencies = [
  "base64",
  "boa_engine",

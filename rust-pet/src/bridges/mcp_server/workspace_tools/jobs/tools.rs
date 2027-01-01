@@ -322,14 +322,14 @@ pub(in crate::bridges::mcp_server::workspace_tools) fn tool_ws_job_poll(
     ) {
         Ok(val) => (val, job_id.to_string(), "auto"),
         Err(msg) => {
-            let code = if msg.starts_with("NOT_FOUND:") {
-                "NOT_FOUND"
+            let (code, verdict) = if msg.starts_with("NOT_FOUND:") {
+                ("NOT_FOUND", "not_found")
             } else if msg.starts_with("BUSY_RETRY:") {
-                "BUSY_RETRY"
+                ("BUSY_RETRY", "busy_retry")
             } else {
-                "ERROR"
+                ("ERROR", "error")
             };
-            (json!({ "ok": false, "code": code, "error": msg }), job_id.to_string(), "error")
+            (json!({ "ok": false, "code": code, "error": msg }), job_id.to_string(), verdict)
         }
     }
 }

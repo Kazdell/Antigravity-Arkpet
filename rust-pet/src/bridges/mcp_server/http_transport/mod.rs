@@ -19,7 +19,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Phase B: Pure monotonic header deadline helper (milliseconds) for unit tests.
+#[cfg(test)]
+pub(super) fn clamp_header_deadline_ms(
+    first_byte_ms: u64,
+    overall_deadline_ms: u64,
+    header_budget_ms: u64,
+) -> u64 {
+    first_byte_ms.saturating_add(header_budget_ms).min(overall_deadline_ms)
+}
 pub(super) const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const KEEP_ALIVE_MAX_REQUESTS: usize = 512;
 const READ_SLICE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -506,6 +517,12 @@ pub(super) fn read_request_keep_alive_cancellable(
 
     let read_started = Instant::now();
     let mut deadline = read_started + read_timeout;
+    // Phase B: Monotonic header completion deadline (anti-slowloris 1 byte/s); never extended after first byte.
+    let mut header_deadline: Option<Instant> = if is_keep_alive_reuse {
+        None
+    } else {
+        Some((read_started + HEADER_READ_TIMEOUT).min(deadline))
+    };
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 4096];
 
@@ -517,7 +534,8 @@ pub(super) fn read_request_keep_alive_cancellable(
             send_plain_error(&mut stream, 431, "Request headers too large");
             return Err(ReadRequestError::Responded(431));
         }
-        match set_remaining_read_timeout(&stream, deadline, stop_flag) {
+        let active_deadline = header_deadline.map_or(deadline, |hd| hd.min(deadline));
+        match set_remaining_read_timeout(&stream, active_deadline, stop_flag) {
             Ok(()) => {}
             Err(ReadRequestError::Closed) => {
                 if is_keep_alive_reuse {
@@ -530,7 +548,8 @@ pub(super) fn read_request_keep_alive_cancellable(
                     graceful_close_stream(&mut stream);
                     return Err(ReadRequestError::Closed);
                 }
-                send_plain_error(&mut stream, 408, "Request timeout");
+                telemetry::set_active_transport_err("header_read_timeout");
+                send_plain_error(&mut stream, 408, "Request header timeout");
                 return Err(err);
             }
         }
@@ -542,8 +561,12 @@ pub(super) fn read_request_keep_alive_cancellable(
                 return Err(ReadRequestError::Closed);
             }
             Ok(n) => {
-                if is_keep_alive_reuse && buf.is_empty() {
-                    deadline = Instant::now() + DEFAULT_READ_TIMEOUT;
+                if buf.is_empty() {
+                    let first_byte_at = Instant::now();
+                    if is_keep_alive_reuse {
+                        deadline = first_byte_at + DEFAULT_READ_TIMEOUT;
+                    }
+                    header_deadline.get_or_insert((first_byte_at + HEADER_READ_TIMEOUT).min(deadline));
                 }
                 buf.extend_from_slice(&tmp[..n]);
             }
@@ -554,15 +577,15 @@ pub(super) fn read_request_keep_alive_cancellable(
                     }
                     return Err(ReadRequestError::Closed);
                 }
-                if Instant::now() < deadline {
+                if Instant::now() < active_deadline {
                     continue;
                 }
                 if is_keep_alive_reuse && buf.is_empty() {
                     graceful_close_stream(&mut stream);
                     return Err(ReadRequestError::Closed);
                 }
-                telemetry::set_active_transport_err("read_timeout");
-                send_plain_error(&mut stream, 408, "Request timeout");
+                telemetry::set_active_transport_err("header_read_timeout");
+                send_plain_error(&mut stream, 408, "Request header timeout");
                 return Err(ReadRequestError::Timeout);
             }
             Err(e) => {

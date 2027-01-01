@@ -49,6 +49,17 @@ extern "C" {
         view_size: c_float,
         flip_x: c_int,
     ) -> c_int;
+    pub(super) fn sp38_render_ex(
+        handle: *mut c_void,
+        rgba_buf: *mut u8,
+        width: c_int,
+        height: c_int,
+        cx: c_float,
+        cy: c_float,
+        view_size: c_float,
+        flip_x: c_int,
+        out_bbox: *mut c_int,
+    ) -> c_int;
 }
 
 pub(super) fn apply_bone_override(handle: *mut c_void, cn: &CStr, cfg: &BoneModSpec, phase_tau: f32) {

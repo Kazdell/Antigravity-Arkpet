@@ -280,6 +280,21 @@ pub fn wait_for_pixel_change(
     }
 }
 
+/// Preflight check: returns true iff `hwnd` is a live Win32 window handle (`IsWindow(hwnd) != 0`).
+pub fn is_valid_window_hwnd(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd as windows_sys::Win32::Foundation::HWND) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 /// Polls UIA selectively (every 50ms) until a matching enabled control appears, returning center coords.
 pub fn wait_for_ui_element(
     ctrl: &DesktopController,
@@ -290,9 +305,18 @@ pub fn wait_for_ui_element(
     remaining_deadline_ms: Option<u64>,
     kill_switch: Option<KillSwitchHook<'_>>,
 ) -> UiWaitResult {
+    let started = Instant::now();
+    // Sprint 3.2: Fail-fast before entering COM UIA poll loop when target window is missing/destroyed.
+    if !is_valid_window_hwnd(hwnd) {
+        return UiWaitResult {
+            found: false,
+            element: None,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            aborted_reason: Some("target_missing".to_string()),
+        };
+    }
     let (eff_timeout, eff_poll) = clamp_wait_params(timeout_ms, DEFAULT_UIA_POLL_MS, remaining_deadline_ms);
     let filter = selector.to_fast_filter();
-    let started = Instant::now();
     loop {
         if let Some(reason) = check_tick_abort(ctrl, kill_switch) {
             return UiWaitResult {

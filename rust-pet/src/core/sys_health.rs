@@ -34,6 +34,7 @@ pub struct RamAlertConfig {
     pub standby_gb: f32,
     pub commit_pct: u8,
     pub cooldown_min: u32,
+    pub snooze_until_epoch: u64,
 }
 
 impl RamAlertConfig {
@@ -58,8 +59,22 @@ impl RamAlertConfig {
             standby_gb: standby_gb.clamp(1.0, 128.0),
             commit_pct: s.ram_alert_commit_pct.clamp(60, 98),
             cooldown_min: s.ram_alert_cooldown_min.clamp(1, 120),
+            snooze_until_epoch: s.snooze_alerts_until_epoch,
         }
     }
+
+    #[inline]
+    pub fn is_snoozed_at(&self, now_epoch_secs: u64) -> bool {
+        self.snooze_until_epoch > 0 && now_epoch_secs < self.snooze_until_epoch
+    }
+}
+
+/// Current Unix epoch timestamp in seconds (0 if system clock is before UNIX_EPOCH).
+pub fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,10 +211,19 @@ impl RamSample {
     }
 }
 
+pub const MAX_TOP_EXE_CHARS: usize = 32;
+
+pub use crate::platform::sys::ram_worker::RamHistoryPoint;
+
+fn truncate_top_exe(name: &str) -> String {
+    name.trim().chars().take(MAX_TOP_EXE_CHARS).collect()
+}
+
 /// Fixed-capacity ring buffer (RAM_HISTORY_CAP = 120 samples, zero heap churn after creation).
 #[derive(Debug, Clone)]
 pub struct RamHistoryRing {
     samples: VecDeque<RamSample>,
+    points: VecDeque<RamHistoryPoint>,
 }
 
 impl Default for RamHistoryRing {
@@ -212,25 +236,60 @@ impl RamHistoryRing {
     pub fn new() -> Self {
         Self {
             samples: VecDeque::with_capacity(RAM_HISTORY_CAP),
+            points: VecDeque::with_capacity(RAM_HISTORY_CAP),
         }
     }
 
+    fn push_point(&mut self, pt: RamHistoryPoint) {
+        if self.points.len() >= RAM_HISTORY_CAP {
+            self.points.pop_front();
+        }
+        self.points.push_back(pt);
+    }
+
+    #[allow(dead_code)] // Backward-compat API
     pub fn push_sample(&mut self, sample: RamSample) {
         if self.samples.len() >= RAM_HISTORY_CAP {
             self.samples.pop_front();
         }
         self.samples.push_back(sample);
+        self.push_point(RamHistoryPoint {
+            ram_pct: sample.load_pct,
+            commit_pct: sample.commit_pct,
+            top_exe: String::new(),
+            top_mb: 0,
+        });
     }
 
+    #[allow(dead_code)] // Backward-compat API
     pub fn push_snapshot(&mut self, snap: &RamSnapshot) {
+        self.push_snapshot_with_top(snap, "", 0);
+    }
+
+    pub fn push_snapshot_with_top(&mut self, snap: &RamSnapshot, top_exe: &str, top_mb: u32) {
         if snap.total_mb == 0 {
             return;
         }
-        self.push_sample(RamSample::from_snapshot(snap));
+        let sample = RamSample::from_snapshot(snap);
+        if self.samples.len() >= RAM_HISTORY_CAP {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+        self.push_point(RamHistoryPoint {
+            ram_pct: sample.load_pct,
+            commit_pct: sample.commit_pct,
+            top_exe: truncate_top_exe(top_exe),
+            top_mb,
+        });
     }
 
     pub fn to_vec(&self) -> Vec<RamSample> {
         self.samples.iter().copied().collect()
+    }
+
+    #[allow(dead_code)] // Wave B FE API (Sprint 1.7)
+    pub fn recent_points(&self) -> Vec<RamHistoryPoint> {
+        self.points.iter().cloned().collect()
     }
 
     #[cfg(test)]
@@ -289,7 +348,18 @@ impl SysHealthMonitor {
         suppressed: bool,
         now_secs: u64,
     ) -> Option<RamAlertKind> {
-        if !cfg.enabled || snap.total_mb == 0 {
+        self.evaluate_at_epoch(snap, cfg, suppressed, now_secs, now_unix_secs())
+    }
+
+    pub fn evaluate_at_epoch(
+        &mut self,
+        snap: &RamSnapshot,
+        cfg: &RamAlertConfig,
+        suppressed: bool,
+        now_secs: u64,
+        now_epoch_secs: u64,
+    ) -> Option<RamAlertKind> {
+        if !cfg.enabled || snap.total_mb == 0 || cfg.is_snoozed_at(now_epoch_secs) {
             self.breach_since_secs = None;
             return None;
         }
@@ -408,6 +478,7 @@ mod tests {
             standby_gb: 10.0,
             commit_pct: 88,
             cooldown_min: 15,
+            snooze_until_epoch: 0,
         }
     }
 
@@ -577,5 +648,52 @@ mod tests {
         assert!(cfg.standby_gb.is_finite());
         assert!((cfg.avail_gb - def.ram_alert_avail_gb.clamp(0.5, 64.0)).abs() < 1e-4);
         assert!((cfg.standby_gb - def.ram_alert_standby_gb.clamp(1.0, 128.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_snooze_until_epoch_suppresses_ram_alerts() {
+        let s = PetSettings {
+            ram_alert_enabled: true,
+            ram_alert_used_pct: 80,
+            snooze_alerts_until_epoch: 2_000,
+            ..Default::default()
+        };
+        let cfg = RamAlertConfig::from_settings(&s);
+        assert!(cfg.is_snoozed_at(1_999));
+        assert!(!cfg.is_snoozed_at(2_000));
+
+        let hot = RamSnapshot {
+            total_mb: 16_384,
+            avail_mb: 1_000,
+            load_pct: 92,
+            ..Default::default()
+        };
+        let mut mon = SysHealthMonitor::default();
+        assert!(mon.evaluate_at_epoch(&hot, &cfg, false, 100, 1_500).is_none());
+        assert!(mon.evaluate_at_epoch(&hot, &cfg, false, 140, 1_500).is_none());
+        // Once snooze expires, sustained threshold fires normally
+        assert!(mon.evaluate_at_epoch(&hot, &cfg, false, 200, 2_000).is_none());
+        assert!(mon.evaluate_at_epoch(&hot, &cfg, false, 231, 2_000).is_some());
+    }
+
+    #[test]
+    fn test_ram_history_recent_points_preserves_and_caps_top_exe() {
+        let mut ring = RamHistoryRing::new();
+        let snap = RamSnapshot {
+            total_mb: 16_384,
+            avail_mb: 4_096,
+            load_pct: 75,
+            commit_used_mb: 10_000,
+            commit_limit_mb: 20_000,
+            ..Default::default()
+        };
+        let long_name = "very_long_process_name_exceeding_thirty_two_chars.exe";
+        ring.push_snapshot_with_top(&snap, long_name, 2048);
+        let pts = ring.recent_points();
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].ram_pct, 75);
+        assert_eq!(pts[0].commit_pct, 50);
+        assert_eq!(pts[0].top_mb, 2048);
+        assert_eq!(pts[0].top_exe.chars().count(), MAX_TOP_EXE_CHARS);
     }
 }

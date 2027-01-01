@@ -7,8 +7,8 @@ use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 use crate::core::persona::ReactionParticle;
 use crate::core::settings::{PetSettings, SnapshotMetrics};
 use crate::platform::gfx::{
-    arc, blit_rgba_premul, circle, ellipse, fill_circle, fill_rr_border, make_role_font,
-    to_wide, FontRole, GdiTextMask, KAPPA,
+    arc, blit_rgba_premul_clipped, circle, compute_alpha_bbox, ellipse, fill_circle,
+    fill_rr_border, make_role_font, to_wide, FontRole, GdiTextMask, RectI, KAPPA,
 };
 use crate::ui::theme::{CatppuccinFlavor, DpiScale, ThemePalette, UiAccent};
 
@@ -77,6 +77,7 @@ pub struct HudRenderer {
     cached_h: u32,
     cached_rgba: Vec<u8>,
     cached_has_pixels: bool,
+    cached_bounds: Option<RectI>,
     pomodoro_ring: Option<(f32, bool)>,
     palette: ThemePalette,
 }
@@ -109,6 +110,7 @@ impl HudRenderer {
             cached_h: 0,
             cached_rgba: Vec::new(),
             cached_has_pixels: false,
+            cached_bounds: None,
             pomodoro_ring: None,
             palette: ThemePalette::for_theme(CatppuccinFlavor::Mocha, UiAccent::Mauve),
         }
@@ -164,6 +166,9 @@ impl HudRenderer {
             self.cached_has_pixels = ctx.show_metrics || ctx.bubble.is_some() || ctx.ghost_alt_ring || ctx.desktop_badge.is_some() || self.pomodoro_ring.is_some();
             if self.cached_has_pixels {
                 self.render_hud_to_buf(&mut buf, ctx);
+                self.cached_bounds = compute_alpha_bbox(&buf, cw as usize, ch as usize);
+            } else {
+                self.cached_bounds = None;
             }
             self.cached_rgba = buf;
             self.cached_fp = Some(fp);
@@ -171,15 +176,20 @@ impl HudRenderer {
             self.cached_h = ch;
         }
 
-        if self.cached_has_pixels {
-            blit_rgba_premul(
+        if let Some(bounds) = self.cached_bounds {
+            blit_rgba_premul_clipped(
                 canvas_rgba,
                 (cw as usize, ch as usize),
                 &self.cached_rgba,
                 (cw as usize, ch as usize),
                 (0, 0),
+                bounds,
             );
         }
+    }
+
+    pub fn cached_dirty_rect(&self) -> Option<RectI> {
+        self.cached_bounds
     }
 
     fn render_hud_to_buf(&mut self, buf: &mut [u8], ctx: &HudRenderCtx<'_>) {
